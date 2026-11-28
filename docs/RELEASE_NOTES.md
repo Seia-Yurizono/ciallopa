@@ -1,22 +1,13 @@
-本次从 0.6.5 升级到 0.6.6，修复请求体字节预算的释放时机，统一账号故障转移的候选资格判定，并修复 WebSocket 跨轮切号误判。
+本次从 0.6.6 升级到 0.6.7，补齐 GPT-6.2 系列模型的 credit 费率，并按官方费率卡改为分模型的 Fast / Ultrafast 倍率。
 
-**请求体字节预算释放**
+**额度估算与 credit 费率**
 
-- WebSocket 输出提交（`commit()`）时同步释放 `BodyPermit`，保留并发槽，已预留的请求体字节预算不再占用到连接结束。
-- HTTP 413 / 503 拒绝分支在 10 秒排空前即归还已预留的字节预算。
-
-**账号故障转移与 WebSocket 跨轮行为**
-
-- `Router::usable_other` / `prefer_other` 与 `select` 统一候选资格判定：WRR 零权重、排除集、当前模型冷却三项规则一致。
-- 修复 WebSocket 跨轮累积 `exclude` 导致误判 `NoAccounts` 及多余 `1012` 关闭的问题；排除集仅在当前轮内生效。
-- `x-codex-turn-state` 的连接级切号历史与轮内排除解耦。
-
-**文档**
-
-- `ARCHITECTURE.md` 与 `SETTINGS.md` 更新 WS / HTTP 字节预算释放时机及 Images wrapper 局部上限的说明。
+- 新增 `gpt-6.2-sol`（50 / 2.5 / 250）、`gpt-6.2-astra`（200 / 10 / 1000）、`gpt-6.2-astra-law`（200 / 10 / 1000）与 `gpt-6-astra-law`（250 / 25 / 1250）的 Standard credit 费率（每 1M input / cached / output）。此前这些模型的请求只计入 API 价格，不计入 `credits_used` / `over_credits`，导致额度周期的容量估算偏低或缺失。
+- Fast / Ultrafast 倍率改为按模型区分：旧模型保持额度 2.5× / 8×、点数 2× / 6×；GPT-6.2 Astra 与 Sol 为额度 2× / 6×，点数 2× / 3×（截至 2027-02-28 太平洋时间，之后为 2× / 6×）。GPT-6.2 Astra Law 仅有 Standard 费率。
+- `codex-auto-review` 官方不计入套餐用量，仍不计 credit。
 
 **升级说明**
 
-本次无数据库 schema 或配置项变更，数据库仍为 schema v22，可从 0.6.5 直接平滑升级。
+本次无数据库 schema 或配置项变更，数据库仍为 schema v22，可从 0.6.6 直接平滑升级。升级后当前（未关闭）周期会按新费率重新计算；已关闭周期的估算已持久化，不会自动重算。
 
-安装与备份方法见[部署指南](https://github.com/Seia-Yurizono/ciallopa/blob/v0.6.6/docs/DEPLOYMENT.md#image-tags-and-upgrades)。
+安装与备份方法见[部署指南](https://github.com/Seia-Yurizono/ciallopa/blob/v0.6.7/docs/DEPLOYMENT.md#image-tags-and-upgrades)。
