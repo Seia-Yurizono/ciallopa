@@ -349,13 +349,14 @@ pub(crate) fn load_cycle(
         names.load([model, tier])?;
         let model_name = model.and_then(|id| names.get(&id)).map(String::as_str);
         let tier_name = tier.and_then(|id| names.get(&id)).map(String::as_str);
-        let price = pricing.resolve((model, tier), id >> SEQ_BITS, model_name, tier_name);
+        let at_ms = id >> SEQ_BITS;
+        let price = pricing.resolve((model, tier), at_ms, model_name, tier_name);
         let tier = pricing.tier(tier, tier_name);
-        let at_s = (id >> SEQ_BITS).div_euclid(1000);
+        let at_s = at_ms.div_euclid(1000);
         reqs.push(CycleReq {
             id,
             credits: credits::credits(model_name, tier, u),
-            bought: credits::purchased(model_name, tier, u),
+            bought: credits::purchased(model_name, tier, at_ms, u),
             usd: price.cost(u),
             tokens: [(inp - cached).max(0) as f64, cached as f64, out as f64],
             own_pct: pct[own],

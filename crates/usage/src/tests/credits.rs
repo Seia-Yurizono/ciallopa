@@ -27,10 +27,21 @@ impl Lcg {
     }
 }
 
-fn send(r: &Recorder, ms: i64, acct: &str, (inp, cached, out): (i64, i64, i64), q: QuotaObs) {
+fn send(r: &Recorder, ms: i64, acct: &str, tokens: (i64, i64, i64), q: QuotaObs) {
+    send_for_model(r, ms, acct, MODEL, tokens, q);
+}
+
+fn send_for_model(
+    r: &Recorder,
+    ms: i64,
+    acct: &str,
+    model: &str,
+    (inp, cached, out): (i64, i64, i64),
+    q: QuotaObs,
+) {
     let mut x = Record::new(r.ids.next_at(ms), Transport::Ws, "responses");
     x.account = Some(acct.into());
-    x.model = Some(MODEL.into());
+    x.model = Some(model.into());
     x.status = 200;
     x.duration_ms = 1000;
     x.input_tokens = Some(inp);
@@ -137,6 +148,37 @@ async fn pro_run_with(overage_frac: f64, refresh_every: usize, priced: bool) -> 
 
 fn near(x: Option<f64>, truth: f64, tol: f64) -> bool {
     x.is_some_and(|x| (x / truth - 1.0).abs() <= tol)
+}
+
+#[tokio::test]
+async fn closed_cycle_counts_gpt_6_2_sol_credits() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let now = now_ms();
+    let reset = now.div_euclid(1000) + 100;
+    for (ms, pct, reset) in [
+        (now - 120_000, 10.0, reset),
+        (now - 60_000, 20.0, reset),
+        (now, 0.0, reset + 7 * 86_400),
+    ] {
+        send_for_model(
+            &r,
+            ms,
+            "pro",
+            "gpt-6.2-sol",
+            (1_000_000, 0, 0),
+            pro(pct, reset),
+        );
+    }
+    r.flush_blocking().unwrap();
+    let history = r.quota_history(Some("pro"), 0, now + 1).await.unwrap();
+    let closed = history[0]
+        .cycles
+        .iter()
+        .find(|c| !c.open && c.window == "primary")
+        .expect("closed weekly cycle");
+    assert_eq!(closed.credits_used, Some(100.0));
+    r.shutdown();
 }
 
 #[tokio::test]

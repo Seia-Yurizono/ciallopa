@@ -1,126 +1,86 @@
-//! Official ChatGPT included-usage credit rates (Standard), plus Fast / Ultrafast multipliers.
+//! Official ChatGPT Standard credit rates and model-specific Fast / Ultrafast multipliers.
 //!
-//! Credits are **not** API dollars. Published Standard rates are per 1M tokens; Fast included
-//! usage is billed at 2.5× and Ultrafast at 8× those rates. Unknown models return `None`
-//! (never 0). Cache-write tokens are treated as uncached input (they are part of `input`).
+//! Standard rates are credits per 1M tokens. Included usage and purchased credits use
+//! separate multipliers. GPT-6.2 Astra and Sol have a promotional purchased Ultrafast
+//! multiplier through February 2027 (Pacific time). Unknown models and unpublished speeds
+//! return `None`. Cache-write tokens are treated as uncached input (they are part of `input`).
 use crate::prices::{Tier, Usage};
 
-/// Fast included-usage multiplier (ChatGPT plan, not the API Fast list-price multiplier).
-pub const FAST_INCLUDED_X: f64 = 2.5;
-/// Ultrafast included-usage multiplier (ChatGPT plan, not the API Ultrafast list-price multiplier).
-pub const ULTRA_INCLUDED_X: f64 = 8.0;
+/// 2027-03-01 00:00 Pacific (08:00 UTC).
+const GPT_6_2_ULTRA_PROMO_END_MS: i64 = 1_803_888_000_000;
 
-/// Purchased credits (点数) bill Fast at 2× and Ultrafast at 6× (included usage: 2.5× / 8×).
-pub const FAST_PURCHASED_X: f64 = 2.0;
-pub const ULTRA_PURCHASED_X: f64 = 6.0;
+#[derive(Clone, Copy)]
+enum SpeedRates {
+    Legacy,
+    Gpt62,
+    StandardOnly,
+}
+
+use SpeedRates::{Gpt62, Legacy, StandardOnly};
 
 /// Per-1M-token Standard credit rates.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CreditRates {
-    pub input: f64,
-    pub cached: f64,
-    pub output: f64,
+struct CreditRates {
+    input: f64,
+    cached: f64,
+    output: f64,
+    speed: SpeedRates,
+}
+
+impl CreditRates {
+    const fn new(input: f64, cached: f64, output: f64, speed: SpeedRates) -> Self {
+        Self {
+            input,
+            cached,
+            output,
+            speed,
+        }
+    }
+
+    fn at(&self, x: f64, u: Usage) -> f64 {
+        let cached = u.cached.max(0) as f64;
+        let fresh = (u.input - u.cached).max(0) as f64;
+        let out = u.output.max(0) as f64;
+        (fresh * self.input + cached * self.cached + out * self.output) * x / 1e6
+    }
 }
 
 /// Official Standard rates from ChatGPT pricing (learn.chatgpt.com / docs/pricing).
 /// Names are stored lowercase; dated snapshot suffixes are stripped before lookup.
 const RATES: &[(&str, CreditRates)] = &[
     (
-        "gpt-6-astra",
-        CreditRates {
-            input: 250.0,
-            cached: 25.0,
-            output: 1250.0,
-        },
+        "gpt-6.2-astra",
+        CreditRates::new(200.0, 10.0, 1000.0, Gpt62),
     ),
     (
-        "gpt-6.1-sol",
-        CreditRates {
-            input: 50.0,
-            cached: 2.5,
-            output: 250.0,
-        },
+        "gpt-6.2-astra-law",
+        CreditRates::new(200.0, 10.0, 1000.0, StandardOnly),
     ),
+    ("gpt-6.2-sol", CreditRates::new(50.0, 2.5, 250.0, Gpt62)),
+    ("gpt-6-astra", CreditRates::new(250.0, 25.0, 1250.0, Legacy)),
     (
-        "gpt-6.1-terra",
-        CreditRates {
-            input: 25.0,
-            cached: 1.25,
-            output: 125.0,
-        },
+        "gpt-6-astra-law",
+        CreditRates::new(250.0, 25.0, 1250.0, Legacy),
     ),
-    (
-        "gpt-6-sol",
-        CreditRates {
-            input: 50.0,
-            cached: 5.0,
-            output: 250.0,
-        },
-    ),
-    (
-        "gpt-6-luna",
-        CreditRates {
-            input: 2.5,
-            cached: 0.25,
-            output: 12.5,
-        },
-    ),
-    (
-        "gpt-5.6-sol",
-        CreditRates {
-            input: 100.0,
-            cached: 10.0,
-            output: 500.0,
-        },
-    ),
-    (
-        "gpt-5.6-terra",
-        CreditRates {
-            input: 50.0,
-            cached: 5.0,
-            output: 300.0,
-        },
-    ),
-    (
-        "gpt-5.6-luna",
-        CreditRates {
-            input: 5.0,
-            cached: 0.5,
-            output: 30.0,
-        },
-    ),
+    ("gpt-6.1-sol", CreditRates::new(50.0, 2.5, 250.0, Legacy)),
+    ("gpt-6.1-terra", CreditRates::new(25.0, 1.25, 125.0, Legacy)),
+    ("gpt-6-sol", CreditRates::new(50.0, 5.0, 250.0, Legacy)),
+    ("gpt-6-luna", CreditRates::new(2.5, 0.25, 12.5, Legacy)),
+    ("gpt-5.6-sol", CreditRates::new(100.0, 10.0, 500.0, Legacy)),
+    ("gpt-5.6-terra", CreditRates::new(50.0, 5.0, 300.0, Legacy)),
+    ("gpt-5.6-luna", CreditRates::new(5.0, 0.5, 30.0, Legacy)),
     (
         "daybreak-blue",
-        CreditRates {
-            input: 100.0,
-            cached: 10.0,
-            output: 500.0,
-        },
+        CreditRates::new(100.0, 10.0, 500.0, Legacy),
     ),
     (
         "daybreak-red",
-        CreditRates {
-            input: 312.5,
-            cached: 31.25,
-            output: 1875.0,
-        },
+        CreditRates::new(312.5, 31.25, 1875.0, Legacy),
     ),
     (
         "gpt-rosalind-research",
-        CreditRates {
-            input: 125.0,
-            cached: 12.5,
-            output: 625.0,
-        },
+        CreditRates::new(125.0, 12.5, 625.0, Legacy),
     ),
-    (
-        "gpt-image-2",
-        CreditRates {
-            input: 125.0,
-            cached: 31.25,
-            output: 250.0,
-        },
-    ),
+    ("gpt-image-2", CreditRates::new(125.0, 31.25, 250.0, Legacy)),
 ];
 
 /// Extra lowercase aliases → canonical table key.
@@ -129,8 +89,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("gpt-5.6-sol-codex", "gpt-5.6-sol"),
 ];
 
-/// Standard credit rates for `model`, if published.
-pub fn rates(model: &str) -> Option<CreditRates> {
+fn rates(model: &str) -> Option<&'static CreditRates> {
     let key = crate::strip_snapshot(model.trim()).to_ascii_lowercase();
     if key.is_empty() {
         return None;
@@ -140,36 +99,34 @@ pub fn rates(model: &str) -> Option<CreditRates> {
         .find(|(a, _)| *a == key)
         .map(|(_, k)| *k)
         .unwrap_or(key.as_str());
-    RATES.iter().find(|(n, _)| *n == key).map(|(_, r)| *r)
+    RATES.iter().find(|(n, _)| *n == key).map(|(_, r)| r)
 }
 
-/// Included-usage credits for one request. `None` = unknown model (never 0).
-/// Flex (not an included-usage speed) uses the Standard rate.
+/// Included-usage credits for one request. Flex uses the Standard rate.
 pub fn credits(model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
-    let x = match tier {
-        Tier::Standard | Tier::Flex => 1.0,
-        Tier::PriorityFast => FAST_INCLUDED_X,
-        Tier::Ultrafast => ULTRA_INCLUDED_X,
+    let r = rates(model?)?;
+    let x = match (r.speed, tier) {
+        (_, Tier::Standard | Tier::Flex) => 1.0,
+        (Legacy, Tier::PriorityFast) => 2.5,
+        (Legacy, Tier::Ultrafast) => 8.0,
+        (Gpt62, Tier::PriorityFast) => 2.0,
+        (Gpt62, Tier::Ultrafast) => 6.0,
+        (StandardOnly, _) => return None,
     };
-    at(model, x, u)
+    Some(r.at(x, u))
 }
 
 /// Purchased credits (点数) for one request served after the window was full.
-pub fn purchased(model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
-    let x = match tier {
-        Tier::Standard | Tier::Flex => 1.0,
-        Tier::PriorityFast => FAST_PURCHASED_X,
-        Tier::Ultrafast => ULTRA_PURCHASED_X,
-    };
-    at(model, x, u)
-}
-
-fn at(model: Option<&str>, x: f64, u: Usage) -> Option<f64> {
+pub fn purchased(model: Option<&str>, tier: Tier, at_ms: i64, u: Usage) -> Option<f64> {
     let r = rates(model?)?;
-    let cached = u.cached.max(0) as f64;
-    let fresh = (u.input - u.cached).max(0) as f64;
-    let out = u.output.max(0) as f64;
-    Some((fresh * r.input + cached * r.cached + out * r.output) * x / 1e6)
+    let x = match (r.speed, tier) {
+        (_, Tier::Standard | Tier::Flex) => 1.0,
+        (Legacy | Gpt62, Tier::PriorityFast) => 2.0,
+        (Gpt62, Tier::Ultrafast) if at_ms < GPT_6_2_ULTRA_PROMO_END_MS => 3.0,
+        (Legacy | Gpt62, Tier::Ultrafast) => 6.0,
+        (StandardOnly, _) => return None,
+    };
+    Some(r.at(x, u))
 }
 
 #[cfg(test)]
@@ -191,23 +148,37 @@ mod tests {
         assert!(rates("GPT-6.1-Sol-2026-10-01").is_some());
         assert!(rates("gpt-6.1-sol-codex").is_some());
         assert!(rates("mystery-model").is_none());
+        assert!(rates("gpt-6.2-sol-codex").is_none());
         assert!(credits(None, Tier::Standard, u(1000, 0, 10)).is_none());
         assert!(credits(Some("nope"), Tier::Standard, u(1000, 0, 10)).is_none());
+        let auto_review = Some("codex-auto-review");
+        assert_eq!(credits(auto_review, Tier::Standard, u(1000, 0, 10)), None);
+        assert_eq!(
+            purchased(auto_review, Tier::Standard, 0, u(1000, 0, 10)),
+            None
+        );
     }
 
     #[test]
     fn standard_matches_published_per_million() {
-        let c = credits(Some("gpt-6.1-sol"), Tier::Standard, u(1_000_000, 0, 0)).unwrap();
-        assert!((c - 50.0).abs() < 1e-9);
-        let c = credits(
-            Some("gpt-6.1-sol"),
-            Tier::Standard,
-            u(1_000_000, 1_000_000, 0),
-        )
-        .unwrap();
-        assert!((c - 2.5).abs() < 1e-9);
-        let c = credits(Some("gpt-6-astra"), Tier::Standard, u(0, 0, 1_000_000)).unwrap();
-        assert!((c - 1250.0).abs() < 1e-9);
+        for (model, expected) in [
+            ("gpt-6.1-sol", [50.0, 2.5, 250.0]),
+            ("gpt-6-astra", [250.0, 25.0, 1250.0]),
+            ("gpt-6-astra-law", [250.0, 25.0, 1250.0]),
+            ("gpt-6.2-astra", [200.0, 10.0, 1000.0]),
+            ("gpt-6.2-astra-law", [200.0, 10.0, 1000.0]),
+            ("gpt-6.2-sol", [50.0, 2.5, 250.0]),
+        ] {
+            let million = 1_000_000;
+            let usage = [u(million, 0, 0), u(million, million, 0), u(0, 0, million)];
+            for (usage, expected) in usage.into_iter().zip(expected) {
+                assert_eq!(
+                    credits(Some(model), Tier::Standard, usage),
+                    Some(expected),
+                    "{model}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -235,9 +206,48 @@ mod tests {
         let flex = credits(Some("gpt-6.1-sol"), Tier::Flex, u(100_000, 20_000, 10_000)).unwrap();
         assert!((flex - std).abs() < 1e-9);
         let usage = u(100_000, 20_000, 10_000);
-        let bought = |t| purchased(Some("gpt-6.1-sol"), t, usage).unwrap();
+        let bought = |t| purchased(Some("gpt-6.1-sol"), t, 0, usage).unwrap();
         assert!((bought(Tier::Standard) - std).abs() < 1e-9);
         assert!((bought(Tier::PriorityFast) - std * 2.0).abs() < 1e-9);
         assert!((bought(Tier::Ultrafast) - std * 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gpt_6_2_speed_multipliers() {
+        let usage = u(1_000_000, 0, 0);
+        for (model, standard) in [(Some("gpt-6.2-astra"), 200.0), (Some("gpt-6.2-sol"), 50.0)] {
+            assert_eq!(
+                credits(model, Tier::PriorityFast, usage),
+                Some(standard * 2.0)
+            );
+            assert_eq!(credits(model, Tier::Ultrafast, usage), Some(standard * 6.0));
+            // 2027-03-01 00:00 Pacific, in Unix milliseconds.
+            let cutoff = 1_803_888_000_000;
+            assert_eq!(
+                purchased(model, Tier::PriorityFast, cutoff - 1, usage),
+                Some(standard * 2.0)
+            );
+            assert_eq!(
+                purchased(model, Tier::Ultrafast, cutoff - 1, usage),
+                Some(standard * 3.0)
+            );
+            for ms in [cutoff, cutoff + 1] {
+                assert_eq!(
+                    purchased(model, Tier::Ultrafast, ms, usage),
+                    Some(standard * 6.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpt_6_2_astra_law_has_no_speed_rates() {
+        let model = Some("gpt-6.2-astra-law");
+        let usage = u(1_000_000, 0, 0);
+        assert_eq!(purchased(model, Tier::Standard, 0, usage), Some(200.0));
+        for tier in [Tier::PriorityFast, Tier::Ultrafast] {
+            assert_eq!(credits(model, tier, usage), None);
+            assert_eq!(purchased(model, tier, 0, usage), None);
+        }
     }
 }

@@ -725,16 +725,17 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
 ## Quota estimate
 **The used % comes from upstream and includes usage by other clients (Codex app, other
 proxies) and other ciallopa instances on the same account.** Capacity is estimated in
-**included-usage credits** (official Standard credit rates × Fast 2.5 / Ultrafast 8), not
-API dollars. The estimate only sees requests this DB recorded, so it is accurate only when
-this instance is (nearly) the only user, and when several instances share one DB path /
-account it under-counts their share unless they write to the same file.
+**included-usage credits** using the official credit rate card. The estimate only sees
+requests this DB recorded, so it is accurate only when this instance is (nearly) the only
+user. When several instances share one DB path / account it under-counts their share unless
+they write to the same file.
 
 Per account and window (primary / secondary), for the current (open) cycle:
 1. Take `quota_obs` rows in the current window (same `resets_at` ± 120 s) and this
    account's requests `first_id ≤ id < last_id` (the snapshot on a response precedes that
-   request's own tokens). Each request becomes credits via the published Standard rates;
-   Fast ×2.5, Ultrafast ×8. Unknown models contribute nothing (never a fabricated 0).
+   request's own tokens). Each request uses its model's published Standard rates and speed
+   multipliers. Fast and Ultrafast are ×2.5 and ×8 for legacy models, and ×2 and ×6 for
+   GPT-6.2 Astra and Sol. GPT-6.2 Astra Law has only Standard rates. Unknown models are skipped.
 2. Δ%-weighted Theil–Sen: slopes of all observation pairs whose percent differs by at
    least `min_delta_pct` (default 5), weighted by that Δ%. Capacity = slope × 100.
 3. A range is the intersection of integer-quantization bounds (Codex rounds `used_percent`;
@@ -825,8 +826,9 @@ numbers stay on the right.
 
 **Purchased credits (点数).** In this UI 「额度」 is the subscription quota (unit: credits) and
 「点数」 the credits bought on top. When a window is full and the account still has 点数, upstream
-keeps serving and bills 点数 (Fast 2×, Ultrafast 6× on the purchased rate card, versus 2.5× / 8×
-for included usage). For the estimate:
+keeps serving and bills 点数. Purchased Fast and Ultrafast are ×2 and ×6 for legacy models.
+For GPT-6.2 Astra and Sol they are ×2 and ×3 through 2027-02-28 Pacific time, then ×2 and ×6.
+For the estimate:
 - A request made while its own window was already full (used ≥ 99.5% with that window still
   live) is paid from 点数 and left out of `credits_used`; it is counted in `over_credits`
   (purchased rates) and `over_api_usd`, and not in the cycle's `api_cost_usd` (额度 only since
