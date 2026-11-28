@@ -737,12 +737,15 @@ Per account and window (primary / secondary), for the current (open) cycle:
    multipliers. Fast and Ultrafast are ×2.5 and ×8 for legacy models, and ×2 and ×6 for
    GPT-6.2 Astra and Sol. GPT-6.2 Astra Law has only Standard rates. Unknown models are skipped.
 2. Δ%-weighted Theil–Sen: slopes of all observation pairs whose percent differs by at
-   least `min_delta_pct` (default 5), weighted by that Δ%. Capacity = slope × 100.
+   least 5 points, weighted by that Δ%. Capacity = slope × 100.
 3. A range is the intersection of integer-quantization bounds (Codex rounds `used_percent`;
-   each observed p means a true value in `[p−0.5, p+0.5]`). An empty intersection is treated
-   as a coverage gap (`coverage_gap`, copy: 可能有其他端用量): fall back to the median of
-   adjacent slopes, or only a lower bound if even that is scattered. Show nothing rather
-   than 0 (`confidence`: `ok` | `fallback` | `lower_only` | `insufficient`).
+   each observed p means a true value in `[p−0.5, p+0.5]`). Capacity is at least the total
+   included credits, including requests after the last percentage change. When the bounds
+   disagree, extrapolate from credits over the observed percent span. Flag a possible
+   coverage gap only if a step of at least 5 points has too few credits for that span's
+   average even allowing for rounding. Omit those steps from extrapolation. If too little
+   span remains, report only the included credits as a lower bound. No upper bound is
+   reported on fallback.
 4. The older weighted-token fields (`capacity_tokens`, …) are still computed from
    `[usage.quota_weights]` for compatibility; the UI prefers `capacity_credits`.
 5. Reset time already passed → `window_reset`; window not reported → `no_window`.
@@ -797,7 +800,12 @@ Each cycle row stores `capacity_credits` (and lo/hi), `credits_used`, `api_cost_
 nominal API list prices for the included requests in that cycle, the existing `cost_usd` formula;
 requests paid from 点数 are priced separately in `over_api_usd`),
 `coverage_gap`, `confidence`, and `card_source` (`manual` / `auto`) when a local card was
-used. In-progress cycles are computed at read time and not persisted. Across closed cycles
+used. In-progress cycles are computed at read time. A request that finishes late within an
+already closed cycle updates its stored totals and estimate in the writer transaction.
+Schema v23 replays the credits and estimates of closed cycles with retained source data.
+It checks the recorded start, closing observation/event and request/snapshot counts;
+incomplete cycles keep their stored figures. Historical API dollar amounts keep the prices
+recorded at close. Across closed cycles
 there is no smoothing: a cycle whose point estimate is outside 0.7–1.4× of the historical
 median of earlier cycles is flagged `trend: "up"` / `"down"`. Rows older than the usage
 retention (default 90 days) are purged with the rest of the log.
@@ -838,7 +846,7 @@ For the estimate:
   点数). Requests in such a run are left out of the weekly numerator when the weekly percent
   did not move by at least 1 across the run.
 - Snapshots at ≥ 99.5% are censored (they only say "at least full"), and a run of identical
-  percents counts as one observation before the adjacent-slope fallback.
+  percents counts as one step when checking for a coverage gap.
 - `GET /usage/v1/quota` carries `quota.credits: {has_credits, unlimited, balance,
   overage_limit_reached?, spend_control_reached?}` from the last `x-codex-credits-*` headers or
   `/wham/usage` `credits` (like Codex `/status` "Credits"), `null` when upstream never sent it.

@@ -1,5 +1,4 @@
-//! Weighted Theil–Sen capacity with quantization bounds. Coverage gaps use adjacent-slope
-//! medians or a lower bound; insufficient evidence produces no estimate.
+//! Weighted Theil–Sen capacity with quantization bounds and a whole-span fallback.
 use serde::Serialize;
 
 /// Minimum |Δ%| between a pair before it votes in Theil–Sen (same default as `min_delta_pct`).
@@ -42,19 +41,17 @@ pub struct Capacity {
     pub capacity: Option<f64>,
     pub lo: Option<f64>,
     pub hi: Option<f64>,
-    pub delta_pct: Option<f64>,
     pub credits_used: f64,
     pub coverage_gap: bool,
     pub confidence: Confidence,
 }
 
 impl Capacity {
-    fn insufficient(credits_used: f64, delta_pct: Option<f64>) -> Self {
+    fn insufficient(credits_used: f64) -> Self {
         Self {
             capacity: None,
             lo: None,
             hi: None,
-            delta_pct,
             credits_used,
             coverage_gap: false,
             confidence: Confidence::Insufficient,
@@ -63,116 +60,89 @@ impl Capacity {
 }
 
 /// Δ%-weighted Theil–Sen of credits vs percent, plus intersecting quantization bounds.
-pub fn estimate(points: &[Point], min_delta: f64) -> Capacity {
-    let min_delta = if min_delta > 0.0 {
-        min_delta
-    } else {
-        MIN_PAIR_DELTA_PCT
-    };
+pub fn estimate(points: &[Point], credits_used: f64) -> Capacity {
     if points.len() < 2 {
-        return Capacity::insufficient(points.last().map(|p| p.credits).unwrap_or(0.0), None);
+        return Capacity::insufficient(credits_used);
     }
-    let first = points[0];
-    let last = points[points.len() - 1];
-    let delta_pct = Some(last.pct - first.pct);
-    let credits_used = last.credits - first.credits;
-
-    let mut slopes: Vec<(f64, f64)> = Vec::new();
-    let mut bounds: Vec<(f64, Option<f64>)> = Vec::new();
-    for i in 0..points.len() {
-        for j in (i + 1)..points.len() {
-            let dp = points[j].pct - points[i].pct;
-            if dp < min_delta {
+    // Included credits after the last usable snapshot also belong to this cycle.
+    let mut lo = credits_used;
+    let mut hi = f64::INFINITY;
+    let mut slopes = Vec::new();
+    for (i, a) in points.iter().enumerate() {
+        for b in &points[i + 1..] {
+            let dp = b.pct - a.pct;
+            if dp < MIN_PAIR_DELTA_PCT {
                 continue;
             }
-            let dc = points[j].credits - points[i].credits;
-            if dc <= 0.0 {
-                continue;
+            let dc = b.credits - a.credits;
+            let (lower, upper) = quant_bound(dc, dp);
+            lo = lo.max(lower);
+            hi = hi.min(upper);
+            if lo > hi {
+                return fallback(points, credits_used);
             }
-            slopes.push((dc / dp * 100.0, dp));
-            bounds.push(quant_bound(dc, dp));
+            if dc > 0.0 {
+                slopes.push((dc / dp * 100.0, dp));
+            }
         }
     }
-
     if slopes.is_empty() {
-        return Capacity::insufficient(credits_used.max(0.0), delta_pct);
+        return Capacity::insufficient(credits_used);
     }
-
-    let ts = weighted_median(&mut slopes);
-    match intersect(&bounds) {
-        Some((lo, hi)) => {
-            let cap = ts.clamp(lo, hi.unwrap_or(ts));
-            Capacity {
-                capacity: Some(cap),
-                lo: Some(lo),
-                hi,
-                delta_pct,
-                credits_used: credits_used.max(0.0),
-                coverage_gap: false,
-                confidence: Confidence::Ok,
-            }
-        }
-        None => fallback(points, ts, credits_used.max(0.0), delta_pct),
+    Capacity {
+        capacity: Some(weighted_median(&mut slopes).clamp(lo, hi)),
+        lo: Some(lo),
+        hi: Some(hi),
+        credits_used,
+        coverage_gap: false,
+        confidence: Confidence::Ok,
     }
 }
 
-/// Adjacent-median fallback when quantization bounds do not intersect (coverage gap).
-/// A run of snapshots with the same percent (another window moved, a refresh, a credit
-/// balance change) is one observation: only its first snapshot starts the next segment.
-fn fallback(points: &[Point], ts: f64, credits_used: f64, delta_pct: Option<f64>) -> Capacity {
-    let mut points = points.to_vec();
-    points.dedup_by(|b, a| b.pct == a.pct);
-    let mut adj: Vec<(f64, f64)> = Vec::new();
-    let mut lowers = Vec::new();
-    for w in points.windows(2) {
-        let dp = w[1].pct - w[0].pct;
-        let dc = w[1].credits - w[0].credits;
-        if dp <= 0.0 || dc <= 0.0 {
-            continue;
+/// Local slopes can disagree simply because the credit cost per percent drifts.
+/// Use the aligned span for extrapolation. A single large advance with too few
+/// recorded credits even allowing for rounding is evidence of possible missing
+/// usage; exclude that interval from the extrapolation, but still count its credits.
+fn fallback(points: &[Point], credits_used: f64) -> Capacity {
+    let first = points[0];
+    let last = points[points.len() - 1];
+    let dp = last.pct - first.pct;
+    let dc = last.credits - first.credits;
+    let mut covered_pct = dp;
+    let mut covered_credits = dc;
+    let mut gap = false;
+    if dp >= MIN_PAIR_DELTA_PCT {
+        let (span_lo, _) = quant_bound(dc, dp);
+        let mut prev = first;
+        for &next in &points[1..] {
+            let step = next.pct - prev.pct;
+            if step == 0.0 {
+                continue; // keep the first snapshot of each plateau
+            }
+            let cost = next.credits - prev.credits;
+            if step >= MIN_PAIR_DELTA_PCT && quant_bound(cost, step).1 < span_lo {
+                gap = true;
+                covered_pct -= step;
+                covered_credits -= cost;
+            }
+            prev = next;
         }
-        adj.push((dc / dp * 100.0, dp));
-        let (lo, _) = quant_bound(dc, dp);
-        lowers.push(lo);
     }
-    let lo = lowers
-        .iter()
-        .copied()
-        .filter(|x| x.is_finite())
-        .max_by(|a, b| a.total_cmp(b));
-    if adj.len() >= 2 {
-        let cap = weighted_median(&mut adj);
-        return Capacity {
-            capacity: Some(cap),
-            lo,
-            hi: None,
-            delta_pct,
-            credits_used,
-            coverage_gap: true,
-            confidence: Confidence::Fallback,
-        };
-    }
-    if let Some(lo) = lo {
-        // Scattered segments: only a lower bound. Do not invent a point estimate from Theil–Sen
-        // of contradictory pairs (that number would look precise).
-        let _ = ts;
-        return Capacity {
-            capacity: None,
-            lo: Some(lo),
-            hi: None,
-            delta_pct,
-            credits_used,
-            coverage_gap: true,
-            confidence: Confidence::LowerOnly,
-        };
-    }
+    let capacity = (covered_pct >= MIN_PAIR_DELTA_PCT && covered_credits > 0.0)
+        .then(|| (covered_credits * 100.0 / covered_pct).max(credits_used));
     Capacity {
-        capacity: None,
-        lo: None,
+        capacity,
+        lo: (credits_used > 0.0).then_some(credits_used),
         hi: None,
-        delta_pct,
         credits_used,
-        coverage_gap: true,
-        confidence: Confidence::Insufficient,
+        coverage_gap: gap,
+        confidence: if capacity.is_some() {
+            Confidence::Fallback
+        } else if credits_used > 0.0 {
+            Confidence::LowerOnly
+        } else {
+            Confidence::Insufficient
+        },
     }
 }
 
@@ -180,42 +150,12 @@ fn fallback(points: &[Point], ts: f64, credits_used: f64, delta_pct: Option<f64>
 /// `dp` is the observed (already-rounded) percent difference.
 /// capacity = credits / (true_Δp / 100) = credits * 100 / true_Δp
 /// true_Δp ∈ [dp − 1, dp + 1].
-fn quant_bound(credits: f64, dp: f64) -> (f64, Option<f64>) {
-    let lo_dp = (dp - 2.0 * HALF_BIN).max(0.0);
-    let hi_dp = dp + 2.0 * HALF_BIN;
-    let cap_hi = if lo_dp > 1e-9 {
-        Some(credits * 100.0 / lo_dp)
-    } else {
-        None
-    };
-    let cap_lo = credits * 100.0 / hi_dp;
-    (cap_lo, cap_hi)
-}
-
-fn intersect(bounds: &[(f64, Option<f64>)]) -> Option<(f64, Option<f64>)> {
-    if bounds.is_empty() {
-        return None;
-    }
-    let mut lo = f64::NEG_INFINITY;
-    let mut hi = None::<f64>;
-    for (blo, bhi) in bounds {
-        if blo.is_finite() {
-            lo = lo.max(*blo);
-        }
-        if let Some(h) = *bhi {
-            hi = Some(hi.map_or(h, |x| x.min(h)));
-        }
-    }
-    if !lo.is_finite() {
-        return None;
-    }
-    if let Some(h) = hi {
-        if lo > h {
-            return None;
-        }
-        return Some((lo, Some(h)));
-    }
-    Some((lo, None))
+fn quant_bound(credits: f64, dp: f64) -> (f64, f64) {
+    debug_assert!(dp >= MIN_PAIR_DELTA_PCT);
+    (
+        credits * 100.0 / (dp + 2.0 * HALF_BIN),
+        credits * 100.0 / (dp - 2.0 * HALF_BIN),
+    )
 }
 
 /// Weighted median of `(value, weight)` pairs. `pairs` is sorted in place by value.
@@ -310,7 +250,7 @@ mod tests {
     fn clean_linear_recovers_capacity() {
         // 10 credits per percent → capacity 1000.
         let p = pts(&[(10.0, 0.0), (20.0, 100.0), (40.0, 300.0), (70.0, 600.0)]);
-        let e = estimate(&p, 5.0);
+        let e = estimate(&p, p.last().unwrap().credits);
         assert_eq!(e.confidence, Confidence::Ok);
         assert!(!e.coverage_gap);
         let cap = e.capacity.unwrap();
@@ -332,7 +272,7 @@ mod tests {
                 credits,
             })
             .collect();
-        let e = estimate(&p, 5.0);
+        let e = estimate(&p, p.last().unwrap().credits);
         assert_eq!(e.confidence, Confidence::Ok);
         let cap = e.capacity.unwrap();
         assert!(
@@ -354,7 +294,7 @@ mod tests {
             (50.0, 300.0),
             (70.0, 500.0),
         ]);
-        let e = estimate(&p, 5.0);
+        let e = estimate(&p, p.last().unwrap().credits);
         assert!(e.coverage_gap, "{e:?}");
         assert!(
             e.confidence == Confidence::Fallback || e.confidence == Confidence::LowerOnly,
@@ -369,12 +309,25 @@ mod tests {
     }
 
     #[test]
+    fn isolated_expensive_step_does_not_define_the_window_lower_bound() {
+        let p: Vec<Point> = (0..=100)
+            .map(|i| Point {
+                pct: f64::from(i),
+                credits: f64::from(i) + if i >= 50 { 50.0 } else { 0.0 },
+            })
+            .collect();
+        let e = estimate(&p, p.last().unwrap().credits);
+        assert!(e.capacity.unwrap() >= e.lo.unwrap(), "{e:?}");
+        assert_eq!(e.capacity, Some(150.0));
+    }
+
+    #[test]
     fn fast_and_ultrafast_credits_scale() {
         // Same tokens, Ultrafast costs 8/2.5 = 3.2× Fast credits; capacity should scale.
         let fast = pts(&[(0.0, 0.0), (20.0, 50.0), (40.0, 100.0)]);
         let ultra = pts(&[(0.0, 0.0), (20.0, 160.0), (40.0, 320.0)]);
-        let ef = estimate(&fast, 5.0);
-        let eu = estimate(&ultra, 5.0);
+        let ef = estimate(&fast, 100.0);
+        let eu = estimate(&ultra, 320.0);
         assert_eq!(ef.confidence, Confidence::Ok);
         assert_eq!(eu.confidence, Confidence::Ok);
         assert!((eu.capacity.unwrap() / ef.capacity.unwrap() - 3.2).abs() < 0.05);
@@ -383,7 +336,7 @@ mod tests {
     #[test]
     fn too_small_delta_shows_nothing() {
         let p = pts(&[(10.0, 0.0), (12.0, 20.0), (14.0, 40.0)]);
-        let e = estimate(&p, 5.0);
+        let e = estimate(&p, p.last().unwrap().credits);
         assert_eq!(e.confidence, Confidence::Insufficient);
         assert!(e.capacity.is_none());
     }
@@ -391,7 +344,7 @@ mod tests {
     #[test]
     fn show_nothing_rather_than_zero() {
         let p = pts(&[(10.0, 0.0), (30.0, 0.0)]);
-        let e = estimate(&p, 5.0);
+        let e = estimate(&p, p.last().unwrap().credits);
         assert!(e.capacity.is_none());
         assert_ne!(e.capacity, Some(0.0));
     }
@@ -419,7 +372,7 @@ mod tests {
             }
             raw.push((f64::from(step) * 10.0, base + 100.0));
         }
-        let e = fallback(&pts(&raw), 0.0, 600.0, Some(60.0));
+        let e = fallback(&pts(&raw), 600.0);
         assert_eq!(e.confidence, Confidence::Fallback);
         let cap = e.capacity.unwrap();
         assert!((cap - 1000.0).abs() / 1000.0 < 0.15, "{cap}");

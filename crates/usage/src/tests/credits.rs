@@ -477,3 +477,92 @@ async fn estimate_reset_all_windows_shares_one_id() {
     );
     r.shutdown();
 }
+
+#[tokio::test]
+async fn continuous_full_window_with_drifting_credit_rate() {
+    // Five synthetic 20-point bands with steadily increasing output per request.
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    r.set_prices(PriceTable::parse(PRICES).unwrap());
+    let now = now_ms();
+    let reset = now / 1000 + 3600;
+    for pct in 0_i64..100 {
+        let band = pct / 20;
+        let output = 50_000 + 1000 * band * band;
+        send(
+            &r,
+            now - 100_000 + pct * 1000,
+            "a",
+            (0, 0, output),
+            pro(pct as f64, reset),
+        );
+    }
+    send(&r, now, "a", (0, 0, 400_000), pro(100.0, reset));
+    r.flush_blocking().unwrap();
+    let q = r.quota().await.unwrap();
+    let e = &q[0].primary.estimate;
+    let used = 1400.0; // 5.6M output tokens at 250 credits per million
+    assert!((e.credits_used.unwrap() - used).abs() < 1e-6);
+    assert!(!e.coverage_gap, "{e:?}");
+    let cap = e.capacity_credits.unwrap();
+    assert!(
+        cap >= e.credits_used.unwrap() && cap >= e.capacity_lo.unwrap(),
+        "{e:?}"
+    );
+    assert!(near(Some(cap), used, 0.02), "{e:?}");
+    assert!(e.capacity_api_usd.unwrap() + 1e-8 >= e.api_cost_usd.unwrap());
+    assert_eq!(e.over_credits, Some(100.0));
+    let h = r.quota_history(Some("a"), 0, now + 1).await.unwrap();
+    let open = h[0].cycles.iter().find(|c| c.open).unwrap();
+    assert_eq!(open.delta_pct, Some(100.0));
+    assert_eq!(open.capacity_credits, Some(cap));
+    r.shutdown();
+}
+
+#[tokio::test]
+async fn included_tail_after_last_percentage_step_is_a_capacity_floor() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let now = now_ms();
+    let reset = now / 1000 + 3600;
+    for (i, (pct, output)) in [
+        (0.0, 200_000),
+        (50.0, 160_000),
+        (90.0, 160_000),
+        (90.0, 40_000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        send(
+            &r,
+            now - 10_000 + i as i64 * 1000,
+            "a",
+            (0, 0, output),
+            pro(pct, reset),
+        );
+    }
+    r.flush_blocking().unwrap();
+    let assert_estimate = |used, cap: Option<f64>, lo: Option<f64>, hi: Option<f64>| {
+        assert_eq!(used, Some(140.0));
+        let cap = cap.unwrap();
+        assert!(cap >= 140.0 && cap >= lo.unwrap() && hi.is_none_or(|h| h >= cap));
+    };
+    let q = r.quota().await.unwrap();
+    let e = &q[0].primary.estimate;
+    assert_estimate(
+        e.credits_used,
+        e.capacity_credits,
+        e.capacity_lo,
+        e.capacity_hi,
+    );
+    let h = r.quota_history(Some("a"), 0, now + 1).await.unwrap();
+    let c = h[0].cycles.iter().find(|c| c.open).unwrap();
+    assert_estimate(
+        c.credits_used,
+        c.capacity_credits,
+        c.capacity_lo,
+        c.capacity_hi,
+    );
+    r.shutdown();
+}

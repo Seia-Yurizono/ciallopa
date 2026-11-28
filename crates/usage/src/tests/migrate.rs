@@ -993,3 +993,71 @@ fn v21_adds_attribution_without_guessing_or_rewriting_history() {
             .unwrap();
     }
 }
+
+#[test]
+fn v23_replays_only_retained_closed_cycle_credits() {
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(crate::schema::LATEST).unwrap();
+    c.execute_batch(
+        "PRAGMA user_version=22;
+         INSERT INTO labels VALUES (1,'gpt-6.2-sol'),(2,'default'),(3,'standard');
+         INSERT INTO quota_est_epochs(grp,account,window,from_id,created_ms)
+         VALUES (123,10,'primary',123456789,123);",
+    )
+    .unwrap();
+    for account in 10..=12 {
+        for (ms, pct, reset, tier) in [
+            (1, 0, 1000, 2),
+            (2, 50, 1000, 3),
+            (3, 100, 1000, 2),
+            (4, 0, 2000, 2),
+        ] {
+            let id = (ms << SEQ_BITS) + account;
+            c.execute(
+                "INSERT INTO quota_obs(id,account,p_pct,p_reset) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![id, account, pct, reset],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO requests(id,account,model,tier,transport,status,retries,switches,
+                    duration_ms,in_tok,p_pct,p_reset)
+                 VALUES(?1,?2,1,?3,1,200,0,0,1,1000000,?4,?5)",
+                rusqlite::params![id, account, tier, pct, reset],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO quota_cycle_estimates(id,account,window,started_ms,ended_ms,ended_obs_id,
+                cycle_reset_at,close_kind,capacity_credits,capacity_lo,credits_used,api_cost_usd,
+                requests,snapshots,coverage_gap,confidence)
+             VALUES(?1,?1,'primary',1,4,(4<<20)+?1,1000,'natural',1,20,7,12.5,3,3,1,'fallback')",
+            [account],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO quota_reset_events(account,window,kind,at_ms,obs_id,cycle_id)
+             VALUES(?1,'primary','natural',4,(4<<20)+?1,?1)",
+            [account],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        "DELETE FROM requests WHERE account=11 AND id=(1<<20)+11;
+         DELETE FROM quota_obs WHERE account=12 AND id=(2<<20)+12;",
+    )
+    .unwrap();
+    crate::schema::migrate(&mut c).unwrap();
+    let totals = |account| -> (f64, f64, Option<f64>, f64) {
+        c.query_row(
+            "SELECT credits_used,capacity_credits,over_credits,api_cost_usd
+             FROM quota_cycle_estimates WHERE account=?1",
+            [account],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(totals(10), (100.0, 100.0, Some(50.0), 12.5));
+    for account in [11, 12] {
+        assert_eq!(totals(account), (7.0, 1.0, None, 12.5));
+    }
+}

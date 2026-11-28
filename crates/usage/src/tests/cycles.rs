@@ -137,3 +137,25 @@ async fn large_drop_without_reset_move_is_still_a_limit_change() {
     assert!(h[0].cycles.iter().all(|c| c.open), "{:?}", h[0].cycles);
     r.shutdown();
 }
+
+#[tokio::test]
+async fn late_finished_request_counts_in_its_already_closed_cycle() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let t = now_ms() - 10_000;
+    let reset = t / 1000 + 3600;
+    req(&r, t, 0.0, reset);
+    let late = r.ids.next_at(t + 1000);
+    req(&r, t + 2000, 50.0, reset);
+    req(&r, t + 3000, 0.0, reset + WEEK_S);
+    r.flush_blocking().unwrap();
+    finish(&r, late, 30.0, reset);
+    r.flush_blocking().unwrap();
+    let h = r.quota_history(Some("pro"), 0, now_ms()).await.unwrap();
+    let closed = h[0].cycles.iter().find(|c| !c.open).unwrap();
+    // 20k fresh, 60k cached and 2k output = 1.65 included credits per request.
+    assert_eq!(closed.requests, Some(3));
+    assert!((closed.credits_used.unwrap() - 4.95).abs() < 1e-9);
+    assert_eq!(h[0].events.len(), 1);
+    r.shutdown();
+}

@@ -139,6 +139,7 @@ pub(crate) fn insert_batch(
 ) -> rusqlite::Result<()> {
     ws.load_quota(tx)?;
     let mut pending: Vec<(i64, String, i64, Option<QuotaObs>, QuotaObs)> = Vec::new();
+    let mut affected = std::collections::BTreeSet::new();
     {
         let mut st = tx.prepare_cached(
             "INSERT OR IGNORE INTO requests(id,account,first_account,model,effort,transport,endpoint,\
@@ -228,6 +229,16 @@ pub(crate) fn insert_batch(
                     crate::observation::insert(tx, r.id, o)?;
                 }
             }
+            if let (1, Some(a)) = (n, account) {
+                if ws
+                    .last_quota
+                    .as_ref()
+                    .and_then(|q| q.get(&a))
+                    .is_some_and(|(latest, _)| r.id < *latest)
+                {
+                    crate::history::affected_cycles(tx, a, r.id, &mut affected)?;
+                }
+            }
             if let (1, Some(q), Some(a)) = (n, q, account) {
                 let old = ws
                     .last_quota
@@ -270,6 +281,7 @@ pub(crate) fn insert_batch(
             }
         }
     }
+    crate::history::replay_cycles(tx, prices, affected)?;
     for (a, name, id, old, new) in &pending {
         crate::history::on_new_obs(tx, prices, *a, name, *id, old.as_ref(), new)?;
     }
@@ -285,6 +297,7 @@ pub(crate) fn insert_quota(
 ) -> rusqlite::Result<()> {
     ws.load_quota(tx)?;
     let mut pending: Vec<(i64, String, i64, Option<QuotaObs>, QuotaObs)> = Vec::new();
+    let mut affected = std::collections::BTreeSet::new();
     {
         let mut qst = tx.prepare_cached(
             "INSERT OR IGNORE INTO quota_obs(id,account,instance,plan,p_pct,p_reset,p_win,s_pct,s_reset,s_win,cards,cr_flags,cr_balance) \
@@ -311,7 +324,7 @@ pub(crate) fn insert_quota(
             let q = &with_credits(old.as_ref(), q);
             let stale = old.as_ref().is_some_and(|(oid, _)| *id < *oid);
             let old = old.map(|(_, o)| o);
-            qst.execute(params![
+            let inserted = qst.execute(params![
                 id,
                 a,
                 by,
@@ -327,6 +340,9 @@ pub(crate) fn insert_quota(
                 q.cr_balance
             ])?;
             if stale {
+                if inserted != 0 {
+                    crate::history::affected_cycles(tx, a, *id, &mut affected)?;
+                }
                 continue;
             }
             pending.push((a, account.clone(), *id, old, q.clone()));
@@ -336,6 +352,7 @@ pub(crate) fn insert_quota(
                 .insert(a, (*id, q.clone()));
         }
     }
+    crate::history::replay_cycles(tx, prices, affected)?;
     for (a, name, id, old, new) in &pending {
         crate::history::on_new_obs(tx, prices, *a, name, *id, old.as_ref(), new)?;
     }

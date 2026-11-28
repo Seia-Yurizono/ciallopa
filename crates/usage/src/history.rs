@@ -4,7 +4,7 @@
 //! as the triggering `quota_obs` row. In-progress cycles are computed at read time.
 use crate::classify::{self, CardSource, Class, Side, Transition, WindowKind};
 use crate::credits;
-use crate::estimate::{self, Capacity, Confidence};
+use crate::estimate::{self, Capacity};
 use crate::prices::{PriceTable, QueryPrices, Usage};
 use crate::{QuotaObs, UsageError, SEQ_BITS};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -149,13 +149,7 @@ fn close_one(
         )?;
     }
     let data = load_cycle(tx, prices, account_id, which, prev.reset, Some(obs_id))?;
-    let mut cap = data.capacity();
-    if cap.delta_pct.is_none() {
-        cap.delta_pct = data
-            .obs
-            .first()
-            .and_then(|a| data.obs.last().map(|b| b.1 - a.1));
-    }
+    let cap = data.capacity();
     let started_ms = data
         .obs
         .first()
@@ -178,7 +172,7 @@ fn close_one(
             cap.capacity,
             cap.lo,
             cap.hi,
-            cap.delta_pct,
+            data.delta_pct(),
             data.credits_used,
             data.api_cost,
             data.requests,
@@ -195,6 +189,110 @@ fn close_one(
         "UPDATE quota_reset_events SET cycle_id=?2 WHERE id=?1",
         params![event_id, cycle_id],
     )?;
+    Ok(())
+}
+
+/// A request may finish in a later writer transaction than the reset. Coalesce
+/// late inserts for the same closed cycle before replaying it.
+pub(crate) fn affected_cycles(
+    tx: &Transaction,
+    account: i64,
+    id: i64,
+    cycles: &mut std::collections::BTreeSet<i64>,
+) -> rusqlite::Result<()> {
+    let mut st = tx.prepare_cached(
+        "SELECT id FROM quota_cycle_estimates WHERE account=?1 AND ended_ms>=?2
+         AND started_ms<=?2 AND ended_obs_id>?3",
+    )?;
+    for row in st.query_map(params![account, id >> SEQ_BITS, id], |r| r.get::<_, i64>(0))? {
+        cycles.insert(row?);
+    }
+    Ok(())
+}
+
+pub(crate) fn migrate_v23(tx: &Transaction) -> rusqlite::Result<()> {
+    let ids = tx
+        .prepare("SELECT id FROM quota_cycle_estimates")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    // No historical API price table is available during schema migration.
+    replay_cycles(tx, &PriceTable::default(), ids)
+}
+
+pub(crate) fn replay_cycles(
+    tx: &Transaction,
+    prices: &PriceTable,
+    ids: impl IntoIterator<Item = i64>,
+) -> rusqlite::Result<()> {
+    for id in ids {
+        let cycle = tx.prepare_cached(
+            "SELECT c.account,c.window,c.started_ms,c.ended_obs_id,c.cycle_reset_at,c.requests,c.snapshots
+             FROM quota_cycle_estimates c
+             JOIN quota_reset_events e ON e.account=c.account AND e.window=c.window
+                 AND e.obs_id=c.ended_obs_id AND e.cycle_id=c.id
+             JOIN quota_obs q ON q.id=e.obs_id AND q.account=c.account
+             WHERE c.id=?1 AND c.requests IS NOT NULL AND c.snapshots>0",
+        )?
+            .query_row([id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .optional()?;
+        let Some((account, window, start, end, reset, requests, snapshots)) = cycle else {
+            continue;
+        };
+        let Some(which) = WindowKind::ALL.into_iter().find(|w| w.as_str() == window) else {
+            continue;
+        };
+        // The original start includes any manual estimate reset effective at close;
+        // today's active epoch may be much later (including after an undo).
+        let data = load_cycle_since(
+            tx,
+            prices,
+            account,
+            which,
+            reset,
+            start << SEQ_BITS,
+            Some(end),
+        )?;
+        if data.obs.first().map(|o| o.0 >> SEQ_BITS) != Some(start)
+            || (data.obs.len() as i64) < snapshots
+            || data.requests < requests
+        {
+            continue;
+        }
+        let cap = data.capacity();
+        tx.execute(
+            "UPDATE quota_cycle_estimates SET capacity_credits=?2,capacity_lo=?3,capacity_hi=?4,
+             delta_pct=?5,credits_used=?6,over_credits=?7,coverage_gap=?8,confidence=?9,
+             requests=?10,snapshots=?11,
+             api_cost_usd=CASE WHEN ?12 THEN ?13 ELSE api_cost_usd END,
+             over_api_usd=CASE WHEN ?12 THEN ?14 ELSE over_api_usd END WHERE id=?1",
+            params![
+                id,
+                cap.capacity,
+                cap.lo,
+                cap.hi,
+                data.delta_pct(),
+                data.credits_used,
+                data.over_credits,
+                cap.coverage_gap,
+                cap.confidence.as_str(),
+                data.requests,
+                data.obs.len() as i64,
+                !prices.is_empty(),
+                data.api_cost,
+                data.over_api_cost
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -279,8 +377,20 @@ pub(crate) fn load_cycle(
     reset: Option<i64>,
     end_exclusive: Option<i64>,
 ) -> rusqlite::Result<CycleData> {
-    let (pc, rc) = which.cols();
     let since = crate::epoch::since(c, account_id, which)?.unwrap_or(i64::MIN);
+    load_cycle_since(c, prices, account_id, which, reset, since, end_exclusive)
+}
+
+fn load_cycle_since(
+    c: &Connection,
+    prices: &PriceTable,
+    account_id: i64,
+    which: WindowKind,
+    reset: Option<i64>,
+    since: i64,
+    end_exclusive: Option<i64>,
+) -> rusqlite::Result<CycleData> {
+    let (pc, rc) = which.cols();
     let (lo, hi) = match reset {
         Some(r) => (
             r - classify::RESET_TOLERANCE_S,
@@ -307,7 +417,14 @@ pub(crate) fn load_cycle(
         )?
         .collect::<rusqlite::Result<_>>()?;
     let last = obs.last().map(|(id, _)| *id).unwrap_or(0);
-    let end_exclusive = end_exclusive.unwrap_or_else(|| last.saturating_add(1));
+    // A repeated percent is not persisted as a snapshot. Include later requests
+    // in the open cycle total, while fitting only costs aligned to observations.
+    let end_exclusive = end_exclusive.unwrap_or_else(|| {
+        reset.map_or(i64::MAX, |s| {
+            s.saturating_mul(1000 << SEQ_BITS)
+                .max(last.saturating_add(1))
+        })
+    });
     let first = obs.first().map(|(id, _)| *id).unwrap_or(end_exclusive);
     let mut names = crate::filter::LabelNames::new(c);
     let mut pricing = QueryPrices::new(prices);
@@ -413,25 +530,6 @@ pub(crate) fn load_cycle(
     Ok(d)
 }
 
-/// The still-open window up to and including `end_inclusive` (read path; not persisted).
-pub(crate) fn live_cycle(
-    c: &Connection,
-    prices: &PriceTable,
-    account_id: i64,
-    which: WindowKind,
-    reset: Option<i64>,
-    end_inclusive: i64,
-) -> Result<CycleData, UsageError> {
-    Ok(load_cycle(
-        c,
-        prices,
-        account_id,
-        which,
-        reset,
-        Some(end_inclusive.saturating_add(1)),
-    )?)
-}
-
 impl CycleData {
     pub fn capacity(&self) -> Capacity {
         // Censored snapshots (window full) carry no percent information for the slope.
@@ -441,22 +539,19 @@ impl CycleData {
             .copied()
             .filter(|(_, p)| *p < estimate::FULL_PCT)
             .collect();
-        let mut cap = if obs.len() >= 2 {
-            estimate::estimate(&estimate::points_from(&obs, &self.req_credits), 5.0)
-        } else {
-            Capacity {
-                capacity: None,
-                lo: None,
-                hi: None,
-                delta_pct: None,
-                credits_used: 0.0,
-                coverage_gap: false,
-                confidence: Confidence::Insufficient,
-            }
-        };
-        cap.credits_used = self.credits_used;
-        cap
+        estimate::estimate(
+            &estimate::points_from(&obs, &self.req_credits),
+            self.credits_used,
+        )
     }
+
+    fn delta_pct(&self) -> Option<f64> {
+        self.obs
+            .first()
+            .zip(self.obs.last())
+            .map(|(a, b)| b.1 - a.1)
+    }
+
     pub fn api_cost(&self) -> Option<f64> {
         self.api_cost
     }
@@ -699,7 +794,7 @@ fn open_cycle(
     if closed {
         return Ok(None);
     }
-    let data = live_cycle(c, prices, account_id, which, reset, last_id)?;
+    let data = load_cycle(c, prices, account_id, which, reset, None)?;
     let cap = data.capacity();
     let since = crate::epoch::since(c, account_id, which)?.unwrap_or(i64::MIN);
     let data_start: Option<i64> = c
@@ -741,7 +836,7 @@ fn open_cycle(
         capacity_credits: cap.capacity,
         capacity_lo: cap.lo,
         capacity_hi: cap.hi,
-        delta_pct: cap.delta_pct,
+        delta_pct: data.delta_pct(),
         credits_used: Some(cap.credits_used),
         api_cost_usd: data.api_cost(),
         requests: Some(data.requests),

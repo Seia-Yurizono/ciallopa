@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
 /// Schema version this binary migrates to (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 pub(crate) const LATEST: &str = r#"
 CREATE TABLE IF NOT EXISTS labels(
@@ -376,6 +376,7 @@ const STEPS: &[(i64, Migration)] = &[
         }
         Ok(())
     }),
+    (23, crate::history::migrate_v23),
 ];
 
 fn migrate_v21(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
