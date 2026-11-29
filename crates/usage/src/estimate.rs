@@ -322,6 +322,32 @@ mod tests {
     }
 
     #[test]
+    fn fallback_excludes_a_coverage_gap_and_respects_included_usage() {
+        let p = pts(&[
+            (0.0, 0.0),
+            (10.0, 10.0),
+            (25.0, 13.0),
+            (35.0, 23.0),
+            (45.0, 33.0),
+            (55.0, 43.0),
+            (56.0, 58.0),
+        ]);
+        let e = estimate(&p, 60.0);
+        assert!(e.coverage_gap, "{e:?}");
+        assert_eq!(e.confidence, Confidence::Fallback);
+        let cap = e.capacity.unwrap();
+        assert!(cap >= e.credits_used.max(e.lo.unwrap()), "{e:?}");
+        // Omit the 15-point jump with only 3 credits. The expensive one-point
+        // step stays in the covered span, which has 55 credits over 41 points.
+        assert!((cap - 5500.0 / 41.0).abs() < 1e-9, "{e:?}");
+
+        let e = estimate(&p, 140.0);
+        assert!(e.coverage_gap, "{e:?}");
+        assert_eq!(e.capacity, Some(140.0));
+        assert_eq!(e.lo, Some(140.0));
+    }
+
+    #[test]
     fn fast_and_ultrafast_credits_scale() {
         // Same tokens, Ultrafast costs 8/2.5 = 3.2× Fast credits; capacity should scale.
         let fast = pts(&[(0.0, 0.0), (20.0, 50.0), (40.0, 100.0)]);

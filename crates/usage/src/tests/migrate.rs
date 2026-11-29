@@ -994,13 +994,17 @@ fn v21_adds_attribution_without_guessing_or_rewriting_history() {
     }
 }
 
-#[test]
-fn v23_replays_only_retained_closed_cycle_credits() {
-    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+#[tokio::test]
+async fn v23_replays_only_retained_closed_cycle_credits() {
+    let d = tempfile::tempdir().unwrap();
+    let mut config = cfg(d.path());
+    config.retention_days = 0;
+    let c = rusqlite::Connection::open(&config.path).unwrap();
     c.execute_batch(crate::schema::LATEST).unwrap();
     c.execute_batch(
         "PRAGMA user_version=22;
-         INSERT INTO labels VALUES (1,'gpt-6.2-sol'),(2,'default'),(3,'standard');
+         INSERT INTO labels VALUES (1,'gpt-6.2-sol'),(2,'default'),(3,'standard'),
+                                  (10,'complete'),(11,'missing-request'),(12,'missing-snapshot');
          INSERT INTO quota_est_epochs(grp,account,window,from_id,created_ms)
          VALUES (123,10,'primary',123456789,123);",
     )
@@ -1029,8 +1033,8 @@ fn v23_replays_only_retained_closed_cycle_credits() {
         c.execute(
             "INSERT INTO quota_cycle_estimates(id,account,window,started_ms,ended_ms,ended_obs_id,
                 cycle_reset_at,close_kind,capacity_credits,capacity_lo,credits_used,api_cost_usd,
-                requests,snapshots,coverage_gap,confidence)
-             VALUES(?1,?1,'primary',1,4,(4<<20)+?1,1000,'natural',1,20,7,12.5,3,3,1,'fallback')",
+                requests,snapshots,coverage_gap,confidence,over_api_usd)
+             VALUES(?1,?1,'primary',1,4,(4<<20)+?1,1000,'natural',1,20,7,12.5,3,3,1,'fallback',6.25)",
             [account],
         )
         .unwrap();
@@ -1046,18 +1050,29 @@ fn v23_replays_only_retained_closed_cycle_credits() {
          DELETE FROM quota_obs WHERE account=12 AND id=(2<<20)+12;",
     )
     .unwrap();
-    crate::schema::migrate(&mut c).unwrap();
-    let totals = |account| -> (f64, f64, Option<f64>, f64) {
-        c.query_row(
-            "SELECT credits_used,capacity_credits,over_credits,api_cost_usd
-             FROM quota_cycle_estimates WHERE account=?1",
-            [account],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .unwrap()
-    };
-    assert_eq!(totals(10), (100.0, 100.0, Some(50.0), 12.5));
-    for account in [11, 12] {
-        assert_eq!(totals(account), (7.0, 1.0, None, 12.5));
+    drop(c);
+
+    let r = Recorder::open_as(&config, "host-a").unwrap();
+    for account in ["complete", "missing-request", "missing-snapshot"] {
+        let h = r.quota_history(Some(account), 0, now_ms()).await.unwrap();
+        let row = h[0].cycles.iter().find(|c| !c.open).unwrap();
+        if account == "complete" {
+            assert_eq!(row.credits_used, Some(100.0));
+            assert_eq!(row.capacity_credits, Some(100.0));
+            assert_eq!(row.over_credits, Some(50.0));
+            assert_eq!(row.capacity_lo, Some(100.0));
+            assert!(!row.coverage_gap);
+            assert_eq!(row.confidence, "ok");
+        } else {
+            assert_eq!(row.credits_used, Some(7.0));
+            assert_eq!(row.capacity_credits, Some(1.0));
+            assert_eq!(row.over_credits, None);
+            assert_eq!(row.capacity_lo, Some(20.0));
+            assert!(row.coverage_gap);
+            assert_eq!(row.confidence, "fallback");
+        }
+        assert_eq!(row.api_cost_usd, Some(12.5));
+        assert_eq!(row.over_api_usd, Some(6.25));
     }
+    r.shutdown();
 }
