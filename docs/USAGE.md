@@ -560,10 +560,15 @@ from the moment of a refusal:
 
 ## API (behind the same client key)
 Scope filters: `account=`, `model=`, `key=<label>`, `instance=`. `account` remains an exact,
-case-sensitive account alias. `model`, key **label** (not the secret key), and `instance` match
-literal substrings after Unicode lowercase conversion, like the dashboard suggestions
-(`toLowerCase().includes()`). All supplied conditions are ANDed. Selecting a complete name
+case-sensitive account match: a live account id or its `acct_…` alias. `model`, key **label**
+(not the secret key), and `instance` match literal substrings after Unicode lowercase
+conversion, like the dashboard suggestions (`toLowerCase().includes()`). All supplied conditions are ANDed. Selecting a complete name
 still means contains: `model=gpt-5.6-terra` also matches `gpt-5.6-terra-plus`.
+
+Account ids in usage answers (records, record metadata and detail attempts, summary groups,
+quota and quota history) are revealed to admin keys only: an admin key gets the live account
+id, any other key gets the stored `acct_…` alias (no email), and may pass that alias back as
+`account=`.
 
 The same scope applies to records/counts, summary totals/groups/trend buckets, and key/instance
 refusal totals/rows/buckets. Occupancy history uses the same instance matching; account/model
@@ -812,7 +817,8 @@ retention (default 90 days) are purged with the rest of the log.
 
 `GET /usage/v1/quota/history?days=30` (optional `account=<id>`, or `from`/`to` ms; `days`
 default 30, max 90) returns `{from_ms, to_ms, accounts:[{account, events, cycles}]}`. Account
-ids in the result are the live ids, also for history recorded under an older alias. The
+ids in the result are the live ids for an admin key (also for history recorded under an older
+alias); other keys get the `acct_…` alias, the same one `/usage/v1/quota` returns them. The
 accounts page reads it once for all accounts (no `account`, at most once a minute, again after
 a card is used) and draws each row's 30-day sparkline from it (the long window only, 周 on plus and
 pro: step line and a hollow dot per reset). Expanding a row shows 「额度周期 · 30 天」 for one window

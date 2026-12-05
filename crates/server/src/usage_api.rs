@@ -83,7 +83,7 @@ impl From<FiltersQ> for Filters {
     }
 }
 
-/// Map a stored alias back to the live account id when the process knows it (admin UI).
+/// Map a stored alias back to the live account id when the process knows it (admin keys only).
 fn reveal(s: &mut Option<String>) {
     let Some(cur) = s.as_mut() else { return };
     if let Some(al) = ciallopa_core::current() {
@@ -330,7 +330,16 @@ async fn resolve_thread(rec: &Recorder, rq: &mut RecentQuery) -> Result<(), Resp
     Ok(())
 }
 
-async fn records(State(St { rec, .. }): State<St>, Query(q): Query<RecordsQ>) -> Response {
+/// Live account ids are admin-only, like [`quota`]; other keys see (and may filter by) the alias.
+fn is_admin(key: &Option<axum::Extension<ClientKey>>) -> bool {
+    key.as_ref().is_some_and(|k| k.0.admin)
+}
+
+async fn records(
+    State(St { rec, .. }): State<St>,
+    key: Option<axum::Extension<ClientKey>>,
+    Query(q): Query<RecordsQ>,
+) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -355,8 +364,10 @@ async fn records(State(St { rec, .. }): State<St>, Query(q): Query<RecordsQ>) ->
     let thread = rq.thread.clone();
     match rec.records_page(rq).await {
         Ok((total, mut rows)) => {
-            for r in &mut rows {
-                reveal_row(r);
+            if is_admin(&key) {
+                for r in &mut rows {
+                    reveal_row(r);
+                }
             }
             let more = rows.len() > limit;
             rows.truncate(limit);
@@ -428,7 +439,11 @@ fn parse_id(id: &str) -> Option<i64> {
 }
 
 /// Metadata is available for successful requests too; a retained error body is optional.
-async fn record(State(St { rec, .. }): State<St>, Path(id): Path<String>) -> Response {
+async fn record(
+    State(St { rec, .. }): State<St>,
+    key: Option<axum::Extension<ClientKey>>,
+    Path(id): Path<String>,
+) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -437,7 +452,9 @@ async fn record(State(St { rec, .. }): State<St>, Path(id): Path<String>) -> Res
     };
     match rec.record_by_id(id).await {
         Ok(Some(mut record)) => {
-            reveal_row(&mut record);
+            if is_admin(&key) {
+                reveal_row(&mut record);
+            }
             Json(serde_json::json!({"record": record})).into_response()
         }
         Ok(None) => err(
@@ -449,7 +466,11 @@ async fn record(State(St { rec, .. }): State<St>, Path(id): Path<String>) -> Res
 }
 
 /// Redacted error detail of one failed request (`id` = `request_id`, 16 hex chars).
-async fn detail(State(St { rec, .. }): State<St>, Path(id): Path<String>) -> Response {
+async fn detail(
+    State(St { rec, .. }): State<St>,
+    key: Option<axum::Extension<ClientKey>>,
+    Path(id): Path<String>,
+) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -458,7 +479,9 @@ async fn detail(State(St { rec, .. }): State<St>, Path(id): Path<String>) -> Res
     };
     match rec.detail(id).await {
         Ok(Some(mut d)) => {
-            reveal_attempts(&mut d.attempts);
+            if is_admin(&key) {
+                reveal_attempts(&mut d.attempts);
+            }
             Json(d).into_response()
         }
         Ok(None) => err(StatusCode::NOT_FOUND, "no detail for this request"),
@@ -519,7 +542,11 @@ pub fn parse_range(s: &str) -> Option<i64> {
     n.checked_mul(mul)
 }
 
-async fn summary(State(St { rec, .. }): State<St>, Query(q): Query<SummaryQ>) -> Response {
+async fn summary(
+    State(St { rec, .. }): State<St>,
+    key: Option<axum::Extension<ClientKey>>,
+    Query(q): Query<SummaryQ>,
+) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -589,7 +616,9 @@ async fn summary(State(St { rec, .. }): State<St>, Query(q): Query<SummaryQ>) ->
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let mut s = periods.current.summary;
-    reveal_summary(&mut s);
+    if is_admin(&key) {
+        reveal_summary(&mut s);
+    }
     let refusals = periods.current.refusals;
     let previous = periods.previous.map(|p| {
         serde_json::json!({
@@ -796,7 +825,7 @@ async fn quota(
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    let admin = key.as_ref().is_some_and(|k| k.0.admin);
+    let admin = is_admin(&key);
     let obs = match rec.quota().await {
         Ok(o) => o,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -879,7 +908,7 @@ async fn quota_history(
     let aliased = q.account.as_deref().map(ciallopa_core::a);
     match rec.quota_history(aliased.as_deref(), from, to).await {
         Ok(mut rows) => {
-            if key.is_some_and(|k| k.0.admin) {
+            if is_admin(&key) {
                 reveal_history(&mut rows);
             }
             Json(serde_json::json!({"from_ms": from, "to_ms": to, "accounts": rows}))

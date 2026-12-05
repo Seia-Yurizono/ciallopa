@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 #[tokio::test]
-async fn quota_and_history_reveal_account_only_to_admin() {
+async fn usage_reads_reveal_account_only_to_admin() {
     const ADMIN: &str = "sk-quota-admin-0123456789";
     const USER: &str = "sk-quota-user-0123456789";
     const ACCOUNT: &str = "codex-private-quota-fixture";
@@ -46,6 +46,23 @@ async fn quota_and_history_reveal_account_only_to_admin() {
     ));
     rec.flush_blocking().unwrap();
     let epoch = rec.reset_estimate(ACCOUNT, None, None).await.unwrap();
+    // One failed request with an attempt chain; the forwarder stores aliases in attempts.
+    let id = rec.ids.next_at(ciallopa_usage::now_ms() - 1000);
+    let mut row = ciallopa_usage::Record::new(id, ciallopa_usage::Transport::Sse, "responses");
+    row.account = Some(ACCOUNT.into());
+    row.first_account = Some(ACCOUNT.into());
+    row.model = Some("gpt-5.5".into());
+    row.status = 500;
+    row.error = Some("upstream_error_event".into());
+    row.err_source = Some("stream");
+    row.detail = Some(Box::new(ciallopa_usage::ErrorDetail {
+        message: Some("boom".into()),
+        attempts: Some(json!([{"account": alias, "t_ms": 1, "kind": "stream", "action": "fail"}])),
+        ..Default::default()
+    }));
+    assert!(rec.record(row));
+    rec.flush_blocking().unwrap();
+    let rid = format!("{id:016x}");
     let app = ciallopa::build_app(AppState {
         accounts: Arc::new(accounts),
         upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
@@ -112,5 +129,72 @@ async fn quota_and_history_reveal_account_only_to_admin() {
     let json: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
     assert_eq!(json["accounts"][0]["account"], alias.as_str(), "{json}");
+
+    // Request log endpoints follow the same admin-only reveal boundary.
+    let get = |path: String, key: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(&path)
+                        .header("authorization", format!("Bearer {key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+    };
+    let pick: [(&str, &[&str]); 4] = [
+        (
+            "/usage/v1/records",
+            &["/records/0/account", "/records/0/first_account"],
+        ),
+        (
+            "/usage/v1/records/{rid}",
+            &["/record/account", "/record/first_account"],
+        ),
+        ("/usage/v1/records/{rid}/detail", &["/attempts/0/account"]),
+        (
+            "/usage/v1/summary?group=account",
+            &["/summary/groups/0/group/account"],
+        ),
+    ];
+    for (path, fields) in pick {
+        let path = path.replace("{rid}", &rid);
+        for (key, account) in [(ADMIN, ACCOUNT), (USER, alias.as_str())] {
+            let body = get(path.clone(), key).await;
+            if key == USER {
+                assert!(
+                    !body.contains(ACCOUNT) && !body.contains(EMAIL),
+                    "ordinary key exposed account identity at {path}: {body}"
+                );
+            }
+            let json: Value = serde_json::from_str(&body).unwrap();
+            for ptr in fields {
+                assert_eq!(
+                    json.pointer(ptr).unwrap(),
+                    account,
+                    "{path} {ptr} ({key}): {json}"
+                );
+            }
+        }
+    }
+    // An ordinary key filters the request log by the alias it was given.
+    for path in [
+        format!("/usage/v1/records?account={alias}"),
+        format!("/usage/v1/summary?group=account&account={alias}"),
+    ] {
+        let body = get(path.clone(), USER).await;
+        assert!(!body.contains(ACCOUNT), "{path}: {body}");
+        let json: Value = serde_json::from_str(&body).unwrap();
+        let hit = json["summary"]["total"]["count"]
+            .as_i64()
+            .or(json["total"].as_i64());
+        assert_eq!(hit, Some(1), "{path}: {json}");
+    }
     rec.shutdown();
 }
