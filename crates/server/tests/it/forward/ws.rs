@@ -1189,8 +1189,15 @@ async fn ws_upstream_1009_closes_1009_without_cooling() {
     for (mode, len, local_mb, detail) in [
         ("ws_close_1009", 4096, None, "upstream closed with 1009"),
         // Above the upstream limit (1 MiB in this fixture, 16 MiB for real) and far more than
-        // the socket buffers hold: the upstream stops reading, so the write fails first.
-        ("ws_up_limit", 24 << 20, Some(32), "after a failed send"),
+        // the socket buffers hold: the upstream stops reading and closes. The relay reads that
+        // close while the write is backpressured, or right after the write fails (racy); both
+        // end the same way.
+        (
+            "ws_up_limit",
+            24 << 20,
+            Some(32),
+            "upstream closed with 1009",
+        ),
     ] {
         let d = tempfile::tempdir().unwrap();
         let e = env_usage(300, Some(usage_recorder(d.path()))).await;

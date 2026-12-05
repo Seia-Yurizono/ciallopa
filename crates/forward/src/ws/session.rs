@@ -35,9 +35,16 @@ const CLOSE_TOO_BIG: u16 = 1009;
 /// send fails first and the 1009 is still unread.
 const TOO_BIG_PEEK: Duration = Duration::from_millis(200);
 
+/// Upstream frames kept while a client message is still being written upstream. Reading
+/// pauses at either bound until the write finishes (bounded lookahead, like the client side).
+const UP_LOOKAHEAD_FRAMES: usize = 64;
+const UP_LOOKAHEAD_BYTES: usize = 1 << 20;
+
 struct UpLink {
     tx: futures::stream::SplitSink<UpstreamWs, WsMessage>,
     rx: futures::stream::SplitStream<UpstreamWs>,
+    /// Frames read during a pending upstream write, replayed to the relay loop in order.
+    queue: UpQueue<tungstenite::Error>,
     account: AccountId,
     gen: u64,
     request_id: Option<String>,
@@ -51,6 +58,7 @@ impl UpLink {
         Self {
             tx,
             rx,
+            queue: UpQueue::default(),
             account,
             gen,
             request_id: crate::errors::request_id(&quota),
@@ -296,9 +304,22 @@ impl Session {
         let mut drain = self.st.upstream.drain.watch();
         drain.mark_changed();
         let reason = loop {
+            if self.up.queue.torn && self.up.queue.items.is_empty() {
+                // A write was abandoned mid-message and the upstream's answer is handled:
+                // the link may hold a partial frame, so it is never written to again.
+                self.fail(
+                    "upstream_ws_send_error",
+                    crate::errors::SRC_UPSTREAM,
+                    "upstream answered before the client message was fully written; connection not reused",
+                );
+                break Close::Replay;
+            }
+            // Upstream frames read during a write go first: they arrived before any client
+            // message still waiting behind that write.
+            let client_turn = self.state.cut_until().is_none() && self.up.queue.items.is_empty();
             let flow = tokio::select! {
-                m = next_downstream(&mut self.down.rx, &mut self.down.queued), if self.state.cut_until().is_none() => self.on_client(m).await,
-                m = next_upstream(&mut self.up.rx, self.state.cut_until()) => self.on_upstream(m).await,
+                m = next_downstream(&mut self.down.rx, &mut self.down.queued), if client_turn => self.on_client(m).await,
+                m = next_upstream(&mut self.up.rx, &mut self.up.queue, self.state.cut_until()) => self.on_upstream(m).await,
                 _ = egress.changed() => self.on_egress(*egress.borrow_and_update()),
                 _ = drain.changed(), if self.state.cut_until().is_none() => self.on_drain(*drain.borrow_and_update()),
                 _ = &mut self.sleep, if self.state.turn().is_some() => self.on_idle(),
@@ -350,6 +371,15 @@ impl Session {
         self.sleep
             .as_mut()
             .reset(tokio::time::Instant::now() + self.idle);
+    }
+
+    /// Upstream frames read during a write count as activity from when they arrived; the
+    /// relay loop accounts each one (`activity()`, tracker) when it handles them.
+    fn renew_idle_after_write(&mut self) {
+        if let Some(seen) = self.up.queue.seen.take() {
+            let at = (seen + self.idle).max(self.sleep.deadline());
+            self.sleep.as_mut().reset(at);
+        }
     }
 
     fn warn(&self, class: &'static str) {
@@ -484,11 +514,13 @@ impl Session {
             tracker.quota(&replacement.quota);
         }
         let old = std::mem::replace(&mut self.up, replacement);
-        tokio::spawn(drain_close(
-            old.tx,
-            old.rx,
-            timing::scale(&self.st, Duration::from_secs(2)),
-        ));
+        if !old.queue.torn {
+            tokio::spawn(drain_close(
+                old.tx,
+                old.rx,
+                timing::scale(&self.st, Duration::from_secs(2)),
+            ));
+        }
         Ok(())
     }
 
@@ -504,19 +536,23 @@ impl Session {
         }
         let turn = self.state.turn_mut().expect("replay needs a running turn");
         turn.held();
-        match write_replay(
+        let result = write_replay(
             send_message(&mut self.up.tx, WsMessage::Text(request)),
             &mut self.down.rx,
             &mut self.down.queued,
+            &mut self.up.rx,
+            &mut self.up.queue,
             &self.st.upstream.drain,
             &mut turn.progress,
             &self.up.account,
             self.up.request_id.as_deref(),
             turn.tracker.as_mut(),
         )
-        .await
-        {
-            WriteResult::Sent(Ok(())) => {
+        .await;
+        self.renew_idle_after_write();
+        match result {
+            // The relay loop handles the upstream's answer (it may redial again or close).
+            WriteResult::Sent(Ok(())) | WriteResult::UpstreamEnded => {
                 self.reset_idle();
                 Ok(())
             }
@@ -760,19 +796,24 @@ impl Session {
                     tracker.prep(std::time::Instant::now());
                 }
             }
-            match write_with_client_close(
+            let result = write_watched(
                 send_message(&mut self.up.tx, message),
                 &mut self.down.rx,
                 &mut self.down.queued,
+                &mut self.up.rx,
+                &mut self.up.queue,
             )
-            .await
-            {
-                WriteResult::Sent(Ok(())) => {}
+            .await;
+            self.renew_idle_after_write();
+            match result {
+                // Torn link: the relay loop handles the queued answer, then closes or redials.
+                WriteResult::Sent(Ok(())) | WriteResult::UpstreamEnded => {}
                 WriteResult::ClientClosed => return Flow::Close(Close::Interrupted),
                 WriteResult::Sent(Err(error)) => {
                     let forced = self.st.upstream.drain.phase() == Phase::Force;
                     if !forced
-                        && upstream_close_code(&mut self.up.rx, TOO_BIG_PEEK).await
+                        && upstream_close_code(&mut self.up.rx, &mut self.up.queue, TOO_BIG_PEEK)
+                            .await
                             == Some(CLOSE_TOO_BIG)
                     {
                         // The upstream refused the message as too big: a property of the
@@ -1192,15 +1233,88 @@ fn ext_answer(h: &HeaderMap) -> Option<String> {
 enum WriteResult<T> {
     Sent(T),
     ClientClosed,
+    /// The upstream closed, failed or sent a turn-ending error mid-write; the write was
+    /// dropped (possibly mid-frame), the item is queued and the link is torn.
+    UpstreamEnded,
+}
+
+type UpItem<E> = Option<Result<WsMessage, E>>;
+
+/// Upstream items read while a write was pending, in arrival order.
+struct UpQueue<E> {
+    items: std::collections::VecDeque<UpItem<E>>,
+    bytes: usize,
+    /// When the last of them arrived (renews the idle timer).
+    seen: Option<tokio::time::Instant>,
+    /// A write was dropped part-way: the link must be dropped, never written to or closed
+    /// with a frame (a partial frame or fragmented message may be pending on it).
+    torn: bool,
+}
+
+impl<E> Default for UpQueue<E> {
+    fn default() -> Self {
+        Self {
+            items: Default::default(),
+            bytes: 0,
+            seen: None,
+            torn: false,
+        }
+    }
+}
+
+impl<E> UpQueue<E> {
+    fn has_room(&self) -> bool {
+        self.items.len() < UP_LOOKAHEAD_FRAMES && self.bytes < UP_LOOKAHEAD_BYTES
+    }
+
+    fn push(&mut self, item: UpItem<E>) {
+        self.bytes += item
+            .as_ref()
+            .map_or(0, |r| r.as_ref().map_or(0, WsMessage::len));
+        self.seen = Some(tokio::time::Instant::now());
+        self.items.push_back(item);
+    }
+
+    fn pop(&mut self) -> Option<UpItem<E>> {
+        let item = self.items.pop_front()?;
+        self.bytes -= item
+            .as_ref()
+            .map_or(0, |r| r.as_ref().map_or(0, WsMessage::len));
+        Some(item)
+    }
+
+    /// The code of a queued upstream close frame, if one was read.
+    fn close_code(&self) -> Option<Option<u16>> {
+        self.items.iter().find_map(|item| match item {
+            Some(Ok(WsMessage::Close(f))) => Some(f.as_ref().map(|f| u16::from(f.code))),
+            _ => None,
+        })
+    }
+}
+
+/// Upstream items that stop a pending write: the connection ended, or the upstream refused
+/// the turn in a way the relay answers by redialing (overload, quota). Anything else
+/// (ping/pong, rate limits, preamble) is only queued.
+fn ends_write<E>(item: &UpItem<E>) -> bool {
+    match item {
+        None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => true,
+        Some(Ok(WsMessage::Text(text))) => matches!(
+            classify(None, text.as_str()).ws_view(text.as_str()).class,
+            Class::Terminal(Terminal::Overloaded(_) | Terminal::Quota(..))
+        ),
+        Some(Ok(_)) => false,
+    }
 }
 
 /// A replay starts a new observed attempt even if its first write fails. Keep the
 /// old terminal error from suppressing that failure, and preserve cancellation.
 #[allow(clippy::too_many_arguments)]
-async fn write_replay<F, R, E, W>(
+async fn write_replay<F, R, E, U, UE, W>(
     write: F,
     rx: &mut R,
     queued: &mut Option<WsMessage>,
+    up: &mut U,
+    up_queue: &mut UpQueue<UE>,
     drain: &ciallopa_upstream::drain::Drain,
     progress: &mut StreamObservation,
     account: &str,
@@ -1210,9 +1324,10 @@ async fn write_replay<F, R, E, W>(
 where
     F: std::future::Future<Output = Result<(), W>>,
     R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
+    U: futures::Stream<Item = Result<WsMessage, UE>> + Unpin,
 {
     *progress = StreamObservation::new();
-    let result = write_with_client_close(write, rx, queued).await;
+    let result = write_watched(write, rx, queued, up, up_queue).await;
     if matches!(&result, WriteResult::Sent(Err(_))) && drain.phase() != Phase::Force {
         progress.warn(
             "ws",
@@ -1238,27 +1353,46 @@ where
     }
 }
 
-/// Keep a client Close/EOF visible while an upstream write is backpressured.
-/// One following message may be retained in order; then reading pauses until the
-/// write finishes. This is bounded lookahead, not a promise to find Close behind
-/// arbitrarily many queued messages. Never time out or restart a partial frame.
-async fn write_with_client_close<F, R, E>(
+/// Keep both peers visible while an upstream write is backpressured.
+///
+/// Client side: a Close/EOF ends the write; one following message may be retained in
+/// order, then client reading pauses until the write finishes.
+///
+/// Upstream side: frames are queued in order (bounded by [`UP_LOOKAHEAD_FRAMES`] /
+/// [`UP_LOOKAHEAD_BYTES`], then upstream reading pauses). Only an item for which
+/// [`ends_write`] holds drops the write; it is queued last and the link marked torn.
+///
+/// Both are bounded lookahead, not a promise to find a Close behind arbitrarily many
+/// frames. A write is never timed out, and a dropped one is never resumed or restarted.
+async fn write_watched<F, R, E, U, UE>(
     write: F,
     rx: &mut R,
     queued: &mut Option<WsMessage>,
+    up: &mut U,
+    up_queue: &mut UpQueue<UE>,
 ) -> WriteResult<F::Output>
 where
     F: std::future::Future,
     R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
+    U: futures::Stream<Item = Result<WsMessage, UE>> + Unpin,
 {
     tokio::pin!(write);
     loop {
         tokio::select! {
+            biased;
             result = &mut write => return WriteResult::Sent(result),
             message = rx.next(), if queued.is_none() => match message {
                 Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => return WriteResult::ClientClosed,
                 Some(Ok(message)) => *queued = Some(message),
             },
+            item = up.next(), if up_queue.has_room() => {
+                let ends = ends_write(&item);
+                up_queue.push(item);
+                if ends {
+                    up_queue.torn = true;
+                    return WriteResult::UpstreamEnded;
+                }
+            }
         }
     }
 }
@@ -1314,6 +1448,7 @@ async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duratio
     let upstream = async {
         match reason {
             Close::Interrupted | Close::TooBig => drop(up),
+            _ if up.queue.torn => drop(up),
             _ => drain_close(up.tx, up.rx, grace).await,
         }
     };
@@ -1372,12 +1507,23 @@ enum Upstream<T> {
     CutDone,
 }
 
-/// Upstream frames for the relay loop. While a turn is being cut (`cut` is its flush
-/// deadline), frames keep coming in order until the deadline, then [`Upstream::CutDone`].
-async fn next_upstream<R>(rx: &mut R, cut: Option<tokio::time::Instant>) -> Upstream<R::Item>
+/// Upstream frames for the relay loop, those queued during a write first. While a turn is
+/// being cut (`cut` is its flush deadline), frames keep coming in order until the deadline,
+/// then [`Upstream::CutDone`]. A torn link is not read past its queue.
+async fn next_upstream<R, E>(
+    rx: &mut R,
+    queue: &mut UpQueue<E>,
+    cut: Option<tokio::time::Instant>,
+) -> Upstream<Result<WsMessage, E>>
 where
-    R: futures::Stream + Unpin,
+    R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
 {
+    if let Some(item) = queue.pop() {
+        return Upstream::Next(item);
+    }
+    if queue.torn {
+        return std::future::pending().await;
+    }
     let Some(deadline) = cut else {
         return Upstream::Next(rx.next().await);
     };
@@ -1387,12 +1533,19 @@ where
     }
 }
 
-/// After a failed upstream write: the code of an upstream close frame read within `window`
-/// (frames before it are dropped; the turn is over either way), or `None`.
-async fn upstream_close_code<R, E>(rx: &mut R, window: Duration) -> Option<u16>
+/// After a failed upstream write: the code of an upstream close frame already queued or read
+/// within `window` (frames before it are dropped; the turn is over either way), or `None`.
+async fn upstream_close_code<R, E>(
+    rx: &mut R,
+    queue: &mut UpQueue<E>,
+    window: Duration,
+) -> Option<u16>
 where
     R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
 {
+    if let Some(code) = queue.close_code() {
+        return code;
+    }
     tokio::time::timeout(window, async {
         while let Some(Ok(m)) = rx.next().await {
             if let WsMessage::Close(f) = m {
@@ -1478,7 +1631,7 @@ mod tests {
         };
         let peek = |items: Vec<Item>| async move {
             let mut rx = futures::stream::iter(items);
-            upstream_close_code(&mut rx, TOO_BIG_PEEK).await
+            upstream_close_code(&mut rx, &mut UpQueue::default(), TOO_BIG_PEEK).await
         };
         assert_eq!(peek(vec![Ok(close(1009))]).await, Some(1009));
         // Frames before the close are skipped.
@@ -1502,10 +1655,23 @@ mod tests {
         let mut pending = futures::stream::pending::<Item>();
         let t = tokio::time::Instant::now();
         assert_eq!(
-            upstream_close_code(&mut pending, Duration::from_millis(50)).await,
+            upstream_close_code(
+                &mut pending,
+                &mut UpQueue::default(),
+                Duration::from_millis(50)
+            )
+            .await,
             None
         );
         assert!(t.elapsed() < Duration::from_secs(2));
+        // A close frame already read during the write counts without reading again.
+        let mut queue = UpQueue::<E>::default();
+        queue.push(Some(Ok(WsMessage::text("{}"))));
+        queue.push(Some(Ok(close(1009))));
+        assert_eq!(
+            upstream_close_code(&mut pending, &mut queue, Duration::from_millis(50)).await,
+            Some(1009)
+        );
     }
 
     #[tokio::test]
@@ -1662,10 +1828,14 @@ mod tests {
                     "private-input".repeat(16)
                 );
                 let outcome = {
+                    let mut up_rx = futures::stream::pending::<Result<WsMessage, ()>>();
+                    let mut up_queue = UpQueue::default();
                     let send = write_replay(
                         up.send(WsMessage::text(request)),
                         &mut client_rx,
                         &mut queued,
+                        &mut up_rx,
+                        &mut up_queue,
                         &drain,
                         &mut progress,
                         "b",
@@ -1728,7 +1898,13 @@ mod tests {
             let mut queued = None;
             let outcome = tokio::time::timeout(
                 Duration::from_secs(1),
-                write_with_client_close(std::future::pending::<()>(), &mut rx, &mut queued),
+                write_watched(
+                    std::future::pending::<()>(),
+                    &mut rx,
+                    &mut queued,
+                    &mut futures::stream::pending::<Result<WsMessage, ()>>(),
+                    &mut UpQueue::default(),
+                ),
             )
             .await
             .expect("client cancellation must not wait for a blocked write");
@@ -1744,10 +1920,12 @@ mod tests {
             Ok(WsMessage::text("second")),
         ]);
         let mut queued = None;
-        let outcome = write_with_client_close(
+        let outcome = write_watched(
             tokio::time::sleep(Duration::from_millis(20)),
             &mut rx,
             &mut queued,
+            &mut futures::stream::pending::<Result<WsMessage, ()>>(),
+            &mut UpQueue::default(),
         )
         .await;
         assert!(matches!(outcome, WriteResult::Sent(())));
@@ -1763,6 +1941,163 @@ mod tests {
         assert_eq!(first.to_text().unwrap(), "first");
         assert_eq!(second.to_text().unwrap(), "second");
         assert!(queued.is_none());
+    }
+
+    /// A write that finishes only when released, observing whether it was dropped early.
+    fn gated_write() -> (
+        futures::channel::oneshot::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        impl std::future::Future<Output = ()>,
+    ) {
+        let (release, gate) = futures::channel::oneshot::channel::<()>();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let write = async move {
+            let _ = gate.await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        (release, done, write)
+    }
+
+    fn text_of(item: &UpItem<()>) -> String {
+        match item {
+            Some(Ok(WsMessage::Text(t))) => t.to_string(),
+            Some(Ok(WsMessage::Ping(_))) => "ping".into(),
+            Some(Ok(WsMessage::Pong(_))) => "pong".into(),
+            Some(Ok(WsMessage::Close(_))) => "close".into(),
+            Some(Ok(_)) => "other".into(),
+            Some(Err(())) => "err".into(),
+            None => "eof".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_write_queues_non_terminal_upstream_frames_without_cancelling() {
+        let rate_limits =
+            r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5}}}"#;
+        let (up_tx, mut up_rx) = futures::channel::mpsc::unbounded::<Result<WsMessage, ()>>();
+        for frame in [
+            WsMessage::Ping(Vec::new().into()),
+            WsMessage::Pong(Vec::new().into()),
+            WsMessage::text(rate_limits),
+        ] {
+            up_tx.unbounded_send(Ok(frame)).unwrap();
+        }
+        let (release, done, write) = gated_write();
+        let mut queue = UpQueue::default();
+        let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+        let mut queued = None;
+        let outcome = {
+            let send = write_watched(write, &mut client, &mut queued, &mut up_rx, &mut queue);
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), send)
+                .await
+                .expect("write finishes once released")
+        };
+        assert!(matches!(outcome, WriteResult::Sent(())));
+        assert!(
+            done.load(std::sync::atomic::Ordering::SeqCst),
+            "write ran to completion"
+        );
+        assert!(!queue.torn);
+        assert!(
+            queue.seen.is_some(),
+            "frames during the write renew the idle timer"
+        );
+        let order: Vec<_> = queue.items.iter().map(text_of).collect();
+        assert_eq!(order, ["ping", "pong", rate_limits]);
+        // The relay loop reads the queue first, in order, then the live stream.
+        up_tx.unbounded_send(Ok(WsMessage::text("live"))).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            match next_upstream(&mut up_rx, &mut queue, None).await {
+                Upstream::Next(item) => seen.push(text_of(&item)),
+                Upstream::CutDone => unreachable!(),
+            }
+        }
+        assert_eq!(seen, ["ping", "pong", rate_limits, "live"]);
+        assert_eq!(queue.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_write_stops_only_on_upstream_end_or_redial_error() {
+        let overloaded = r#"{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}"#;
+        let usage_limit = r#"{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"limit"}}"#;
+        let cases: Vec<(&str, Option<Result<WsMessage, ()>>)> = vec![
+            ("close", Some(Ok(WsMessage::Close(None)))),
+            ("err", Some(Err(()))),
+            ("eof", None),
+            (overloaded, Some(Ok(WsMessage::text(overloaded)))),
+            (usage_limit, Some(Ok(WsMessage::text(usage_limit)))),
+        ];
+        for (name, end) in cases {
+            let (up_tx, mut up_rx) = futures::channel::mpsc::unbounded::<Result<WsMessage, ()>>();
+            up_tx
+                .unbounded_send(Ok(WsMessage::Ping(Vec::new().into())))
+                .unwrap();
+            match end {
+                Some(item) => up_tx.unbounded_send(item).unwrap(),
+                None => drop(up_tx),
+            }
+            let (_release, done, write) = gated_write();
+            let mut queue = UpQueue::default();
+            let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+            let mut queued = None;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(1),
+                write_watched(write, &mut client, &mut queued, &mut up_rx, &mut queue),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name}: an upstream end must not wait for the write"));
+            assert!(matches!(outcome, WriteResult::UpstreamEnded), "{name}");
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "{name}");
+            assert!(queue.torn, "{name}: a dropped write tears the link");
+            let order: Vec<_> = queue.items.iter().map(text_of).collect();
+            assert_eq!(
+                order,
+                ["ping", name],
+                "{name}: the end is queued last, in order"
+            );
+            // A torn link is read only up to its queue.
+            for _ in 0..2 {
+                assert!(matches!(
+                    next_upstream(&mut up_rx, &mut queue, None).await,
+                    Upstream::Next(_)
+                ));
+            }
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(20),
+                    next_upstream(&mut up_rx, &mut queue, None)
+                )
+                .await
+                .is_err(),
+                "{name}: nothing is read past a torn link's queue"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_write_upstream_lookahead_is_bounded() {
+        let mut up_rx =
+            futures::stream::repeat_with(|| Ok::<_, ()>(WsMessage::Ping(Vec::new().into())));
+        let (release, done, write) = gated_write();
+        let mut queue = UpQueue::default();
+        let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+        let mut queued = None;
+        let outcome = {
+            let send = write_watched(write, &mut client, &mut queued, &mut up_rx, &mut queue);
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending());
+            release.send(()).unwrap();
+            send.await
+        };
+        assert!(matches!(outcome, WriteResult::Sent(())));
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(queue.items.len(), UP_LOOKAHEAD_FRAMES);
+        assert!(!queue.torn);
     }
 
     #[tokio::test]
