@@ -43,13 +43,6 @@ fn presented_key(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
 }
 
-/// Constant-time over each configured key; does not short-circuit on match.
-pub fn key_matches(keys: &[String], got: &str) -> bool {
-    keys.iter().fold(0u8, |acc, k| {
-        acc | k.as_bytes().ct_eq(got.as_bytes()).unwrap_u8()
-    }) == 1
-}
-
 /// Index of the matching key; compares against every key (no early exit).
 pub fn key_index(keys: &[ciallopa_core::config::ApiKey], got: &str) -> Option<usize> {
     let mut found = None;

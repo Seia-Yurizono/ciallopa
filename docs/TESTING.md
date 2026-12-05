@@ -133,7 +133,7 @@ prove the wiring.
 from TOML or the API) scales preparation/header/idle limits, retry waits, body-budget waits,
 cooldown holds and shutdown flush bounds. The test factory uses 100 ms per configured
 second, so timeout tests do not wait out real seconds. A few waits stay physical on purpose:
-natural cookie expiry, silence diagnostics and the process-level signal test.
+silence diagnostics and the process-level signal test.
 
 Clippy compiles all targets, so a separate full debug build adds little here. `--all-targets`
 includes loadbench's SSE parser and measurement tests. These checks
