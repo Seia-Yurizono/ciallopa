@@ -856,7 +856,12 @@ struct HistoryQ {
 }
 
 /// Per-account reset timeline and cycle capacity / API-cost records.
-async fn quota_history(State(St { rec, .. }): State<St>, Query(q): Query<HistoryQ>) -> Response {
+/// Like [`quota`], live account ids are admin-only; other keys see (and may filter by) the alias.
+async fn quota_history(
+    State(St { rec, .. }): State<St>,
+    key: Option<axum::Extension<ClientKey>>,
+    Query(q): Query<HistoryQ>,
+) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -874,7 +879,9 @@ async fn quota_history(State(St { rec, .. }): State<St>, Query(q): Query<History
     let aliased = q.account.as_deref().map(ciallopa_core::a);
     match rec.quota_history(aliased.as_deref(), from, to).await {
         Ok(mut rows) => {
-            reveal_history(&mut rows);
+            if key.is_some_and(|k| k.0.admin) {
+                reveal_history(&mut rows);
+            }
             Json(serde_json::json!({"from_ms": from, "to_ms": to, "accounts": rows}))
                 .into_response()
         }
