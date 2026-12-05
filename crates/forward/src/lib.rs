@@ -15,7 +15,6 @@ mod images;
 mod limits;
 mod models;
 pub mod occupancy;
-mod proxy;
 mod refusal;
 mod reqbody;
 mod response_body;
@@ -164,7 +163,7 @@ async fn forward(
     };
     let parsed = if inspect {
         let limit = st.config.load().max_body_mb.saturating_mul(1024 * 1024);
-        proxy::inspect_json(&headers, &req.bytes, limit)
+        reqbody::inspect_json(&headers, &req.bytes, limit)
     } else {
         None
     };

@@ -26,6 +26,7 @@ pub mod memory;
 pub mod prices;
 pub mod refresh_sched;
 pub mod reset_credits;
+mod runtime_api;
 pub mod settings;
 pub mod ui;
 pub mod usage_api;
@@ -191,7 +192,7 @@ pub fn build_router(s: Arc<settings::Settings>) -> Router {
     let admin = usage
         .merge(resets)
         .merge(estimate_reset::routes(state.clone()))
-        .merge(ui::runtime_routes(state.clone()))
+        .merge(runtime_api::routes(state.clone()))
         .merge(client_fp::routes())
         .merge(memory::routes(state.clone(), s.memory.clone()))
         .merge(settings::routes(s.clone()))

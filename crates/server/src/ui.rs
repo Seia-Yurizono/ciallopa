@@ -14,10 +14,6 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
-#[path = "runtime_api.rs"]
-mod runtime_api;
-pub use runtime_api::routes as runtime_routes;
-
 // The page manifest: one document, its stylesheets and scripts concatenated in this order.
 // scripts/lib/page.cjs (Node checks and the dev server) parses these include_str! lines, so this
 // list is the single source of the load order.
