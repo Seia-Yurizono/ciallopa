@@ -141,18 +141,20 @@ pub(super) async fn up_responses(
         .to_string();
     st.peers.lock().unwrap().push((auth.clone(), peer.port()));
     let noct = h.contains_key("x-test-noct");
-    let cookies = h.contains_key("x-test-cookies");
+    let cookies = h.get("x-test-cookies").cloned();
     let gzip = h
         .get("x-test-gzip")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let encoding = h.get("x-test-response-encoding").cloned();
     let mut r = up_responses_inner(st, h, b).await;
-    if cookies {
-        let set: &[&str] = if auth.contains("tok-a") {
+    if let Some(cookies) = cookies {
+        let set: &[&str] = if auth.contains("tok-a") && cookies == "expire" {
+            &["__oailb=; Path=/backend-api; Max-Age=0; Secure"]
+        } else if auth.contains("tok-a") {
             &[
                 "__cf_bm=A; Path=/; Secure; HttpOnly",
-                "__oailb=A-lb; Path=/backend-api; Max-Age=1; Secure",
+                "__oailb=A-lb; Path=/backend-api; Secure",
                 "chatgpt_session=evil; Path=/; Secure",
             ]
         } else {
@@ -1404,14 +1406,14 @@ pub(super) fn cookies_seen(e: &Env) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-pub(super) async fn cookie_round(e: &Env, set: bool) {
+pub(super) async fn cookie_round(e: &Env, set: Option<&str>) {
     let mut rb = e
         .post("/backend-api/codex/responses")
         .header("x-test-mode", "limit")
         .header("cookie", "client=1; __cf_bm=client")
         .body("{}");
-    if set {
-        rb = rb.header("x-test-cookies", "1");
+    if let Some(set) = set {
+        rb = rb.header("x-test-cookies", set);
     }
     let r = rb.send().await.unwrap();
     assert_eq!(r.status(), 200);

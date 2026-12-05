@@ -1,5 +1,4 @@
 use super::scaffold::*;
-use super::*;
 
 /// Each account has its own connection pool: sequential requests reuse the account's own
 /// keep-alive connection, but two accounts never share one.
@@ -45,8 +44,8 @@ async fn accounts_use_separate_connections() {
 #[tokio::test]
 async fn cloudflare_cookies_disabled_sends_none() {
     let e = env(300).await;
-    cookie_round(&e, true).await;
-    cookie_round(&e, true).await;
+    cookie_round(&e, Some("set")).await;
+    cookie_round(&e, Some("set")).await;
     let seen = cookies_seen(&e);
     assert_eq!(seen.len(), 4);
     assert!(seen.iter().all(|(_, c)| c.is_none()), "{seen:?}");
@@ -55,8 +54,8 @@ async fn cloudflare_cookies_disabled_sends_none() {
 #[tokio::test]
 async fn cloudflare_cookies_per_account_allowlist_and_expiry() {
     let e = env_cfg(300, None, "cloudflare_cookies = true").await;
-    cookie_round(&e, true).await; // a: 429 + Set-Cookie A, b: Set-Cookie B
-    cookie_round(&e, true).await;
+    cookie_round(&e, Some("set")).await; // a: 429 + Set-Cookie A, b: Set-Cookie B
+    cookie_round(&e, Some("set")).await;
     let seen = cookies_seen(&e);
     assert_eq!(seen.len(), 4, "{seen:?}");
     // First round: nothing stored yet, client Cookie never forwarded.
@@ -70,12 +69,22 @@ async fn cloudflare_cookies_per_account_allowlist_and_expiry() {
     assert_eq!(parts, vec!["__cf_bm=A", "__oailb=A-lb"]);
     assert!(seen[3].0.contains("tok-b"));
     assert_eq!(seen[3].1.as_deref(), Some("__cf_bm=B"));
-    // Expiry: __oailb has Max-Age=1.
-    tokio::time::sleep(Duration::from_millis(2100)).await;
-    cookie_round(&e, false).await;
+    // The upstream expires only A's load-balancer cookie on the third round.
+    cookie_round(&e, Some("expire")).await;
+    cookie_round(&e, None).await;
     let seen = cookies_seen(&e);
-    assert_eq!(seen[4].1.as_deref(), Some("__cf_bm=A"));
-    assert_eq!(seen[5].1.as_deref(), Some("__cf_bm=B"));
+    assert_eq!(seen.len(), 8, "{seen:?}");
+    assert!(
+        seen[4]
+            .1
+            .as_deref()
+            .unwrap()
+            .split("; ")
+            .any(|part| part == "__oailb=A-lb"),
+        "cookie should be sent before expiry: {seen:?}"
+    );
+    assert_eq!(seen[6].1.as_deref(), Some("__cf_bm=A"));
+    assert_eq!(seen[7].1.as_deref(), Some("__cf_bm=B"));
 }
 
 #[tokio::test]

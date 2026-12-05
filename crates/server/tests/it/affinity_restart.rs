@@ -3,42 +3,11 @@
 #![allow(clippy::unwrap_used)]
 use axum::{http::HeaderMap, response::Response, routing::post, Router};
 use std::sync::{Arc, Mutex};
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::Duration;
+
+use super::support::start_server;
 
 const KEY: &str = "sk-local-affinity-test-0123456789";
-
-/// Starts the server on a free port and returns it with the address it logged.
-async fn start(config: &Path) -> (tokio::process::Child, std::net::SocketAddr) {
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ciallopa"))
-        .arg("-c")
-        .arg(config)
-        .arg("serve")
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let addr = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("ciallopa listening") {
-                let at = line.split("listen=").nth(1).expect("listen field");
-                let addr: String = at
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
-                    .collect();
-                return addr.parse().unwrap();
-            }
-        }
-        panic!("server exited before listening");
-    })
-    .await
-    .expect("server start");
-    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    (child, addr)
-}
 
 async fn stop(mut child: tokio::process::Child) {
     let pid = child.id().unwrap() as libc::pid_t;
@@ -123,7 +92,7 @@ reset_credits_refresh_mins = 0
     )
     .unwrap();
 
-    let (child, addr) = start(&config).await;
+    let (child, addr) = start_server(&config, &[]).await;
     // Round-robin: the first pick after a start goes to one account, the session to the other.
     let first = send(addr, None, &seen).await;
     let bound = send(addr, Some("restart-session"), &seen).await;
@@ -132,7 +101,7 @@ reset_credits_refresh_mins = 0
     stop(child).await;
     assert!(dir.path().join("session_affinity.json").exists());
 
-    let (child, addr) = start(&config).await;
+    let (child, addr) = start_server(&config, &[]).await;
     assert_eq!(send(addr, Some("restart-session"), &seen).await, bound);
     stop(child).await;
     mock.abort();

@@ -1,5 +1,6 @@
 //! All server integration tests in one binary (one link step instead of one per file).
 #![allow(clippy::unwrap_used)]
+mod accounts_api;
 mod affinity_restart;
 mod auto_reset;
 mod compaction_concurrency;

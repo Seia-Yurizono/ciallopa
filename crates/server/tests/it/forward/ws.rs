@@ -1245,27 +1245,30 @@ async fn ws_upstream_1009_closes_1009_without_cooling() {
 /// Client-to-server frames after the HTTP handshake: (fin, rsv1, opcode, unmasked payload).
 fn wire_frames(raw: &[u8]) -> Vec<(bool, bool, u8, Vec<u8>)> {
     let start = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-    let mut b = &raw[start..];
+    ws_frames(&raw[start..])
+}
+
+fn ws_frames(mut b: &[u8]) -> Vec<(bool, bool, u8, Vec<u8>)> {
     let mut out = Vec::new();
     while b.len() >= 2 {
         let (fin, rsv1, op) = (b[0] & 0x80 != 0, b[0] & 0x40 != 0, b[0] & 0x0f);
         let masked = b[1] & 0x80 != 0;
         let (mut len, mut i) = ((b[1] & 0x7f) as usize, 2);
-        if len == 126 {
+        if len == 126 && b.len() >= 4 {
             len = u16::from_be_bytes([b[2], b[3]]) as usize;
             i = 4;
-        } else if len == 127 {
+        } else if len == 127 && b.len() >= 10 {
             len = u64::from_be_bytes(b[2..10].try_into().unwrap()) as usize;
             i = 10;
+        }
+        if b.len() < i + usize::from(masked) * 4 + len {
+            break;
         }
         let mask = masked.then(|| {
             let m = [b[i], b[i + 1], b[i + 2], b[i + 3]];
             i += 4;
             m
         });
-        if b.len() < i + len {
-            break;
-        }
         let mut p = b[i..i + len].to_vec();
         if let Some(m) = mask {
             for (j, x) in p.iter_mut().enumerate() {
@@ -1404,4 +1407,203 @@ async fn ws_codex_terminal_error_codes_end_the_turn() {
         .outcomes()
         .iter()
         .all(|(_, o)| !matches!(o, Outcome::Transport)));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockedWrite {
+    Activity,
+    Close,
+    Replay,
+    NoReplay,
+}
+
+#[tokio::test]
+async fn ws_blocked_write_keeps_activity_in_order_and_completes() {
+    blocked_write(BlockedWrite::Activity).await;
+}
+
+#[tokio::test]
+async fn ws_blocked_write_observes_close_1011() {
+    blocked_write(BlockedWrite::Close).await;
+}
+
+#[tokio::test]
+async fn ws_blocked_write_replays_overload_without_closing_old_socket() {
+    blocked_write(BlockedWrite::Replay).await;
+}
+
+#[tokio::test]
+async fn ws_blocked_unreplayable_write_passes_overload_then_closes_1012() {
+    blocked_write(BlockedWrite::NoReplay).await;
+}
+
+async fn blocked_write(case: BlockedWrite) {
+    use ciallopa_usage::Outcome as RecordedOutcome;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpSocket;
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        handshake::server::{Request, Response},
+        protocol::{frame::coding::CloseCode, CloseFrame},
+        Message as M,
+    };
+
+    const MIB: usize = 1 << 20;
+    const RATE: &str =
+        r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5}}}"#;
+    const DONE: &str = r#"{"type":"response.completed","response":{"id":"resp_ok"}}"#;
+    const OVERLOAD: &str = r#"{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}"#;
+
+    let fixture = async {
+        // Do not negotiate compression. A 12 MiB write cannot fit in the small advertised
+        // receive window and local TCP send queue. Peek at the first fragment, then keep the
+        // peer undrained until after the upstream event has been sent.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(256 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(4).unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rec = usage_recorder(dir.path());
+        let cfg = Config::parse(&format!(
+            "api_keys = [\"{KEY}\"]\nupstream = \"http://{upstream}/backend-api\"\n[upstream_opts]\nstream_idle_timeout_secs = 50"
+        )).unwrap();
+        let proxy = serve(ciallopa::build_app(proxy_state(
+            cfg,
+            Arc::new(Store::new(&["a", "b"])),
+            Arc::new(Rec::default()),
+            Some(rec.clone()),
+        )))
+        .await;
+        let mut req = format!("ws://{proxy}/v1/responses")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
+        let listener = &listener;
+        let accept = |account| async move {
+            let (peer, _) = listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)] // Error response is fixed by tungstenite.
+            let check_auth = move |req: &Request, response: Response| {
+                assert_eq!(
+                    req.headers()["authorization"],
+                    format!("Bearer tok-{account}")
+                );
+                Ok(response)
+            };
+            tokio_tungstenite::accept_hdr_async(peer, check_auth)
+                .await
+                .unwrap()
+        };
+        let (client, mut old) = tokio::join!(tokio_tungstenite::connect_async(req), accept("a"));
+        let (mut client, _) = client.unwrap();
+        let mut turn = sized_turn(12 * MIB);
+        if case == BlockedWrite::NoReplay {
+            turn.insert_str(1, r#""previous_response_id":"resp_previous","#);
+        }
+        client.send(M::text(turn.as_str())).await.unwrap();
+        let mut first = [0];
+        assert_eq!(old.get_ref().peek(&mut first).await.unwrap(), 1);
+        assert_eq!(first, [0x01], "first uncompressed, non-final text fragment");
+
+        let outcome = match case {
+            BlockedWrite::Activity => {
+                // Cross the original deadline while the write is blocked, without sleeping.
+                tokio::time::pause();
+                tokio::time::advance(units(51)).await;
+                tokio::time::resume();
+                old.send(M::Ping(b"queued".to_vec().into())).await.unwrap();
+                old.send(M::text(RATE)).await.unwrap();
+                // Automatic Pong arrives before the fragmented turn is fully read, proving
+                // that the relay watched the upstream during the write.
+                assert_eq!(
+                    old.next().await.unwrap().unwrap(),
+                    M::Pong(b"queued".to_vec().into())
+                );
+                assert!(
+                    matches!(old.next().await, Some(Ok(M::Text(text))) if text.as_str() == turn)
+                );
+                old.send(M::text(DONE)).await.unwrap();
+                assert_eq!(
+                    client.next().await.unwrap().unwrap(),
+                    M::Ping(b"queued".to_vec().into())
+                );
+                assert_eq!(client.next().await.unwrap().unwrap(), M::text(RATE));
+                assert_eq!(client.next().await.unwrap().unwrap(), M::text(DONE));
+                RecordedOutcome::Completed
+            }
+            BlockedWrite::Close => {
+                old.send(M::Close(Some(CloseFrame {
+                    code: CloseCode::Error,
+                    reason: "test close".into(),
+                })))
+                .await
+                .unwrap();
+                assert_eq!(ws_close_code(&mut client, 2).await, Some(1011));
+                RecordedOutcome::Failed
+            }
+            BlockedWrite::Replay => {
+                old.send(M::text(OVERLOAD)).await.unwrap();
+                let mut replacement = accept("b").await;
+                assert!(
+                    matches!(replacement.next().await, Some(Ok(M::Text(text))) if text.as_str() == turn)
+                );
+                replacement.send(M::text(DONE)).await.unwrap();
+                assert_eq!(client.next().await.unwrap().unwrap(), M::text(DONE));
+                RecordedOutcome::Completed
+            }
+            BlockedWrite::NoReplay => {
+                old.send(M::text(OVERLOAD)).await.unwrap();
+                let event: serde_json::Value =
+                    serde_json::from_str(client.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(event["error"]["code"], "server_is_overloaded");
+                assert_eq!(ws_close_code(&mut client, 2).await, Some(1012));
+                RecordedOutcome::Failed
+            }
+        };
+        if case != BlockedWrite::Activity {
+            // Only now drain the old link. Its actual wire data must end mid-turn, with no
+            // Close opcode. The two close cases also have to work before this drain starts.
+            let mut raw = Vec::new();
+            old.into_inner().read_to_end(&mut raw).await.unwrap();
+            assert!(
+                raw.len() >= first.len() && raw.len() < turn.len(),
+                "{} bytes",
+                raw.len()
+            );
+            let frames = ws_frames(&raw);
+            assert!(frames.iter().all(|(fin, _, op, _)| !fin && *op <= 1));
+        }
+
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        let row = loop {
+            rec.flush_blocking().unwrap();
+            let rows = rec
+                .recent(ciallopa_usage::RecentQuery {
+                    limit: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if let Some(row) = rows.into_iter().next() {
+                break row;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "WS turn was not recorded"
+            );
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(row.outcome, outcome, "{case:?}: {row:?}");
+        if case == BlockedWrite::Close {
+            assert_eq!(row.error.as_deref(), Some("upstream_ws_close"), "{row:?}");
+        }
+        if case == BlockedWrite::Replay {
+            assert_eq!(row.switches, 1, "{row:?}");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), fixture)
+        .await
+        .unwrap_or_else(|_| panic!("{case:?} blocked-write fixture exceeded its bound"));
 }
