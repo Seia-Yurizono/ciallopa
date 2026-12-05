@@ -95,6 +95,26 @@
   overflow: hidden;
 }
 
+.acc-find {
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line);
+}
+
+.acc-search-input {
+  width: 100%;
+  max-width: 360px;
+}
+
+.acc-find-none {
+  padding: var(--s5) var(--s4);
+  text-align: center;
+}
+
+.acc-list > .acc-row:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
 .acc-row {
   display: grid;
   grid-template-columns: minmax(180px, 1.7fr) minmax(104px, 0.8fr) minmax(104px, 0.8fr) minmax(120px, 1fr) 88px 72px 40px;
@@ -1328,6 +1348,11 @@
 
   .acc-head {
     display: none;
+  }
+
+  .acc-search-input {
+    max-width: none;
+    height: 44px;
   }
 
   .acc-row,

@@ -685,6 +685,12 @@ Views.overview = (() => {
 
   function loadAll(o) {
     const auto = o && o.auto;
+    if (!S.data && S.error) {
+      // retrying a failed first load: back to the loading skeleton
+      S.error = null;
+      Core.fill(S.els.hero, UI.skeleton.stats(6));
+      renderNotice();
+    }
     const jobs = [loadSummary(), loadRecent().catch(() => {
       if (S) S.recent = S.recent || [];
     })];
@@ -693,7 +699,7 @@ Views.overview = (() => {
       if (!S || Api.isQuiet(e)) return;
       S.error = e;
       renderNotice();
-      if (!auto) S.ctx.fail(e, t("overview.updateFailed"));
+      if (!auto && S.data) S.ctx.fail(e, t("overview.updateFailed"));
     }).finally(() => {
       if (S) markStale();
     });
@@ -713,20 +719,24 @@ Views.overview = (() => {
     E.capacityHead = h("div", "card-head", h("h2", "card-title", t("overview.capacity")),
       h("span", "grow"), h("a", {class: "btn btn-ghost btn-sm", href: "/ui/accounts"}, t("nav.accounts"), UI.icon("chevron-right")));
     E.breakdownCard = buildBreakdownCard();
-    root.appendChild(h("div", "ov",
-      E.notice,
-      E.hero,
-      E.trendCard,
-      h("div", "ov-grid",
-        h("section", "card ov-card", E.problemsHead, E.problems, E.recent),
-        h("section", "card ov-card", E.capacityHead, E.capacity)),
-      E.breakdownCard));
+    E.grid = h("div", "ov-grid",
+      h("section", "card ov-card", E.problemsHead, E.problems, E.recent),
+      h("section", "card ov-card", E.capacityHead, E.capacity));
+    root.appendChild(h("div", "ov", E.notice, E.hero, E.trendCard, E.grid, E.breakdownCard));
   }
 
   // ---------- notice (failed refresh keeps old data) ----------
+  // A first load that failed has nothing to keep: one error state replaces the whole page body
+  // instead of skeletons that never fill. With a snapshot the page stays and a banner explains.
   function renderNotice() {
-    const box = S.els.notice;
+    const E = S.els, box = E.notice;
     Core.clear(box);
+    const first = !S.data && !!S.error;
+    for (const el of [E.trendCard, E.grid, E.breakdownCard]) el.classList.toggle("hide", first);
+    if (first) {
+      Core.fill(E.hero, UI.errorState({title: t("overview.updateFailed"), error: S.error, retry: () => Shell.refresh()}));
+      return;
+    }
     if (!S.error) return;
     const retry = UI.button(t("overview.retry"), {size: "sm", onClick: () => Shell.refresh()});
     box.appendChild(UI.banner({kind: "err", title: t("overview.updateFailed"),

@@ -28,7 +28,7 @@ Views.settings = (() => {
         e.returnValue = "";
       }
     });
-    ctx.listen(document, "click", guardLeave, true);
+    Shell.setLeaveGuard(guardLeave);
     // Any typing clears the server's validation marks (the control re-checks itself right after).
     ctx.listen(root, "input", clearServerErrors, true);
     ctx.listen(document, "visibilitychange", () => {
@@ -55,6 +55,7 @@ Views.settings = (() => {
   }
 
   function unmount() {
+    Shell.setLeaveGuard(null);
     document.documentElement.classList.remove("st-savebar-on");
     if (S) {
       S.draft.retire();
@@ -925,20 +926,13 @@ Views.settings = (() => {
     });
   }
 
-  // Leaving the view with unsaved edits asks first (in-app links; reloads use beforeunload).
-  function guardLeave(e) {
-    if (!S || !S.draft.count() || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const a = e.target.closest && e.target.closest("a[href]");
-    if (!a || a.target || a.hasAttribute("download")) return;
-    const u = new URL(a.href, location.href);
-    if (u.origin !== location.origin || u.pathname === location.pathname || !/^\/ui(\/|$)/.test(u.pathname)) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const n = S.draft.count();
-    UI.confirm({title: t("settings.leaveTitle"), body: t("settings.leaveBody", {n}), ok: t("settings.leaveGo"), cancel: t("settings.stay"),
-      danger: true}).then(ok => {
-      if (ok) Shell.go(u.pathname + u.search + u.hash);
-    });
+  // Leaving for another page with unsaved edits asks first (Shell.setLeaveGuard: links, g + key, Back;
+  // reloads use beforeunload). Same-page #section / ?query moves never ask.
+  function guardLeave() {
+    const n = S && S.draft.count();
+    if (!n) return null;
+    return UI.confirm({title: t("settings.leaveTitle"), body: t("settings.leaveBody", {n}), ok: t("settings.leaveGo"),
+      cancel: t("settings.stay"), danger: true});
   }
 
   return {title: () => t("nav.settings"), mount, unmount, onRoute,

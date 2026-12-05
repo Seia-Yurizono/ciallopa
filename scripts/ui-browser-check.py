@@ -6,9 +6,10 @@
 
 Each check drives the pages the way a user does and states its expected result independently of
 the page code: the chosen account is the only account listed, focus comes back to the row that
-opened a dialog, names containing markup stay text, and a phone-width page does not scroll
-sideways. `--self-test` also runs every check against a fault injected at a boundary the page does
-not control (an HTTP reply, a DOM API, a style) and requires that run to fail, so a check
+opened a dialog, names containing markup stay text, a phone-width page does not scroll
+sideways, a narrow settings search shows its results, "/" reaches a control that is on screen, and
+the next-step action is reachable on tablets and phones. `--self-test` also runs every check against a
+fault injected at a boundary the page does not control (an HTTP reply, a DOM API, a style) and requires that run to fail, so a check
 that can no longer fail is reported. Exit 0 passed, 1 failed, 77 browser tooling unavailable.
 """
 import argparse
@@ -64,6 +65,11 @@ class Run:
         self.page.on("pageerror", lambda e: self.page_errors.append(f"{self.step_name}: {e}"))
         self.page.on("response", self._response)
         return self.page
+
+    async def reopen(self, viewport, init_script=None):
+        """A fresh context at another size (the previous one is closed); logs in again as the caller does."""
+        await self.ctx.close()
+        return await self.open(viewport, init_script)
 
     def _response(self, r):
         if r.url.startswith(self.base) and r.status >= 500:
@@ -314,12 +320,114 @@ OUTSIDE_VIEWPORT = """() => { const w = document.documentElement.clientWidth, ou
 # Through CSSOM: the pages' CSP blocks an injected <style> element.
 TOO_WIDE = "document.addEventListener('DOMContentLoaded', () => document.querySelector('main')?.style.setProperty('min-width', '640px'));"
 
+async def check_settings_phone_search(run, fault=None):
+    """On a phone the settings directory hides the form, but a search shows its matching settings."""
+    page = await run.open(viewport=(390, 844), init_script=HOME_HIDES_MAIN if fault == "main-hidden" else None)
+    await login(run, "/ui/settings")
+    search = page.get_by_label("搜索全部设置", exact=False)
+    await search.wait_for()
+    visible_rows = "() => [...document.querySelectorAll('.st-main [data-q]')].filter(e => e.offsetParent).length"
+    run.step("directory (no query)")
+    run.check(await page.evaluate(visible_rows) == 0, "the form is shown on the phone directory before searching")
+    run.step("search for ui.enabled")
+    await search.fill("ui.enabled")
+    try:
+        await page.wait_for_function(visible_rows + " > 0")
+    except PlaywrightTimeout:
+        raise CheckFailed(f"{run.step_name}: search results are not visible")
+    run.check(await page.evaluate("() => !!document.querySelector('.st-view.is-q.is-home')"),
+              "the search state is not the narrow home screen (the case under test)")
+    run.step("clear the search")
+    await search.fill("")
+    await page.wait_for_function(visible_rows + " === 0")
+    run.assert_clean()
+
+
+# Through CSSOM (the pages' CSP blocks an injected <style>): the old unconditional hide of the main column.
+HOME_HIDES_MAIN = """document.addEventListener('DOMContentLoaded', () => document.styleSheets[0].insertRule(
+  '@media (max-width: 767px) { .st-view.is-home .st-main { display: none !important; } }', document.styleSheets[0].cssRules.length));"""
+
+
+async def check_slash_reaches_visible_control(run, fault=None):
+    """"/" focuses a control that is on screen: the accounts filter on a phone, the filter sheet on a tablet."""
+    page = await run.open(viewport=(390, 844), init_script=NOTHING_LAID_OUT if fault == "nothing-visible" else None)
+    await login(run, "/ui/accounts")
+    await shown(page, EVIL).wait_for()
+    run.step("phone: / on the accounts list")
+    await page.locator("body").press("/")
+    try:
+        await page.wait_for_function("() => document.activeElement?.matches('input[data-search]')", timeout=3_000)
+    except PlaywrightTimeout:
+        raise CheckFailed(f"{run.step_name}: '/' did not reach the account filter")
+    run.check(await page.evaluate("() => !!document.activeElement.offsetParent"), "the focused filter is not on screen")
+    page = await run.reopen((1000, 800), NOTHING_LAID_OUT if fault == "nothing-visible" else None)
+    await login(run, "/ui")
+    await shown(page, "筛选").wait_for()
+    run.step("tablet: / on the overview opens the filter sheet, never the time pin")
+    await page.locator("body").press("/")
+    try:
+        await page.get_by_role("dialog").filter(has_text="筛选").first.wait_for(timeout=3_000)
+    except PlaywrightTimeout:
+        raise CheckFailed(f"{run.step_name}: '/' opened nothing")
+    query = dict(parse_qsl(urlsplit(page.url).query))
+    run.check("from" not in query and "to" not in query, f"'/' pinned the time window: {page.url}")
+    run.assert_clean()
+
+
+# Layout reports nothing as laid out, so no control counts as on screen.
+NOTHING_LAID_OUT = """Object.defineProperty(HTMLElement.prototype, 'offsetParent', {configurable: true, get() { return null; }});
+Element.prototype.getClientRects = function () { return []; };"""
+
+
+async def check_next_step_reachable(run, fault=None):
+    """A failed request's next step is a column on tablets and a 44 px action on phone cards."""
+    page = await run.open(viewport=(1100, 900), init_script=NEXT_HIDDEN if fault == "next-hidden" else None)
+    await login(run)
+    await wait_rows(run)
+    run.step("tablet column")
+    buttons = page.locator("main table td.c-next button:visible")
+    try:
+        await buttons.first.wait_for(timeout=5_000)
+    except PlaywrightTimeout:
+        raise CheckFailed(f"{run.step_name}: no next-step button visible at 1100 px")
+    run.check(await page.locator("main table th.c-next:visible").count() == 1, "the next-step header is not visible at 1100 px")
+    page = await run.reopen((390, 844), SMALL_ACTION if fault == "small-target" else None)
+    await login(run)
+    await wait_rows(run)
+    run.step("phone card action")
+    # egress and cooldown leave the page; attempts opens the detail, which the card does anyway.
+    go = page.locator(".rq-card .rq-card-next[data-next='egress'], .rq-card .rq-card-next[data-next='cooldown']").first
+    try:
+        await go.wait_for(timeout=5_000)
+    except PlaywrightTimeout:
+        raise CheckFailed(f"{run.step_name}: no next-step action on any phone card")
+    box = await go.bounding_box()
+    run.check(box["width"] >= 44 and box["height"] >= 44, f"action target is {box['width']:.0f} x {box['height']:.0f} px")
+    run.check(await page.locator(".rq-card .rq-card-next[data-next='detail']").count() == 0, "a plain detail step got a button")
+    run.step("tap the action")
+    await go.click()
+    await page.wait_for_url(lambda u: urlsplit(u).path in ("/ui/accounts", "/ui/settings"))
+    run.assert_clean()
+
+
+# The old column priority: next-step column dropped below 1280 px.
+NEXT_HIDDEN = """document.addEventListener('DOMContentLoaded', () => document.styleSheets[0].insertRule(
+  '@media (max-width: 1279px) { .table .c-next { display: none !important; } }', document.styleSheets[0].cssRules.length));"""
+SMALL_ACTION = """document.addEventListener('DOMContentLoaded', () => document.styleSheets[0].insertRule(
+  '.rq-card-next { width: 24px !important; height: 24px !important; min-width: 0 !important; ' +
+  'min-height: 0 !important; padding: 0 !important; }',
+  document.styleSheets[0].cssRules.length));"""
+
+
 CHECKS = {
     "login": (check_login, ["api-401"]),
     "account-filter-late-reply": (check_account_filter_with_late_reply, ["filter-ignored"]),
     "detail-focus": (check_detail_focus, ["focus-lost"]),
     "names-as-text": (check_pages_render_names_as_text, ["names-as-html", "uncaught"]),
     "phone-width": (check_phone_width, ["too-wide"]),
+    "settings-phone-search": (check_settings_phone_search, ["main-hidden"]),
+    "slash-visible-control": (check_slash_reaches_visible_control, ["nothing-visible"]),
+    "next-step-reachable": (check_next_step_reachable, ["next-hidden", "small-target"]),
 }
 FAULT_FAILURES = {
     "api-401": "demo key: request list never showed a row",
@@ -328,6 +436,10 @@ FAULT_FAILURES = {
     "names-as-html": "element(s) were built from a name's markup",
     "uncaught": "uncaught page errors:",
     "too-wide": "page is 640 px wide in a 390 px viewport",
+    "main-hidden": "search results are not visible",
+    "nothing-visible": "'/' did not reach the account filter",
+    "next-hidden": "no next-step button visible at 1100 px",
+    "small-target": "action target is 24 x 24 px",
 }
 
 

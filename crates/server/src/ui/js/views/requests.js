@@ -242,6 +242,18 @@ Views.requests = (() => {
     };
     S.syncMore = sync;
     sync();
+    // Closing by a click outside removes the focused input before its "change" fires: apply what was
+    // typed (as Enter would). Esc discards it. An empty box never clears the filter that is already applied.
+    let discard = false;
+    body.addEventListener("keydown", e => {
+      if (e.key === "Escape") discard = true;
+    });
+    const commit = () => {
+      if (discard) return;
+      // read both boxes first: applying one syncs every control back to the state
+      const typed = [code, thread].map(el => [el.dataset.k, el.value.trim()]);
+      for (const [k, v] of typed) if (v && v !== f()[k]) change(M.setFilter(f(), k, v));
+    };
     const done = () => {
       if (S.moreLayer) S.moreLayer.close();
     };
@@ -250,6 +262,7 @@ Views.requests = (() => {
         onClick: done})],
         onClose: () => {
           if (!S) return;
+          commit();
           S.syncMore = null;
           S.moreLayer = null;
           // A phone sheet owns a history entry; URL writes made while it was open landed on that
@@ -260,7 +273,9 @@ Views.requests = (() => {
       const foot = h("div", "rq-more-foot", clearBtn);
       const p = UI.popover(S.el.moreBtn, h("div", null, body, foot), {placement: "bottom-end", className: "rq-more-pop",
         onClose: () => {
-          if (S) S.syncMore = null;
+          if (!S) return;
+          commit();
+          S.syncMore = null;
         }});
       if (!p) S.syncMore = null;
     }
@@ -697,17 +712,25 @@ Views.requests = (() => {
     return h("span", {title: fmt.exactUsd(r.cost_usd) || null}, fmt.usd(r.cost_usd));
   }
 
-  function nextCell(r) {
+  // The first next step as a button: a link in the table; on phone cards a compact action (only for steps that
+  // leave the row — another page or the attempts list — since the card itself already opens the detail).
+  function nextButton(r, phone) {
     const k = M.nextSteps(r)[0];
-    if (!k || M.outcomeOf(r) === "prewarm") return "";
-    const b = UI.button(X.nextLabel(k) + " ›", {kind: "link", size: "sm", title: X.nextTip(k),
-      onClick: e => {
+    if (!k || M.outcomeOf(r) === "prewarm") return null;
+    if (phone) {
+      const to = M.nextTarget(k, r);
+      if (!to.view && to.inPage !== "attempts") return null;
+    }
+    const b = UI.button(X.nextLabel(k) + " ›", {kind: phone ? "" : "link", size: "sm", title: X.nextTip(k),
+      className: phone ? "rq-card-next" : "", onClick: e => {
         e.stopPropagation();
         runNext(k, r, b);
       }});
     b.dataset.next = k;
     return b;
   }
+
+  const nextCell = r => nextButton(r, false) || "";
 
   function triesCell(r) {
     const n = (r.retries || 0) + (r.switches || 0);
@@ -727,7 +750,7 @@ Views.requests = (() => {
     {id: "key", label: "requests.col.key", p: 3, cell: r => h("span", {class: "trunc rq-key", title: r.key || null}, r.key || fmt.NONE)},
     {id: "ttft", label: "requests.col.ttft", p: 3, num: true, cell: r => fmt.ms(M.ttftOf(r))},
     {id: "cost", label: "requests.col.cost", p: 3, num: true, cell: costCell},
-    {id: "next", label: "requests.col.next", p: 3, cell: nextCell},
+    {id: "next", label: "requests.col.next", p: 2, cell: nextCell},
   ];
   const REF_COLS = [
     {id: "time", label: "requests.col.time", cell: refTime},
@@ -809,6 +832,8 @@ Views.requests = (() => {
       why ? h("span", "rq-card-why" + (outcome === "failed" ? " c-err" : tone === "warn" ? " c-warn" : ""), why) : null,
       h("span", "num", timeText(r.ts_ms)), h("span", "trunc", r.account || fmt.NONE), h("span", "grow"),
       h("span", "num", tokensText(r))));
+    const act = nextButton(r, true);
+    if (act) card.appendChild(h("div", "list-line rq-card-act", act));
     return card;
   }
 

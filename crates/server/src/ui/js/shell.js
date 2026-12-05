@@ -184,6 +184,7 @@ const Shell = (() => {
     const add = scopeToQuery(scopeState);
     for (const k in add) q.set(k, add[k]);
     history.replaceState(history.state, "", location.pathname + qsOf(q) + location.hash);
+    remember();
   }
 
   // href(view, params?, hash?) — URL of a view carrying the current scope (when the view uses it).
@@ -258,6 +259,7 @@ const Shell = (() => {
         const u = location.pathname + location.search + (hash ? "#" + String(hash).replace(/^#/, "") : "");
         if (o && o.push) history.pushState({}, "", u);
         else history.replaceState(history.state, "", u);
+        remember();
       }),
       busy: p => busy(p),
       // Default error handling for a failed load: silent for stale / aborted / 401.
@@ -298,6 +300,7 @@ const Shell = (() => {
     const u = location.pathname + qsOf(q) + location.hash;
     if (o && o.push) history.pushState({}, "", u);
     else history.replaceState(history.state, "", u);
+    remember();
   }
 
   function unmountCurrent() {
@@ -358,10 +361,42 @@ const Shell = (() => {
     mountView(route);
   }
 
+  // ---------- leave guard ----------
+  // A view with unsaved work registers fn(url: URL) → null | Promise<boolean> (null: leave freely;
+  // true: the user agreed to leave). It is asked only when the target is another page: same-path
+  // ?query / #hash moves (sections inside a view) never ask. go() and Back / Forward share it.
+  let leaveGuard = null;
+  let last = null; // the address the current view was applied for: {url, path, state}
+  let restoring = false; // a Back / Forward is held by the guard; its confirmation is pending
+
+  function setLeaveGuard(fn) {
+    leaveGuard = typeof fn === "function" ? fn : null;
+  }
+
+  function remember() {
+    last = {url: location.pathname + location.search + location.hash, state: history.state,
+      path: parseRoute(location.pathname, location.search, location.hash).path};
+  }
+
+  // The guard's question for moving to `u` (a URL), or null when there is nothing to ask.
+  function leaveAsk(u) {
+    if (!leaveGuard || !last) return null;
+    const to = parseRoute(u.pathname, u.search, u.hash).path;
+    return to === last.path ? null : leaveGuard(u);
+  }
+
   // go(url, {replace}) — in-app navigation (History API). Closes layers and popovers first.
   function go(url, o) {
+    o = o || {};
+    const ask = o.force ? null : leaveAsk(new URL(url, location.origin));
+    if (ask) {
+      ask.then(ok => {
+        if (ok) go(url, Object.assign({}, o, {force: true}));
+      });
+      return;
+    }
     UI.closeAll();
-    UI.afterHistory(() => goNow(url, o || {}));
+    UI.afterHistory(() => goNow(url, o));
   }
 
   function goNow(url, o) {
@@ -377,6 +412,7 @@ const Shell = (() => {
     else history.pushState({}, "", target);
     const sameView = current && current.name === route.view;
     applyRoute(route);
+    remember();
     if (!sameView) scrollTo(0, 0);
     if (!sameView && !o.keepFocus) {
       const v = Core.byId("view");
@@ -388,10 +424,27 @@ const Shell = (() => {
 
   function onPopState(e) {
     if (UI.handlePop()) return;
+    const to = new URL(location.href);
+    if (restoring) {
+      // A second Back while the question is open: put the address back, keep the one question.
+      if (last && to.pathname + to.search + to.hash !== last.url) history.pushState(last.state, "", last.url);
+      return;
+    }
+    const ask = leaveAsk(to);
+    if (ask) {
+      restoring = true;
+      history.pushState(last.state, "", last.url);
+      ask.then(ok => {
+        restoring = false;
+        if (ok) go(to.pathname + to.search + to.hash, {force: true});
+      });
+      return;
+    }
     UI.closeAll({fromPop: true});
     const route = parseRoute(location.pathname, location.search, location.hash);
     if (route.redirect) history.replaceState({}, "", route.redirect);
     applyRoute(route);
+    remember();
     const y = e.state && e.state.scroll;
     if (typeof y === "number") requestAnimationFrame(() => scrollTo(0, y));
   }
@@ -997,6 +1050,16 @@ const Shell = (() => {
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
   }
 
+  // The element "/" jumps to: the view's search box, else a visible scope control (the pin and any
+  // control hidden at this width are skipped; phones land on the "Filters" button).
+  function searchTarget() {
+    const shown = el => !el.disabled && !el.hidden && el.getAttribute("aria-hidden") !== "true" &&
+      (el.offsetParent !== null || el.getClientRects().length > 0);
+    const pick = list => Array.from(list).find(shown) || null;
+    return pick(current.root.querySelectorAll("[data-search]")) ||
+      pick(Array.from(document.querySelectorAll("#scope [data-fk^='scope-']")).filter(el => el.dataset.fk !== "scope-pin"));
+  }
+
   function onKey(e) {
     if (!current || !Api.key()) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "b") {
@@ -1019,7 +1082,7 @@ const Shell = (() => {
       return;
     }
     if (e.key === "/") {
-      const target = current.root.querySelector("[data-search]") || document.querySelector("#scope [data-fk^='scope-']");
+      const target = searchTarget();
       if (target) {
         e.preventDefault();
         target.focus();
@@ -1039,7 +1102,7 @@ const Shell = (() => {
   }
 
   function showShortcuts() {
-    const keys = (...ks) => h("dt", null, ks.map(k => h("kbd", null, k)));
+    const keys = (...ks) => Object.assign(h("dt", null, ks.map(k => h("kbd", null, k))), {sig: ks.join("+")});
     const rows = [
       [keys("g", "o"), t("nav.overview")],
       [keys("g", "r"), t("nav.requests")],
@@ -1053,7 +1116,12 @@ const Shell = (() => {
       [keys("["), t("keys.sidebar")],
       [keys("?"), t("keys.help")],
     ];
-    UI.modal({title: t("keys.title"), body: h("dl", "shortcut-list", rows.map(([k, d]) => [k, h("dd", "muted", d)]))});
+    // The current view's own rows replace the general rows that share their keys.
+    const own = current && current.def.shortcuts ? current.def.shortcuts() : [];
+    const sig = ks => ks.join("+");
+    const all = rows.filter(([k]) => !own.some(([ks]) => sig(ks) === k.sig))
+      .concat(own.map(([ks, d]) => [keys(...ks), d]));
+    UI.modal({title: t("keys.title"), body: h("dl", "shortcut-list", all.map(([k, d]) => [k, h("dd", "muted", d)]))});
   }
 
   // ---------- login / logout ----------
@@ -1078,6 +1146,7 @@ const Shell = (() => {
     const route = parseRoute(location.pathname, location.search, location.hash);
     if (route.redirect) history.replaceState({}, "", route.redirect);
     applyRoute(route, {remount: true});
+    remember();
     refreshStatus();
     startAuto();
   }
@@ -1150,6 +1219,7 @@ const Shell = (() => {
       const route = parseRoute(location.pathname, location.search, location.hash);
       if (route.redirect) history.replaceState({}, "", route.redirect);
       applyRoute(route);
+      remember();
     });
     document.addEventListener("keydown", onKey);
     document.addEventListener("visibilitychange", () => {
@@ -1189,6 +1259,6 @@ const Shell = (() => {
   }
 
   return {ROUTES, LEGACY_REQUEST_PARAMS, RANGES, parseRoute, scopeFromQuery, scopeToQuery, scopeWindow, attentionCount, usableCount,
-    scope, href, go, refresh, refreshStatus, status, banner, setBadge, systemAlert, busy, setTheme, theme, setAuto, logout, start,
-    current: () => (current ? current.name : null)};
+    scope, href, go, setLeaveGuard, refresh, refreshStatus, status, banner, setBadge, systemAlert, busy, setTheme, theme, setAuto,
+    logout, start, current: () => (current ? current.name : null)};
 })();

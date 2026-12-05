@@ -15,6 +15,12 @@ I18n.add("zh", {
   "accounts.irreversible": "此操作不可撤销。",
   "accounts.menu": "{name} 的操作",
   "accounts.menu.details": "查看详情",
+  "accounts.find.label": "筛选账号",
+  "accounts.find.ph": "按名称、邮箱或 ID 筛选",
+  "accounts.find.none": "没有匹配的账号。",
+  "accounts.keys.find": "筛选账号列表",
+  "accounts.keys.move": "在账号列表中下移 / 上移一行",
+  "accounts.keys.open": "打开当前行的账号详情",
 
   // windows
   "accounts.w.5h": "5h",
@@ -437,6 +443,12 @@ I18n.add("en", {
   "accounts.irreversible": "This cannot be undone.",
   "accounts.menu": "Actions for {name}",
   "accounts.menu.details": "View details",
+  "accounts.find.label": "Filter accounts",
+  "accounts.find.ph": "Filter by name, email or ID",
+  "accounts.find.none": "No accounts match.",
+  "accounts.keys.find": "Filter the account list",
+  "accounts.keys.move": "Move down / up one row in the account list",
+  "accounts.keys.open": "Open the details of the current row",
 
   "accounts.w.5h": "5h",
   "accounts.w.week": "Weekly",

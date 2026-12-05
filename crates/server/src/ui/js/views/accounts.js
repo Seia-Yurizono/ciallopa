@@ -11,7 +11,7 @@ Views.accounts = (() => {
   const M = AccModel;
   const T = {timeout: 45000};
 
-  let env = null; // per mount
+  let env = null; // per mount: {…, query: lower-cased list filter, cur: id of the keyboard row}
 
   // ---------- hash: #acc=<id>[&act=…] ----------
   function parseHash(hash) {
@@ -41,8 +41,34 @@ Views.accounts = (() => {
       notes: h("div", "acc-notes"),
       body: h("div", "acc-body"),
     };
-    els.card = h("div", "card card-flush acc-card", els.head, els.list);
-    els.page = h("div", "acc-page", els.banners, h("div", "card acc-summary", els.summary, els.toolbar), els.body);
+    // Local filter over the loaded accounts (no request, nothing in the URL): "/" focuses it.
+    els.search = h("input", {type: "search", class: "input acc-search-input", "data-search": "", autocomplete: "off",
+      autocapitalize: "off", spellcheck: "false", "aria-label": t("accounts.find.label"), placeholder: t("accounts.find.ph")});
+    const apply = () => {
+      env.query = els.search.value.trim().toLowerCase();
+      if (env.store.state.data) renderList();
+    };
+    els.search.addEventListener("input", apply);
+    els.search.addEventListener("keydown", e => {
+      if (e.key === "Escape" && els.search.value) {
+        e.preventDefault();
+        e.stopPropagation();
+        els.search.value = "";
+        apply();
+      } else if (e.key === "ArrowDown" || e.key === "Enter") {
+        const row = els.list.querySelector('[tabindex="0"]') || els.list.firstElementChild;
+        if (row) {
+          e.preventDefault();
+          setCurrent(row, true);
+        }
+      }
+    });
+    els.none = h("div", "acc-find-none muted hide", t("accounts.find.none"));
+    els.find = h("div", "acc-find", els.search);
+    els.sumCard = h("div", "card acc-summary", els.summary, els.toolbar);
+    els.card = h("div", "card card-flush acc-card", els.find, els.head, els.list, els.none);
+    els.list.addEventListener("keydown", onListKey);
+    els.page = h("div", "acc-page", els.banners, els.sumCard, els.body);
     Core.fill(root, els.page);
     return els;
   }
@@ -295,6 +321,40 @@ Views.accounts = (() => {
       h("div", "c-act", more));
     row.classList.toggle("is-off", a.status === "disabled" || a.status === "token_invalid");
     row.classList.toggle("is-selected", !!(env.drawer && env.drawer.id === a.id));
+    markCurrent(row, env.cur === a.id);
+  }
+
+  // ---------- list keyboard: roving current row, j / k move, Enter opens ----------
+  function markCurrent(row, on) {
+    row.setAttribute("tabindex", on ? "0" : "-1");
+    if (on) row.setAttribute("aria-current", "true");
+    else row.removeAttribute("aria-current");
+  }
+
+  function setCurrent(row, focus) {
+    env.cur = row.dataset.key;
+    for (const r of env.els.list.children) markCurrent(r, r === row);
+    if (focus) {
+      row.focus({preventScroll: true});
+      row.scrollIntoView({block: "nearest"});
+    }
+  }
+
+  function onListKey(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const tag = e.target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable) return;
+    const row = e.target.closest(".acc-row");
+    if (!row) return;
+    if (e.key === "j" || e.key === "k") {
+      const rows = Array.from(env.els.list.children);
+      const next = rows[rows.indexOf(row) + (e.key === "j" ? 1 : -1)];
+      e.preventDefault();
+      if (next) setCurrent(next, true);
+    } else if (e.key === "Enter" && e.target === row) {
+      e.preventDefault();
+      openDetail(row.dataset.key, row.querySelector(".acc-name"));
+    }
   }
 
   function rowMenu(id, anchor) {
@@ -350,7 +410,14 @@ Views.accounts = (() => {
     }
     if (!env.els.card.isConnected) Core.fill(env.els.body, env.els.card, env.els.notes);
     headRow();
-    Core.keyed(env.els.list, j.accounts, a => a.id, a => {
+    const q = env.query;
+    const has = a => [a.id, a.email, a.name, a.alias].some(v => v && String(v).toLowerCase().includes(q));
+    const shown = q ? j.accounts.filter(has) : j.accounts;
+    // The current row stays put while it is listed, else the first one takes over (roving tabindex).
+    if (!shown.some(a => a.id === env.cur)) env.cur = shown.length ? shown[0].id : null;
+    env.els.none.classList.toggle("hide", !!shown.length);
+    env.els.head.classList.toggle("hide", !shown.length);
+    Core.keyed(env.els.list, shown, a => a.id, a => {
       const r = createRow(a);
       fillRow(r, a);
       return r;
@@ -373,6 +440,10 @@ Views.accounts = (() => {
     Core.steady([env.els.banners, env.els.summary, env.els.toolbar, env.els.list], () => {
       banners();
       renderToolbar(true);
+      env.els.sumCard.classList.toggle("hide", !s.data);
+      env.els.search.setAttribute("aria-label", t("accounts.find.label"));
+      env.els.search.setAttribute("placeholder", t("accounts.find.ph"));
+      env.els.none.textContent = t("accounts.find.none");
       if (!s.data) {
         if (s.error) Core.fill(env.els.body, UI.errorState({error: s.error, retry: () => reload(true).catch(() => {})}));
         return;
@@ -455,10 +526,12 @@ Views.accounts = (() => {
 
   return {
     title: () => t("nav.accounts"),
+    // rows the "?" dialog adds for this view: [keys, description]
+    shortcuts: () => [[["/"], t("accounts.keys.find")], [["j", "k"], t("accounts.keys.move")], [["Enter"], t("accounts.keys.open")]],
     parseHash,
     mount(root, ctx) {
       root.appendChild(skeleton());
-      const me = {ctx, root, els: null, drawer: null, drafts: {}, pasteDraft: ""};
+      const me = {ctx, root, els: null, drawer: null, drafts: {}, pasteDraft: "", query: "", cur: null};
       env = me;
       const alive = () => env === me && ctx.alive();
       const identity = () => Api.key() + "#" + Api.epoch() + (alive() ? "" : "#gone");
@@ -497,8 +570,13 @@ Views.accounts = (() => {
         AccAdd.close();
         if (me.drawer) me.drawer.layer.close();
       });
+      // A first load that failed shows one error state (with retry) in the page; only a refresh that keeps a
+      // snapshot also toasts.
+      const failRead = e => {
+        if (me.store.state.data) ctx.fail(e, t("accounts.err.read"));
+      };
       ctx.onRefresh(({auto}) => reload(!auto).catch(e => {
-        if (!auto) ctx.fail(e, t("accounts.err.read"));
+        if (!auto) failRead(e);
       }));
       ctx.onLang(() => {
         render();
@@ -517,7 +595,7 @@ Views.accounts = (() => {
       }
       reload().then(applied => {
         if (applied) anchor();
-      }).catch(e => ctx.fail(e, t("accounts.err.read")));
+      }).catch(failRead);
     },
     onRoute() {
       anchor();

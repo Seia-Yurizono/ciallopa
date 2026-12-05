@@ -502,7 +502,6 @@
 
 @container (max-width: 959px) {
   .rq-table .c-cost,
-  .rq-table .c-next,
   .rq-table .c-tries {
     display: none;
   }
@@ -518,6 +517,7 @@
 }
 
 @container (max-width: 699px) {
+  .rq-table .c-next,
   .rq-table .c-account,
   .rq-table .c-tokens,
   .rq-table .c-limit {
@@ -546,6 +546,18 @@
 
 .rq-card.static {
   cursor: default;
+}
+
+/* Next-step action of a phone card: a full 44px touch target on its own line */
+.rq-card-act {
+  justify-content: flex-end;
+}
+
+.rq-card-next {
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: var(--s3);
+  font-size: var(--fs-13);
 }
 
 .rq-card-model {

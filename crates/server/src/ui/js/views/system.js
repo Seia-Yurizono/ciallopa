@@ -49,6 +49,9 @@ Views.system = (() => {
     "system.alertTitle": "需要注意",
     "system.recorder": "用量记录",
     "system.recorderInfo": "进程启动以来的记录器计数，不受时间范围影响；用量记录是尽力写入，丢弃或写入失败的请求不会出现在统计里。",
+    "system.recorderOff": "未启用用量日志",
+    "system.recorderOffBody": "用量日志没有开启，所以没有记录器计数；这不是故障。",
+    "system.recorderFailed": "用量记录读取失败",
     "system.r.accepted": "已接收",
     "system.r.written": "已写入",
     "system.r.dropped": "丢弃",
@@ -107,6 +110,9 @@ Views.system = (() => {
     "system.recorder": "Usage recorder",
     "system.recorderInfo": "Recorder counters since the process started, not range-scoped. Usage records are best effort: " +
       "dropped or failed writes are missing from the statistics.",
+    "system.recorderOff": "Usage log is off",
+    "system.recorderOffBody": "The usage log is not enabled, so there are no recorder counters. This is not a fault.",
+    "system.recorderFailed": "Could not load the usage recorder",
     "system.r.accepted": "Accepted",
     "system.r.written": "Written",
     "system.r.dropped": "Dropped",
@@ -339,12 +345,19 @@ Views.system = (() => {
   }
 
   function renderRecorder() {
-    const E = S.els, r = S.recorder;
-    E.recorder.classList.toggle("hide", !r);
-    if (!r) return;
+    const E = S.els, r = S.recorder, st = S.recState;
+    E.recorder.classList.toggle("hide", !r && !st);
+    if (!r && !st) return;
+    const head = h("div", "card-head", h("h2", "card-title", t("system.recorder")), UI.info(t("system.recorderInfo")));
+    if (!r) {
+      const retry = () => S.ctx.busy(loadRecorder().then(renderAll, () => {}));
+      Core.fill(E.recorder, head, h("div", "card-body", st.off ?
+        UI.empty({title: t("system.recorderOff"), body: t("system.recorderOffBody")}) :
+        UI.errorState({title: t("system.recorderFailed"), error: st.error, retry})));
+      return;
+    }
     const keys = ["accepted", "written", "dropped", "write_errors", "purged"];
-    Core.fill(E.recorder,
-      h("div", "card-head", h("h2", "card-title", t("system.recorder")), UI.info(t("system.recorderInfo"))),
+    Core.fill(E.recorder, head,
       h("div", "card-body sys-rec", keys.map(k => h("div", "sys-rec-item",
         h("span", "sys-rec-k", t("system.r." + k)),
         h("span", "sys-rec-v num" + ((k === "dropped" || k === "write_errors") && r[k] ? " c-err" : ""), fmt.exact(r[k] || 0))))));
@@ -394,12 +407,19 @@ Views.system = (() => {
 
   function loadRecorder() {
     const ctx = S.ctx;
+    // 404: the usage log is off (a plain state). Any other failure stays inside the recorder card, so the
+    // process cards of the page still load.
     return ctx.get("/usage/v1/summary?range=1m").then(s => {
       if (!S) return;
       S.recorder = s.recorder || null;
+      S.recState = null;
       noteRecorder(S.recorder);
     }, e => {
       if (Api.isQuiet(e)) throw e;
+      if (!S) return;
+      S.recorder = null;
+      S.recState = e.status === 404 ? {off: true} : {error: e};
+      noteRecorder(null);
     });
   }
 
@@ -417,7 +437,7 @@ Views.system = (() => {
     noteRecorder,
     noteRuntime,
     mount(root, ctx) {
-      S = {ctx, els: {}, mem: null, memLoaded: false, memError: null, recorder: null, trend: "memory", chart: null};
+      S = {ctx, els: {}, mem: null, memLoaded: false, memError: null, recorder: null, recState: null, trend: "memory", chart: null};
       build(root);
       ctx.onRefresh(() => loadAll());
       ctx.onStatus(st => {

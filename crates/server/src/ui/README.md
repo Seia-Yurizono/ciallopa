@@ -55,6 +55,7 @@ Views.example = (() => {
     unmount() { … },                                // module-level state reset (ctx cleans itself)
     onRoute(route) { … },                           // optional: same view, new query/hash (back/forward, Shell.go)
     onLang() { … },                                 // optional: re-render data-driven text after a language switch
+    shortcuts: () => [[["j", "k"], t("example.keys.move")]], // optional: rows of the "?" dialog (replace general rows)
   };
 })();
 ```
@@ -135,7 +136,11 @@ setSelected, rowOf}`, `needAdmin()`; `isPhone()`. Any element with `data-tip` ge
 `exclude_prewarm`), `scope.set(patch)` (`range | from | to | account | model | key | instance | prewarm`),
 `scope.fix() / unfix() / clear(fields)`, `scope.query()`, `scope.onChange(fn)`; `href(view, params?, hash?)`
 URL carrying the scope — **use it for drill-downs** (overview → requests keeps the investigation);
-`go(url, {replace})`; `refresh()`, `refreshStatus()`, `status` (`quota` from `/usage/v1/quota`, `runtime` from
+`go(url, {replace})`; `setLeaveGuard(fn | null)` — one guard for the mounted view (clear it in `unmount`):
+`fn(url: URL)` → `null` (leave freely) or `Promise<boolean>` (the question; `true` = leave). Asked by `go()` (links,
+`g` + key) and by Back / Forward, and only when the target is another path: same-path `?query` / `#hash` moves never
+ask. A blocked Back puts the address back first (`history.pushState`) and a second Back during the question asks
+nothing new; `refresh()`, `refreshStatus()`, `status` (`quota` from `/usage/v1/quota`, `runtime` from
 `/admin/v1/runtime`); `banner(id, specFn | null)` global banner (specFn re-runs on language switch);
 `setBadge(name, n, kind)` (`accounts`, `system`); `busy(p)`; `setTheme`, `theme`; `setAuto(on, secs)`; `logout(msg?)`;
 pure helpers `parseRoute`, `scopeFromQuery`, `scopeToQuery`, `scopeWindow`, `attentionCount`, `usableCount`.

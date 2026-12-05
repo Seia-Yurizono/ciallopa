@@ -1058,7 +1058,7 @@
     overflow: visible;
   }
 
-  .st-view.is-home .st-main {
+  .st-view.is-home:not(.is-q) .st-main {
     display: none;
   }
 
