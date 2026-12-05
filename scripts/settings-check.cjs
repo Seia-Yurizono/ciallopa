@@ -194,6 +194,14 @@ function schemaFromRust() {
   return {keys, choices};
 }
 
+test('English quota weights say they only feed legacy API fields; ui.enabled names the whole /ui', () => {
+  for (const k of ['input', 'cached', 'output', 'min_delta_pct']) {
+    const [label, desc] = T.SCHEMA_EN['usage.quota_weights.' + k];
+    assert.ok(label && /legacy API fields only \(kept for compatibility\)/i.test(desc), k + ': ' + desc);
+  }
+  assert.match(T.SCHEMA_EN['ui.enabled'][1], /every page under \/ui/);
+});
+
 test('English title + summary for every SCHEMA key in settings.rs, and for every choice', () => {
   const {keys, choices} = schemaFromRust();
   assert.ok(keys.length >= 60, 'parsed ' + keys.length + ' keys from settings.rs');

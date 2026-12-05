@@ -1046,6 +1046,43 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("dns", "upstream DNS resolution failed"),
     ("tls", "TLS handshake with upstream failed"),
+    ("model_cooldown", "the requested model is cooling down"),
+    ("quota_full", "the account's usage window is full"),
+    ("rate_limit_exceeded", "upstream rate limit reached"),
+    ("transport", "upstream transport failed"),
+    (
+        "proxy_connect",
+        "could not connect through the egress proxy",
+    ),
+    ("proxy_timeout", "egress proxy connection timed out"),
+    (
+        "error_body_timeout",
+        "timed out reading the upstream error body",
+    ),
+    (
+        "error_body_too_large",
+        "upstream error body exceeded the size limit",
+    ),
+    ("error_body_read", "could not read the upstream error body"),
+    ("cf_blocked", "Cloudflare blocked the upstream request"),
+    (
+        "challenge",
+        "Cloudflare returned a challenge instead of the upstream response",
+    ),
+    (
+        "upstream_error_event",
+        "upstream sent an error event without a code",
+    ),
+    (
+        "response_failed",
+        "upstream reported a failed response without a code",
+    ),
+    ("image_output_missing", "upstream finished without an image"),
+    (
+        "observation_incomplete",
+        "response observation did not finish",
+    ),
+    ("internal", "internal forwarding error"),
 ];
 
 fn describe(kind: &str, status: u16) -> String {
@@ -1080,6 +1117,19 @@ pub(crate) fn incomplete_code(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_local_code_has_a_description() {
+        let missing: Vec<_> = crate::codes::LOCAL
+            .iter()
+            .filter(|code| {
+                !DESCRIPTIONS
+                    .iter()
+                    .any(|(key, text)| key == *code && !text.is_empty())
+            })
+            .collect();
+        assert!(missing.is_empty(), "missing descriptions: {missing:?}");
+    }
 
     #[test]
     fn drop_outcome_and_status_table() {
