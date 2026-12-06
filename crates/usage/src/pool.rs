@@ -353,6 +353,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // Remaining callers can reuse permits freed by the first cancelled workers to exit
+        // before the other cancelled blocking tasks finish rolling back and drop their permits.
+        let all = timeout(Duration::from_secs(5), pool.permits.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(all);
         assert_eq!(counts.1.load(Ordering::Relaxed), 4);
         assert_eq!(pool.permits.available_permits(), 4);
     }
