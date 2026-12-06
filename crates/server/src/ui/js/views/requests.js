@@ -180,14 +180,19 @@ Views.requests = (() => {
       s.addEventListener("change", () => change(M.setFilter(f(), k, s.value)));
       return s;
     };
+    // Closing by a click outside removes the focused input before its "change" fires: apply what was
+    // typed (as Enter would). Esc discards it, including the "change" a browser fires when closing moves
+    // focus away. An empty box never clears the filter that is already applied.
+    let discard = false;
     const text = (k, ph, max) => {
       const i = h("input", {class: "input", type: "text", "data-k": k, placeholder: ph, maxlength: max || 140, spellcheck: "false",
         autocomplete: "off", autocapitalize: "off", enterkeyhint: "done"});
       const apply = () => {
-        if (i.value.trim() !== f()[k]) change(M.setFilter(f(), k, i.value));
+        if (!discard && i.value.trim() !== f()[k]) change(M.setFilter(f(), k, i.value));
       };
       i.addEventListener("keydown", e => {
-        if (e.key === "Enter") {
+        if (e.key === "Escape") discard = true;
+        else if (e.key === "Enter") {
           e.preventDefault();
           apply();
         }
@@ -242,12 +247,6 @@ Views.requests = (() => {
     };
     S.syncMore = sync;
     sync();
-    // Closing by a click outside removes the focused input before its "change" fires: apply what was
-    // typed (as Enter would). Esc discards it. An empty box never clears the filter that is already applied.
-    let discard = false;
-    body.addEventListener("keydown", e => {
-      if (e.key === "Escape") discard = true;
-    });
     const commit = () => {
       if (discard) return;
       // read both boxes first: applying one syncs every control back to the state

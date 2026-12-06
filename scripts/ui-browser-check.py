@@ -6,7 +6,7 @@
 
 Each check drives the pages the way a user does and states its expected result independently of
 the page code: the chosen account is the only account listed, focus comes back to the row that
-opened a dialog, names containing markup stay text, a phone-width page does not scroll
+opened a dialog, Esc in "more filters" discards typed text, names containing markup stay text, a phone-width page does not scroll
 sideways, a narrow settings search shows its results, "/" reaches a control that is on screen, and
 the next-step action is reachable on tablets and phones. `--self-test` also runs every check against a
 fault injected at a boundary the page does not control (an HTTP reply, a DOM API, a style) and requires that run to fail, so a check
@@ -253,6 +253,38 @@ FOCUS_LOST = """document.addEventListener('keydown', e => { if (e.key === 'Escap
   setTimeout(() => document.activeElement && document.activeElement.blur(), 0); }, true);"""
 
 
+async def check_more_filters_escape(run, fault=None):
+    """"More filters": a click outside applies the typed error code; Esc closes and discards what was typed."""
+    page = await run.open(init_script=ESC_UNSEEN if fault == "esc-unseen" else None)
+    await login(run)
+    await wait_rows(run)
+    more = requests_section(page).get_by_role("button", name="更多筛选")
+    code = page.get_by_role("dialog").get_by_placeholder("例如 usage_limit")
+    fcode = lambda: dict(parse_qsl(urlsplit(page.url).query)).get("fcode")
+    run.step("type, then click outside")
+    await more.click()
+    await code.fill("usage_limit")
+    await page.mouse.click(5, 895)
+    await code.wait_for(state="detached")
+    await page.wait_for_function("() => new URLSearchParams(location.search).get('fcode') === 'usage_limit'")
+    run.step("type, then Escape")
+    await more.click()
+    await code.fill("should_discard")
+    await page.keyboard.press("Escape")
+    await code.wait_for(state="detached")
+    await page.evaluate("() => new Promise(r => setTimeout(r, 0))")  # a filter change writes the URL synchronously
+    run.check(fcode() == "usage_limit", f"Escape applied the typed code: fcode={fcode()!r}")
+    run.assert_clean()
+
+
+# The input never sees Esc (the popover still closes): Chromium's change on focus loss then applies the text.
+ESC_UNSEEN = """(() => { const add = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, fn, o) {
+    if (type === 'keydown' && this instanceof HTMLInputElement) {
+      const inner = fn; fn = e => { if (e.key !== 'Escape') inner.call(this, e); }; }
+    return add.call(this, type, fn, o); }; })();"""
+
+
 async def check_pages_render_names_as_text(run, fault=None):
     """Overview, requests, accounts and API keys show markup-looking names as text."""
     page = await run.open(init_script={"names-as-html": NAMES_AS_HTML, "uncaught": UNCAUGHT}.get(fault))
@@ -423,6 +455,7 @@ CHECKS = {
     "login": (check_login, ["api-401"]),
     "account-filter-late-reply": (check_account_filter_with_late_reply, ["filter-ignored"]),
     "detail-focus": (check_detail_focus, ["focus-lost"]),
+    "more-filters-escape": (check_more_filters_escape, ["esc-unseen"]),
     "names-as-text": (check_pages_render_names_as_text, ["names-as-html", "uncaught"]),
     "phone-width": (check_phone_width, ["too-wide"]),
     "settings-phone-search": (check_settings_phone_search, ["main-hidden"]),
@@ -433,6 +466,7 @@ FAULT_FAILURES = {
     "api-401": "demo key: request list never showed a row",
     "filter-ignored": "rows never showed only bob",
     "focus-lost": "close with Escape: focus went to",
+    "esc-unseen": "Escape applied the typed code",
     "names-as-html": "element(s) were built from a name's markup",
     "uncaught": "uncaught page errors:",
     "too-wide": "page is 640 px wide in a 390 px viewport",

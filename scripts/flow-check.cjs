@@ -783,6 +783,7 @@ test('B5 requests: Esc closes "more filters" without applying what was typed', a
   input.value = 'typed_code';
   const n = ctx.calls.length;
   input.dispatch('keydown', {key: 'Escape'});
+  input.dispatch('change'); // Chromium: closing returns focus to the anchor, the input blurs and fires "change"
   layer.close();
   await tick();
   assert.equal(S().st.f.fcode, 'old_code', 'Esc discards');
