@@ -516,6 +516,15 @@
   }
 }
 
+/* Lists that still show the next-step column: trim the two truncating columns so its English
+   labels are not cut off at the right edge. */
+@container (min-width: 700px) and (max-width: 1119px) {
+  .rq-table .c-status .rq-st,
+  .rq-table .c-model .rq-model {
+    max-width: 150px;
+  }
+}
+
 @container (max-width: 699px) {
   .rq-table .c-next,
   .rq-table .c-account,

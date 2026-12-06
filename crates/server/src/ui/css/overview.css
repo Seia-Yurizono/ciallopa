@@ -36,6 +36,7 @@
 
 /* ---------- hero ---------- */
 .ov-hero {
+  container-type: inline-size;
   padding: var(--s4) var(--s5);
 }
 
@@ -89,7 +90,8 @@
   white-space: nowrap;
 }
 
-@media (max-width: 1279px) {
+/* By the hero's own width (the sidebar changes it): six tiles narrower than this wrap their labels. */
+@container (max-width: 1079px) {
   .ov-tiles {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
