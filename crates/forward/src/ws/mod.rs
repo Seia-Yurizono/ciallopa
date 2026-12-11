@@ -155,7 +155,16 @@ pub(crate) async fn handler(
         )
         .await;
     });
-    for (k, v) in resp_headers.iter() {
+    copy_handshake_headers(&resp_headers, resp.headers_mut());
+    resp.headers_mut().insert(
+        MAX_MESSAGE_BYTES_HEADER,
+        http::HeaderValue::from(advertised),
+    );
+    resp
+}
+
+fn copy_handshake_headers(upstream: &HeaderMap, downstream: &mut HeaderMap) {
+    for (k, v) in upstream.iter() {
         let n = k.as_str();
         if n.starts_with("sec-websocket-")
             || matches!(
@@ -167,19 +176,15 @@ pub(crate) async fn handler(
                     // upstream cookies belong to the shared account session (same as HTTP)
                     | "set-cookie"
                     | "set-cookie2"
+                    | "x-models-etag"
             )
             // replaced by the capped value below
             || n == MAX_MESSAGE_BYTES_HEADER
         {
             continue;
         }
-        resp.headers_mut().append(k.clone(), v.clone());
+        downstream.append(k.clone(), v.clone());
     }
-    resp.headers_mut().insert(
-        MAX_MESSAGE_BYTES_HEADER,
-        http::HeaderValue::from(advertised),
-    );
-    resp
 }
 
 /// Handshake response header with the largest request message the server accepts, in bytes
@@ -212,6 +217,20 @@ struct Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handshake_headers_strip_account_models_etag() {
+        let mut upstream = HeaderMap::new();
+        upstream.insert(
+            "x-models-etag",
+            http::HeaderValue::from_static("account-etag"),
+        );
+        upstream.insert("x-codex-turn-state", http::HeaderValue::from_static("turn"));
+        let mut downstream = HeaderMap::new();
+        copy_handshake_headers(&upstream, &mut downstream);
+        assert!(!downstream.contains_key("x-models-etag"));
+        assert_eq!(downstream["x-codex-turn-state"], "turn");
+    }
 
     #[test]
     fn advertised_max_message_is_min_of_upstream_and_local() {

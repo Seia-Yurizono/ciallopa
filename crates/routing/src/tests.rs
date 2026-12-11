@@ -2387,6 +2387,210 @@ fn model_unsupported_stays_per_model_and_clears_on_plan_upgrade() {
 }
 
 #[test]
+fn cold_pick_prefers_observed_support_but_falls_back_to_the_full_pool() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let mut accounts = ["a", "b", "c", "d"]
+        .map(|id| Account {
+            plan_type: Some("free".into()),
+            ..acct_p(id, 10)
+        })
+        .to_vec();
+    let pro = Account {
+        plan_type: Some("pro".into()),
+        ..acct("pro")
+    };
+    accounts.push(pro.clone());
+    let model = rq("gpt-5.4(high)");
+
+    assert_eq!(pick(&r, &model, &accounts), "a", "no directories yet");
+    for a in &accounts[..4] {
+        r.observe_models(&a.id, ["gpt-5.2-mini".into()].into());
+    }
+    r.observe_models(&pro.id, [" gpt-5.4 ".into(), " ".into()].into());
+    assert_eq!(pick(&r, &model, &accounts), "pro");
+    assert_eq!(pick(&r, &rq("hidden"), &accounts), "a");
+    assert_eq!(pick(&r, &rq(""), &accounts), "a");
+
+    r.report(
+        &model,
+        &pro.id,
+        &Outcome::ModelUnsupported { retry_after: None },
+    );
+    assert_eq!(pick(&r, &model, &accounts), "a", "known support is cooling");
+}
+
+#[test]
+fn observed_models_do_not_override_a_live_session_binding() {
+    let (r, _) = router(aff(RebindOn::Quota, true));
+    let accounts = [acct_p("a", 10), acct("b")];
+    let bound = rq_s("m", "existing");
+    assert_eq!(pick(&r, &bound, &accounts), "a");
+    r.observe_models(&accounts[1].id, ["m".into()].into());
+    let selection = r.select(&bound, &accounts).unwrap();
+    assert!(selection.from_binding);
+    assert_eq!(selection.account, "a");
+    assert_eq!(pick(&r, &rq("m"), &accounts), "b");
+}
+
+#[test]
+fn plan_changes_and_manual_resets_invalidate_observed_models() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let accounts = [acct_p("a", 10), acct("b")];
+    let id = &accounts[1].id;
+    let req = rq("m");
+    let observe_models = || r.observe_models(id, ["m".into()].into());
+    let selected = || pick(&r, &req, &accounts);
+    let report_plan = |plan: &str, rate_limited: bool| {
+        let quota = Some(QuotaSnapshot {
+            plan: Some(plan.into()),
+            ..Default::default()
+        });
+        let outcome = if rate_limited {
+            Outcome::RateLimited {
+                retry_after: Some(Duration::from_secs(60)),
+                usage_limit: false,
+                quota,
+            }
+        } else {
+            Outcome::Success { quota }
+        };
+        r.report(&rq("other"), id, &outcome);
+    };
+
+    assert_eq!(r.plan_generation(), 0);
+    observe_models();
+    r.observe_plan(id, " ");
+    assert_eq!(r.plan_generation(), 0);
+    assert_eq!(selected(), "b");
+    r.observe_plan(id, " Free ");
+    assert_eq!(r.observed_plan(id).as_deref(), Some("free"));
+    assert_eq!(r.plan_generation(), 1);
+    assert_eq!(selected(), "a");
+
+    observe_models();
+    r.observe_plan(id, "FREE");
+    report_plan("FREE", false);
+    assert_eq!(r.plan_generation(), 1);
+    assert_eq!(selected(), "b");
+    report_plan("plus", false);
+    assert_eq!(r.observed_plan(id).as_deref(), Some("plus"));
+    assert_eq!(r.plan_generation(), 2);
+    assert_eq!(selected(), "a");
+
+    observe_models();
+    report_plan("pro", true);
+    assert_eq!(r.observed_plan(id).as_deref(), Some("pro"));
+    assert_eq!(r.plan_generation(), 3);
+    assert_eq!(selected(), "a");
+    observe_models();
+    assert!(r.clear_cooldown(id));
+    assert_eq!(r.observed_plan(id), None);
+    assert_eq!(r.plan_generation(), 4);
+    assert_eq!(selected(), "a");
+
+    observe_models();
+    r.clear_cooldown(id);
+    assert_eq!(r.plan_generation(), 5, "model catalog alone invalidates");
+    assert_eq!(selected(), "a");
+    r.observe_plan(id, "free");
+    r.clear_cooldown(id);
+    assert_eq!(r.plan_generation(), 7, "plan alone invalidates");
+    assert!(!r.clear_cooldown(id));
+    assert_eq!(r.plan_generation(), 7);
+
+    observe_models();
+    assert_eq!(selected(), "b");
+    r.forget_account(id);
+    assert_eq!(selected(), "a");
+}
+
+#[test]
+fn hard_cooling_is_account_level_and_only_for_live_hard_failures() {
+    let (r, clk) = router(RoutingConfig::default());
+    let req = rq("m");
+    let short = Duration::from_secs(60);
+    for (name, outcome) in [
+        ("auth", Outcome::AuthFailed),
+        (
+            "payment",
+            Outcome::PaymentRequired {
+                deactivated: false,
+                cooldown: short,
+            },
+        ),
+        (
+            "workspace",
+            Outcome::PaymentRequired {
+                deactivated: true,
+                cooldown: short,
+            },
+        ),
+    ] {
+        let id = name.into();
+        r.report(&req, &id, &outcome);
+        r.report(
+            &req,
+            &id,
+            &Outcome::ModelUnsupported {
+                retry_after: Some(AUTH_COOLDOWN * 2),
+            },
+        );
+        assert_eq!(r.cooling_reason(&id), Some("model_unsupported"));
+        assert!(r.is_hard_cooling(&id), "{name}");
+    }
+    clk.advance(AUTH_COOLDOWN);
+    for name in ["auth", "payment", "workspace"] {
+        assert!(!r.is_hard_cooling(&name.into()), "{name} expired");
+    }
+    for (name, outcome, reason) in [
+        (
+            "usage",
+            Outcome::RateLimited {
+                retry_after: Some(short),
+                usage_limit: true,
+                quota: None,
+            },
+            "usage_limit",
+        ),
+        (
+            "quota",
+            Outcome::RateLimited {
+                retry_after: Some(short),
+                usage_limit: false,
+                quota: None,
+            },
+            "rate_limited",
+        ),
+        (
+            "overload",
+            Outcome::Overloaded {
+                streak: 1,
+                base: short,
+                max: short,
+                cool: true,
+                retry_after: None,
+            },
+            "overloaded",
+        ),
+        (
+            "transient",
+            Outcome::ServerError {
+                status: 502,
+                cooldown: Some(short),
+            },
+            "transient",
+        ),
+    ] {
+        let id = name.into();
+        for _ in 0..TRANSIENT_STREAK {
+            r.report(&req, &id, &outcome);
+        }
+        assert_eq!(r.cooling_reason(&id), Some(reason));
+        assert!(!r.is_hard_cooling(&id), "{name}");
+    }
+}
+
+#[test]
 fn parse_plan_from_headers_and_rate_limits_event() {
     let h = hm(&[("x-codex-plan-type", "Free")]);
     assert_eq!(parse_plan(&h).as_deref(), Some("free"));

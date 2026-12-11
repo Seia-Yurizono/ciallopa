@@ -106,11 +106,28 @@ pub trait Router: Send + Sync + 'static {
     /// (e.g. from `/wham/usage` refreshes or response headers), so plan upgrades can clear
     /// earlier `ModelUnsupported` cooldowns.
     fn observe_plan(&self, _id: &AccountId, _plan: &str) {}
+    /// Last upstream-reported plan for this account.
+    fn observed_plan(&self, _id: &AccountId) -> Option<String> {
+        None
+    }
+    /// Generation used to invalidate cached model catalogs after plan changes or resets.
+    fn plan_generation(&self) -> u64 {
+        0
+    }
+    /// Record a model catalog as a soft hint for cold selection.
+    fn observe_models(&self, _id: &AccountId, _models: std::collections::HashSet<String>) {}
     /// Why the account is cooling down (`usage_limit`, `rate_limited`, `auth`, `transient`,
     /// `overloaded`, `challenge`, `model_unsupported`, `not_found`, `payment_required`,
     /// `workspace_deactivated`); None = not cooling.
     fn cooling_reason(&self, _id: &AccountId) -> Option<&'static str> {
         None
+    }
+    /// Whether an account-wide auth, payment, or workspace cooldown is active.
+    fn is_hard_cooling(&self, id: &AccountId) -> bool {
+        matches!(
+            self.cooling_reason(id),
+            Some("auth" | "payment_required" | "workspace_deactivated")
+        )
     }
     /// One upstream attempt was made on this account (24 h overload ratio denominator).
     fn note_attempt(&self, id: &AccountId);

@@ -24,7 +24,7 @@ use ciallopa_core::config::{RebindOn, RoutingConfig, Strategy};
 use ciallopa_core::{
     Account, AccountId, Outcome, QuotaSnapshot, RouteError, RouteRequest, Router, Selection,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -208,6 +208,7 @@ struct AccountState {
     models: HashMap<String, Health>,
     quota: Option<QuotaSnapshot>,
     observed_plan: Option<String>,
+    observed_models: Option<HashSet<String>>,
     server_streak: u32,
     overload: OverloadState,
     /// (hour index, attempts, overloaded), last 24 h (memory only).
@@ -215,28 +216,27 @@ struct AccountState {
     cooled_at: Option<SystemTime>,
 }
 impl AccountState {
-    fn observe_plan(&mut self, plan: &str) {
+    fn observe_plan(&mut self, plan: &str) -> bool {
         let plan = plan.trim().to_ascii_lowercase();
-        if plan.is_empty() {
-            return;
+        if plan.is_empty() || self.observed_plan.as_deref() == Some(plan.as_str()) {
+            return false;
         }
-        let upgraded = self
-            .observed_plan
-            .as_deref()
-            .is_some_and(|prev| prev != plan && plan != "free");
+        let upgraded = self.observed_plan.is_some() && plan != "free";
         self.observed_plan = Some(plan);
+        self.observed_models = None;
         if upgraded {
             self.models
                 .retain(|_, h| !matches!(h.failure(), Some(Failure::ModelUnsupported)));
         }
+        true
     }
-    fn apply_quota(&mut self, q: &QuotaSnapshot) {
+    fn apply_quota(&mut self, q: &QuotaSnapshot) -> bool {
         if q.primary.is_some() || q.secondary.is_some() {
             self.quota = Some(q.clone());
         }
-        if let Some(plan) = q.plan.as_deref() {
-            self.observe_plan(plan);
-        }
+        q.plan
+            .as_deref()
+            .is_some_and(|plan| self.observe_plan(plan))
     }
     fn bump(&mut self, now: SystemTime, attempts: u64, overloaded: u64) {
         let h = hour_of(now);
@@ -266,7 +266,6 @@ impl AccountState {
         let live = self.cooldowns().any(|s| s.live_until(now).is_some());
         self.health = Health::Healthy;
         self.models.clear();
-        self.observed_plan = None;
         self.server_streak = 0;
         self.overload = OverloadState::default();
         self.cooled_at = None;
@@ -285,6 +284,7 @@ struct State {
     wrr: HashMap<String, SwState>,
     cache: SessionCache,
     accounts: HashMap<AccountId, AccountState>,
+    plan_generation: u64,
 }
 
 /// Both result reporting and selection use the same alias/fork policy.
@@ -395,6 +395,7 @@ impl CpaRouter {
                 wrr: HashMap::new(),
                 cache: SessionCache::new(ttl, cache::DEFAULT_MAX_ENTRIES),
                 accounts: HashMap::new(),
+                plan_generation: 0,
             }),
         }
     }
@@ -615,6 +616,16 @@ impl Router for CpaRouter {
             .max_by_key(|(until, _)| *until)
             .map(|(_, k)| k.reason())
     }
+    fn is_hard_cooling(&self, id: &AccountId) -> bool {
+        let now = (self.clock)();
+        self.lock().accounts.get(id).is_some_and(|a| {
+            a.health.live_until(now).is_some()
+                && matches!(
+                    a.health.failure().map(Failure::kind),
+                    Some(ErrKind::Auth | ErrKind::PaymentRequired | ErrKind::WorkspaceDeactivated)
+                )
+        })
+    }
     fn model_cooling_until(&self, id: &AccountId, model: &str) -> Option<SystemTime> {
         let now = (self.clock)();
         let model = canonical_model_key(model);
@@ -633,18 +644,47 @@ impl Router for CpaRouter {
         if plan.trim().is_empty() {
             return;
         }
+        let mut st = self.lock();
+        if st
+            .accounts
+            .entry(id.clone())
+            .or_default()
+            .observe_plan(plan)
+        {
+            st.plan_generation += 1;
+        }
+    }
+    fn observed_plan(&self, id: &AccountId) -> Option<String> {
+        self.lock().accounts.get(id)?.observed_plan.clone()
+    }
+    fn plan_generation(&self) -> u64 {
+        self.lock().plan_generation
+    }
+    fn observe_models(&self, id: &AccountId, models: HashSet<String>) {
+        let models = models
+            .into_iter()
+            .map(|model| canonical_model_key(&model))
+            .filter(|model| !model.is_empty())
+            .collect();
         self.lock()
             .accounts
             .entry(id.clone())
             .or_default()
-            .observe_plan(plan);
+            .observed_models = Some(models);
     }
     fn clear_cooldown(&self, id: &AccountId) -> bool {
         let now = (self.clock)();
-        self.lock()
-            .accounts
-            .get_mut(id)
-            .is_some_and(|a| a.clear_cooldowns(now))
+        let mut st = self.lock();
+        let Some(a) = st.accounts.get_mut(id) else {
+            return false;
+        };
+        let live = a.clear_cooldowns(now);
+        let had_plan = a.observed_plan.take().is_some();
+        let had_models = a.observed_models.take().is_some();
+        if live || had_plan || had_models {
+            st.plan_generation += 1;
+        }
+        live
     }
     fn clear_quota_cooldown(&self, id: &AccountId) -> bool {
         let now = (self.clock)();
@@ -735,8 +775,8 @@ impl Router for CpaRouter {
             });
         }
 
-        // Cold pick: avoid accounts over the quota threshold, then full ones (a full window
-        // keeps serving from purchased credits: last resort), then highest priority tier.
+        // Cold pick: prefer observed model support when available, then avoid accounts over
+        // the quota threshold, then full ones, then pick from the highest priority tier.
         let thr = cfg.quota_avoid_threshold;
         let limits: Vec<f64> = [thr, quota::FULL_FRACTION]
             .into_iter()
@@ -745,6 +785,22 @@ impl Router for CpaRouter {
         let cold = |st: &mut State| -> Option<AccountId> {
             let filtered: Vec<&Account>;
             let mut pool = available.as_slice();
+            let supported: Vec<_>;
+            if !model.is_empty() {
+                supported = pool
+                    .iter()
+                    .copied()
+                    .filter(|a| {
+                        st.accounts
+                            .get(&a.id)
+                            .and_then(|state| state.observed_models.as_ref())
+                            .is_some_and(|models| models.contains(&model))
+                    })
+                    .collect();
+                if !supported.is_empty() {
+                    pool = &supported;
+                }
+            }
             if let Some(below) = limits
                 .iter()
                 .map(|l| {
@@ -857,11 +913,16 @@ impl Router for CpaRouter {
             return;
         }
         let mut st = self.lock();
-        let a = st.accounts.entry(account.clone()).or_default();
+        let State {
+            accounts,
+            plan_generation,
+            ..
+        } = &mut *st;
+        let a = accounts.entry(account.clone()).or_default();
         let kind = match outcome {
             Outcome::Success { quota } => {
-                if let Some(q) = quota {
-                    a.apply_quota(q);
+                if quota.as_ref().is_some_and(|q| a.apply_quota(q)) {
+                    *plan_generation += 1;
                 }
                 if !a.on_success(&model, req.attempt_at) {
                     return;
@@ -873,8 +934,8 @@ impl Router for CpaRouter {
                 usage_limit,
                 quota,
             } => {
-                if let Some(q) = quota {
-                    a.apply_quota(q);
+                if quota.as_ref().is_some_and(|q| a.apply_quota(q)) {
+                    *plan_generation += 1;
                 }
                 if *usage_limit {
                     a.health.on_rate_limit(now, *retry_after, true);

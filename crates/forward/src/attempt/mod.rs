@@ -165,17 +165,6 @@ pub(crate) async fn hold(d: Duration, held: &mut Duration, tracker: Option<&mut 
     *held += t.elapsed();
 }
 
-pub(crate) async fn send(st: &AppState, ob: Outbound) -> Result<Chosen, Response> {
-    send_info(
-        st,
-        &ob,
-        &mut SendInfo::default(),
-        &mut Preparation::new(st),
-        None,
-    )
-    .await
-}
-
 pub(crate) async fn send_tracked(
     st: &AppState,
     ob: Outbound,

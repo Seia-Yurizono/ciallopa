@@ -116,6 +116,7 @@ pub fn downstream_headers(up: &HeaderMap) -> HeaderMap {
                 // upstream cookies (__cf_bm, __oailb) belong to the shared account session
                 | "set-cookie"
                 | "set-cookie2"
+                | "x-models-etag"
         ) || n.starts_with("sec-websocket-")
         {
             continue;
@@ -172,16 +173,18 @@ mod tests {
     }
 
     #[test]
-    fn set_cookie_stripped() {
+    fn downstream_headers_strip_account_specific_headers() {
         let mut h = HeaderMap::new();
         h.append("set-cookie", HeaderValue::from_static("__cf_bm=x"));
+        h.append("x-models-etag", HeaderValue::from_static("account-etag"));
         h.append(
             "x-codex-primary-used-percent",
             HeaderValue::from_static("1"),
         );
         let o = downstream_headers(&h);
         assert!(o.get("set-cookie").is_none());
-        assert!(o.get("x-codex-primary-used-percent").is_some());
+        assert!(o.get("x-models-etag").is_none());
+        assert_eq!(o["x-codex-primary-used-percent"], "1");
     }
 
     #[test]
