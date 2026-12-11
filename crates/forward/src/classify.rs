@@ -25,6 +25,7 @@ pub(crate) enum Terminal {
     Error,
     Quota(Outcome, &'static str),
     Overloaded(String),
+    ModelUnsupported(String),
     Encrypted(String),
 }
 
@@ -364,6 +365,11 @@ fn classify_value(ty: &str, text: &str, v: &serde_json::Value) -> Class {
     if let Some(code) = overload_code(v) {
         return Class::Terminal(Terminal::Overloaded(code));
     }
+    if matches!(ty, "error" | "response.failed") {
+        if let Some(code) = model_unsupported_code(v) {
+            return Class::Terminal(Terminal::ModelUnsupported(code));
+        }
+    }
     match ty {
         "error" => Class::Terminal(Terminal::Error),
         "response.failed" => Class::Terminal(Terminal::Failed),
@@ -418,6 +424,9 @@ pub(crate) fn classify_error(
 ) -> Outcome {
     let now = SystemTime::now();
     match status {
+        400 if is_model_unsupported_400(body) => Outcome::ModelUnsupported {
+            retry_after: ciallopa_routing::quota::header_retry_after(h, now),
+        },
         402 => {
             let deactivated = error_texts(body)
                 .0
@@ -492,26 +501,117 @@ fn error_texts(body: &[u8]) -> (Vec<String>, Vec<String>) {
     (codes, msgs)
 }
 
+const MODEL_UNSUPPORTED_CODES: [&str; 4] = [
+    "model_not_found",
+    "model_not_supported",
+    "unsupported_model",
+    "invalid_model",
+];
+
+const MODEL_UNSUPPORTED_SUBREASONS: [&str; 1] = ["model_not_in_accessible_catalog"];
+
+fn model_unsupported_message(m: &str) -> bool {
+    let m = m.to_ascii_lowercase();
+    if m.contains("unsupported model") || m.contains("invalid model") {
+        return true;
+    }
+    let Some(pos) = m.find("model") else {
+        return false;
+    };
+    let tail = &m[pos..];
+    [
+        "not supported",
+        "unsupported",
+        "does not exist",
+        "not found",
+        "not available",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+}
+
+/// Detect an upstream error indicating that the requested model is unavailable or not supported
+/// for this account (e.g. `model_not_found`, `subreason: "model_not_in_accessible_catalog"`).
+/// Ignores non-model parameter/validation errors (explicit non-model `code` or non-`model` `param`).
+pub(crate) fn model_unsupported_code(v: &serde_json::Value) -> Option<String> {
+    let objs = [
+        Some(v),
+        v.get("detail"),
+        v.get("error"),
+        v.pointer("/response/error"),
+    ];
+    let field = |o: &serde_json::Value, k: &str| {
+        o.get(k)
+            .and_then(|t| t.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let mut other_code = false;
+    let mut non_model_param = false;
+    let mut subreason_match: Option<String> = None;
+    for o in objs.into_iter().flatten() {
+        if !o.is_object() {
+            continue;
+        }
+        if let Some(c) = field(o, "code") {
+            if MODEL_UNSUPPORTED_CODES.contains(&c.as_str()) {
+                return Some(c);
+            }
+            other_code = true;
+        }
+        if let Some(sr) = field(o, "subreason") {
+            if MODEL_UNSUPPORTED_SUBREASONS.contains(&sr.as_str()) {
+                subreason_match.get_or_insert(sr);
+            }
+        }
+        if let Some(t) = field(o, "type") {
+            if MODEL_UNSUPPORTED_CODES.contains(&t.as_str()) {
+                return Some(t);
+            }
+        }
+        if let Some(p) = field(o, "param") {
+            if p != "model" {
+                non_model_param = true;
+            }
+        }
+    }
+    if let Some(sr) = subreason_match {
+        return Some(sr);
+    }
+    if other_code || non_model_param {
+        return None;
+    }
+    for o in objs.into_iter().flatten() {
+        if let Some(s) = o.as_str() {
+            if model_unsupported_message(s) {
+                return Some("model_not_found".to_string());
+            }
+            continue;
+        }
+        if let Some(m) = o.get("message").and_then(|x| x.as_str()) {
+            if model_unsupported_message(m) {
+                return Some("model_not_found".to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Match explicit model unavailability in HTTP 400 JSON bodies.
+pub(crate) fn is_model_unsupported_400(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| model_unsupported_code(&v))
+        .is_some()
+}
+
 /// Match explicit model unavailability; a bare Not Found is insufficient.
 pub(crate) fn is_model_unsupported(body: &[u8]) -> bool {
-    let (codes, msgs) = error_texts(body);
-    codes.iter().any(|c| {
-        matches!(
-            c.as_str(),
-            "model_not_found" | "model_not_supported" | "unsupported_model" | "invalid_model"
-        )
-    }) || msgs.iter().any(|m| {
-        m.contains("model")
-            && [
-                "not supported",
-                "unsupported",
-                "does not exist",
-                "not found",
-                "not available",
-            ]
-            .iter()
-            .any(|p| m.contains(p))
-    })
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        return model_unsupported_code(&v).is_some();
+    }
+    model_unsupported_message(&String::from_utf8_lossy(body))
 }
 
 #[cfg(test)]
@@ -523,6 +623,7 @@ pub(crate) enum EventKind {
     Preamble,
     Quota(Outcome, &'static str),
     Overloaded(String),
+    ModelUnsupported(String),
     Encrypted(String),
     Content,
 }
@@ -534,6 +635,7 @@ impl From<Class> for EventKind {
             Class::Preamble | Class::RateLimits(_) | Class::Created => Self::Preamble,
             Class::Terminal(Terminal::Quota(o, code)) => Self::Quota(o, code),
             Class::Terminal(Terminal::Overloaded(code)) => Self::Overloaded(code),
+            Class::Terminal(Terminal::ModelUnsupported(code)) => Self::ModelUnsupported(code),
             Class::Terminal(Terminal::Encrypted(message)) => Self::Encrypted(message),
             Class::Output | Class::SoftError | Class::Terminal(_) => Self::Content,
         }
@@ -976,7 +1078,7 @@ mod quota_tests {
             "invalid_audio_data",
             "invalid_audio_format",
             "missing_audio_sample_rate",
-            "model_not_found",
+            // `model_not_found` is classified as `Terminal::ModelUnsupported` for bounded failover.
             // Codex 0.172.0: terminal, no cooldown policy of their own here.
             "invalid_prompt",
             "misalignment_policy_violation",
@@ -997,6 +1099,69 @@ mod quota_tests {
             }
             let body = format!(r#"{{"error":{{"code":"{code}","message":"x"}}}}"#);
             assert_eq!(overload_body(400, body.as_bytes()), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn model_unsupported_events_and_400_bodies() {
+        let prod = r#"{"error":{"code":"model_not_found","message":"The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.","subreason":"model_not_in_accessible_catalog","type":"invalid_request_error"},"status":400,"type":"error"}"#;
+        let classified = classify(None, prod).ws_view(prod);
+        assert_eq!(
+            classified.class,
+            Class::Terminal(Terminal::ModelUnsupported("model_not_found".into()))
+        );
+        assert!(classified.ends_ws_turn());
+
+        for (ev, want) in [
+            (prod, EventKind::ModelUnsupported("model_not_found".into())),
+            (
+                r#"{"type":"response.failed","response":{"error":{"code":"model_not_found","subreason":"model_not_in_accessible_catalog","message":"x"}}}"#,
+                EventKind::ModelUnsupported("model_not_found".into()),
+            ),
+            (
+                r#"{"type":"error","status":400,"error":{"subreason":"model_not_in_accessible_catalog","type":"invalid_request_error","message":"x"}}"#,
+                EventKind::ModelUnsupported("model_not_in_accessible_catalog".into()),
+            ),
+            (
+                r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","param":"temperature","message":"Unsupported parameter: 'temperature' is not supported with this model."}}"#,
+                EventKind::Content,
+            ),
+            (
+                r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"unsupported_value","param":"reasoning.effort","message":"Unsupported value: 'xhigh' is not supported with the 'gpt-5' model."}}"#,
+                EventKind::Content,
+            ),
+            (
+                r#"{"type":"response.output_text.delta","delta":"model_not_found"}"#,
+                EventKind::Content,
+            ),
+        ] {
+            assert_eq!(event_kind(ev), want, "{ev}");
+        }
+
+        let o = ciallopa_core::config::UpstreamOpts::default();
+        let h = HeaderMap::new();
+        for body in [
+            prod,
+            r#"{"detail":"The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."}"#,
+            r#"{"error":{"code":"model_not_found","message":"x"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"The model 'gpt-x' does not exist or you do not have access to it."}}"#,
+        ] {
+            assert!(is_model_unsupported_400(body.as_bytes()), "{body}");
+            assert!(
+                matches!(
+                    classify_error(400, &h, body.as_bytes(), &o),
+                    Outcome::ModelUnsupported { retry_after: None }
+                ),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{"error":{"type":"invalid_request_error","param":"temperature","message":"Unsupported parameter: 'temperature' is not supported with this model."}}"#,
+            r#"{"error":{"type":"invalid_request_error","code":"unsupported_value","message":"'xhigh' is not supported for model 'gpt-5'"}}"#,
+            r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"This model's maximum context length is 128000"}}"#,
+            "plain text 400 model not found",
+        ] {
+            assert!(!is_model_unsupported_400(body.as_bytes()), "{body}");
         }
     }
 

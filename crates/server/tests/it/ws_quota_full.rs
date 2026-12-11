@@ -66,6 +66,7 @@ fn full(r: &ciallopa_routing::CpaRouter, id: &str) {
             resets_at: Some(SystemTime::now() + Duration::from_secs(86_400)),
         }),
         secondary: None,
+        plan: None,
     };
     r.report(&req, &id.to_string(), &Outcome::Success { quota: Some(q) });
 }

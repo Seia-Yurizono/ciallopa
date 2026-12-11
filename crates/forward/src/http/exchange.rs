@@ -4,7 +4,7 @@ use super::pump::{
 };
 use crate::attempt::{
     others_usable, overload_outcome, rebuild, report_cooling, send_info, Action, Next, Outbound,
-    OverloadPlan, Policy, Preparation, SendInfo,
+    OverloadPlan, Policy, Preparation, SendInfo, MAX_MODEL_UNSUPPORTED_SWITCHES,
 };
 use crate::classify::{classify, Class, Terminal};
 use crate::downstream::observed;
@@ -27,6 +27,7 @@ enum PreludeEnd {
     Quota(Outcome, &'static str),
     /// The code and the event's retry advice ([`crate::classify::frame_headers`]).
     Overloaded(String, HeaderMap),
+    ModelUnsupported(String, HeaderMap),
     Encrypted {
         message: String,
         event: String,
@@ -84,6 +85,9 @@ impl Prelude {
                             Class::Terminal(Terminal::Overloaded(code)) => {
                                 Some(PreludeEnd::Overloaded(code, advice))
                             }
+                            Class::Terminal(Terminal::ModelUnsupported(code)) => {
+                                Some(PreludeEnd::ModelUnsupported(code, advice))
+                            }
                             Class::Terminal(Terminal::Encrypted(message)) => {
                                 Some(PreludeEnd::Encrypted {
                                     message,
@@ -110,6 +114,7 @@ impl Prelude {
 enum Replay {
     SwitchAfterQuota,
     SwitchAfterOverload,
+    SwitchAfterModelUnsupported,
     WaitRetry(std::time::Duration),
 }
 
@@ -126,6 +131,7 @@ struct ReplayCtx {
     others: bool,
     overload_wait: Option<std::time::Duration>,
     quota_switches_left: bool,
+    model_unsupported_switches_left: bool,
 }
 
 fn prelude_verdict(end: &PreludeEnd, ctx: &ReplayCtx) -> PreludeVerdict {
@@ -142,6 +148,12 @@ fn prelude_verdict(end: &PreludeEnd, ctx: &ReplayCtx) -> PreludeVerdict {
             None => PreludeVerdict::Stream {
                 account_reported: true,
             },
+        },
+        PreludeEnd::ModelUnsupported(..) if ctx.model_unsupported_switches_left => {
+            PreludeVerdict::Replay(Replay::SwitchAfterModelUnsupported)
+        }
+        PreludeEnd::ModelUnsupported(..) => PreludeVerdict::Stream {
+            account_reported: true,
         },
         PreludeEnd::Quota(..) if ctx.quota_switches_left => {
             PreludeVerdict::Replay(Replay::SwitchAfterQuota)
@@ -179,6 +191,11 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
     let idle = budget.idle;
     let max_switches = st.accounts.len().max(1);
     let mut switches = 0usize;
+    let mut model_unsupported_switches = 0usize;
+    let mut deferred_model_unsupported: Vec<(
+        ciallopa_core::AccountId,
+        Option<std::time::Duration>,
+    )> = Vec::new();
     let mut info = SendInfo::default();
     // Keep the attempt chain even after each send_info batch has been consumed below.
     let mut chain = errors::Attempts::default();
@@ -251,12 +268,23 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         let (prelude, end) = Prelude::read(Up::Live(c.resp.bytes_stream().boxed()), idle).await;
         if matches!(end, PreludeEnd::Commit(Commit::Content)) {
             st.router.content_ok(&account);
+            if !route.model.is_empty() {
+                for (failed_id, retry_after) in deferred_model_unsupported.drain(..) {
+                    st.router.report(
+                        &route,
+                        &failed_id,
+                        &Outcome::ModelUnsupported { retry_after },
+                    );
+                }
+            }
         }
-        let others = matches!(end, PreludeEnd::Overloaded(..))
-            && others_usable(st, &st.accounts.accounts(), &route, &account);
+        let others = matches!(
+            end,
+            PreludeEnd::Overloaded(..) | PreludeEnd::ModelUnsupported(..)
+        ) && others_usable(st, &st.accounts.accounts(), &route, &account);
         // The event's own retry advice wins over the response's headers.
         let advice = match &end {
-            PreludeEnd::Overloaded(_, frame) => {
+            PreludeEnd::Overloaded(_, frame) | PreludeEnd::ModelUnsupported(_, frame) => {
                 crate::classify::with_response_retry_headers(frame.clone(), &up_headers)
             }
             _ => HeaderMap::new(),
@@ -280,9 +308,36 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 _ => None,
             },
             quota_switches_left: switches + 1 < max_switches,
+            model_unsupported_switches_left: others
+                && model_unsupported_switches < MAX_MODEL_UNSUPPORTED_SWITCHES,
         };
         let verdict = prelude_verdict(&end, &ctx);
         // Report and record once, before choosing replay or downstream delivery.
+        if let PreludeEnd::ModelUnsupported(code, _) = &end {
+            let next = if ctx.model_unsupported_switches_left {
+                model_unsupported_switches += 1;
+                switches += 1;
+                if !route.model.is_empty() {
+                    let retry_after = ciallopa_routing::quota::header_retry_after(
+                        &advice,
+                        std::time::SystemTime::now(),
+                    );
+                    deferred_model_unsupported.push((account.clone(), retry_after));
+                }
+                Next::Switch
+            } else {
+                Next::Stop
+            };
+            let mut attempt = errors::attempt(&account, "stream");
+            attempt.status = Some(status.as_u16());
+            attempt.code = Some(code.clone());
+            attempt.body = errors::body_snippet(&prelude.buf);
+            attempt.action = next.into();
+            chain.push(attempt);
+            if let Some(t) = trk.as_mut() {
+                t.attempts(&chain);
+            }
+        }
         let failure = match &end {
             PreludeEnd::Overloaded(code, _) => Some((
                 overload_outcome(st, others, ciallopa_upstream::retry::retry_after(&advice)),
@@ -320,7 +375,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 drop(prelude);
                 ob.route = route;
                 match replay {
-                    Replay::SwitchAfterQuota => {
+                    Replay::SwitchAfterQuota | Replay::SwitchAfterModelUnsupported => {
                         ob.route.exclude.push(account);
                     }
                     Replay::SwitchAfterOverload => {
@@ -502,6 +557,7 @@ mod tests {
                 event: String::new(),
             },
             PreludeEnd::Overloaded("overloaded".into(), HeaderMap::new()),
+            PreludeEnd::ModelUnsupported("model_not_found".into(), HeaderMap::new()),
             PreludeEnd::Quota(quota, "usage_limit"),
             PreludeEnd::ReadError(read_error(false).await),
             PreludeEnd::ReadError(read_error(true).await),
@@ -510,49 +566,59 @@ mod tests {
         for others in [false, true] {
             for wait_available in [false, true] {
                 for quota_switches_left in [false, true] {
-                    let ctx = ReplayCtx {
-                        others,
-                        overload_wait: wait_available.then_some(wait),
-                        quota_switches_left,
-                    };
-                    let overloaded = if others {
-                        PreludeVerdict::Replay(Replay::SwitchAfterOverload)
-                    } else if wait_available {
-                        PreludeVerdict::Replay(Replay::WaitRetry(wait))
-                    } else {
-                        PreludeVerdict::Stream {
-                            account_reported: true,
-                        }
-                    };
-                    let expected = [
-                        PreludeVerdict::Stream {
-                            account_reported: false,
-                        },
-                        PreludeVerdict::Stream {
-                            account_reported: false,
-                        },
-                        PreludeVerdict::Stream {
-                            account_reported: false,
-                        },
-                        PreludeVerdict::Answer400Encrypted,
-                        overloaded,
-                        if quota_switches_left {
-                            PreludeVerdict::Replay(Replay::SwitchAfterQuota)
+                    for model_unsupported_switches_left in [false, true] {
+                        let ctx = ReplayCtx {
+                            others,
+                            overload_wait: wait_available.then_some(wait),
+                            quota_switches_left,
+                            model_unsupported_switches_left,
+                        };
+                        let overloaded = if others {
+                            PreludeVerdict::Replay(Replay::SwitchAfterOverload)
+                        } else if wait_available {
+                            PreludeVerdict::Replay(Replay::WaitRetry(wait))
                         } else {
-                            PreludeVerdict::DeliverBuffered
-                        },
-                        PreludeVerdict::TruncatedTail {
-                            code: "stream_read_error",
-                        },
-                        PreludeVerdict::TruncatedTail {
-                            code: "response_decode_error",
-                        },
-                        PreludeVerdict::TruncatedTail {
-                            code: "idle_timeout",
-                        },
-                    ];
-                    for (end, expected) in ends.iter().zip(expected) {
-                        assert_eq!(prelude_verdict(end, &ctx), expected, "{end:?}; others={others}, wait={wait_available}, quota={quota_switches_left}");
+                            PreludeVerdict::Stream {
+                                account_reported: true,
+                            }
+                        };
+                        let expected = [
+                            PreludeVerdict::Stream {
+                                account_reported: false,
+                            },
+                            PreludeVerdict::Stream {
+                                account_reported: false,
+                            },
+                            PreludeVerdict::Stream {
+                                account_reported: false,
+                            },
+                            PreludeVerdict::Answer400Encrypted,
+                            overloaded,
+                            if model_unsupported_switches_left {
+                                PreludeVerdict::Replay(Replay::SwitchAfterModelUnsupported)
+                            } else {
+                                PreludeVerdict::Stream {
+                                    account_reported: true,
+                                }
+                            },
+                            if quota_switches_left {
+                                PreludeVerdict::Replay(Replay::SwitchAfterQuota)
+                            } else {
+                                PreludeVerdict::DeliverBuffered
+                            },
+                            PreludeVerdict::TruncatedTail {
+                                code: "stream_read_error",
+                            },
+                            PreludeVerdict::TruncatedTail {
+                                code: "response_decode_error",
+                            },
+                            PreludeVerdict::TruncatedTail {
+                                code: "idle_timeout",
+                            },
+                        ];
+                        for (end, expected) in ends.iter().zip(expected) {
+                            assert_eq!(prelude_verdict(end, &ctx), expected, "{end:?}; others={others}, wait={wait_available}, quota={quota_switches_left}, model={model_unsupported_switches_left}");
+                        }
                     }
                 }
             }

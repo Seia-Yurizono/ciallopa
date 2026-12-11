@@ -37,6 +37,7 @@ pub(super) enum Refusal {
     Overloaded { code: String },
     Unauthorized,
     Account(Outcome),
+    ModelUnsupported { retry_after: Option<Duration> },
     EgressBlocked(crate::egress::Block),
     Server { retry_after: Option<Duration> },
     Client,
@@ -123,6 +124,8 @@ impl<T: Transport> Loop<'_, T> {
     pub async fn run(mut self) -> Result<(Accepted<T::Conn>, AccountId), Response> {
         let mut best = Best::default();
         let mut last_net = None;
+        let mut model_unsupported_switches = 0usize;
+        let mut deferred_model_unsupported: Vec<(AccountId, Option<Duration>)> = Vec::new();
         'select: loop {
             self.info.leave_account();
             let accounts = self.st.accounts.accounts();
@@ -232,11 +235,16 @@ impl<T: Transport> Loop<'_, T> {
                 let others = matches!(
                     seen,
                     Seen::Transport(_)
-                        | Seen::Refused(Refusal::Overloaded { .. } | Refusal::Server { .. })
+                        | Seen::Refused(
+                            Refusal::Overloaded { .. }
+                                | Refusal::Server { .. }
+                                | Refusal::ModelUnsupported { .. }
+                        )
                 ) && others_usable(self.st, &accounts, self.route, &id);
                 let mut ctx = Ctx {
                     others,
                     transient: self.info.retries,
+                    model_unsupported_switches,
                     refreshed,
                     refresh_failed: false,
                     overload: OverloadPlan::PassThrough,
@@ -304,6 +312,15 @@ impl<T: Transport> Loop<'_, T> {
                         self.st.egress.ok();
                         let headers = T::headers(&conn);
                         crate::turn_state::learn(headers, &id);
+                        if !self.route.model.is_empty() {
+                            for (failed_id, retry_after) in deferred_model_unsupported.drain(..) {
+                                self.st.router.report(
+                                    self.route,
+                                    &failed_id,
+                                    &Outcome::ModelUnsupported { retry_after },
+                                );
+                            }
+                        }
                         self.st.router.report(
                             self.route,
                             &id,
@@ -371,6 +388,9 @@ impl<T: Transport> Loop<'_, T> {
                         headers,
                         body,
                     } => {
+                        if let Some(plan) = ciallopa_routing::parse_plan(&headers) {
+                            self.st.router.observe_plan(&id, &plan);
+                        }
                         let cooled = self.report(&id, status, &headers, &seen, others);
                         self.record(&id, "http", |a| {
                             a.status = Some(status);
@@ -431,6 +451,12 @@ impl<T: Transport> Loop<'_, T> {
                         }
                         if transient {
                             self.info.retries += 1;
+                        }
+                        if let Seen::Refused(Refusal::ModelUnsupported { retry_after }) = &seen {
+                            model_unsupported_switches += 1;
+                            if !self.route.model.is_empty() {
+                                deferred_model_unsupported.push((id.clone(), *retry_after));
+                            }
                         }
                         self.route.exclude.push(id.clone());
                         if jitter {
@@ -495,6 +521,10 @@ impl<T: Transport> Loop<'_, T> {
             Seen::Refused(Refusal::Account(outcome)) => {
                 log_account_error(id, outcome);
                 self.st.router.report(self.route, id, outcome);
+                return None;
+            }
+            Seen::Refused(Refusal::ModelUnsupported { .. }) => {
+                // Deferred until another account succeeds so an invalid model name never cools accounts.
                 return None;
             }
             Seen::Refused(Refusal::EgressBlocked(block)) => {

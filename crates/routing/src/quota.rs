@@ -45,7 +45,12 @@ fn window(h: &HeaderMap, prefix: &str, now: SystemTime) -> Option<QuotaWindow> {
     })
 }
 
-/// Base (`x-codex-primary-*` / `x-codex-secondary-*`) windows from response headers.
+/// Lowercased `x-codex-plan-type` header (`free`, `plus`, `pro`, …).
+pub fn parse_plan(headers: &HeaderMap) -> Option<String> {
+    hget(headers, "x-codex-plan-type").map(str::to_ascii_lowercase)
+}
+
+/// Base (`x-codex-primary-*` / `x-codex-secondary-*`) windows and plan from response headers.
 pub fn parse_quota(headers: &HeaderMap) -> Option<QuotaSnapshot> {
     parse_quota_at(headers, SystemTime::now())
 }
@@ -54,8 +59,9 @@ pub fn parse_quota_at(headers: &HeaderMap, now: SystemTime) -> Option<QuotaSnaps
     let s = QuotaSnapshot {
         primary: window(headers, "x-codex-primary", now),
         secondary: window(headers, "x-codex-secondary", now),
+        plan: parse_plan(headers),
     };
-    (s.primary.is_some() || s.secondary.is_some()).then_some(s)
+    (s.primary.is_some() || s.secondary.is_some() || s.plan.is_some()).then_some(s)
 }
 
 /// Purchased credits (点数) from `x-codex-credits-*`, parsed like Codex
@@ -397,6 +403,11 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
         has |= set_from(&mut h, "X-Codex-Credits-Unlimited", c, &["unlimited"]);
         has |= set_from(&mut h, "X-Codex-Credits-Balance", c, &["balance"]);
     }
+    if let Some(p) = first_str(&root, &["plan_type", "planType"]) {
+        if valid_text(&p) {
+            has |= set(&mut h, "X-Codex-Plan-Type", &p);
+        }
+    }
     if !has {
         return None;
     }
@@ -411,11 +422,6 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
     ) {
         if valid_ident(&a) {
             set(&mut h, "X-Codex-Active-Limit", &a);
-        }
-    }
-    if let Some(p) = first_str(&root, &["plan_type", "planType"]) {
-        if valid_text(&p) {
-            set(&mut h, "X-Codex-Plan-Type", &p);
         }
     }
     Some(h)

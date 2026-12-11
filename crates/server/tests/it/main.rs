@@ -10,6 +10,7 @@ mod fingerprint;
 mod forward;
 mod forward_policy;
 mod http;
+mod model_unsupported_failover;
 mod prices;
 mod reset_credits;
 mod runtime_api;

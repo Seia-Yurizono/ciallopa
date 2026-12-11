@@ -1181,6 +1181,7 @@ fn quota_threshold_for_new_sessions() {
                 resets_at: reset.map(|s| t0() + Duration::from_secs(s)),
             }),
             secondary: None,
+            plan: None,
         };
         r.report(
             &rq("m"),
@@ -1219,6 +1220,7 @@ fn quota_threshold_keeps_bound_session() {
             resets_at: Some(t0() + Duration::from_secs(600)),
         }),
         secondary: None,
+        plan: None,
     };
     r.report(
         &bound,
@@ -2078,6 +2080,7 @@ fn full_window(used: f64) -> QuotaSnapshot {
             resets_at: Some(t0() + Duration::from_secs(86_400)),
         }),
         secondary: None,
+        plan: None,
     }
 }
 
@@ -2317,4 +2320,84 @@ fn usable_other_agrees_with_select() {
             );
         }
     }
+}
+
+#[test]
+fn model_unsupported_stays_per_model_and_clears_on_plan_upgrade() {
+    let (r, _) = router(RoutingConfig {
+        strategy: Strategy::FillFirst,
+        quota_avoid_threshold: 0.85,
+        ..aff(RebindOn::Quota, true)
+    });
+    let mut a = acct("a");
+    a.plan_type = Some("plus".into());
+    let mut b = acct("b");
+    b.plan_type = Some("pro".into());
+    let accounts = [a.clone(), b.clone()];
+    let bound_sol = rq_s("gpt-6.2-sol", "codex:t1");
+    let bound_mini = rq_s("gpt-5.2-mini", "codex:t1");
+
+    assert_eq!(pick(&r, &bound_sol, &accounts), "a");
+    assert_eq!(pick(&r, &bound_mini, &accounts), "a");
+
+    // Observing `plan=free` does NOT globally banish `a`: usable models keep routing to `a`.
+    r.observe_plan(&a.id, "Free");
+    assert!(!r.prefer_other(&bound_mini, &a.id, &accounts));
+    assert_eq!(pick(&r, &rq("gpt-5.2-mini"), &accounts), "a");
+
+    // Cooling `(a, gpt-6.2-sol)` with ModelUnsupported moves only `gpt-6.2-sol` to `b`;
+    // other usable models (cold and bound) continue trying `a`.
+    r.report(
+        &bound_sol,
+        &a.id,
+        &Outcome::ModelUnsupported { retry_after: None },
+    );
+    assert!(r.model_cooling_until(&a.id, "gpt-6.2-sol").is_some());
+    assert!(r.model_cooling_until(&a.id, "gpt-5.2-mini").is_none());
+    assert_eq!(pick(&r, &bound_sol, &accounts), "b");
+    assert_eq!(pick(&r, &rq("gpt-6.2-sol"), &accounts), "b");
+    assert_eq!(pick(&r, &bound_mini, &accounts), "a");
+    assert_eq!(pick(&r, &rq("gpt-5.2-mini"), &accounts), "a");
+
+    // A non-ModelUnsupported cooldown on another model survives plan upgrade.
+    r.report(
+        &rq("gpt-5.2-mini"),
+        &a.id,
+        &Outcome::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+            usage_limit: false,
+            quota: None,
+        },
+    );
+
+    // Renewal (`free` -> `plus`) immediately clears ModelUnsupported cooldowns on `a`,
+    // while keeping unrelated rate-limit cooldowns intact.
+    r.observe_plan(&a.id, "plus");
+    assert!(r.model_cooling_until(&a.id, "gpt-6.2-sol").is_none());
+    assert!(r.model_cooling_until(&a.id, "gpt-5.2-mini").is_some());
+    assert_eq!(pick(&r, &rq("gpt-6.2-sol"), &accounts), "a");
+
+    // Empty model key (used by WS handshake) is never polluted by ModelUnsupported.
+    r.report(
+        &rq(""),
+        &a.id,
+        &Outcome::ModelUnsupported { retry_after: None },
+    );
+    assert!(r.model_cooling_until(&a.id, "").is_none());
+}
+
+#[test]
+fn parse_plan_from_headers_and_rate_limits_event() {
+    let h = hm(&[("x-codex-plan-type", "Free")]);
+    assert_eq!(parse_plan(&h).as_deref(), Some("free"));
+    let q = parse_quota_at(&h, t0()).unwrap();
+    assert_eq!(q.plan.as_deref(), Some("free"));
+    assert!(q.primary.is_none() && q.secondary.is_none());
+
+    let ev = parse_quota_event_headers(
+        br#"{"type":"codex.rate_limits","plan_type":"free","rate_limits":null}"#,
+    )
+    .unwrap();
+    let q2 = parse_quota_at(&ev, t0()).unwrap();
+    assert_eq!(q2.plan.as_deref(), Some("free"));
 }

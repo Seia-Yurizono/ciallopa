@@ -143,6 +143,8 @@ pub struct QuotaWindow {
 pub struct QuotaSnapshot {
     pub primary: Option<QuotaWindow>,
     pub secondary: Option<QuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 /// Result of one upstream attempt, reported by forwarding to the router.
@@ -161,8 +163,8 @@ pub enum Outcome {
     AuthFailed,
     /// Connect/reset/EOF/idle failure: observable, but never cools credentials or moves bindings.
     Transport,
-    /// 404 whose body explicitly says the model is not supported / does not exist for this
-    /// account (cooldown for that model: Retry-After else 12h).
+    /// 400/404 or in-stream error whose body explicitly says the model is not supported /
+    /// accessible for this account (cooldown for that model: Retry-After else 12h).
     ModelUnsupported {
         retry_after: Option<Duration>,
     },

@@ -1,7 +1,7 @@
 use super::connect::{connect, TurnStateOrigin};
 use super::frames::{busy_frame, error_event, stamp_error_frame, to_up, Head, Message};
 use super::Ctx;
-use crate::attempt::{quota_plan, Next, OverloadPlan, Policy};
+use crate::attempt::{quota_plan, Next, OverloadPlan, Policy, MAX_MODEL_UNSUPPORTED_SWITCHES};
 use crate::budget::PreparationBudget;
 #[cfg(test)]
 use crate::classify::classify_observed;
@@ -76,6 +76,9 @@ enum Redial<'a> {
     Overload {
         code: &'a str,
         wait: Option<Duration>,
+    },
+    ModelUnsupported {
+        code: &'a str,
     },
     Quota {
         code: &'static str,
@@ -171,6 +174,8 @@ struct Turn {
     tracker: Option<Tracker>,
     budget: PreparationBudget,
     switches: usize,
+    model_unsupported_switches: usize,
+    deferred_model_unsupported: Vec<(AccountId, Option<Duration>)>,
     overload_waited: bool,
     progress: StreamObservation,
     phase: TurnPhase,
@@ -459,7 +464,7 @@ impl Session {
         let (hold, wait) = match why {
             Redial::ModelCooldown | Redial::QuotaFull => (crate::attempt::WS_HOLD_MAX, None),
             Redial::Overload { wait, .. } => (Duration::MAX, wait),
-            Redial::Quota { .. } => (Duration::MAX, None),
+            Redial::ModelUnsupported { .. } | Redial::Quota { .. } => (Duration::MAX, None),
         };
         let (ws, headers, account, gen) = turn
             .budget
@@ -491,6 +496,7 @@ impl Session {
             Redial::ModelCooldown => "model_cooldown",
             Redial::QuotaFull => "quota_full",
             Redial::Overload { code, .. } => code,
+            Redial::ModelUnsupported { code } => code,
             Redial::Quota { code } => code,
         };
         tracing::info!(from = %self.up.account, to = %replacement.account, code, "ws redialed before output");
@@ -717,6 +723,8 @@ impl Session {
                     tracker,
                     budget: PreparationBudget::new(self.ctx.preparation_limit),
                     switches: 0,
+                    model_unsupported_switches: 0,
+                    deferred_model_unsupported: Vec::new(),
                     overload_waited: false,
                     progress: StreamObservation::new(),
                     phase: TurnPhase::Prelude {
@@ -1038,6 +1046,77 @@ impl Session {
             self.fail(code, crate::errors::SRC_STREAM, message);
             return Flow::Close(Close::Replay);
         }
+        if let Class::Terminal(Terminal::ModelUnsupported(code)) = class {
+            let accounts = self.st.accounts.accounts();
+            let others =
+                crate::attempt::others_usable(&self.st, &accounts, &self.route, &self.up.account);
+            let in_prelude = matches!(
+                self.state.turn().map(|t| &t.phase),
+                Some(TurnPhase::Prelude { .. })
+            );
+            if in_prelude && others {
+                let advice = classified
+                    .as_ref()
+                    .map(|c| c.frame_headers())
+                    .unwrap_or_default();
+                let retry_after = ciallopa_routing::quota::header_retry_after(
+                    &advice,
+                    std::time::SystemTime::now(),
+                );
+                let replay_req = self.state.turn_mut().and_then(|turn| {
+                    if turn.model_unsupported_switches >= MAX_MODEL_UNSUPPORTED_SWITCHES {
+                        return None;
+                    }
+                    let req = turn.request()?;
+                    turn.model_unsupported_switches += 1;
+                    if !self.route.model.is_empty() {
+                        turn.deferred_model_unsupported
+                            .push((self.up.account.clone(), retry_after));
+                    }
+                    Some(req)
+                });
+                if let Some(request) = replay_req {
+                    self.route.exclude.push(self.up.account.clone());
+                    return match self
+                        .replay(request, Redial::ModelUnsupported { code })
+                        .await
+                    {
+                        Ok(()) => Flow::Continue,
+                        Err(failure) => self.replay_failed(
+                            failure,
+                            code,
+                            "model unavailable on this account; redial failed, closed for client replay",
+                        ),
+                    };
+                }
+                if self.state.turn().and_then(Turn::request).is_none() {
+                    self.fail(
+                        code.clone(),
+                        crate::errors::SRC_STREAM,
+                        "model unavailable on this account; closed for client replay on another account",
+                    );
+                    return Flow::Close(Close::Replay);
+                }
+            }
+        }
+        if matches!(
+            class,
+            Class::Output | Class::Terminal(Terminal::Completed | Terminal::Incomplete)
+        ) && !self.route.model.is_empty()
+        {
+            let deferred = self
+                .state
+                .turn_mut()
+                .map(|t| std::mem::take(&mut t.deferred_model_unsupported))
+                .unwrap_or_default();
+            for (failed_id, retry_after) in deferred {
+                self.st.router.report(
+                    &self.route,
+                    &failed_id,
+                    &Outcome::ModelUnsupported { retry_after },
+                );
+            }
+        }
         let preamble = matches!(
             class,
             Class::Preamble | Class::Created | Class::RateLimits(_) | Class::SoftError
@@ -1046,7 +1125,11 @@ impl Session {
             class,
             Class::Output
                 | Class::Terminal(
-                    Terminal::Completed | Terminal::Incomplete | Terminal::Failed | Terminal::Error
+                    Terminal::Completed
+                        | Terminal::Incomplete
+                        | Terminal::Failed
+                        | Terminal::Error
+                        | Terminal::ModelUnsupported(_)
                 )
         );
         let encrypted = matches!(class, Class::Terminal(Terminal::Encrypted(_)));
@@ -1300,7 +1383,9 @@ fn ends_write<E>(item: &UpItem<E>) -> bool {
         None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => true,
         Some(Ok(WsMessage::Text(text))) => matches!(
             classify(None, text.as_str()).ws_view(text.as_str()).class,
-            Class::Terminal(Terminal::Overloaded(_) | Terminal::Quota(..))
+            Class::Terminal(
+                Terminal::Overloaded(_) | Terminal::Quota(..) | Terminal::ModelUnsupported(_)
+            )
         ),
         Some(Ok(_)) => false,
     }

@@ -1147,6 +1147,9 @@ async fn consume_locked(
             .await
             {
                 if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                    if let Some(plan) = v.get("plan_type").and_then(Value::as_str) {
+                        st.router.observe_plan(&account.to_string(), plan);
+                    }
                     rc.note_usage(account, &v);
                     if was_redeemed {
                         let (_, allowed, reached) = usage_extras(&v);
@@ -1318,6 +1321,9 @@ async fn quota_refresh_account(st: &AppState, rc: &ResetCredits, account: &str) 
     {
         Ok((200..=299, body)) => {
             let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            if let Some(plan) = v.get("plan_type").and_then(Value::as_str) {
+                st.router.observe_plan(&account.to_string(), plan);
+            }
             let Some(q) = usage_to_quota(&v, now_ms() / 1000) else {
                 return fail("decode", None, "no rate_limit windows in the answer".into());
             };

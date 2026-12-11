@@ -209,6 +209,12 @@ pub(super) fn classify<C>(dialed: &Dialed<C>, opts: &UpstreamOpts) -> Seen {
         Refusal::Unauthorized
     } else if let Some(block) = egress::detect(*status, headers, body) {
         Refusal::EgressBlocked(block)
+    } else if (*status == 400 && crate::classify::is_model_unsupported_400(body))
+        || (*status == 404 && crate::classify::is_model_unsupported(body))
+    {
+        Refusal::ModelUnsupported {
+            retry_after: ciallopa_routing::quota::header_retry_after(headers, SystemTime::now()),
+        }
     } else if matches!(*status, 402..=404 | 429) {
         Refusal::Account(crate::classify::classify_error(
             *status, headers, body, opts,
@@ -226,6 +232,7 @@ pub(super) fn classify<C>(dialed: &Dialed<C>, opts: &UpstreamOpts) -> Seen {
 pub(super) struct Ctx {
     pub others: bool,
     pub transient: u32,
+    pub model_unsupported_switches: usize,
     pub refreshed: bool,
     pub refresh_failed: bool,
     pub overload: OverloadPlan,
@@ -308,6 +315,16 @@ pub(super) fn decide(policy: &Policy, seen: &Seen, ctx: &Ctx) -> Verdict {
             jitter: false,
             transient: false,
         },
+        Seen::Refused(Refusal::ModelUnsupported { .. })
+            if ctx.others
+                && ctx.model_unsupported_switches < super::MAX_MODEL_UNSUPPORTED_SWITCHES =>
+        {
+            Verdict::Switch {
+                jitter: false,
+                transient: false,
+            }
+        }
+        Seen::Refused(Refusal::ModelUnsupported { .. }) => Verdict::Stop(response),
         Seen::Refused(Refusal::Overloaded { .. }) => match ctx.overload {
             OverloadPlan::Switch => Verdict::Switch {
                 jitter: true,
@@ -345,6 +362,7 @@ mod tests {
         Ctx {
             others: false,
             transient: 0,
+            model_unsupported_switches: 0,
             refreshed: false,
             refresh_failed: false,
             overload: OverloadPlan::PassThrough,
@@ -762,6 +780,25 @@ mod tests {
                     code: "server_is_overloaded".into(),
                 },
             ),
+            (
+                400,
+                r#"{"error":{"code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}"#,
+                Refusal::ModelUnsupported {
+                    retry_after: Some(Duration::from_secs(7)),
+                },
+            ),
+            (
+                404,
+                r#"{"detail":"The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."}"#,
+                Refusal::ModelUnsupported {
+                    retry_after: Some(Duration::from_secs(7)),
+                },
+            ),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","param":"temperature","message":"Unsupported parameter: 'temperature' is not supported with this model."}}"#,
+                Refusal::Client,
+            ),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert("retry-after", "7".parse().expect("header"));
@@ -797,6 +834,47 @@ mod tests {
             message: String::new(),
         };
         assert_eq!(classify(&encoding, &opts), Seen::UnsupportedEncoding);
+    }
+
+    #[test]
+    fn model_unsupported_switches_only_with_others_and_under_cap() {
+        let seen = Seen::Refused(Refusal::ModelUnsupported { retry_after: None });
+        let switch = Verdict::Switch {
+            jitter: false,
+            transient: false,
+        };
+        for policy in [http(), Policy::ws_handshake()] {
+            let stop = Verdict::Stop(if policy.final_error == FinalError::Ranked {
+                Final::Best
+            } else {
+                Final::This
+            });
+            assert_eq!(decide(&policy, &seen, &ctx()), stop);
+            assert_eq!(
+                decide(
+                    &policy,
+                    &seen,
+                    &Ctx {
+                        others: true,
+                        model_unsupported_switches: 0,
+                        ..ctx()
+                    }
+                ),
+                switch
+            );
+            assert_eq!(
+                decide(
+                    &policy,
+                    &seen,
+                    &Ctx {
+                        others: true,
+                        model_unsupported_switches: super::super::MAX_MODEL_UNSUPPORTED_SWITCHES,
+                        ..ctx()
+                    }
+                ),
+                stop
+            );
+        }
     }
 
     #[test]

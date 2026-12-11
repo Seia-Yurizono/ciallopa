@@ -110,6 +110,10 @@ pub(crate) enum Cooling {
 /// Longest hold of a WebSocket handshake: Codex abandons a handshake after 15 s.
 pub(crate) const WS_HOLD_MAX: Duration = Duration::from_secs(10);
 
+/// Maximum account switches on `model_not_found` / `model_not_in_accessible_catalog` within
+/// one request or turn. Enough to cross plan tiers without storming a large pool on a typo.
+pub(crate) const MAX_MODEL_UNSUPPORTED_SWITCHES: usize = 3;
+
 impl Cooling {
     /// Subtract earlier holds and apply the transport's single-hold cap.
     pub(crate) fn decide(

@@ -102,6 +102,10 @@ pub trait Router: Send + Sync + 'static {
     ) -> bool {
         false
     }
+    /// Observe the upstream-reported plan (`free`, `plus`, `pro`, …) for an account
+    /// (e.g. from `/wham/usage` refreshes or response headers), so plan upgrades can clear
+    /// earlier `ModelUnsupported` cooldowns.
+    fn observe_plan(&self, _id: &AccountId, _plan: &str) {}
     /// Why the account is cooling down (`usage_limit`, `rate_limited`, `auth`, `transient`,
     /// `overloaded`, `challenge`, `model_unsupported`, `not_found`, `payment_required`,
     /// `workspace_deactivated`); None = not cooling.

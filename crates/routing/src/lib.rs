@@ -10,8 +10,9 @@ pub mod session;
 #[cfg(test)]
 use quota::is_cloudflare_challenge;
 pub use quota::{
-    cloudflare_block, is_usage_limit, parse_codex_retry_after, parse_credits, parse_quota,
-    parse_quota_at, parse_quota_event_headers, retry_after_for_429, CloudflareBlock, CreditsHeader,
+    cloudflare_block, is_usage_limit, parse_codex_retry_after, parse_credits, parse_plan,
+    parse_quota, parse_quota_at, parse_quota_event_headers, retry_after_for_429, CloudflareBlock,
+    CreditsHeader,
 };
 #[cfg(test)]
 use session::bound_session_identity;
@@ -206,6 +207,7 @@ struct AccountState {
     health: Health,
     models: HashMap<String, Health>,
     quota: Option<QuotaSnapshot>,
+    observed_plan: Option<String>,
     server_streak: u32,
     overload: OverloadState,
     /// (hour index, attempts, overloaded), last 24 h (memory only).
@@ -213,6 +215,29 @@ struct AccountState {
     cooled_at: Option<SystemTime>,
 }
 impl AccountState {
+    fn observe_plan(&mut self, plan: &str) {
+        let plan = plan.trim().to_ascii_lowercase();
+        if plan.is_empty() {
+            return;
+        }
+        let upgraded = self
+            .observed_plan
+            .as_deref()
+            .is_some_and(|prev| prev != plan && plan != "free");
+        self.observed_plan = Some(plan);
+        if upgraded {
+            self.models
+                .retain(|_, h| !matches!(h.failure(), Some(Failure::ModelUnsupported)));
+        }
+    }
+    fn apply_quota(&mut self, q: &QuotaSnapshot) {
+        if q.primary.is_some() || q.secondary.is_some() {
+            self.quota = Some(q.clone());
+        }
+        if let Some(plan) = q.plan.as_deref() {
+            self.observe_plan(plan);
+        }
+    }
     fn bump(&mut self, now: SystemTime, attempts: u64, overloaded: u64) {
         let h = hour_of(now);
         let slot = &mut self.stats[(h % 24) as usize];
@@ -241,6 +266,7 @@ impl AccountState {
         let live = self.cooldowns().any(|s| s.live_until(now).is_some());
         self.health = Health::Healthy;
         self.models.clear();
+        self.observed_plan = None;
         self.server_streak = 0;
         self.overload = OverloadState::default();
         self.cooled_at = None;
@@ -603,6 +629,16 @@ impl Router for CpaRouter {
                 && used(st, id, now) < quota::FULL_FRACTION
         })
     }
+    fn observe_plan(&self, id: &AccountId, plan: &str) {
+        if plan.trim().is_empty() {
+            return;
+        }
+        self.lock()
+            .accounts
+            .entry(id.clone())
+            .or_default()
+            .observe_plan(plan);
+    }
     fn clear_cooldown(&self, id: &AccountId) -> bool {
         let now = (self.clock)();
         self.lock()
@@ -825,7 +861,7 @@ impl Router for CpaRouter {
         let kind = match outcome {
             Outcome::Success { quota } => {
                 if let Some(q) = quota {
-                    a.quota = Some(q.clone());
+                    a.apply_quota(q);
                 }
                 if !a.on_success(&model, req.attempt_at) {
                     return;
@@ -838,7 +874,7 @@ impl Router for CpaRouter {
                 quota,
             } => {
                 if let Some(q) = quota {
-                    a.quota = Some(q.clone());
+                    a.apply_quota(q);
                 }
                 if *usage_limit {
                     a.health.on_rate_limit(now, *retry_after, true);
@@ -871,6 +907,9 @@ impl Router for CpaRouter {
                 Some(ErrKind::Auth)
             }
             Outcome::ModelUnsupported { retry_after } => {
+                if model.is_empty() {
+                    return;
+                }
                 let delay = retry_after
                     .filter(|d| !d.is_zero())
                     .unwrap_or(NOT_FOUND_COOLDOWN);

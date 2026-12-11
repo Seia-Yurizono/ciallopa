@@ -195,6 +195,7 @@ fn used(r: &ciallopa_routing::CpaRouter, id: &str, percent: f64) {
             resets_at: Some(SystemTime::now() + Duration::from_secs(86_400)),
         }),
         secondary: None,
+        plan: None,
     };
     r.report(
         &route(),
