@@ -86,8 +86,14 @@ reset_credits_auto_lead_mins = 10 # accounts with 快到期时自动使用 on: u
 allow_config_write = false        # true = allow settings / key / account changes from /ui/settings and /ui/accounts (file only)
 
 [images]
-enabled = true
-main_model = "gpt-6.1-sol"        # wrapper model for non-gpt-image-* Images requests
+enabled = true                    # controls /v1/images/* only
+# Omitted or blank model uses native gpt-image-2. The allowlist also includes gpt-image-1.5
+# (public API retired, compatibility only), gpt-image-2-2026-04-21, gpt-image-2.5 and its
+# -flare/-sunburst variants (including those two variants' 2026-09-08 snapshots), and
+# gpt-image-2.6 and its -flare/-sunburst variants. Native failures stay on the native route.
+# POST /backend-api/codex/images/{generations,edits} passes bytes through and observes
+# Images SSE, usage and limits independently of this switch.
+main_model = "gpt-6.1-sol"         # Responses wrapper for custom models outside the native allowlist
 
 [upstream_opts]
 # Independent upload and response compression policies for direct HTTP POST /responses.

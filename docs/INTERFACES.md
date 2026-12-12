@@ -77,7 +77,7 @@ The source is authoritative; avoid maintaining a second copy of Rust signatures 
    tracker emits a record on completion, failure or cancellation without waiting for SQLite.
    When a retry, account switch or WS replay happened, the record carries the attempt chain
    (captured detail) even if the request finally succeeded; a request with no retry stores none.
-   It goes through the same batched writer, with no extra write per request and no schema change.
+   It goes through the same batched writer, with no extra write per request.
 
 Every non-2xx HTTP response that has a usage record (including a refused WS handshake), and
 every `type:error` WS frame of a recorded turn, carries `x-request-id: cp-<record_id>`; Codex
@@ -91,11 +91,54 @@ reconnect/replay when permitted; an incremental turn or committed output cannot 
 replayed on another account. The current protocol can close with 1012 to let the client replay
 full history. Account-bound encrypted context is never stripped to make a failover succeed.
 
-Models caching, passthrough and images have separate handlers. The current upstream adapter
+Models caching, passthrough and Images have separate handlers. The current upstream adapter
 is protocol-specific; the planned provider boundary is not implemented by these traits yet.
+
+### Images
+
+`POST /v1/images/generations` and `POST /v1/images/edits` route by `model`.
+
+| Requested model | Upstream route |
+|---|---|
+| Omitted or blank | Native Images as `gpt-image-2` |
+| `gpt-image-1.5` | Native Images for compatibility after public API retirement |
+| `gpt-image-2`, `gpt-image-2-2026-04-21` | Native Images |
+| `gpt-image-2.5`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare-2026-09-08`, `gpt-image-2.5-sunburst-2026-09-08` | Native Images |
+| `gpt-image-2.6`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` | Native Images |
+| Other model IDs | Responses `image_generation` tool, driven by `images.main_model` (default `gpt-6.1-sol`) |
+
+Native requests go to `/codex/images/generations` or `/codex/images/edits`. Native failures,
+including those for 2.6, never fall back to the Responses wrapper. Native JSON preserves
+unknown fields for upstream validation and forward compatibility.
+
+`POST /backend-api/codex/images/generations` and `POST /backend-api/codex/images/edits`
+use dedicated passthrough handlers that preserve the original request and response bytes.
+They observe Images SSE, image usage and rate limits using the Images protocol, independently
+of Responses terminal events. The `images.enabled` setting controls only `/v1/images/*`.
+
+Multipart edits accept mixed `image` and `image[]` file parts in upload order, a `markup`
+file, and references such as `mask[file_id]` and `markup[file_id]`. GIF fields
+`frame_count` and `frame_duration_ms` are parsed as integers. SVG options accept an
+`svg` JSON object or nested fields such as `svg[model]` and `svg[reasoning][effort]`.
+
+The wrapper returns HTTP 400 with `error.type=invalid_request_error` and `error.param` for
+unsupported or invalid parameters.
+
+- `n` must equal 1 when supplied.
+- `markup`, `svg`, `frame_count`, `frame_duration_ms` and explicit `complexity` are
+  unsupported. GIF and SVG are unsupported values for `output_format`.
+- `mask` and `markup` are mutually exclusive.
+- `partial_images` must be an integer from 0 to 3 and `output_compression` an integer
+  from 0 to 100 when supplied.
+- `response_format` accepts `b64_json` (the default) or `url`.
+
+Translated upstream errors preserve `type`, `code`, `param`, `message` and
+`moderation_details` when supplied. Status mapping is 400 for request or moderation
+errors, 429 for quota or rate-limit errors, 502 for upstream failures, and 504 for timeouts.
 The Images wrapper returns HTTP 502 with `error.type=image_output_too_large` when an upstream
 event, retained image bytes, image count, or serialized output exceeds its limit. In streaming
-mode it ends the HTTP 200 body with a single `event: error` whose message identifies the limit.
+mode after HTTP 200 has been sent, an error ends the body as `event: error`. For
+`image_output_too_large`, the message identifies the exceeded limit.
 
 ## Invariants
 
