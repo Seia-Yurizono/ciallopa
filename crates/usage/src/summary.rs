@@ -369,7 +369,7 @@ impl Acc {
         for (a, t) in self.tok.iter_mut().zip(tok) {
             *a += t.unwrap_or(0);
         }
-        let has_usage = tok[0].is_some() || tok[1].is_some();
+        let has_usage = cost.1 != "no_tokens";
         self.usage_samples += u64::from(has_usage);
         if let Some(c) = credits {
             *self.credits.get_or_insert(0.0) += c;
@@ -405,8 +405,7 @@ impl Acc {
         self.downgraded += u64::from(downgraded);
         self.unknown_outcome += u64::from(unknown);
         self.incomplete += u64::from(incomplete && !err && !cancelled);
-        self.no_usage +=
-            u64::from(!err && !cancelled && !unknown && tok[0].is_none() && tok[1].is_none());
+        self.no_usage += u64::from(!err && !cancelled && !unknown && !has_usage);
         if let Some(t) = ttft {
             self.ttft.push(t);
             if streaming {
@@ -570,10 +569,10 @@ pub(crate) fn summary(
         fparams.push(label_id(c, PREWARM_ENDPOINT)?.unwrap_or(-1).into());
     }
     let dim_cols: String = dims.iter().map(|d| format!(",{}", d.col())).collect();
-    const DIM0: usize = 21;
+    const DIM0: usize = 22;
     let sql = format!(
         "SELECT status,error,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,model,id,tier,cw_tok,endpoint,err_source,incomplete,transport,up_status,\
-         retries,switches,req_tier,coalesce(resp_model,model){dim_cols} FROM requests WHERE id BETWEEN ? AND ?{fsql}"
+         retries,switches,req_tier,coalesce(resp_model,model),image_usage{dim_cols} FROM requests WHERE id BETWEEN ? AND ?{fsql}"
     );
     let prio = label_id(c, "priority")?;
     let flex = label_id(c, "flex")?;
@@ -634,10 +633,14 @@ pub(crate) fn summary(
                 .filter_map(|(dim, id)| (*dim != Dim::Transport).then_some(*id)),
         )?;
         let lbl = |x: Option<i64>| x.and_then(|x| names.get(&x)).map(String::as_str);
-        let price = pricing.resolve((m, t), r.get::<_, i64>(9)? >> SEQ_BITS, lbl(m), lbl(t));
-        let (cost, credits) = if tok[0].is_none() && tok[1].is_none() {
+        let at_ms = r.get::<_, i64>(9)? >> SEQ_BITS;
+        let image: Option<crate::ImageUsage> = r.get(21)?;
+        let (cost, credits) = if let Some(image) = &image {
+            (image.row_cost(prices, at_ms), image.credits(at_ms).included)
+        } else if tok[0].is_none() && tok[1].is_none() {
             ((None, "no_tokens"), None)
         } else {
+            let price = pricing.resolve((m, t), at_ms, lbl(m), lbl(t));
             let usage = Usage {
                 input: tok[0].unwrap_or(0),
                 output: tok[1].unwrap_or(0),
@@ -676,15 +679,19 @@ pub(crate) fn summary(
         let ttft: Option<u32> = r.get(2)?;
         let dur: u32 = r.get(3)?;
         if cost.1 == "unknown_price" {
-            let k = match lbl(t) {
-                Some(t) if pricing.tier(r.get(10)?, Some(t)) != crate::Tier::Standard => {
-                    format!(
-                        "{} ({})",
-                        lbl(m).unwrap_or("?"),
-                        pricing.tier(r.get(10)?, Some(t)).name()
-                    )
+            let k = if let Some(image) = image {
+                image.image_model
+            } else {
+                match lbl(t) {
+                    Some(t) if pricing.tier(r.get(10)?, Some(t)) != crate::Tier::Standard => {
+                        format!(
+                            "{} ({})",
+                            lbl(m).unwrap_or("?"),
+                            pricing.tier(r.get(10)?, Some(t)).name()
+                        )
+                    }
+                    _ => lbl(m).unwrap_or("?").to_string(),
                 }
-                _ => lbl(m).unwrap_or("?").to_string(),
             };
             unknown_models.insert(k);
         }

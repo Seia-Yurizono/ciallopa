@@ -6,6 +6,7 @@ mod epoch;
 pub(crate) mod estimate;
 mod filter;
 mod history;
+pub mod images;
 mod migrate_v12;
 pub mod observation;
 pub mod occupancy;
@@ -26,6 +27,7 @@ pub use detail::{DetailRow, ErrorDetail};
 pub use epoch::{EpochReset, EpochRow, UNDO_WINDOW_MS};
 pub use filter::{Filters, RecentQuery, ThreadMatch, THREAD_FRAGMENT_MIN};
 pub use history::{AccountHistory, CycleRow, ResetEvent};
+pub use images::{DriverUsage, ImageCredits, ImageSource, ImageTokens, ImageUsage};
 pub use observation::{Observation, ObservationRow};
 pub use occupancy::{occupancy_step, OccupancyQuery};
 pub use occupancy::{OccupancyRow, Sample as OccupancySample};
@@ -116,6 +118,7 @@ pub struct Record {
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
+    pub image_usage: Option<Box<ImageUsage>>,
     /// `input_tokens_details.cache_write_tokens` (part of `input_tokens`).
     pub cache_write_tokens: Option<i64>,
     /// Response `service_tier` (else the request's), e.g. `default`, `flex`, `priority`.

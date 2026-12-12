@@ -193,6 +193,17 @@ struct RawModelRates {
 }
 
 impl CreditTable {
+    /// Only explicit flat rates supersede image modality pricing. The legacy
+    /// gpt-image-2 text entry still applies to records without a breakdown.
+    pub(crate) fn image_override(&self, model: &str, usage: Usage) -> Option<f64> {
+        let key = crate::strip_snapshot(model.trim()).to_ascii_lowercase();
+        if self.models.contains_key(&key) || self.aliases.contains_key(&key) {
+            credits_with(self, Some(&key), Tier::Standard, usage)
+        } else {
+            None
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.models.is_empty() && self.aliases.is_empty()
     }
@@ -323,18 +334,28 @@ fn rates(model: &str) -> Option<CreditRates> {
     rates_in(&override_slot().load(), model)
 }
 
-fn credits_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
+pub(crate) fn credits_with(
+    table: &CreditTable,
+    model: Option<&str>,
+    tier: Tier,
+    u: Usage,
+) -> Option<f64> {
     let r = rates_in(table, model?)?;
     Some(r.at(r.included_multiplier(tier)?, u))
 }
 
-fn credits_or_weighted_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) -> f64 {
+pub(crate) fn credits_or_weighted_with(
+    table: &CreditTable,
+    model: Option<&str>,
+    tier: Tier,
+    u: Usage,
+) -> f64 {
     const FALLBACK: CreditRates = CreditRates::new(50.0, 5.0, 200.0, Gpt62);
     let r = model.and_then(|m| rates_in(table, m)).unwrap_or(FALLBACK);
     r.at(r.included_multiplier(tier).unwrap_or(1.0), u)
 }
 
-fn purchased_with(
+pub(crate) fn purchased_with(
     table: &CreditTable,
     model: Option<&str>,
     tier: Tier,

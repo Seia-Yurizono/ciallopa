@@ -25,6 +25,8 @@ pub struct RecordRow {
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_usage: Option<crate::ImageUsage>,
     /// output_tokens / generation seconds (duration − ttft).
     pub tps: Option<f64>,
     pub key: Option<String>,
@@ -214,7 +216,7 @@ fn record_rows(
         "SELECT id,account,first_account,model,effort,transport,endpoint,status,error,retries,switches,\
          ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,key,instance,plan,p_pct,p_reset,s_pct,s_reset,\
          tier,cw_tok,thread,turn,EXISTS(SELECT 1 FROM error_detail d WHERE d.id = requests.id),\
-         req_tier,resp_model,resp_effort,incomplete,err_source,up_status \
+         req_tier,resp_model,resp_effort,incomplete,err_source,up_status,image_usage \
          FROM requests WHERE {w} ORDER BY id DESC LIMIT ? OFFSET ?"
     );
     // One extra row lets the public API detect a next page without another count query.
@@ -236,7 +238,7 @@ fn record_rows(
             threads.push(id);
         }
         page.push(
-            (0..35)
+            (0..36)
                 .map(|col| row.get::<_, Value>(col))
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         );
@@ -256,14 +258,19 @@ fn record_rows(
             let reasoning: Option<i64> = r.get(16)?;
             let tier = name(r.get(24)?);
             let cw: Option<i64> = r.get(25)?;
-            let (cost_usd, price_status) = row_cost(
-                prices,
-                model.as_deref(),
-                tier.as_deref(),
-                id,
-                [inp, out, cached, reasoning],
-                cw,
-            );
+            let image_usage: Option<crate::ImageUsage> = r.get(35)?;
+            let (cost_usd, price_status) = if let Some(image) = &image_usage {
+                image.row_cost(prices, id >> SEQ_BITS)
+            } else {
+                row_cost(
+                    prices,
+                    model.as_deref(),
+                    tier.as_deref(),
+                    id,
+                    [inp, out, cached, reasoning],
+                    cw,
+                )
+            };
             let resp_model = name(r.get(30)?);
             let model_mismatch = crate::model_mismatch(model.as_deref(), resp_model.as_deref());
             let (status, error, err_source, endpoint): (u16, _, _, _) = (
@@ -311,6 +318,7 @@ fn record_rows(
                 first_account: name(r.get(2)?),
                 cost_usd,
                 price_status,
+                image_usage,
                 cache_write_tokens: cw,
                 service_tier: tier,
                 thread_id: r

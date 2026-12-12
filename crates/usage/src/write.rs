@@ -150,8 +150,8 @@ pub(crate) fn insert_batch(
         let mut st = tx.prepare_cached(
             "INSERT OR IGNORE INTO requests(id,account,first_account,model,effort,transport,endpoint,\
              status,error,retries,switches,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,\
-             key,instance,plan,p_pct,p_reset,s_pct,s_reset,tier,cw_tok,thread,turn,req_tier,resp_model,resp_effort,incomplete,err_source,up_status,attempt_at_ms) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
+             key,instance,plan,p_pct,p_reset,s_pct,s_reset,tier,cw_tok,thread,turn,req_tier,resp_model,resp_effort,incomplete,err_source,up_status,attempt_at_ms,image_usage) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36)",
         )?;
         let mut qst = tx.prepare_cached(INSERT_QUOTA_OBS)?;
         let mut dst = tx.prepare_cached(
@@ -176,6 +176,12 @@ pub(crate) fn insert_batch(
             let resp_effort = ws.label(tx, r.resp_effort.as_deref())?;
             let incomplete = ws.label(tx, r.incomplete.as_deref())?;
             let err_source = ws.label(tx, r.err_source)?;
+            let image = r.image_usage.as_deref();
+            let totals = image.and_then(crate::ImageUsage::totals);
+            let image_json = image
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             let n = st.execute(params![
                 r.id,
                 account,
@@ -190,9 +196,9 @@ pub(crate) fn insert_batch(
                 r.switches,
                 r.ttft_ms,
                 r.duration_ms,
-                r.input_tokens,
-                r.output_tokens,
-                r.cached_tokens,
+                totals.map(|u| u.input).or(r.input_tokens),
+                totals.map(|u| u.output).or(r.output_tokens),
+                totals.map(|u| u.cached).or(r.cached_tokens),
                 r.reasoning_tokens,
                 key,
                 instance,
@@ -202,7 +208,7 @@ pub(crate) fn insert_batch(
                 q.and_then(|q| q.s_pct),
                 q.and_then(|q| q.s_reset),
                 tier,
-                r.cache_write_tokens,
+                totals.map(|u| u.cache_write).or(r.cache_write_tokens),
                 thread,
                 r.turn_id,
                 req_tier,
@@ -212,6 +218,7 @@ pub(crate) fn insert_batch(
                 err_source,
                 r.upstream_status,
                 r.attempt_at_ms,
+                image_json,
             ])?;
             if let (1, Some(d)) = (n, r.detail.as_deref()) {
                 if r.status >= 400 || r.error.is_some() || d.attempts.is_some() {

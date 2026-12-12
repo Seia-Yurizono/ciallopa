@@ -248,7 +248,7 @@ fn usage_events(
         "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
                 coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
                 coalesce(r.in_tok,0), coalesce(r.cached_tok,0),
-                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id
+                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id, r.image_usage
          FROM requests r
          LEFT JOIN request_obs o ON o.id=r.id
          JOIN labels key ON key.id=r.key
@@ -257,7 +257,7 @@ fn usage_events(
          LEFT JOIN labels tier ON tier.id=r.tier
          LEFT JOIN labels req_tier ON req_tier.id=r.req_tier
          WHERE r.account=?1 AND sent_ms>=?2 AND {}
-           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)
+           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL OR r.image_usage IS NOT NULL)
          ORDER BY sent_ms, r.id",
         sent_ms("r"),
         preds.outcome(problem::Outcome::Completed),
@@ -271,19 +271,23 @@ fn usage_events(
         if sent_ms == since_ms && included_ids.contains(&id) {
             continue;
         }
-        let model: Option<String> = r.get(1)?;
-        let tier: Option<String> = r.get(2)?;
-        let usage = Usage {
-            input: r.get(3)?,
-            cached: r.get(4)?,
-            cache_write: r.get(5)?,
-            output: r.get(6)?,
+        let weight = if let Some(image) = r.get::<_, Option<crate::ImageUsage>>(9)? {
+            image.credits(id >> crate::SEQ_BITS).weight
+        } else {
+            let model: Option<String> = r.get(1)?;
+            let tier: Option<String> = r.get(2)?;
+            let usage = Usage {
+                input: r.get(3)?,
+                cached: r.get(4)?,
+                cache_write: r.get(5)?,
+                output: r.get(6)?,
+            };
+            credits_or_weighted(
+                model.as_deref(),
+                Tier::from_service_tier(tier.as_deref()),
+                usage,
+            )
         };
-        let weight = credits_or_weighted(
-            model.as_deref(),
-            Tier::from_service_tier(tier.as_deref()),
-            usage,
-        );
         if weight > 0.0 && weight.is_finite() {
             if let Some(sent_at) = unix_time(sent_ms, Duration::from_millis) {
                 events.push(CycleShareEvent::Usage {
@@ -410,7 +414,8 @@ mod tests {
             let c = Connection::open(&config.path).unwrap();
             c.execute_batch(crate::schema::LATEST).unwrap();
             c.execute_batch(
-                "ALTER TABLE requests DROP COLUMN attempt_at_ms;
+                "ALTER TABLE requests DROP COLUMN image_usage;
+                 ALTER TABLE requests DROP COLUMN attempt_at_ms;
                  ALTER TABLE quota_obs DROP COLUMN attempt_at_ms;
                  PRAGMA user_version=23;
                  INSERT INTO labels VALUES (1, 'quota-account'), (2, 'legacy'),
@@ -497,7 +502,7 @@ mod tests {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            24
+            crate::SCHEMA_VERSION
         );
         for (table, id, expected) in [
             ("requests", legacy_id, None),

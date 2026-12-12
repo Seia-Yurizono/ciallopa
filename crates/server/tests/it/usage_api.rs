@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used)]
 use axum::body::{to_bytes, Body};
 use ciallopa_core::Config;
-use ciallopa_usage::{Record, Recorder, Transport};
+use ciallopa_usage::{
+    ImageSource, ImageTokens, ImageUsage, PriceTable, Record, Recorder, Transport,
+};
 use http::Request;
 use serde_json::Value;
 use std::sync::Arc;
@@ -87,6 +89,66 @@ async fn seeded_records_summary_and_observation_contracts() {
         } else {
             assert_eq!(v["total"], 1);
             assert_eq!(v["records"][0]["failure_class"], "network");
+        }
+    }
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn image_cost_requires_a_catalog_but_no_synced_image_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "sk-cpa-0123456789abcdef";
+    let mut cfg = Config::parse(&format!("api_keys = [\"{key}\"]")).unwrap();
+    cfg.usage.path = dir.path().join("usage.db");
+    let rec = Recorder::open(&cfg.usage).unwrap();
+    let mut row = Record::new(
+        rec.ids.next_at(ciallopa_usage::now_ms() - 1000),
+        Transport::Http,
+        "images",
+    );
+    row.status = 200;
+    row.model = Some("gpt-image-2".into());
+    row.image_usage = Some(Box::new(ImageUsage {
+        image_model: "gpt-image-2".into(),
+        source: ImageSource::Direct,
+        image: ImageTokens::from_usage(&serde_json::json!({
+            "input_tokens":1000,"input_tokens_details":{"text_tokens":1000},"output_tokens":4000
+        })),
+        driver: None,
+    }));
+    assert!(rec.record(row));
+    rec.flush_blocking().unwrap();
+    let app = ciallopa::build_app(super::support::proxy_state(
+        cfg,
+        Arc::new(super::support::FixedStore::new(&[])),
+        Arc::new(super::support::RecordingRouter::default()),
+        Some(rec.clone()),
+    ));
+    for (cost, status) in [(None, "unknown_price"), (Some(0.125), "ok")] {
+        if cost.is_some() {
+            rec.set_prices(PriceTable::parse("[[model]]\nmodel='gpt-x'\nin=1\nout=2").unwrap());
+        }
+        for path in ["/usage/v1/summary?group=key", "/usage/v1/records"] {
+            let req = Request::get(path)
+                .header("authorization", format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let v: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            if path.ends_with("records") {
+                assert_eq!(v["records"][0]["price_status"], status);
+                assert_eq!(v["records"][0]["cost_usd"], serde_json::json!(cost));
+            } else {
+                assert_eq!(v["summary"]["total"]["cost_usd"], serde_json::json!(cost));
+                assert_eq!(v["summary"]["total"]["credits"], 3.125);
+                assert_eq!(
+                    v["summary"]["total"]["unknown_price"],
+                    u64::from(cost.is_none())
+                );
+            }
         }
     }
     rec.shutdown();
