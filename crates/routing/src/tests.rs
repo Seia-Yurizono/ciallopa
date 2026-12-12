@@ -88,6 +88,92 @@ fn pick(r: &CpaRouter, req: &RouteRequest, a: &[Account]) -> String {
 }
 
 #[test]
+fn image_limit_preserves_text_affinity_and_only_blocks_image_routes() {
+    let (r, _) = router(aff(RebindOn::Any, true));
+    let accounts = [acct("a"), acct("b")];
+    let [a, b] = accounts.each_ref().map(|a| &a.id);
+    let text = rq_s("m", "session");
+    assert!(!text.images);
+    let images = RouteRequest {
+        images: true,
+        ..text.clone()
+    };
+    assert_eq!(pick(&r, &text, &accounts), "a");
+    let limit = Outcome::ImageRateLimited {
+        retry_after: Some(Duration::from_secs(90)),
+    };
+    r.report(&images, a, &limit);
+    assert_eq!(r.cooling_until(a), None);
+    assert!(r.model_cooldowns(a).is_empty());
+    assert!(r.quota_snapshot(a).is_none());
+    assert!(r.cycle_share_baselines().is_empty());
+    assert_eq!(
+        r.select(&text, &accounts).unwrap(),
+        Selection {
+            account: a.clone(),
+            from_binding: true,
+        }
+    );
+    r.report(&text, a, &Outcome::Success { quota: None });
+    assert!(r.usable_other(&text, b, &accounts));
+    assert!(!r.usable_other(&images, b, &accounts));
+    assert_eq!(pick(&r, &images, &accounts), "b");
+    r.report(&images, b, &Outcome::Success { quota: None });
+    assert_eq!(
+        pick(&r, &text, &accounts),
+        "a",
+        "image switch must preserve text affinity"
+    );
+    r.report(&images, b, &limit);
+    let other = RouteRequest {
+        images: true,
+        ..rq("another-model")
+    };
+    assert_eq!(
+        r.select(&other, &accounts),
+        Err(RouteError::AllCoolingDown {
+            retry_after: Duration::from_secs(90),
+            quota: true,
+            earliest_quota: true,
+        })
+    );
+    assert!(r.clear_cooldown(a));
+    assert_eq!(pick(&r, &images, &accounts), "a");
+}
+
+#[test]
+fn only_image_success_resets_image_backoff() {
+    let (r, clk) = router(RoutingConfig::default());
+    let accounts = [acct("a")];
+    let a = &accounts[0].id;
+    let images = RouteRequest {
+        images: true,
+        ..rq("m")
+    };
+    let limit = Outcome::ImageRateLimited { retry_after: None };
+    let success = Outcome::Success { quota: None };
+    for (secs, successful) in [(1, &rq("m")), (2, &images), (1, &images)] {
+        r.report(&images, a, &limit);
+        let stale = RouteRequest {
+            attempt_at: Some(t0()),
+            ..images.clone()
+        };
+        r.report(&stale, a, &success);
+        assert_eq!(
+            r.select(&images, &accounts),
+            Err(RouteError::AllCoolingDown {
+                retry_after: Duration::from_secs(secs),
+                quota: true,
+                earliest_quota: true,
+            })
+        );
+        clk.advance(Duration::from_secs(secs));
+        assert_eq!(pick(&r, &images, &accounts), "a");
+        r.report(successful, a, &success);
+    }
+}
+
+#[test]
 fn clear_cooldown_and_reason() {
     let (r, _) = router(RoutingConfig::default());
     let a: AccountId = "a".into();

@@ -246,7 +246,11 @@ impl<T: Transport> Loop<'_, T> {
                         self.tracker.as_deref_mut(),
                     )
                     .await;
-                let seen = classify(&dialed, &self.st.config.load().upstream_opts);
+                let seen = classify(
+                    &dialed,
+                    &self.st.config.load().upstream_opts,
+                    self.route.images,
+                );
                 let others = matches!(
                     seen,
                     Seen::Transport(_)
@@ -266,10 +270,12 @@ impl<T: Transport> Loop<'_, T> {
                     no_more_retry: false,
                 };
                 if let Dialed::Refused { headers, .. } = &dialed {
-                    // RateLimited already carries its snapshot into report under the cooldown lock.
+                    // Generic 429s carry their own snapshot. Image limits only update image health.
                     if !matches!(
                         seen,
-                        Seen::Refused(Refusal::Account(Outcome::RateLimited { .. }))
+                        Seen::Refused(Refusal::Account(
+                            Outcome::RateLimited { .. } | Outcome::ImageRateLimited { .. }
+                        ))
                     ) {
                         if let Some(quota) = ciallopa_routing::parse_quota(headers) {
                             self.st.router.observe_quota(
