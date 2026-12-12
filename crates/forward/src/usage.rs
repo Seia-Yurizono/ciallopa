@@ -500,7 +500,7 @@ impl Tracker {
         a.code = Some(code.to_string());
         a.action = action.into();
         chain.push(a);
-        self.reset_upstream_obs();
+        self.obs.response_id = None;
     }
 
     /// A local cooldown ended the turn before a replacement could be dialed.
@@ -521,45 +521,10 @@ impl Tracker {
         self.attempts(&chain);
     }
 
-    fn reset_upstream_obs(&mut self) {
-        let o = &mut self.obs;
-        o.up_first_text_ms = None;
-        o.up_first_reasoning_ms = None;
-        o.up_first_tool_ms = None;
-        o.up_last_event_ms = None;
-        o.up_terminal_ms = None;
-        o.up_events = None;
-        o.up_bytes = None;
-        o.response_id = None;
-    }
-
-    /// Observe the event and report whether it carries this turn/request's first output.
-    pub(crate) fn obs_event(&mut self, ty: &str) -> bool {
-        let now = elapsed_ms(self.start);
-        let o = &mut self.obs;
-        o.up_events = Some(o.up_events.unwrap_or(0).saturating_add(1));
-        o.up_last_event_ms = Some(now);
-        if crate::downstream::is_text_type(ty) {
-            o.up_first_text_ms.get_or_insert(now);
-        } else if crate::downstream::is_reasoning_type(ty) {
-            o.up_first_reasoning_ms.get_or_insert(now);
-        } else if crate::downstream::is_tool_type(ty) {
-            o.up_first_tool_ms.get_or_insert(now);
+    pub(crate) fn obs_event(&mut self, ty: &str) {
+        if self.rec.ttft_ms.is_none() && self.outcome == Outcome::Open && is_output_type(ty) {
+            self.rec.ttft_ms = Some(elapsed_ms(self.start));
         }
-        if is_terminal_type(ty) {
-            o.up_terminal_ms.get_or_insert(now);
-        }
-        let first =
-            self.rec.ttft_ms.is_none() && self.outcome == Outcome::Open && is_output_type(ty);
-        if first {
-            self.rec.ttft_ms = Some(now);
-        }
-        first
-    }
-
-    pub(crate) fn obs_up_bytes(&mut self, n: usize) {
-        let o = &mut self.obs;
-        o.up_bytes = Some(o.up_bytes.unwrap_or(0).saturating_add(n as u64));
     }
 
     pub(crate) fn obs_upstream_request_id(&mut self, id: Option<&str>) {
@@ -572,36 +537,8 @@ impl Tracker {
         }
     }
 
-    /// WS: one downstream `sink.send` for this turn finished (`ok`), with its Pending time.
-    pub(crate) fn obs_ws_sent(
-        &mut self,
-        bytes: usize,
-        blocked: Option<std::time::Duration>,
-        ok: bool,
-        first_content: bool,
-    ) {
-        if !ok {
-            self.obs.down_incomplete = Some(true);
-            return;
-        }
-        let now = elapsed_ms(self.start);
-        let b = blocked.map(crate::downstream::us).unwrap_or(0);
-        let o = &mut self.obs;
-        if first_content {
-            o.down_first_content_ms = Some(now);
-        }
-        o.ws_first_send_ms.get_or_insert(now);
-        o.ws_last_send_ms = Some(now);
-        o.ws_sink_blocked_us = Some(o.ws_sink_blocked_us.unwrap_or(0).saturating_add(b));
-        o.ws_sink_blocked_max_us = Some(o.ws_sink_blocked_max_us.unwrap_or(0).max(b));
-        o.ws_send_msgs = Some(o.ws_send_msgs.unwrap_or(0).saturating_add(1));
-        o.ws_send_bytes = Some(o.ws_send_bytes.unwrap_or(0).saturating_add(bytes as u64));
-        o.down_incomplete.get_or_insert(false);
-    }
-
-    pub(crate) fn obs_ws_negotiation(&mut self, down: Option<&str>, up: Option<&str>) {
-        (self.obs.ws_deflate_down, self.obs.ws_ext_down) = crate::downstream::negotiation(down);
-        (self.obs.ws_deflate_up, self.obs.ws_ext_up) = crate::downstream::negotiation(up);
+    pub(crate) fn obs_ws_sent(&mut self, ok: bool) {
+        self.obs.down_incomplete = Some(!ok || self.obs.down_incomplete == Some(true));
     }
 
     pub(crate) fn freeze_duration(&mut self) {
@@ -1382,7 +1319,7 @@ mod tests {
         detail.push_body(b"upstream body");
         rec.detail = Some(Box::new(detail));
         let obs = Observation {
-            up_events: Some(3),
+            prep_ms: Some(3),
             ..Default::default()
         };
         let mut expected = rec.clone();

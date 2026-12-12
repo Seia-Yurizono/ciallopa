@@ -131,7 +131,7 @@ def read_stream_diagnostics(directory):
 def observations(listen, timeout=5, expected_records=None):
     deadline = time.monotonic() + timeout
     while True:
-        runtime = get(listen, "/admin/v1/config")["runtime"]
+        runtime = get(listen, "/admin/v1/runtime")
         records = get(listen, "/usage/v1/records?exclude_prewarm=1&limit=100")
         if runtime["inflight"] == 0 and (expected_records is None or records["total"] >= expected_records):
             return runtime, records
@@ -282,7 +282,7 @@ def run_recovery(args, directory, spec):
             "expected_http_attempts": sum(x["t"] == "sse" for x in requests) == spec["sse"],
             "expected_ws_attempts": sum(x["t"] == "ws" for x in requests) == spec["ws"],
             "turn_outcome": any(x["type"] == ("turn.completed" if spec["exit"] == 0 else "turn.failed") for x in events),
-            "gateway_released": runtime["inflight"] == 0 and runtime["rejected"] == 0,
+            "gateway_released": runtime["inflight"] == 0 and not any(runtime["refused_by_reason"].values()),
             "usage_written": records["total"] > 0,
         }
         waits = client_intervals if spec.get("wait_clock") == "client" else intervals
@@ -534,7 +534,7 @@ def run_ws_close_after_turn(args, directory):
             "second_turn_redialed": sum(x["t"] == "ws" for x in wire) == 2,
             "no_http_fallback": not any(x["t"] == "sse" for x in wire),
             "two_clean_gateway_records": records["total"] == 2 and all(not r["error"] for r in records["records"]),
-            "gateway_released": runtime["inflight"] == 0 and runtime["ws_connections"] == 0 and runtime["rejected"] == 0,
+            "gateway_released": runtime["inflight"] == 0 and runtime["ws_connections"] == 0 and not any(runtime["refused_by_reason"].values()),
         }
         result = {"passed": all(checks.values()), "checks": checks, "visible": visible,
                   "upstream": wire, "records": records, "runtime": runtime}
@@ -633,7 +633,7 @@ def run_conversation(args, directory, transport, native_steer=False):
             "turn_ids_preserved": body_turns == expected_turns,
             "actual_transport": not any(x["t"] == ("sse" if transport == "ws" else "ws") for x in wire),
             "expected_business_records": records["total"] == expected_count,
-            "gateway_released": runtime["inflight"] == 0 and runtime["rejected"] == 0,
+            "gateway_released": runtime["inflight"] == 0 and not any(runtime["refused_by_reason"].values()),
         }
         if transport == "ws":
             checks.update({
@@ -857,7 +857,7 @@ def run_tool_recovery(args, directory, transport, stage):
             "two_successes_one_fault": sum(x.get("error") is None for x in rows) == 2
                 and sum(x.get("error") in (("stream_truncated",) if transport == "sse" else ("upstream_ws_eof", "upstream_ws_read_error")) for x in rows) == 1,
             "gateway_did_not_replay": all(x.get("retries") == 0 and x.get("switches") == 0 for x in rows),
-            "gateway_released": runtime["inflight"] == 0 and runtime["ws_connections"] == 0 and runtime["rejected"] == 0,
+            "gateway_released": runtime["inflight"] == 0 and runtime["ws_connections"] == 0 and not any(runtime["refused_by_reason"].values()),
             "one_diagnostic_correlates_fault": len(diagnostics) == len(faults) == 1
                 and observed.get("record_id") == faults[0]["request_id"]
                 and observed.get("thread_id") == thread and observed.get("turn_id") == turn,
@@ -1092,8 +1092,8 @@ os.kill(os.getpid(), signal.SIGKILL)
             "no_barrier_timeout": not any(x["t"] == "hold-timeout" for x in wire),
             "gateway_did_not_replay": all(row.get("retries") == 0 and row.get("switches") == 0 for row in rows),
             "gateway_released_at_fault": runtime_at_fault["inflight"] == 0
-                and runtime_at_fault["ws_connections"] == 0 and runtime_at_fault["rejected"] == 0,
-            "gateway_released": runtime["inflight"] == 0 and runtime["ws_connections"] == 0 and runtime["rejected"] == 0,
+                and runtime_at_fault["ws_connections"] == 0 and not any(runtime_at_fault["refused_by_reason"].values()),
+            "gateway_released": runtime["inflight"] == 0 and runtime["ws_connections"] == 0 and not any(runtime["refused_by_reason"].values()),
             "two_gateway_records": records["total"] == 2,
             "one_success_one_expected_fault": sum(row.get("error") is None for row in rows) == 1
                 and sum(row.get("error") in expected_errors for row in rows) == 1,
@@ -1168,7 +1168,7 @@ def run_case(args, directory, transport, failover):
         # Wait for the completed request to leave the stream and reach SQLite.
         deadline = time.monotonic() + 5
         while True:
-            runtime = get(listen, "/admin/v1/config")["runtime"]
+            runtime = get(listen, "/admin/v1/runtime")
             records = get(listen, "/usage/v1/records?exclude_prewarm=1&limit=10")
             if runtime["inflight"] == 0 and records["total"]:
                 break
@@ -1199,7 +1199,7 @@ def run_case(args, directory, transport, failover):
             "usage_switches": row["switches"] == int(failover),
             "usage_first_account": row["first_account"] == ("acc-a" if failover else None),
             "usage_tokens_observed": row["input_tokens"] == 1 and row["output_tokens"] == 1,
-            "runtime_idle_without_rejection": runtime["inflight"] == 0 and runtime["rejected"] == 0,
+            "runtime_idle_without_rejection": runtime["inflight"] == 0 and not any(runtime["refused_by_reason"].values()),
         }
         result = {"transport": transport, "failover": failover, "passed": all(checks.values()),
                   "checks": checks, "client_exit": client.returncode, "messages": messages,

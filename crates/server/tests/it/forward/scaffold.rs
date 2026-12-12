@@ -189,6 +189,60 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    const FIXTURES: &[(&str, &str)] = &[
+        ("textlimit", concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-t\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"grep usage_limit_reached in proxy.rs\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-t\"}}\n\n"
+        )),
+        ("late_request_error", concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}}\n\n"
+        )),
+        ("late_rate_limit", concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+            "event: error\ndata: {\"type\":\"error\",\"status\":429,\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\n\n"
+        )),
+        ("late_turn_rate_limit", concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"turn_rate_limit_exceeded\",\"message\":\"Codex is at capacity, please try again later\"}}\n\n"
+        )),
+        ("meta", concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-m\",\"model\":\"gpt-5.5\",\"service_tier\":\"auto\",\"reasoning\":{\"effort\":\"low\"}}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-m\",\"model\":\"gpt-5.5-2026-09-30\",\"service_tier\":\"default\",\"reasoning\":{\"effort\":\"medium\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+        )),
+        ("meta_created_only",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-c\",\"model\":\"gpt-5.5\",\"service_tier\":\"auto\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+        ),
+        ("incomplete", concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-i\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r-i\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":40,\"output_tokens\":16,\"output_tokens_details\":{\"reasoning_tokens\":4}}}}\n\n"
+        )),
+        ("compact", concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-c\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"compaction\"}}\n\n",
+            "data: {\"type\":\"response.compaction.compacting\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"gAAA\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-c\"}}\n\n"
+        )),
+        ("image", concat!(
+            "data: {\"type\":\"response.image_generation_call.partial_image\",\"partial_image_b64\":\"UA==\",\"partial_image_index\":0}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\",\"size\":\"1024x1024\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"created_at\":7,\"output\":[],\"tool_usage\":{\"image_gen\":{\"images\":1}}}}\n\n"
+        )),
+        ("image_incomplete", concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\"}}\n\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+        )),
+        ("image_content_filter",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
+        ),
+    ];
+    if let Some((_, body)) = FIXTURES.iter().find(|(name, _)| *name == mode) {
+        return sse_resp(body);
+    }
     const OVER: &str = concat!(
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-a\"}}\n\n",
         "event: error\ndata: {\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\",\"sequence_number\":1}\n\n",
@@ -627,11 +681,6 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             ))
             .unwrap(),
         "unauth" if auth.ends_with("-1") => Response::builder().status(401).body(Body::empty()).unwrap(),
-        "textlimit" => sse_resp(concat!(
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-t\"}}\n\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"grep usage_limit_reached in proxy.rs\"}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-t\"}}\n\n"
-        )),
         // Real upstream shape: preamble and an empty reasoning item first, output later, and the
         // body keeps going briefly after `response.completed` (decoder flush / EOF).
         "slowtail" => {
@@ -652,18 +701,6 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             });
             Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
         }
-        "late_request_error" => sse_resp(concat!(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
-            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}}\n\n"
-        )),
-        "late_rate_limit" => sse_resp(concat!(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
-            "event: error\ndata: {\"type\":\"error\",\"status\":429,\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\n\n"
-        )),
-        "late_turn_rate_limit" => sse_resp(concat!(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
-            "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"turn_rate_limit_exceeded\",\"message\":\"Codex is at capacity, please try again later\"}}\n\n"
-        )),
         mode @ ("delta_then_reset" | "reset_first") => {
             let first = mode == "delta_then_reset";
             let s = futures::stream::unfold(0, move |i| async move {
@@ -705,44 +742,12 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             h.insert("x-codex-primary-reset-at", reset.parse().unwrap());
             r
         }
-        "meta" => sse_resp(concat!(
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-m\",\"model\":\"gpt-5.5\",\"service_tier\":\"auto\",\"reasoning\":{\"effort\":\"low\"}}}\n\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-m\",\"model\":\"gpt-5.5-2026-09-30\",\"service_tier\":\"default\",\"reasoning\":{\"effort\":\"medium\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
-        )),
-        "meta_created_only" => sse_resp(
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-c\",\"model\":\"gpt-5.5\",\"service_tier\":\"auto\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-        ),
-        "incomplete" => sse_resp(concat!(
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-i\"}}\n\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r-i\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":40,\"output_tokens\":16,\"output_tokens_details\":{\"reasoning_tokens\":4}}}}\n\n"
-        )),
         "ts_issue" => {
             let mut r = sse_resp("data: {\"type\":\"response.completed\"}\n\n");
             let ts = if auth.contains("tok-a") { "ts-owned-a" } else { "ts-owned-b" };
             r.headers_mut().insert("x-codex-turn-state", ts.parse().unwrap());
             r
         }
-        "compact" => sse_resp(concat!(
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-c\"}}\n\n",
-            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"compaction\"}}\n\n",
-            "data: {\"type\":\"response.compaction.compacting\"}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"gAAA\"}}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-c\"}}\n\n"
-        )),
-        "image" => sse_resp(concat!(
-            "data: {\"type\":\"response.image_generation_call.partial_image\",\"partial_image_b64\":\"UA==\",\"partial_image_index\":0}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\",\"size\":\"1024x1024\"}}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"created_at\":7,\"output\":[],\"tool_usage\":{\"image_gen\":{\"images\":1}}}}\n\n"
-        )),
-        "image_incomplete" => sse_resp(concat!(
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\"}}\n\n",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
-        )),
-        "image_content_filter" => sse_resp(
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
-        ),
         _ => sse_resp("event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"),
     }
 }

@@ -59,25 +59,6 @@ enum Cmd {
         #[arg(long)]
         full: bool,
     },
-    /// Price table tools.
-    Prices {
-        #[command(subcommand)]
-        cmd: PricesCmd,
-    },
-}
-
-#[derive(Subcommand)]
-enum PricesCmd {
-    /// Download the price dataset, print the diff vs `[usage] prices`; write only with --write.
-    Sync {
-        /// `litellm`, `models.dev`, an http(s) URL or a local JSON file. Default:
-        /// `[usage] prices_source`.
-        #[arg(long, default_value = "")]
-        from: String,
-        /// Apply the changes (keeps a .bak). Without it: dry run.
-        #[arg(long)]
-        write: bool,
-    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -93,8 +74,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(target_env = "msvc"))]
-    ciallopa::memory::jemalloc_is_global();
     let cli = Cli::parse();
     let env_cfg = ciallopa_core::config::env_var("CONFIG");
     let config_path = cli
@@ -126,28 +105,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Built-in defaults have no API key: running on them would answer 401 to everything, so a
     // config that cannot be opened is an error.
     if let Err(e) = std::fs::File::open(&config_path) {
-        use ciallopa::init::Unusable;
-        let what = match e.kind() {
-            std::io::ErrorKind::NotFound => Some(Unusable::Missing),
-            std::io::ErrorKind::PermissionDenied => Some(Unusable::Denied),
-            _ => None,
-        };
-        let shown = absolute(&config_path);
-        match what {
-            Some(what) => {
-                let args: Vec<String> = std::env::args().skip(1).collect();
-                eprintln!(
-                    "{}",
-                    ciallopa::init::config_error(
-                        &shown,
-                        cli.config.is_some() || env_cfg.is_some(),
-                        cli.config.as_deref(),
-                        what,
-                        &ciallopa::init::args_without_config(&args),
-                    )
-                );
-            }
-            None => eprintln!("error: cannot read {}: {e}", ciallopa::host::shown(&shown)),
+        eprintln!("error: cannot read {}: {e}", config_path.display());
+        if e.kind() == std::io::ErrorKind::NotFound {
+            eprintln!(
+                "Create a config with ciallopa -c {} init",
+                config_path.display()
+            );
         }
         std::process::exit(1);
     }
@@ -213,33 +176,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("saved account {id} in {}", ciallopa::host::shown(&dir));
             return Ok(());
         }
-        Cmd::Prices {
-            cmd: PricesCmd::Sync { from, write },
-        } => {
-            if write
-                && ciallopa::host::euid() == Some(0)
-                && ciallopa::host::service_user().is_some()
-            {
-                // A table written as root is unreadable for the service user.
-                eprintln!(
-                    "error: run it as the service user:\n  sudo -u {u} HOME=/var/lib/{u} ciallopa -c {} prices sync --write",
-                    ciallopa::host::DEB_CONFIG,
-                    u = ciallopa::host::SERVICE_USER,
-                );
-                std::process::exit(1);
-            }
-            let (shown, entries) = match ciallopa::prices::fetch_entries(&cfg, &from).await {
-                Ok(x) => x,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let o = ciallopa::prices::sync_with(&cfg.usage.prices, &entries, &shown, write)
-                .map_err(|e| e.to_string())?;
-            print!("{}", o.report);
-            return Ok(());
-        }
         Cmd::Serve | Cmd::Healthcheck | Cmd::Init | Cmd::Doctor { .. } => {}
     }
     let container = ciallopa::host::in_container();
@@ -280,7 +216,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::info!(path = %cfg.usage.path.display(), instance = %cfg.instance_id, "usage log enabled");
                 match ciallopa_usage::PriceTable::load(&cfg.usage.prices) {
                     Ok(p) if p.is_empty() => {
-                        tracing::info!(path = %cfg.usage.prices.display(), "no price table yet; costs show as unpriced until prices are pulled (settings page 「价格」 or `ciallopa prices sync --write`)")
+                        tracing::info!(path = %cfg.usage.prices.display(), "no price table yet; configure a local prices.toml")
                     }
                     Ok(p) => {
                         tracing::info!(path = %cfg.usage.prices.display(), models = p.models.len(), "price table loaded (notional cost)");
@@ -316,7 +252,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         egress: Default::default(),
     };
     ciallopa::hydrate_cycle_shares(&state).await;
-    let _occupancy = ciallopa_forward::occupancy::spawn_sampler(state.clone());
     let known: std::collections::HashSet<String> = state
         .accounts
         .list()

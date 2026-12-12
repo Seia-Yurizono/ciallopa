@@ -128,25 +128,6 @@ impl FromRequest<AppState> for ReqBody {
         let (mut parts, body) = req.into_parts();
         let started = parts.extensions.remove::<crate::usage::Started>();
         let mut stream = body.into_data_stream();
-        let note = |n: u64| {
-            crate::refusal::note(
-                st,
-                crate::refusal::Refusal {
-                    kind: ciallopa_upstream::drain::RefusalKind::Body,
-                    ws: false,
-                    key: parts
-                        .extensions
-                        .get::<crate::ClientKey>()
-                        .map(|k| &*k.label),
-                    path: parts.uri.path(),
-                    headers: &parts.headers,
-                    model: None,
-                    account: None,
-                    limit: budget,
-                    bytes: Some(n),
-                },
-            )
-        };
         if declared.is_some_and(|n| n > max) {
             return Err(discard(stream, too_large()).await);
         }
@@ -157,7 +138,6 @@ impl FromRequest<AppState> for ReqBody {
                 .reserve_body(&mut permit, n, budget, timing::scale(st, BUDGET_WAIT))
                 .await
             {
-                note(n);
                 return Err(discard(stream, crate::admission::refused(r)).await);
             }
         }
@@ -178,7 +158,6 @@ impl FromRequest<AppState> for ReqBody {
                     .await
                 {
                     drop((buf, chunk, permit));
-                    note(len);
                     return Err(discard(stream, crate::admission::refused(r)).await);
                 }
             }

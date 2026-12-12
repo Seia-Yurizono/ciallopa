@@ -1,6 +1,7 @@
 //! WebSocket turns honour per-model cooldowns: the handshake has no model, so each
 //! `response.create` re-checks its model on the pinned account (review item 16).
 #![allow(clippy::unwrap_used)]
+use super::support::{completed, dial_ws, ws_turns};
 use super::support::{millis, proxy_state, serve, units, FixedStore as Store};
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::{body::Body, response::Response, routing::post, Router};
@@ -9,7 +10,6 @@ use ciallopa_core::*;
 use futures::{SinkExt, StreamExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const KEY: &str = "sk-cpa-0123456789abcdef";
 const MODEL: &str = "gpt-5.5";
@@ -59,19 +59,11 @@ async fn env_with(
                 l2.lock()
                     .unwrap()
                     .push((a.clone(), "ws-handshake", t0.elapsed()));
-                ws.on_upgrade(move |mut s| async move {
-                    while let Some(Ok(m)) = s.recv().await {
-                        if let Message::Text(_) = m {
-                            l2.lock()
-                                .unwrap()
-                                .push((a.clone(), "ws-turn", t0.elapsed()));
-                            let _ = s
-                                .send(Message::Text(
-                                    r#"{"type":"response.completed","response":{"id":"r"}}"#.into(),
-                                ))
-                                .await;
-                        }
-                    }
+                ws_turns(ws, move |_| {
+                    l2.lock()
+                        .unwrap()
+                        .push((a.clone(), "ws-turn", t0.elapsed()));
+                    vec![completed("r")]
                 })
             },
         ),
@@ -120,12 +112,7 @@ async fn ws_turn(proxy: &str) -> (u16, String) {
 }
 
 async fn ws_turn_with(proxy: &str, extra: &str) -> (u16, String) {
-    let mut req = format!("ws://{proxy}/v1/responses")
-        .into_client_request()
-        .unwrap();
-    req.headers_mut()
-        .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
-    let (mut s, r) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (mut s, r) = dial_ws(proxy, KEY, &[]).await.unwrap();
     s.send(tokio_tungstenite::tungstenite::Message::Text(
         format!(r#"{{"type":"response.create","model":"{MODEL}"{extra},"input":[]}}"#).into(),
     ))
@@ -316,16 +303,11 @@ api_keys = [{{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="illya
     let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
     let state = proxy_state(cfg, Arc::new(store), router.clone(), None);
     let proxy = serve(ciallopa::build_app(state)).await;
-    let turn = |key: &str, session: &str, model: &str, expected: &[(&str, &'static str)]| {
-        let mut request = format!("ws://{proxy}/v1/responses")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("authorization", format!("Bearer {key}").parse().unwrap());
-        request
-            .headers_mut()
-            .insert("session_id", session.parse().unwrap());
+    let turn = |key: &'static str,
+                session: &'static str,
+                model: &str,
+                expected: &[(&str, &'static str)]| {
+        let proxy = &proxy;
         let event = serde_json::json!({"type": "response.create", "model": model, "input": []});
         let expected = expected
             .iter()
@@ -334,7 +316,9 @@ api_keys = [{{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="illya
         let log = log.clone();
         async move {
             let start = log.lock().unwrap().len();
-            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            let (mut socket, _) = dial_ws(proxy, key, &[("session_id", session)])
+                .await
+                .unwrap();
             socket
                 .send(tokio_tungstenite::tungstenite::Message::text(
                     event.to_string(),
@@ -409,12 +393,7 @@ async fn ws_disabling_or_removing_pinned_account_stops_next_turn() {
     let proxy = serve(ciallopa::build_app(state)).await;
 
     // 1. Turn 1 runs on "a"; disable "a"; replayable Turn 2 redials to "b" without hitting "a".
-    let mut req = format!("ws://{proxy}/v1/responses")
-        .into_client_request()
-        .unwrap();
-    req.headers_mut()
-        .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (mut ws, _) = dial_ws(&proxy, KEY, &[]).await.unwrap();
     let full = format!(r#"{{"type":"response.create","model":"{MODEL}","input":[]}}"#);
     ws.send(tokio_tungstenite::tungstenite::Message::text(full.clone()))
         .await

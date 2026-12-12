@@ -26,6 +26,7 @@ type S = Arc<Settings>;
 pub fn routes(s: S) -> Router {
     Router::new()
         .route("/admin/v1/accounts", get(list))
+        .route("/admin/v1/keys/status", get(keys_status))
         .route("/admin/v1/accounts/reload", post(reload))
         .route("/admin/v1/accounts/import", post(import))
         .route("/admin/v1/accounts/import-files", post(import_files))
@@ -76,33 +77,15 @@ async fn list(State(s): State<S>, Query(lq): Query<ListQ>) -> Response {
     let st = &s.st;
     let include_prewarm = matches!(lq.include_prewarm.as_deref().map(str::trim), Some(v) if !v.is_empty() && v != "0");
     let relogin = st.accounts.relogin_required().await;
-    let mut usage: HashMap<String, Value> = HashMap::new();
-    if let Some(rec) = &st.usage {
-        let now = ciallopa_usage::now_ms();
-        let q = ciallopa_usage::SummaryQuery {
-            from_ms: now - 86_400_000,
-            to_ms: now,
-            group_by: vec![ciallopa_usage::Dim::Account],
-            exclude_prewarm: !include_prewarm,
-            ..Default::default()
-        };
-        if let Ok(sum) = rec.summary(q).await {
-            for g in sum.groups {
-                if let Some(Some(a)) = g.group.get("account") {
-                    usage.insert(
-                        a.clone(),
-                        json!({
-                            "requests": g.count,
-                            "errors": g.errors,
-                            "input_tokens": g.input_tokens,
-                            "output_tokens": g.output_tokens,
-                            "cost_usd": g.cost_usd,
-                        }),
-                    );
-                }
-            }
-        }
-    }
+    let now = ciallopa_usage::now_ms();
+    let usage = match &st.usage {
+        Some(rec) => rec
+            .account_usage_24h(now - 86_400_000, now, !include_prewarm)
+            .await
+            .unwrap_or_default(),
+        None => HashMap::new(),
+    };
+    let quota = quotas(st).await;
     let mut out = vec![];
     for a in st.accounts.list().await {
         let cool = st.router.cooling_until(&a.id);
@@ -124,6 +107,7 @@ async fn list(State(s): State<S>, Query(lq): Query<ListQ>) -> Response {
             "cooling_until_ms": cool.map(ms),
             "cooling_reason": cool.and_then(|_| st.router.cooling_reason(&a.id)),
             "model_cooldowns": st.router.model_cooldowns(&a.id),
+            "quota_slots": quota_slots(quota.get(&a.id), now),
             "quota_full": st.router.has_full_window(&a.id),
             "cycle_share": st.router.cycle_share_snapshot(&a.id),
             "weight": a.weight,
@@ -141,6 +125,251 @@ async fn list(State(s): State<S>, Query(lq): Query<ListQ>) -> Response {
         "auth_files": auth_files(&s).await,
     }))
     .into_response()
+}
+
+async fn quotas(st: &ciallopa_forward::AppState) -> HashMap<String, ciallopa_usage::AccountQuota> {
+    let Some(rec) = &st.usage else {
+        return HashMap::new();
+    };
+    rec.quota()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|q| (q.account.clone(), q))
+        .collect()
+}
+
+fn quota_slots(quota: Option<&ciallopa_usage::AccountQuota>, now: i64) -> Value {
+    let mut slots = [Value::Null, Value::Null];
+    if let Some(q) = quota {
+        for (fallback, w) in [&q.primary, &q.secondary].into_iter().enumerate() {
+            let Some(used) = w.used_pct else { continue };
+            let mut index = w.window_minutes.filter(|m| *m > 0).map_or(fallback, |_| {
+                usize::from(ciallopa_core::is_long_window(w.window_minutes))
+            });
+            if !slots[index].is_null() {
+                index = 1 - index;
+            }
+            let reset = w.resets_at.map(|t| t.saturating_mul(1000));
+            let expired = reset.is_some_and(|t| t <= now);
+            slots[index] = json!({"window_minutes":w.window_minutes, "resets_at_ms":reset,
+                "used_pct":used, "expired":expired, "remaining_pct":if expired {100.0} else {(100.0-used).clamp(0.0,100.0)},
+                "estimate":w.estimate});
+        }
+    }
+    let [short, long] = slots;
+    json!({"short":short,"long":long})
+}
+
+async fn keys_status(State(s): State<S>) -> Json<Value> {
+    use ciallopa_core::config::Strategy;
+    let st = &s.st;
+    let cfg = st.config.load();
+    let quotas = quotas(st).await;
+    let relogin = st.accounts.relogin_required().await;
+    let now = ciallopa_usage::now_ms();
+    let pool: Vec<_> = st
+        .accounts
+        .list()
+        .await
+        .into_iter()
+        .filter(|a| {
+            !a.disabled
+                && !relogin.contains(&a.id)
+                && (cfg.routing.strategy != Strategy::WeightedRoundRobin || a.weight > 0)
+        })
+        .map(|a| {
+            let cycle = st
+                .router
+                .cycle_share_snapshot(&a.id)
+                .filter(|c| c.resets_at_ms > now);
+            let capacity = cycle.as_ref().and_then(|c| {
+                let q = quotas.get(&a.id)?;
+                [&q.primary, &q.secondary]
+                    .into_iter()
+                    .filter(|w| {
+                        ciallopa_core::is_long_window(w.window_minutes)
+                            && w.resets_at.is_some_and(|t| {
+                                let reset = t.saturating_mul(1000);
+                                reset > now
+                                    && reset.abs_diff(c.resets_at_ms)
+                                        <= (ciallopa_core::RESET_TOLERANCE_SECS * 1000) as u64
+                            })
+                    })
+                    .max_by_key(|w| w.window_minutes == Some(i64::from(c.window_minutes)))?
+                    .estimate
+                    .capacity_credits
+                    .filter(|n| *n > 0.0)
+            });
+            let full = st.router.has_full_window(&a.id);
+            let cooling = st.router.cooling_until(&a.id).is_some();
+            (a.id, cycle, capacity, full, cooling)
+        })
+        .collect();
+    let keys: Vec<_> = cfg
+        .keys()
+        .into_iter()
+        .map(|key| {
+            let share = key.quota_share_percent;
+            let rows: Vec<_> = pool
+                .iter()
+                .map(|(id, cs, capacity, full, cooling)| {
+                    let cycle = cs.as_ref();
+                    let used = cycle.map(|c| {
+                        c.keys
+                            .iter()
+                            .find(|k| k.label == key.label)
+                            .map_or(0.0, |k| k.used_pct)
+                    });
+                    let budget = cycle
+                        .zip(share)
+                        .map(|(c, n)| c.distributable_pct * f64::from(n) / 100.0);
+                    let current = cycle.map(|c| c.current_used_pct);
+                    let long_full = current.is_some_and(|v| v >= 100.0);
+                    let full = share.is_some() && (*full || long_full);
+                    let spent = budget
+                        .zip(used)
+                        .is_some_and(|(b, u)| u >= b && (b > 0.0 || !full));
+                    KeyRow {
+                        account: id,
+                        used,
+                        budget,
+                        current,
+                        spent,
+                        full,
+                        temp: *cooling || (full && !long_full),
+                        available: !cooling && !spent && !full,
+                        capacity: *capacity,
+                        resets_at_ms: cycle.map(|c| c.resets_at_ms),
+                    }
+                })
+                .collect();
+            json!({"label":key.label, "admin":key.admin, "quota_share_percent":share,
+            "accounts":rows, "pool_share":pool_share(&rows,share.is_some())})
+        })
+        .collect();
+    Json(json!({"strategy":cfg.routing.strategy, "keys":keys}))
+}
+
+#[derive(serde::Serialize)]
+struct KeyRow<'a> {
+    account: &'a str,
+    used: Option<f64>,
+    budget: Option<f64>,
+    current: Option<f64>,
+    spent: bool,
+    full: bool,
+    temp: bool,
+    available: bool,
+    resets_at_ms: Option<i64>,
+    #[serde(skip)]
+    capacity: Option<f64>,
+}
+
+// Percentages describe each individual window. Only comparable credit capacities
+// can weight different utilization ratios across the pool.
+fn pool_share(rows: &[KeyRow<'_>], capped: bool) -> Value {
+    let n = rows.len();
+    let count = |f: fn(&KeyRow) -> bool| rows.iter().filter(|r| f(r)).count();
+    let out = count(|r| r.spent || r.current.is_some_and(|u| u >= 100.0));
+    let temp = count(|r| r.temp);
+    let open = count(|r| r.current.is_none());
+    let mut pool = json!({"n":n,"available":count(|r|r.available),"temp":temp,
+        "out":if capped {out} else {0},"open":open,"ratio":null,"reachable":null,
+        "range":null,"reach":null,"exact":false,"weighted":false,"credits":null});
+    let mut ratios = vec![];
+    let mut totals = Some([0.0; 3]);
+    for r in rows {
+        let (Some(b), Some(u), Some(current)) = (r.budget, r.used, r.current) else {
+            continue;
+        };
+        if b <= 0.0 {
+            continue;
+        }
+        let own = u.min(b);
+        let reachable = own + (b - own).min((100.0 - current).max(0.0));
+        ratios.push([own / b, reachable / b]);
+        totals = totals.zip(r.capacity).map(|([d, a, h], c)| {
+            [
+                d + c * b / 100.0,
+                a + c * own / 100.0,
+                h + c * reachable / 100.0,
+            ]
+        });
+    }
+    let kind = if !capped {
+        "unlimited"
+    } else if n == 0 {
+        "none"
+    } else if open > 0 {
+        "open"
+    } else if ratios.is_empty() {
+        "zero_budget"
+    } else {
+        let span = |i: usize| {
+            ratios.iter().fold([1.0_f64, 0.0_f64], |[lo, hi], r| {
+                [lo.min(r[i]), hi.max(r[i])]
+            })
+        };
+        let same = |[lo, hi]: [f64; 2]| hi - lo <= 1e-6;
+        let exact = same(span(0));
+        pool["exact"] = json!(exact);
+        if exact && same(span(1)) {
+            pool["ratio"] = json!(ratios[0][0]);
+            pool["reachable"] = json!(ratios[0][1]);
+            "ok"
+        } else if let Some([d, a, h]) = totals {
+            pool["weighted"] = json!(true);
+            pool["credits"] = json!({"budget":d,"used":a});
+            pool["ratio"] = json!(a / d);
+            pool["reachable"] = json!(h / d);
+            "ok"
+        } else {
+            pool["reach"] = json!(span(1));
+            if exact {
+                pool["ratio"] = json!(ratios[0][0]);
+                "ok"
+            } else {
+                pool["range"] = json!(span(0));
+                "unknown"
+            }
+        }
+    };
+    // Close ratios may compare equal. Only display 100% if every budget is actually spent.
+    let exhausted = !ratios.is_empty()
+        && rows
+            .iter()
+            .all(|r| !r.budget.is_some_and(|b| b > 0.0) || r.spent);
+    if let Some(ratio) = pool["ratio"].as_f64() {
+        let ratio = if exhausted {
+            1.0
+        } else {
+            ratio.clamp(0.0, 1.0 - f64::EPSILON)
+        };
+        pool["ratio"] = json!(ratio);
+        if let Some(t) = pool["reachable"].as_f64() {
+            pool["reachable"] = json!(t.clamp(ratio, 1.0));
+        }
+    }
+    let low = pool["reachable"]
+        .as_f64()
+        .or_else(|| pool["reach"][0].as_f64())
+        .unwrap_or(1.0);
+    let icon = if !capped || n == 0 {
+        None
+    } else if out == n || kind == "zero_budget" {
+        Some("lock")
+    } else if out > 0 || low < 1.0 - 1e-6 {
+        Some("alert")
+    } else if temp > 0 {
+        Some("clock")
+    } else {
+        None
+    };
+    pool["self_exhausted"] = json!(exhausted);
+    pool["icon"] = json!(icon);
+    pool["kind"] = json!(kind);
+    pool
 }
 
 async fn update(
@@ -659,4 +888,34 @@ mod login_tests {
         }
         assert!(logins.get("first").is_none());
     }
+}
+
+#[test]
+fn pool_requires_capacity_for_unequal_shares() {
+    let row = |used, capacity| KeyRow {
+        account: "example",
+        used: Some(used),
+        budget: Some(50.0),
+        current: Some(60.0),
+        spent: used >= 50.0,
+        full: false,
+        temp: false,
+        available: used < 50.0,
+        resets_at_ms: None,
+        capacity,
+    };
+    let mut rows = [row(50.0, Some(100.0)), row(0.0, None)];
+    let unknown = pool_share(&rows, true);
+    assert_eq!(unknown["kind"], "unknown");
+    assert_eq!(unknown["range"], json!([0.0, 1.0]));
+    assert!(unknown["ratio"].is_null());
+    rows[1].capacity = Some(300.0);
+    let weighted = pool_share(&rows, true);
+    assert_eq!(weighted["weighted"], true);
+    assert_eq!(weighted["ratio"], 0.25);
+    assert_eq!(weighted["reachable"], 0.85);
+    rows[1] = row(49.99999, None);
+    let near = pool_share(&rows, true);
+    assert_eq!(near["self_exhausted"], false);
+    assert!(near["ratio"].as_f64().is_some_and(|r| r < 1.0));
 }

@@ -48,7 +48,6 @@ struct UpLink {
     account: AccountId,
     gen: u64,
     request_id: Option<String>,
-    ext: Option<String>,
 }
 
 impl UpLink {
@@ -61,7 +60,6 @@ impl UpLink {
             account,
             gen,
             request_id: crate::errors::request_id(&quota),
-            ext: ext_answer(&quota),
         }
     }
 }
@@ -416,32 +414,9 @@ impl Session {
         }
     }
 
-    fn note_refusal(
-        &self,
-        kind: ciallopa_upstream::drain::RefusalKind,
-        limit: u64,
-        bytes: Option<u64>,
-        model: Option<&str>,
-    ) {
-        crate::refusal::note(
-            &self.st,
-            crate::refusal::Refusal {
-                kind,
-                ws: true,
-                key: self.ctx.key.as_deref(),
-                path: &self.ctx.path,
-                headers: &self.ctx.headers,
-                model: model.filter(|m| !m.is_empty()),
-                account: Some(&self.up.account.to_string()),
-                limit,
-                bytes,
-            },
-        );
-    }
-
     async fn send(&mut self, message: Message) -> Flow {
         let tracker = self.state.turn_mut().and_then(|t| t.tracker.as_mut());
-        match send_down(&mut self.down.tx, message, tracker, false).await {
+        match send_down(&mut self.down.tx, message, tracker).await {
             Ok(()) => Flow::Continue,
             Err(_) => Flow::Close(Close::ClientGone),
         }
@@ -526,7 +501,6 @@ impl Session {
         tracing::info!(from = %self.up.account, to = %replacement.account, code, "ws redialed before output");
         if let Some(tracker) = turn.tracker.as_mut() {
             tracker.obs_upstream_request_id(replacement.request_id.as_deref());
-            tracker.obs_ws_negotiation(self.ctx.ws_ext_down.as_deref(), replacement.ext.as_deref());
             if !matches!(why, Redial::ModelCooldown) || replacement.account != self.up.account {
                 tracker.replay(&self.up.account, &replacement.account, code);
             }
@@ -755,16 +729,6 @@ impl Session {
             }
             permit = crate::reqbody::reserve_message(&self.st, size).await;
             if permit.is_none() {
-                self.note_refusal(
-                    ciallopa_upstream::drain::RefusalKind::WsMsg,
-                    self.st
-                        .config
-                        .load()
-                        .max_buffered_body_mb
-                        .saturating_mul(1 << 20),
-                    Some(size as u64),
-                    Some(&self.route.model),
-                );
                 return match self.down.tx.send(busy_frame()).await {
                     Ok(()) => Flow::Continue,
                     Err(_) => Flow::Close(Close::ClientGone),
@@ -775,14 +739,6 @@ impl Session {
                 let slot = match self.st.upstream.drain.admit(limit) {
                     Ok(slot) => slot,
                     Err(ciallopa_upstream::drain::Refused::Busy) => {
-                        self.note_refusal(
-                            ciallopa_upstream::drain::RefusalKind::Inflight,
-                            limit as u64,
-                            None,
-                            head.as_ref()
-                                .and_then(|h| h.model.as_ref())
-                                .and_then(|m| m.as_str()),
-                        );
                         return match self.down.tx.send(busy_frame()).await {
                             Ok(()) => Flow::Continue,
                             Err(_) => Flow::Close(Close::ClientGone),
@@ -835,10 +791,6 @@ impl Session {
                             tr.accounts(&[], Some(&self.up.account));
                             tr.rec.status = 200;
                             tr.obs_upstream_request_id(self.up.request_id.as_deref());
-                            tr.obs_ws_negotiation(
-                                self.ctx.ws_ext_down.as_deref(),
-                                self.up.ext.as_deref(),
-                            );
                             tr
                         })
                 } else {
@@ -999,23 +951,17 @@ impl Session {
             turn.progress.activity();
             if let Some(tracker) = turn.tracker.as_mut() {
                 tracker.upstream_activity();
-                match &message {
-                    Message::Text(t) => tracker.obs_up_bytes(t.len()),
-                    Message::Binary(b) => tracker.obs_up_bytes(b.len()),
-                    _ => {}
-                }
             }
         }
         let mut classified = match &message {
             Message::Text(text) => Some(classify(None, text.as_str()).ws_view(text.as_str())),
             _ => None,
         };
-        let mut first_content = false;
         if let Some(ty) = classified.as_ref().and_then(|c| c.ty.as_deref()) {
             if let Some(turn) = self.state.turn_mut() {
                 turn.progress.event(ty);
                 if let Some(tracker) = turn.tracker.as_mut() {
-                    first_content = tracker.obs_event(ty);
+                    tracker.obs_event(ty);
                 }
             }
         }
@@ -1319,9 +1265,7 @@ impl Session {
                 let tracker = finished
                     .as_mut()
                     .or_else(|| self.state.turn_mut().and_then(|t| t.tracker.as_mut()));
-                send_down(&mut self.down.tx, message, tracker, first_content)
-                    .await
-                    .is_ok()
+                send_down(&mut self.down.tx, message, tracker).await.is_ok()
             }
             None => true,
         };
@@ -1387,32 +1331,16 @@ impl Session {
 
 /// Downstream send of a turn's message, observed on its tracker (`sink.send` completion:
 /// frame written and tungstenite's flush returned; not a client receive).
-async fn send_down<S>(
-    dtx: &mut S,
-    m: Message,
-    t: Option<&mut Tracker>,
-    first_content: bool,
-) -> Result<(), S::Error>
+async fn send_down<S>(dtx: &mut S, m: Message, t: Option<&mut Tracker>) -> Result<(), S::Error>
 where
     S: futures::Sink<Message> + Unpin,
 {
-    let n = match &m {
-        Message::Text(x) => Some(x.len()),
-        Message::Binary(b) => Some(b.len()),
-        _ => None,
-    };
-    let (r, blocked) = crate::downstream::timed(dtx.send(m)).await;
-    if let (Some(t), Some(n)) = (t, n) {
-        t.obs_ws_sent(n, blocked, r.is_ok(), first_content);
+    let data = matches!(m, Message::Text(_) | Message::Binary(_));
+    let result = dtx.send(m).await;
+    if let Some(t) = t.filter(|_| data) {
+        t.obs_ws_sent(result.is_ok());
     }
-    r
-}
-
-/// The `Sec-WebSocket-Extensions` value of a handshake response.
-fn ext_answer(h: &HeaderMap) -> Option<String> {
-    h.get(http::header::SEC_WEBSOCKET_EXTENSIONS)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+    result
 }
 
 enum WriteResult<T> {

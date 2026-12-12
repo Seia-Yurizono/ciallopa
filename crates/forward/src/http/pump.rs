@@ -448,12 +448,8 @@ impl<'a> BodyPump<'a> {
         if !prefix {
             if let Some(t) = self.trk.as_mut() {
                 t.upstream_activity();
-                if matches!(self.observer, Observer::Responses(_)) {
-                    t.obs_up_bytes(chunk.len());
-                }
             }
         }
-        let awaiting_content = self.trk.as_ref().is_some_and(|t| t.rec.ttft_ms.is_none());
         let attribution = self.attribution();
         let (out, report) = match &mut self.observer {
             Observer::Json(buf) => {
@@ -504,9 +500,7 @@ impl<'a> BodyPump<'a> {
                 t.error_body(&out);
             }
         }
-        let first_content =
-            awaiting_content && self.trk.as_ref().is_some_and(|t| t.rec.ttft_ms.is_some());
-        out.is_empty() || tx.send_chunk(Ok(out), first_content).await.is_ok()
+        out.is_empty() || tx.send(Ok(out)).await.is_ok()
     }
 
     fn observe_end(&mut self, result: &Finish) {
@@ -641,8 +635,7 @@ pub(crate) fn stream_body(
     let upstream_request_id = errors::request_id(&headers);
     let link = if let (true, Some(t)) = (sse, trk.as_mut()) {
         t.obs_upstream_request_id(upstream_request_id.as_deref());
-        t.obs_up_bytes(prefix.len());
-        let link = crate::downstream::DownLink::new(t.start);
+        let link = crate::downstream::DownLink::new();
         t.defer_to(link.clone());
         Some(link)
     } else {

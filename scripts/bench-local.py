@@ -92,10 +92,10 @@ def request(listen, path, method="GET", body=None, timeout=3):
 
 
 def runtime(listen):
-    status, _, body = request(listen, "/admin/v1/config")
+    status, _, body = request(listen, "/admin/v1/runtime")
     if status != 200:
         raise RuntimeError(f"admin readiness failed: HTTP {status}")
-    return json.loads(body)["runtime"]
+    return json.loads(body)
 
 
 def idle_after_warmup(listen):
@@ -234,10 +234,10 @@ def lifecycle_sanity(args, directory):
             "initial_http_200": first_status == 200,
             "slot_held_after_headers": held["inflight"] == 1,
             "overflow_is_gateway_busy": status == 503 and json.loads(body).get("error", {}).get("type") == "gateway_busy",
-            "retry_after_is_1": headers.get("retry-after") == "1",
+            "retry_after_is_3": headers.get("retry-after") == "3",
             "health_available": health == 200,
             "admin_available_at_capacity": occupied["inflight"] == 1,
-            "rejection_counted": occupied["rejected"] == held["rejected"] + 1,
+            "rejection_counted": sum(occupied["refused_by_reason"].values()) == sum(held["refused_by_reason"].values()) + 1,
             "slot_released_before_original_stream_end": after["inflight"] == 0,
             "new_request_completes": recovery["load"]["errors"] == 0,
         }
@@ -322,9 +322,9 @@ def main():
                     final = runtime(listen) if usage is not None else None
                     result.update({"kind": kind, "round": repeat + 1, "concurrency": concurrency,
                                    "usage": usage, "warmup": warmup["load"], "runtime_after": final,
-                                   "gateway_rejections": final["rejected"] - initial["rejected"] if final else None})
+                                   "gateway_rejections": sum(final["refused_by_reason"].values()) - sum(initial["refused_by_reason"].values()) if final else None})
                     if usage:
-                        status, _, body = request(listen, "/usage/v1/summary?range=1m")
+                        status, _, body = request(listen, f"/usage/v1/summary?from={int(time.time()*1000)-60_000}")
                         if status != 200:
                             raise RuntimeError("usage recorder unavailable after the measurement")
                         result["recorder_after_load"] = json.loads(body)["recorder"]

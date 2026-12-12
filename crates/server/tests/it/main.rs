@@ -12,7 +12,6 @@ mod forward_policy;
 mod http;
 mod model_unsupported_failover;
 mod models_catalog;
-mod prices;
 mod reset_credits;
 mod runtime_api;
 mod settings;

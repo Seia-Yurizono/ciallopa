@@ -34,9 +34,9 @@ impl BodyFailure {
             (Failure::TooLarge, false) => ErrorCode::ErrorBodyTooLarge.as_str(),
             (Failure::Read, false) => ErrorCode::ErrorBodyRead.as_str(),
             (Failure::Decode, _) => ErrorCode::ResponseDecodeError.as_str(),
-            (Failure::Timeout, true) => "models_body_timeout",
-            (Failure::TooLarge, true) => "models_body_too_large",
-            (Failure::Read, true) => "models_body_read",
+            (Failure::Timeout, true) => ErrorCode::ModelsBodyTimeout.as_str(),
+            (Failure::TooLarge, true) => ErrorCode::ModelsBodyTooLarge.as_str(),
+            (Failure::Read, true) => ErrorCode::ModelsBodyRead.as_str(),
         }
     }
 

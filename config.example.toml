@@ -67,10 +67,8 @@ cooldown_wait_secs = 20
 enabled = true
 path = "~/.ciallopa/usage.db"
 retention_days = 90   # default 90; 0 = keep forever (requests + error details)
-# Notional cost uses this price table. It is filled on request only: settings page, section
-# 「价格」, or `ciallopa prices sync --write`, from the dataset at prices_source.
+# Local price table for notional costs. Changes reload automatically.
 # prices = "~/.ciallopa/prices.toml"
-# prices_source = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
 [ui]
 enabled = true

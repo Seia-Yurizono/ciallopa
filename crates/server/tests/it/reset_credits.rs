@@ -24,8 +24,6 @@ use tokio::sync::oneshot;
 const KEY: &str = "sk-cpa-0123456789abcdef";
 const RIN_KEY: &str = "sk-rin-0123456789abcdef";
 
-// QUOTA_LAST is process-global; serialize quota-refresh tests and clear it first.
-
 /// Records calls to clear usage-limit cooldowns.
 #[derive(Default)]
 struct NoRoute(Mutex<Vec<String>>);
@@ -219,12 +217,7 @@ struct Env {
     _dir: tempfile::TempDir,
 }
 
-async fn serve(app: Router) -> std::net::SocketAddr {
-    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a = ln.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(ln, app).await.unwrap() });
-    a
-}
+use super::support::{app_state, http_client, serve};
 
 async fn env(allow: bool) -> Env {
     env_cfg(allow, false).await
@@ -264,27 +257,19 @@ async fn env_with_router(
     let usage =
         usage_enabled.then(|| ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap());
     let router = Arc::new(NoRoute::default());
-    let state = AppState {
-        accounts: Arc::new(Store::with_accounts(
-            ["a", "b"]
-                .into_iter()
-                .map(|id| Account {
-                    id: id.into(),
-                    email: Some(format!("{id}@example.test")),
-                    chatgpt_account_id: Some(format!("acct-{id}")),
-                    plan_type: None,
-                    priority: 0,
-                    weight: 1,
-                    disabled: id == "b",
-                })
-                .collect(),
-        )),
-        router: routing.unwrap_or_else(|| router.clone()),
-        upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
+    let store = Store::new(&["a", "b"]);
+    store.update(|accounts| {
+        for a in accounts {
+            a.email = Some(format!("{}@example.test", a.id));
+            a.disabled = a.id == "b";
+        }
+    });
+    let state = app_state(
+        cfg,
+        Arc::new(store),
+        routing.unwrap_or_else(|| router.clone()),
         usage,
-        config: Arc::new(cfg.into()),
-        egress: Default::default(),
-    };
+    );
     let s = ciallopa::settings::Settings::new(state.clone(), None, None);
     let rc = s.reset_credits();
     let p = serve(ciallopa::build_app_with(s)).await;
@@ -294,7 +279,7 @@ async fn env_with_router(
         router,
         st: state,
         rc,
-        http: reqwest::Client::new(),
+        http: http_client(),
         _dir: dir,
     }
 }
@@ -1023,7 +1008,7 @@ async fn quota_auto_forget_on_account_removal_via_switch_off() {
 }
 
 #[tokio::test]
-async fn quota_shows_credits_and_estimate_reset_round_trip() {
+async fn quota_shows_purchased_credits() {
     let e = env(false).await;
     e.mock.usage.lock().unwrap().push_back(json!({
         "plan_type": "pro",
@@ -1063,81 +1048,6 @@ async fn quota_shows_credits_and_estimate_reset_round_trip() {
     assert_eq!(credits["has_credits"], true, "{credits}");
     assert_eq!(credits["unlimited"], false, "{credits}");
     assert_eq!(credits["balance"], 812.5, "{credits}");
-
-    let url = |acct: &str| format!("/admin/v1/accounts/{acct}/quota-estimate/reset");
-    let status = |r: reqwest::Response| r.status().as_u16();
-    // Confirmation, window and JSON are required; unknown accounts are refused.
-    for (acct, body, want) in [
-        ("a", json!({"window": "primary", "confirm": "b"}), 400),
-        ("a", json!({"window": "monthly", "confirm": "a"}), 400),
-        ("a", json!({"confirm": "a"}), 422),
-        ("zz", json!({"window": "all", "confirm": "zz"}), 404),
-    ] {
-        assert_eq!(status(post(url(acct), body).await.unwrap()), want, "{acct}");
-    }
-    let s = e
-        .http
-        .post(format!("{}{}", e.base, url("a")))
-        .bearer_auth(KEY)
-        .header("content-type", "text/plain")
-        .body(r#"{"window":"all","confirm":"a"}"#)
-        .send()
-        .await
-        .unwrap();
-    assert!(matches!(s.status().as_u16(), 400 | 415), "{}", s.status());
-    let s = e
-        .http
-        .post(format!("{}{}", e.base, url("a")))
-        .json(&json!({"window": "all", "confirm": "a"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(s.status(), 401);
-    // b is configured but never observed: nothing to reset.
-    assert_eq!(
-        status(
-            post(url("b"), json!({"window": "all", "confirm": "b"}))
-                .await
-                .unwrap()
-        ),
-        404
-    );
-
-    let done: Value = post(url("a"), json!({"window": "primary", "confirm": "a"}))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(done["windows"], json!(["primary"]), "{done}");
-    let epoch = done["epoch_id"].as_i64().unwrap();
-    let h = e.get("/usage/v1/quota/history").await;
-    let ep = &h["accounts"][0]["epochs"][0];
-    assert_eq!(ep["id"], epoch, "{h}");
-    assert_eq!(ep["active"], true, "{h}");
-    let q = e.get("/usage/v1/quota").await;
-    let a = q["accounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["quota"]["observed_by"] == "manual")
-        .unwrap();
-    assert_eq!(
-        a["quota"]["primary"]["estimate"]["since_ms"], done["from_ms"],
-        "{a}"
-    );
-
-    let undo = format!("/admin/v1/accounts/a/quota-estimate/reset/{epoch}/undo");
-    let r: Value = post(undo.clone(), json!({}))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r["undone"], 1, "{r}");
-    assert_eq!(status(post(undo, json!({})).await.unwrap()), 404);
-    let h = e.get("/usage/v1/quota/history").await;
-    assert_eq!(h["accounts"][0]["epochs"][0]["active"], false, "{h}");
 }
 
 fn week(pct: f64, reset: SystemTime) -> QuotaSnapshot {

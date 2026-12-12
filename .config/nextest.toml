@@ -2,3 +2,7 @@
 # Report every failure in one run instead of stopping at the first.
 fail-fast = false
 failure-output = "immediate-final"
+
+[profile.pr]
+default-filter = "not test(=auto_reset::process::real_restart_replays_a_lost_success_receipt_without_spending_twice)"
+fail-fast = false

@@ -1405,40 +1405,9 @@ async fn checks_after_relist() {
 #[cfg(unix)]
 mod process {
     use super::*;
-    use std::path::{Path, PathBuf};
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader, Lines};
-    use tokio::process::{Child, ChildStderr, Command};
-
-    type Logs = Lines<BufReader<ChildStderr>>;
-
-    async fn wait_log(logs: &mut Logs, text: &str, wait_secs: u64) {
-        tokio::time::timeout(Duration::from_secs(wait_secs), async {
-            while let Some(line) = logs.next_line().await.unwrap() {
-                if line.contains(text) {
-                    return;
-                }
-            }
-            panic!("server exited before logging {text}");
-        })
-        .await
-        .expect("bounded wait for server lifecycle event");
-    }
-
-    async fn start(config: &Path) -> (Child, Logs) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ciallopa"))
-            .arg("-c")
-            .arg(config)
-            .arg("serve")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
-        wait_log(&mut logs, "ciallopa listening", 10).await;
-        (child, logs)
-    }
+    use crate::support::{start_server_with_logs, wait_log};
+    use std::path::PathBuf;
+    use tokio::process::Child;
 
     async fn stop(mut child: Child) {
         let pid = child.id().unwrap() as libc::pid_t;
@@ -1451,7 +1420,7 @@ mod process {
         assert!(status.success());
     }
 
-    fn config_file(e: &Env) -> (PathBuf, std::net::SocketAddr) {
+    fn config_file(e: &Env) -> PathBuf {
         let auth = e._dir.path().join("process-auth");
         std::fs::create_dir(&auth).unwrap();
         std::fs::write(
@@ -1459,21 +1428,18 @@ mod process {
             r#"{"type":"codex","email":"a@example.test","access_token":"fake-process-token","account_id":"acct-a","expired":"2099-01-01T00:00:00Z"}"#,
         )
         .unwrap();
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = reservation.local_addr().unwrap();
         let path = e._dir.path().join("process.toml");
         std::fs::write(
             &path,
             format!(
                 r#"
-listen = "{addr}"
+listen = "127.0.0.1:0"
 instance_id = "process-test"
 api_keys = [{{label = "admin", key = "{KEY}", admin = true}}]
 upstream = "{}"
 auth_dir = "{}"
 [usage]
 path = "{}"
-prices_source = ""
 [ui]
 allow_config_write = true
 reset_credits_refresh_mins = 0
@@ -1491,15 +1457,14 @@ level = "info"
         e.mock.credits.lock().unwrap()[1].2 = (ciallopa_usage::now_ms() / 1000 + 5 * 60) * 1000;
         // The fixture's in-process switch stays off; only the real binary may consume.
         assert!(!e.rc.auto().is_on("a"));
-        drop(reservation);
-        (path, addr)
+        path
     }
 
     #[tokio::test]
     async fn graceful_restart_flushes_the_switch_and_runs_the_background_sweep() {
         let e = env().await;
-        let (path, addr) = config_file(&e);
-        let (child, _logs) = start(&path).await;
+        let path = config_file(&e);
+        let (child, addr, _logs) = start_server_with_logs(&path, &[]).await;
         let response = e
             .http
             .post(format!(
@@ -1527,7 +1492,7 @@ level = "info"
             Some(r#"["a"]"#)
         );
 
-        let (child, mut logs) = start(&path).await;
+        let (child, _, mut logs) = start_server_with_logs(&path, &[]).await;
         wait_log(&mut logs, "auto reset-card used before expiry", 35).await;
         stop(child).await;
         assert_eq!(e.consumes().len(), 1);
@@ -1548,7 +1513,7 @@ level = "info"
     #[tokio::test]
     async fn real_restart_replays_a_lost_success_receipt_without_spending_twice() {
         let e = env().await;
-        let (path, _addr) = config_file(&e);
+        let path = config_file(&e);
         let rec = e.st.usage.as_ref().unwrap();
         rec.kv_set("reset_credits_auto_accounts", r#"["a"]"#)
             .unwrap();
@@ -1558,13 +1523,13 @@ level = "info"
             .lock()
             .unwrap()
             .push_back(ConsumeFault::ResetThenDisconnect);
-        let (child, mut logs) = start(&path).await;
+        let (child, _, mut logs) = start_server_with_logs(&path, &[]).await;
         wait_log(&mut logs, "auto reset-card attempt not done", 35).await;
         stop(child).await;
         let pending = rec.reset_pending("a").await.unwrap().unwrap();
         assert_eq!(e.resets().len(), 1);
 
-        let (child, mut logs) = start(&path).await;
+        let (child, _, mut logs) = start_server_with_logs(&path, &[]).await;
         wait_log(&mut logs, "auto reset-card: card ended", 75).await;
         stop(child).await;
         let requests = e.consumes();

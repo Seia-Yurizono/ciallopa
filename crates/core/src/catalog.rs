@@ -126,6 +126,13 @@ catalog! {
     UpstreamWsSendError, "upstream_ws_send_error", "network", [is_local], "发往上游失败", "could not forward the client frame to the upstream websocket";
     UpstreamWsTooBig, "upstream_ws_too_big", "upstream", [is_local, is_request], "消息超过上游上限", "upstream websocket closed with 1009: the message is over the upstream size limit", "上游以 1009 关闭：这条 WS 消息超过上游的大小上限（目前约 16 MiB）。不算订阅故障，不冷却也不换号；新版 Codex 会改走 HTTP";
     ObservationIncomplete, "observation_incomplete", "local", [is_local], "观测不完整", "response observation did not finish", "响应已透传，但事件超过网关的有界观测范围，无法确认最终业务结果。未报告的用量不是零，未知结果不计为失败或客户端取消";
+    GatewayBusy, "gateway_busy", "local", [is_local], "网关繁忙", "Gateway is busy; retry shortly.";
+    ModelsTimeout, "models_timeout", "local", [is_local], "模型目录超时", "model catalog refresh timed out";
+    ModelsUnavailable, "models_unavailable", "local", [is_local], "模型目录不可用", "no model catalog available";
+    ModelsEncodeError, "models_encode_error", "local", [is_local], "模型目录编码失败", "failed to encode model catalog";
+    ModelsBodyTimeout, "models_body_timeout", "network", [is_local], "读取模型目录超时", "timed out reading model catalog";
+    ModelsBodyTooLarge, "models_body_too_large", "local", [is_local], "模型目录过大", "model catalog exceeded the size limit";
+    ModelsBodyRead, "models_body_read", "network", [is_local], "模型目录读取中断", "failed to read model catalog";
     Internal, "internal", "local", [is_local], "网关内部错误", "internal forwarding error";
     // Upstream
     UsageLimitReached, "usage_limit_reached", "upstream", [is_quota], "额度用尽", "Quota exhausted";

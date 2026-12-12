@@ -17,27 +17,22 @@ sudo stat -c '%U:%G %a %n' /etc/ciallopa /var/lib/ciallopa
 # No config yet: the unit's condition keeps it inactive, the binary points at init.
 sudo systemctl start ciallopa
 test "$(systemctl is-active ciallopa || true)" = inactive
-# Without -c on a machine with the package: points at the package's config, not ./config.toml.
-if ciallopa 2>err; then exit 1; fi
-grep -q "The ciallopa service uses /etc/ciallopa/config.toml" err
-grep -q 'sudo systemctl start ciallopa' err
-grep -q 'sudo ciallopa -c /etc/ciallopa/config.toml init' err
-# init without sudo cannot write /etc/ciallopa and says to use sudo.
+if ciallopa -c "$CFG" 2>err; then exit 1; fi
+grep -q "Create a config with ciallopa -c $CFG init" err
+# An unprivileged user cannot create the service configuration.
 if ciallopa -c "$CFG" init 2>err; then exit 1; fi
-grep -q 'permission denied' err
-grep -q 'sudo ciallopa -c /etc/ciallopa/config.toml init' err
+grep -qi 'permission denied' err
 
 sudo ciallopa -c "$CFG" init | tee init.out >/dev/null
 KEY=$(grep -oE 'sk-cpa-[0-9a-f]{48}' init.out | sed -n '1p')
 test -n "$KEY"
-grep -q 'sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c /etc/ciallopa/config.toml login' init.out
+grep -q "Created $CFG" init.out
 test "$(sudo stat -c '%U:%G %a' "$CFG")" = "ciallopa:ciallopa 600"
 if sudo ciallopa -c "$CFG" init 2>err; then exit 1; fi
 grep -q 'already exists; not overwritten' err
-# The config exists but this user cannot read it: says so and names the service-user command.
+# The service config must remain private.
 if ciallopa -c "$CFG" login 2>err; then exit 1; fi
-grep -q 'cannot read /etc/ciallopa/config.toml: permission denied' err
-grep -q 'sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c /etc/ciallopa/config.toml login' err
+grep -qi "cannot read $CFG: permission denied" err
 # login as root is refused with the right command; as the service user it names the auth dir
 # first (the unreachable issuer stops it before any device-code request).
 if sudo ciallopa -c "$CFG" login 2>err; then exit 1; fi

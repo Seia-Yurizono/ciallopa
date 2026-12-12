@@ -38,20 +38,6 @@ pub(crate) async fn handler(
     let slot = match st.upstream.drain.ws_slot(ws_limit) {
         Ok(s) => s,
         Err(r) => {
-            crate::refusal::note(
-                &st,
-                crate::refusal::Refusal {
-                    kind: ciallopa_upstream::drain::RefusalKind::Ws,
-                    ws: true,
-                    key: crate::key_label(&key),
-                    path: uri.path(),
-                    headers: &headers,
-                    model: None,
-                    account: None,
-                    limit: ws_limit as u64,
-                    bytes: None,
-                },
-            );
             return crate::admission::refused(r);
         }
     };
@@ -114,14 +100,9 @@ pub(crate) async fn handler(
         headers,
         key: crate::key_label(&key).map(str::to_string),
         preparation_limit,
-        ws_ext_down: None,
     };
     let hs_headers = resp_headers.clone();
     let compression = st.config.load().ws_compression;
-    let ctx = Ctx {
-        ws_ext_down: ws.agreed_ext(compression),
-        ..ctx
-    };
     let drain = st.upstream.drain.clone();
     let close_grace = timing::scale(&st, Duration::from_secs(2));
     let advertised = advertised_max_message(&resp_headers, max_message);
@@ -210,8 +191,6 @@ struct Ctx {
     /// Client key label (usage log).
     key: Option<String>,
     preparation_limit: Duration,
-    /// permessage-deflate answer sent to the client (None = not agreed).
-    ws_ext_down: Option<String>,
 }
 
 #[cfg(test)]

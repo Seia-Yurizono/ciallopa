@@ -13,8 +13,6 @@ mod image_events;
 mod images;
 mod limits;
 mod models;
-pub mod occupancy;
-mod refusal;
 mod reqbody;
 mod response_body;
 mod sse;

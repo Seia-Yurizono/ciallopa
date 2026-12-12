@@ -17,7 +17,6 @@ enabled = true
 path = "$CASE/usage.db"
 prices = "$CASE/prices.toml"
 retention_days = 0
-prices_source = ""
 [ui]
 reset_credits_refresh_mins = 0
 [log]

@@ -166,28 +166,23 @@ async fn doctor_reports_without_writing_or_leaking() {
     assert_eq!(report["schema_version"], 1);
     let want = [
         ("config.parse", "pass"),
-        ("config.perm", "warn"), // 0644 with an api key
         ("paths.auth_dir", "pass"),
-        ("paths.data_dir", "pass"),
         ("db.open", "pass"),
-        ("db.schema", "pass"),
-        ("db.quick_check", "pass"),
-        ("db.wal_size", "pass"),
-        ("db.disk_free", "pass"),
-        ("egress.proxy", "pass"),
         ("egress.connect", "pass"),
-        ("upstream.tls", "skip"), // plain http mock
-        ("upstream.clock", "pass"),
         ("upstream.ws", "pass"),     // 401 without credentials
         ("accounts.expiry", "fail"), // codex-gone: expired, no refresh token
-        ("accounts.state", "skip"),  // no service listening
     ];
     for (id, s) in want {
         assert_eq!(status(&report, id), s, "{id}: {report:#}");
     }
     assert_eq!(report["checks"].as_array().unwrap().len(), want.len());
     assert_eq!(code, 1, "a failing check exits 1");
-    let expiry = &report["checks"][14];
+    assert_eq!(
+        report["checks"][2]["evidence"]["schema"],
+        ciallopa_usage::SCHEMA_VERSION
+    );
+    assert_eq!(report["checks"][2]["evidence"]["quick_check"], true);
+    let expiry = &report["checks"][5];
     assert!(expiry["detail"].as_str().unwrap().contains("codex-gone"));
     assert!(!expiry["detail"].as_str().unwrap().contains("codex-ok"));
 
@@ -195,7 +190,7 @@ async fn doctor_reports_without_writing_or_leaking() {
     let (code_h, human) = doctor(&config, &["-v"]).await;
     assert_eq!(code_h, 1);
     assert!(
-        human.contains("problem:") && human.contains("next:"),
+        human.contains("codex-gone") && human.contains("Account expiry"),
         "{human}"
     );
     for secret in [ADMIN_KEY, REFRESH, "doctor-signature"] {
@@ -216,41 +211,15 @@ async fn doctor_reports_without_writing_or_leaking() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn doctor_reads_a_running_service_and_a_missing_config_fails() {
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader};
     let dir = tempfile::tempdir().unwrap();
     let (upstream, _) = mock_upstream().await;
     let port = free_port();
     let config = fixture(dir.path(), &upstream, port);
-    let mut serve = tokio::process::Command::new(env!("CARGO_BIN_EXE_ciallopa"))
-        .arg("-c")
-        .arg(&config)
-        .arg("serve")
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(serve.stderr.take().unwrap()).lines();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(l) = lines.next_line().await.unwrap() {
-            if l.contains("ciallopa listening") {
-                return;
-            }
-        }
-        panic!("serve exited early");
-    })
-    .await
-    .unwrap();
-
+    let (_serve, _) = super::support::start_server(&config, &[]).await;
     let (_, out) = doctor(&config, &["--json"]).await;
     let report: Value = serde_json::from_str(&out).unwrap();
     // The service's -wal/-shm exist: a plain read-only open reads the live database.
     assert_eq!(status(&report, "db.open"), "pass", "{report:#}");
-    assert_eq!(status(&report, "db.schema"), "pass");
-    // Both accounts are `normal` for the service: it does not look at token expiry.
-    assert_eq!(status(&report, "accounts.state"), "pass", "{report:#}");
     assert!(!out.contains(ADMIN_KEY));
 
     let (code, out) = doctor(&dir.path().join("missing.toml"), &["--json"]).await;

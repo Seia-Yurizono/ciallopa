@@ -1,6 +1,6 @@
 //! Live settings: reload pipeline (hot apply, pending restart, rejected reload unchanged,
 //! live WebSocket kept), admin config API (ETag / If-Match, write switch, comment-preserving
-//! write-back, key management, audit) and account management (removal cleanup).
+//! write-back, key management) and account management (removal cleanup).
 #![allow(clippy::unwrap_used)]
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::{response::Response, routing::get, Router};
@@ -28,12 +28,7 @@ async fn up_ws(ws: WebSocketUpgrade) -> Response {
     })
 }
 
-async fn serve(app: Router) -> String {
-    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = ln.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(ln, app).await.unwrap() });
-    addr.to_string()
-}
+use super::support::{app_state, http_client, serve};
 
 async fn wait_until<F, Fut>(mut ready: F)
 where
@@ -73,6 +68,10 @@ fn base(up: &str, auth: &std::path::Path, extra: &str) -> String {
 }
 
 async fn env(extra: &str) -> Env {
+    setup(extra, false).await
+}
+
+async fn setup(extra: &str, usage_enabled: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let auth = dir.path().join("auths");
     std::fs::create_dir_all(&auth).unwrap();
@@ -93,22 +92,27 @@ async fn env(extra: &str) -> Env {
     )
     .await;
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, base(&up, &auth, extra)).unwrap();
+    let mut text = base(&up, &auth, extra);
+    if usage_enabled {
+        text = text.replace(
+            "enabled = false",
+            &format!(
+                "enabled = true\npath = '{}'",
+                dir.path().join("usage.db").display()
+            ),
+        );
+    }
+    std::fs::write(&path, text).unwrap();
     let cfg = Config::load(&path).unwrap();
-    let upstream = Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap());
     let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
-    let state = AppState {
-        accounts: Arc::new(
-            ciallopa_auth::FileAccountStore::open(auth.clone())
-                .await
-                .unwrap(),
-        ),
-        router: router.clone(),
-        upstream: upstream.clone(),
-        usage: None,
-        config: Arc::new(cfg.into()),
-        egress: Default::default(),
-    };
+    let usage = usage_enabled.then(|| ciallopa_usage::Recorder::open(&cfg.usage).unwrap());
+    let accounts = Arc::new(
+        ciallopa_auth::FileAccountStore::open(auth.clone())
+            .await
+            .unwrap(),
+    );
+    let state = app_state(cfg, accounts, router.clone(), usage);
+    let upstream = state.upstream.clone();
     let settings = Settings::new(state, Some(path.clone()), None);
     settings.init_known_accounts().await;
     let proxy = serve(ciallopa::build_app_with(settings.clone())).await;
@@ -121,7 +125,7 @@ async fn env(extra: &str) -> Env {
         router,
         settings,
         _dir: dir,
-        http: reqwest::Client::new(),
+        http: http_client(),
     }
 }
 
@@ -462,7 +466,7 @@ async fn rejected_reload_leaves_running_config_unchanged() {
 }
 
 #[tokio::test]
-async fn write_api_switch_etag_comments_keys_and_audit() {
+async fn write_api_switch_etag_comments_keys() {
     let e = env("").await;
     let (_, etag) = e.config().await;
     let put = |etag: &str| {
@@ -596,18 +600,6 @@ async fn write_api_switch_etag_comments_keys_and_audit() {
         .await
         .unwrap();
     assert_eq!(gone.status(), 401);
-    // audit (no secrets)
-    let a: Value = e
-        .req(reqwest::Method::GET, "/admin/v1/config/audit")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let s = a.to_string();
-    assert!(s.contains("routing.strategy") && s.contains("key-add"));
-    assert!(!s.contains(&k) && !s.contains("0123456789abcdef"));
 }
 
 #[tokio::test]
@@ -1181,25 +1173,9 @@ async fn refresh_range_old_value_and_write() {
 }
 
 #[tokio::test]
-async fn audit_tail_seeks_past_large_older_entries() {
-    let e = env("").await;
-    let audit_path = PathBuf::from(format!("{}.audit.jsonl", e.path.display()));
-    let older = json!({"padding": "卡".repeat(100_000)});
-    std::fs::write(
-        &audit_path,
-        format!("{older}\n{{\"event\":1}}\n{{\"event\":2}}\n"),
-    )
-    .unwrap();
-    assert_eq!(
-        e.settings.audit_tail(2),
-        vec![json!({"event": 2}), json!({"event": 1})]
-    );
-}
-
-#[tokio::test]
 async fn disabled_usage_still_authenticates_and_config_identifies_current_key() {
     let e = env("").await;
-    let url = e.url("/usage/v1/summary?range=1m");
+    let url = e.url("/usage/v1/summary");
     let invalid = e
         .http
         .get(&url)
@@ -1333,20 +1309,10 @@ async fn key_limits_hot_reload_with_masking_etag_and_plain_key_conversion() {
     assert!(!std::fs::read_to_string(&e.path)
         .unwrap()
         .contains("quota_share_percent = 50"));
-    let audit: Value = e
-        .req(Method::GET, "/admin/v1/config/audit")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(audit["entries"][0]["action"], "admin:key-limit");
-    assert!(!audit.to_string().contains(plain));
 }
 
 #[tokio::test]
-async fn accounts_and_doctor_keep_model_only_cooldowns_healthy() {
+async fn accounts_keep_model_only_cooldowns_healthy() {
     use reqwest::Method;
     let e = env("").await;
     let id = "a".to_string();
@@ -1407,12 +1373,6 @@ async fn accounts_and_doctor_keep_model_only_cooldowns_healthy() {
     let until = models[1]["until_ms"].as_i64().unwrap();
     assert!(until > ciallopa_usage::now_ms() + 43_000_000);
 
-    let cfg = std::fs::read_to_string(&e.path).unwrap();
-    std::fs::write(&e.path, format!("listen = \"{}\"\n{cfg}", e.proxy)).unwrap();
-    let (checks, _) = ciallopa::doctor::collect(&e.path, false).await;
-    let check = checks.iter().find(|c| c.id == "accounts.state").unwrap();
-    assert_eq!(check.status, ciallopa::doctor::Status::Pass, "{check:?}");
-    assert_eq!(check.detail, "2 of 2 accounts serving");
     let clear: Value = e
         .req(Method::POST, "/admin/v1/accounts/a/clear-cooldown")
         .json(&json!({}))
@@ -1489,4 +1449,31 @@ async fn credits_toml_reloads_and_rejects_invalid() {
         ciallopa_usage::credits::credits(Some("gpt-6.9-custom"), ciallopa_usage::Tier::Standard, u),
         None
     );
+}
+
+#[tokio::test]
+async fn local_prices_reload_and_reject_invalid_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("prices.toml");
+    let e = setup(&format!("prices = '{}'\n", path.display()), true).await;
+    let _watcher = ciallopa::settings::spawn_watcher(e.settings.clone()).unwrap();
+    let status = || async {
+        e.req(reqwest::Method::GET, "/admin/v1/prices")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(status().await["models"], 0);
+    std::fs::write(
+        &path,
+        "[[model]]\nmodel='demo'\nin=2.0\nout=4.0\ncustom=true\n",
+    )
+    .unwrap();
+    wait_until(|| async { status().await["models"] == 1 }).await;
+    std::fs::write(&path, "[[model]]\nmodel='demo'\nin=-2.0\nout=4.0\n").unwrap();
+    assert_eq!(e.reload().await.status(), 422);
+    assert_eq!(status().await["custom"][0]["in"], 2.0);
 }

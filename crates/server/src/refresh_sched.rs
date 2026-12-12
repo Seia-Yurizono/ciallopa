@@ -4,13 +4,118 @@
 //! Each key (an account, or one key for a whole round) gets its own next time, drawn
 //! uniformly in `[min, max]` minutes after the previous run. A key seen for the first time
 //! (server start, an account newly switched on, the timer just turned on) also waits a random
-//! `[min, max]`, so keys never start in lockstep. State is in memory only — nothing is written
-//! to disk; a restart simply draws new times.
+//! `[min, max]`, so keys never start in lockstep. Timers restart with fresh draws.
+//! Only explicit opt-ins are persisted, independently for each automatic action.
 //!
 //! Time is plain milliseconds from any monotonic origin and the RNG is passed in, so the logic
 //! is unit-tested without a runtime or a real clock.
 use rand::Rng;
 use std::collections::{BTreeSet, HashMap};
+
+use ciallopa_usage::Recorder;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const PERSIST_DEBOUNCE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Flags {
+    on: BTreeSet<String>,
+    gen: u64,
+    saved: u64,
+}
+
+struct SwitchInner {
+    key: &'static str,
+    flags: Mutex<Flags>,
+    saving: Mutex<()>,
+    dirty: Notify,
+    wake: Arc<Notify>,
+}
+
+/// Persisted opt-in account switches. Each instance owns its wakeup and flush state.
+#[derive(Clone)]
+pub struct Switches(Arc<SwitchInner>);
+
+impl Switches {
+    pub(crate) fn new(key: &'static str) -> Self {
+        Self(Arc::new(SwitchInner {
+            key,
+            flags: Default::default(),
+            saving: Default::default(),
+            dirty: Notify::new(),
+            wake: Arc::new(Notify::new()),
+        }))
+    }
+    fn flags(&self) -> std::sync::MutexGuard<'_, Flags> {
+        self.0.flags.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn is_on(&self, id: &str) -> bool {
+        self.flags().on.contains(id)
+    }
+    pub fn set(&self, id: &str, on: bool) -> bool {
+        let mut f = self.flags();
+        let changed = if on {
+            f.on.insert(id.to_string())
+        } else {
+            f.on.remove(id)
+        };
+        if changed {
+            f.gen += 1;
+            drop(f);
+            self.0.dirty.notify_one();
+            self.0.wake.notify_one();
+        }
+        changed
+    }
+    pub fn ids(&self) -> Vec<String> {
+        self.flags().on.iter().cloned().collect()
+    }
+    pub(crate) fn wake(&self) -> Arc<Notify> {
+        self.0.wake.clone()
+    }
+    pub(crate) fn load(&self, rec: &Recorder) {
+        match rec.kv_get(self.0.key) {
+            Ok(Some(v)) => self.flags().on = serde_json::from_str(&v).unwrap_or_default(),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(key = self.0.key, error = %e, "account switches not loaded"),
+        }
+    }
+    /// Also used at shutdown, before the usage database is closed.
+    pub fn flush(&self, rec: &Recorder) {
+        // Serialize the snapshot and write together: an older debounce write must not
+        // overwrite a newer shutdown flush.
+        let _save = self.0.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let (gen, value) = {
+            let f = self.flags();
+            if f.gen == f.saved {
+                return;
+            }
+            (
+                f.gen,
+                serde_json::to_string(&f.on).expect("string set serializes"),
+            )
+        };
+        match rec.kv_set(self.0.key, &value) {
+            Ok(()) => self.flags().saved = gen,
+            Err(e) => tracing::warn!(key = self.0.key, error = %e, "account switches not saved"),
+        }
+    }
+    pub(crate) fn spawn_persist(&self, rec: Arc<Recorder>) -> tokio::task::JoinHandle<()> {
+        let a = self.clone();
+        tokio::spawn(async move {
+            loop {
+                a.0.dirty.notified().await;
+                tokio::time::sleep(PERSIST_DEBOUNCE).await;
+                let (a, r) = (a.clone(), rec.clone());
+                if let Err(e) = tokio::task::spawn_blocking(move || a.flush(&r)).await {
+                    tracing::warn!(error = %e, "account switches not saved");
+                }
+            }
+        })
+    }
+}
 
 const MIN_MS: u64 = 60_000;
 
@@ -89,32 +194,26 @@ impl Schedule {
 }
 
 /// Both read-only pollers share scheduling and wake immediately after a switch/reload.
-pub(crate) fn spawn_scheduled<R, K, KF, F, FF>(
-    wake: std::sync::Arc<tokio::sync::Notify>,
+pub(crate) fn spawn_scheduled<R, K, F, FF>(
+    wake: Arc<Notify>,
     range: R,
     keys: K,
     run: F,
 ) -> tokio::task::JoinHandle<()>
 where
     R: Fn() -> Option<(u64, u64)> + Send + 'static,
-    K: Fn() -> KF + Send + 'static,
-    KF: std::future::Future<Output = Vec<String>> + Send,
+    K: Fn() -> Vec<String> + Send + 'static,
     F: Fn(Vec<String>) -> FF + Send + 'static,
     FF: std::future::Future<Output = ()> + Send,
 {
     tokio::spawn(async move {
         use rand::SeedableRng;
-        use std::time::Duration;
         let start = tokio::time::Instant::now();
         let mut rng = rand::rngs::StdRng::from_rng(&mut rand::rng());
         let mut schedule = Schedule::default();
         loop {
             let range = range();
-            let ids = if range.is_some() {
-                keys().await
-            } else {
-                vec![]
-            };
+            let ids = if range.is_some() { keys() } else { vec![] };
             let due = schedule.due(start.elapsed().as_millis() as u64, range, &ids, &mut rng);
             if !due.is_empty() {
                 run(due).await;
@@ -135,6 +234,50 @@ mod tests {
     use super::*;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
+
+    #[tokio::test(start_paused = true)]
+    async fn switch_debounce_coalesces_and_flush_is_instance_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ciallopa_core::config::UsageConfig {
+            path: dir.path().join("u.db"),
+            ..Default::default()
+        };
+        let rec = Recorder::open_as(&cfg, "test").unwrap();
+        let switches = Switches::new("test_switches");
+        assert!(switches.set("x", true));
+        assert!(!switches.set("x", true));
+        let task = switches.spawn_persist(rec.clone());
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(rec.kv_get("test_switches").unwrap(), None);
+        switches.set("y", true);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Await the persister's blocking write without advancing a real wall clock.
+        for _ in 0..100 {
+            let r = rec.clone();
+            if tokio::task::spawn_blocking(move || r.kv_get("test_switches"))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            rec.kv_get("test_switches").unwrap().as_deref(),
+            Some(r#"["x","y"]"#)
+        );
+        switches.set("x", false);
+        switches.flush(&rec);
+        assert_eq!(
+            rec.kv_get("test_switches").unwrap().as_deref(),
+            Some(r#"["y"]"#)
+        );
+        task.abort();
+        rec.shutdown();
+    }
 
     const M: u64 = MIN_MS;
 

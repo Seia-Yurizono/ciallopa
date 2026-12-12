@@ -20,7 +20,7 @@ pub(super) fn busy_frame() -> Message {
         serde_json::json!({
             "type": "error",
             "status": 503,
-            "error": {"type": "gateway_busy", "message": "Gateway is busy; retry shortly."},
+            "error": {"type": ciallopa_core::catalog::ErrorCode::GatewayBusy.as_str(), "message": "Gateway is busy; retry shortly."},
             "headers": {
                 "retry-after": secs.to_string(),
                 "retry-after-ms": (secs.saturating_mul(1000)).to_string(),

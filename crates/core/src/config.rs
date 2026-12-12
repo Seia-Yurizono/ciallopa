@@ -348,17 +348,9 @@ pub struct UsageConfig {
     /// Max time a record waits in the writer before its batch is committed.
     pub flush_ms: u64,
     /// Local price table for notional cost. Missing file ⇒ every cost is null (unpriced).
-    /// Filled and updated on request from `prices_source` (management page or
-    /// `ciallopa prices sync`).
     pub prices: PathBuf,
-    /// Price dataset used by a price check: LiteLLM `model_prices_and_context_window.json` or
-    /// models.dev `api.json` (http(s) URL). Empty = checks are off.
-    pub prices_source: String,
 }
 
-/// LiteLLM's price dataset (per-tier and long-context prices for OpenAI models).
-pub const DEFAULT_PRICES_SOURCE: &str =
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 impl Default for UsageConfig {
     fn default() -> Self {
         Self {
@@ -369,7 +361,6 @@ impl Default for UsageConfig {
             batch_size: 256,
             flush_ms: 50,
             prices: PathBuf::from("~/.ciallopa/prices.toml"),
-            prices_source: DEFAULT_PRICES_SOURCE.into(),
         }
     }
 }
@@ -561,12 +552,6 @@ impl Config {
         if !(0.0..=1.0).contains(&self.routing.quota_avoid_threshold) {
             return Err(ConfigError::Invalid(
                 "routing.quota_avoid_threshold must be in 0..=1".into(),
-            ));
-        }
-        let src = self.usage.prices_source.trim();
-        if !(src.is_empty() || src.starts_with("https://") || src.starts_with("http://")) {
-            return Err(ConfigError::Invalid(
-                "usage.prices_source must be an http(s) URL or empty".into(),
             ));
         }
         if self.routing.cooldown_wait_secs > MAX_COOLDOWN_WAIT_SECS {

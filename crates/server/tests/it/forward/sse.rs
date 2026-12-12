@@ -638,7 +638,7 @@ async fn http_turn_rate_limit_is_a_rate_limit_not_quota() {
     );
 }
 
-/// SSE: upstream event times, queue / yield times and bytes; a tail after the terminal
+/// SSE: a tail after the terminal
 /// event (client already gone) does not change the old TTFT / error semantics.
 #[tokio::test]
 async fn sse_downstream_observation_recorded() {
@@ -664,63 +664,19 @@ async fn sse_downstream_observation_recorded() {
     assert!(u["error"].is_null(), "{u}");
     let (s, o) = obs_of(&e, u["request_id"].as_str().unwrap()).await;
     assert_eq!(s, 200, "{o}");
-    let text = ms(&o, "up_first_text_ms");
+    let text = ms(u, "ttft_ms");
     let prep = ms(&o, "prep_ms");
     let headers = ms(&o, "headers_at_ms");
     let send = ms(&o, "send_to_headers_ms");
     // This fixture has one attempt. Rounding two intervals can lose one millisecond.
     assert!((prep + send..=prep + send + 1).contains(&headers), "{o}");
     assert!(ms(&o, "cred_ms") <= prep && headers <= text, "{o}");
-    let delivered = ms(&o, "down_first_content_ms");
-    assert!(
-        (text..=ms(&o, "sse_last_yield_ms")).contains(&delivered),
-        "{o}"
-    );
     assert_eq!(o.get("hold_ms"), Some(&serde_json::Value::Null), "{o}");
-    assert!(
-        text >= millis(250).as_millis() as u64 && text == u["ttft_ms"].as_u64().unwrap(),
-        "{o} {u}"
-    );
-    assert!(ms(&o, "up_terminal_ms") >= text, "{o}");
-    assert!(
-        o["up_first_reasoning_ms"].is_null() && o["up_first_tool_ms"].is_null(),
-        "{o}"
-    );
+    assert!(text >= millis(250).as_millis() as u64, "{o} {u}");
     assert_eq!(o["response_id"], "r-s", "{o}");
-    assert!(
-        ms(&o, "sse_first_queue_ms") <= ms(&o, "sse_last_queue_ms"),
-        "{o}"
-    );
-    assert!(
-        ms(&o, "sse_first_yield_ms") <= ms(&o, "sse_last_yield_ms"),
-        "{o}"
-    );
-    assert!(ms(&o, "sse_last_yield_ms") >= text, "{o}");
-    assert!(
-        ms(&o, "sse_yield_bytes") >= ms(&o, "sse_queue_bytes").min(1),
-        "{o}"
-    );
-    assert!(
-        ms(&o, "up_bytes") > 0
-            && ms(&o, "sse_queue_blocked_max_us") <= ms(&o, "sse_queue_blocked_us"),
-        "{o}"
-    );
-    // The client closed right after the terminal event, before the tail: may be true.
     assert!(o["down_incomplete"].is_boolean(), "{o}");
-    // WS-only fields stay null (not 0) on an SSE row.
-    for k in [
-        "ws_first_send_ms",
-        "ws_sink_blocked_us",
-        "ws_deflate_down",
-        "ws_ext_up",
-    ] {
-        assert!(o[k].is_null(), "{k}: {o}");
-    }
-    // Old duration semantics: producer end, not body end; still ≥ the terminal event.
-    assert!(
-        u["duration_ms"].as_u64().unwrap() >= ms(&o, "up_terminal_ms"),
-        "{u} {o}"
-    );
+    assert!(ms(u, "duration_ms") >= text);
+    assert_eq!(o.as_object().unwrap().len(), 10);
 }
 
 #[tokio::test]
@@ -788,7 +744,5 @@ async fn sse_observation_on_client_disconnect() {
     assert!((0.1..5.0).contains(&silent), "{detail}");
     let (s, o) = obs_of(&e, rows[0]["request_id"].as_str().unwrap()).await;
     assert_eq!(s, 200, "{o}");
-    assert!(o["up_terminal_ms"].is_null(), "{o}");
-    assert!(ms(&o, "sse_yield_chunks") >= 1, "{o}");
     assert_eq!(o["down_incomplete"], true, "{o}");
 }

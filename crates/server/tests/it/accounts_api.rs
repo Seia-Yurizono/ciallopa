@@ -175,10 +175,25 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
     assert_eq!(accounts.accounts()[0].id, ACCOUNT);
     cfg.usage.path = dir.path().join("usage.db");
     let rec = Recorder::open(&cfg.usage).unwrap();
+    // Two points form an open cycle in v25.
+    assert!(rec.observe_quota_with_id(
+        rec.ids.next_at(ciallopa_usage::now_ms() - 60_000),
+        ACCOUNT,
+        "manual",
+        QuotaObs {
+            p_pct: Some(10.0),
+            p_reset: Some(ciallopa_usage::now_ms() / 1000 + 3600),
+            p_window_min: Some(300),
+            ..Default::default()
+        }
+    ));
     assert!(rec.observe_quota(
         ACCOUNT,
         "manual",
         QuotaObs {
+            s_pct: Some(100.0),
+            s_reset: Some(ciallopa_usage::now_ms() / 1000 - 60),
+            s_window_min: Some(10080),
             p_pct: Some(12.0),
             p_reset: Some(ciallopa_usage::now_ms() / 1000 + 3600),
             p_window_min: Some(300),
@@ -186,7 +201,6 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
         }
     ));
     rec.flush_blocking().unwrap();
-    let epoch = rec.reset_estimate(ACCOUNT, None, None).await.unwrap();
     // One failed request with an attempt chain.
     let id = rec.ids.next_at(ciallopa_usage::now_ms() - 1000);
     let mut row = ciallopa_usage::Record::new(id, ciallopa_usage::Transport::Sse, "responses");
@@ -204,13 +218,6 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
         ..Default::default()
     }));
     assert!(rec.record(row));
-    rec.refuse(ciallopa_usage::Refusal {
-        ts_ms: ciallopa_usage::now_ms(),
-        account: Some(ACCOUNT.into()),
-        reason: Some(ciallopa_usage::RefusalReason::WsMsg),
-        ws: true,
-        ..Default::default()
-    });
     rec.flush_blocking().unwrap();
     let rid = format!("{id:016x}");
     let app = ciallopa::build_app(AppState {
@@ -250,14 +257,19 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
     assert_eq!(list["accounts"][0]["id"], ACCOUNT);
     assert_eq!(list["accounts"][0]["usage_24h"]["requests"], 1);
     assert_eq!(list["accounts"][0]["usage_24h"]["errors"], 1);
-    let pick: [(&str, &[&str]); 8] = [
+    let slot = &list["accounts"][0]["quota_slots"]["short"];
+    assert_eq!(slot["remaining_pct"], 88.0);
+    assert_eq!(slot["expired"], false);
+    let expired = &list["accounts"][0]["quota_slots"]["long"];
+    assert_eq!(expired["expired"], true);
+    assert_eq!(expired["remaining_pct"], 100.0);
+    let pick: [(&str, &[&str]); 7] = [
         (
             "/usage/v1/quota",
             &["/accounts/0/account", "/accounts/0/quota/account"],
         ),
         ("/usage/v1/quota/history", &["/accounts/0/account"]),
         ("/usage/v1/reset-credits", &["/accounts/0/account"]),
-        ("/usage/v1/refusals", &["/rows/0/account"]),
         (
             "/usage/v1/records",
             &["/records/0/account", "/records/0/first_account"],
@@ -283,12 +295,11 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
                 if key == ADMIN {
                     assert_eq!(row["email"], EMAIL);
                 }
-            } else if path == "/usage/v1/quota/history" {
-                assert_eq!(json["accounts"][0]["epochs"][0]["id"], epoch.epoch_id);
             }
             for ptr in fields {
                 assert_eq!(
-                    json.pointer(ptr).unwrap(),
+                    json.pointer(ptr)
+                        .unwrap_or_else(|| panic!("{path} {ptr}: {json}")),
                     account,
                     "{path} {ptr} ({key}): {json}"
                 );
@@ -300,16 +311,16 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
         ("records", "/total"),
         ("records/counts", "/all"),
         ("summary", "/summary/total/count"),
-        ("quota/history", "/accounts/0/epochs/0/id"),
+        ("quota/history", "/accounts/0/account"),
     ] {
         let url = |id: &str| format!("/usage/v1/{path}?account={id}");
         let json = get(url(MASKED), USER, StatusCode::OK).await;
         let expected = if path == "quota/history" {
-            epoch.epoch_id
+            json!(MASKED)
         } else {
-            1
+            json!(1)
         };
-        assert_eq!(json.pointer(pointer).unwrap(), expected, "{path}: {json}");
+        assert_eq!(json.pointer(pointer).unwrap(), &expected, "{path}: {json}");
         get(url(ACCOUNT), USER, StatusCode::BAD_REQUEST).await;
     }
     rec.shutdown();

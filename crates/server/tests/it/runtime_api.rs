@@ -1,7 +1,7 @@
 use axum::body::{to_bytes, Body};
 use ciallopa_core::Config;
 use ciallopa_forward::AppState;
-use ciallopa_usage::{now_ms, Record, Recorder, Transport};
+use ciallopa_usage::Recorder;
 use http::{Request, StatusCode};
 use serde_json::Value;
 use std::sync::Arc;
@@ -38,23 +38,6 @@ async fn runtime_is_admin_only_and_reports_live_state_without_config_file_reads(
         cfg.auth_dir = dir.path().join("auths");
         cfg.usage.path = dir.path().join("usage.db");
         let rec = usage_enabled.then(|| Recorder::open_as(&cfg.usage, "runtime-test").unwrap());
-        if let Some(rec) = &rec {
-            let now = now_ms();
-            for (age, error, endpoint) in [
-                (3_601_000, "proxy_connect", "responses"),
-                (4_000, "timeout_connect", "responses"),
-                (3_000, "proxy_timeout", ciallopa_usage::PREWARM_ENDPOINT),
-                (2_000, "proxy_timeout", "responses"),
-                (1_000, "proxy_connect", "responses"),
-            ] {
-                let mut r = Record::new(rec.ids.next_at(now - age), Transport::Sse, endpoint);
-                r.status = 502;
-                r.error = Some(error.into());
-                r.err_source = Some("network");
-                rec.record(r);
-            }
-            rec.flush_blocking().unwrap();
-        }
         let state = AppState {
             accounts: Arc::new(
                 ciallopa_auth::FileAccountStore::open(cfg.auth_dir.clone())
@@ -68,7 +51,6 @@ async fn runtime_is_admin_only_and_reports_live_state_without_config_file_reads(
             egress: Default::default(),
         };
         let drain = state.upstream.drain.clone();
-        let live_config = state.config.clone();
         let _lease = drain.admit(1).unwrap();
         assert!(drain.admit(1).is_err());
         let path = dir.path().join("config.toml");
@@ -76,7 +58,12 @@ async fn runtime_is_admin_only_and_reports_live_state_without_config_file_reads(
         let settings = ciallopa::settings::Settings::new(state, Some(path.clone()), None);
         let app = ciallopa::build_app_with(settings.clone());
 
-        for path in ["/admin/v1/config", "/admin/v1/runtime"] {
+        for path in [
+            "/admin/v1/config",
+            "/admin/v1/runtime",
+            "/admin/v1/meta",
+            "/admin/v1/keys/status",
+        ] {
             for (key, expected) in [
                 (None, StatusCode::UNAUTHORIZED),
                 (Some("wrong-key"), StatusCode::UNAUTHORIZED),
@@ -85,14 +72,37 @@ async fn runtime_is_admin_only_and_reports_live_state_without_config_file_reads(
                 assert_eq!(get(&app, path, key).await.status(), expected, "{path}");
             }
         }
-        let config = json(get(&app, "/admin/v1/config", Some(ADMIN)).await).await;
+        let meta = json(get(&app, "/admin/v1/meta", Some(ADMIN)).await).await;
+        assert_eq!(
+            meta["errors"],
+            serde_json::json!(ciallopa_core::catalog::ERROR_CATALOG)
+        );
+        assert_eq!(
+            meta["settings_schema"],
+            serde_json::json!(ciallopa_core::settings::SCHEMA)
+        );
+        let _handshake = drain.ws_slot(1).unwrap();
+        assert!(drain.ws_slot(1).is_err());
+        for mut permit in [drain.body_permit(), drain.ws_permit()] {
+            assert!(drain
+                .reserve_body(&mut permit, 2, 1, std::time::Duration::ZERO)
+                .await
+                .is_err());
+        }
         let live = json(get(&app, "/admin/v1/runtime", Some(ADMIN)).await).await;
-        assert_eq!(live.as_object().unwrap().len(), 3);
-        assert_eq!(live["egress"], config["egress"]);
-        assert_eq!(live["runtime"], config["runtime"]);
-        assert_eq!(live["proxy_errors_1h"], if usage_enabled { 3 } else { 0 });
-        assert_eq!(live["runtime"]["inflight"], 1);
-        assert_eq!(live["runtime"]["rejected_by"]["inflight"], 1);
+        assert_eq!(live.as_object().unwrap().len(), 9);
+        assert_eq!(live["inflight"], 1);
+        assert_eq!(
+            live["ws_connections"], 1,
+            "an in-progress handshake holds a slot"
+        );
+        assert_eq!(
+            live["refused_by_reason"],
+            serde_json::json!({"inflight":1,"ws":1,"body":1,"ws_msg":1})
+        );
+        if cfg!(target_os = "linux") {
+            assert!(live["rss_bytes"].as_u64().unwrap() > 0);
+        }
         assert!(!live.to_string().contains("private-password"));
 
         std::fs::remove_file(&path).unwrap();
@@ -102,13 +112,9 @@ async fn runtime_is_admin_only_and_reports_live_state_without_config_file_reads(
             StatusCode::INTERNAL_SERVER_ERROR
         );
 
-        let mut direct = (*settings.running()).clone();
-        direct.proxy_enabled = false;
-        live_config.store(direct);
-        let live = json(get(&app, "/admin/v1/runtime", Some(ADMIN)).await).await;
         assert_eq!(
-            live["egress"],
-            serde_json::json!({"direct": true, "proxy": ""})
+            json(get(&app, "/admin/v1/runtime", Some(ADMIN)).await).await["limit"],
+            1
         );
     }
 }

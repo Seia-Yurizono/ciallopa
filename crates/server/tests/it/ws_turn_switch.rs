@@ -2,15 +2,15 @@
 //! connection left, while a client `x-codex-turn-state` of unknown owner never follows the
 //! connection to another account. Failover checks the same eligibility as selection.
 #![allow(clippy::unwrap_used)]
+use super::support::{completed, dial_ws, ws_turns, Ws};
 use super::support::{proxy_state, serve, units, FixedStore as Store};
-use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::{body::Body, response::Response, routing::post, Router};
 use ciallopa_core::Router as _;
 use ciallopa_core::*;
 use futures::{SinkExt, StreamExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as C;
 
 const KEY: &str = "sk-cpa-0123456789abcdef";
@@ -76,7 +76,7 @@ fn frames(tag: &str, account: &str) -> Vec<String> {
         _ => vec![
             created,
             delta,
-            format!(r#"{{"type":"response.completed","response":{{"id":"r-{account}"}}}}"#),
+            completed(&format!("r-{account}")),
         ],
     }
 }
@@ -131,15 +131,10 @@ async fn env(ids: &[&str], extra: &str) -> Env {
                 }
                 let issue = header(&h, "x-test-issue").map(|p| format!("{p}-{a}"));
                 let (log, h2) = (l2.clone(), h.clone());
-                let mut r = ws.on_upgrade(move |mut s| async move {
-                    while let Some(Ok(m)) = s.recv().await {
-                        let Message::Text(t) = m else { continue };
-                        hit(&log, &h2, "turn");
-                        let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
-                        for f in frames(v["tag"].as_str().unwrap_or(""), &a) {
-                            let _ = s.send(Message::Text(f.into())).await;
-                        }
-                    }
+                let mut r=ws_turns(ws,move |text|{
+                    hit(&log,&h2,"turn");
+                    let v:serde_json::Value=serde_json::from_str(text).unwrap();
+                    frames(v["tag"].as_str().unwrap_or(""),&a)
                 });
                 if let Some(v) = issue {
                     r.headers_mut().insert(TURN_STATE, v.parse().unwrap());
@@ -204,19 +199,8 @@ fn used(r: &ciallopa_routing::CpaRouter, id: &str, percent: f64) {
     );
 }
 
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 async fn connect(e: &Env, headers: &[(&'static str, &str)]) -> Ws {
-    let mut req = format!("ws://{}/v1/responses", e.proxy)
-        .into_client_request()
-        .unwrap();
-    req.headers_mut()
-        .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
-    for (k, v) in headers {
-        req.headers_mut().insert(*k, v.parse().unwrap());
-    }
-    tokio_tungstenite::connect_async(req).await.unwrap().0
+    dial_ws(&e.proxy, KEY, headers).await.unwrap().0
 }
 
 /// Frames of one client turn, up to `response.completed` or the close (`close <code>`).

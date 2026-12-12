@@ -148,7 +148,8 @@ impl Recorder {
         ))?.query_row(params![account, now_ms() - PENDING_REUSE_MS], row).optional()?)).await
     }
 
-    /// Insert a `pending` attempt on the caller's clock; returns its row id.
+    /// Insert an attempt and retire the previous pending row for this retry in one commit.
+    /// A crash before sending must leave only the latest attempt pending.
     pub async fn reset_begin(
         &self,
         account: &str,
@@ -168,13 +169,22 @@ impl Recorder {
             credit.and_then(|c| c.expires_ms),
         );
         tokio::task::spawn_blocking(move || {
-            let conn = schema::open_write(&p)?;
-            conn.execute(
+            let mut conn = schema::open_write(&p)?;
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT INTO reset_consume(account, credit_id, redeem_request_id, key, instance, \
                  started_ms, status, credit_expires_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
                 params![v.0, v.1, v.2, v.3, v.4, started_ms, v.5],
             )?;
-            Ok(conn.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE reset_consume SET status='superseded', finished_ms=?1, error=?2 \
+                 WHERE account=?3 AND redeem_request_id=?4 AND credit_id IS ?5 \
+                 AND status='pending' AND id<?6",
+                params![now_ms(), format!("retried as attempt {id}"), v.0, v.2, v.1, id],
+            )?;
+            tx.commit()?;
+            Ok(id)
         })
         .await?
     }
@@ -216,6 +226,29 @@ impl Recorder {
             let rows = st.query_map(params![a, now_ms() - PENDING_REUSE_MS], row)?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
+        }).await
+    }
+
+    /// Read recovery history for an entire sweep in one snapshot, independently
+    /// of the display limit. Rows in each account remain newest first.
+    pub async fn reset_histories(
+        &self,
+        accounts: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<ConsumeAttempt>>, UsageError> {
+        if accounts.is_empty() {
+            return Ok(Default::default());
+        }
+        let ids = serde_json::to_string(accounts).expect("string list serializes");
+        self.read(move |conn| {
+            let mut st = conn.prepare_cached(&format!(
+                "SELECT {COLS} FROM reset_consume WHERE account IN (SELECT value FROM json_each(?1)) AND started_ms>=?2 ORDER BY id DESC"
+            ))?;
+            let mut histories = std::collections::HashMap::new();
+            for attempt in st.query_map(params![ids, now_ms()-PENDING_REUSE_MS], row)? {
+                let attempt = attempt?;
+                histories.entry(attempt.account.clone()).or_insert_with(Vec::new).push(attempt);
+            }
+            Ok(histories)
         }).await
     }
 
@@ -286,11 +319,22 @@ mod tests {
         let p = r.reset_pending("a").await.unwrap().unwrap();
         assert_eq!(p.redeem_request_id, "rid-1");
         assert_eq!(p.account, "a");
+        // A retry and its old pending row must never be visible as two live attempts,
+        // even if the process stops immediately after beginning the retry.
+        let retry = r
+            .reset_begin("a", None, "rid-1", Some("k"), "i1", now_ms())
+            .await
+            .unwrap();
+        let history = r.reset_histories(&["a".into(), "b".into()]).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history["a"][0].id, retry);
+        assert_eq!(history["a"][1].id, id);
+        assert_eq!(history["a"][1].status, ConsumeStatus::Superseded);
         // Account-wide: a card-level attempt must see the account-level pending one.
         assert!(r.reset_pending("a").await.unwrap().is_some());
         assert!(r.reset_pending("b").await.unwrap().is_none());
         r.reset_finish(
-            id,
+            retry,
             ConsumeOutcome {
                 status: ConsumeStatus::Done,
                 http_status: Some(200),
@@ -303,7 +347,7 @@ mod tests {
         .unwrap();
         assert!(r.reset_pending("a").await.unwrap().is_none());
         let all = r.reset_attempts(10).await.unwrap();
-        assert_eq!(all.len(), 1);
+        assert_eq!(all.len(), 2);
         assert_eq!(all[0].code.as_deref(), Some("reset"));
         assert_eq!(all[0].windows_reset, Some(2));
         assert_eq!(r.reset_recent_attempts("a").await.unwrap(), all);

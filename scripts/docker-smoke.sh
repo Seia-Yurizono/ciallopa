@@ -40,17 +40,15 @@ expect_exit() {   # <pattern> <container id>: exits 1 and logs the pattern
 
 # No config: exit 1 pointing at init.
 CID=$(run "$IMAGE")
-expect_exit 'no config file at /etc/ciallopa/config.toml (config/config.toml on the host, with the example compose file); run "ciallopa init"' "$CID"
+expect_exit 'Create a config with ciallopa -c /etc/ciallopa/config.toml init' "$CID"
 CID=
 
 # init: random key, listen from CIALLOPA_INIT_LISTEN, mode 0600, owned by the container user.
 out=$(docker run --rm --user "$U:$G" --read-only -v "$WORK/config:/etc/ciallopa" "$IMAGE" init)
-printf '%s\n' "$out" | sed -n '1,3p'
 KEY=$(grep -oE 'sk-cpa-[0-9a-f]{48}' <<<"$out" | sed -n '1p')
 test -n "$KEY"
-grep -q "CPA_KEY=$KEY" <<<"$out"
-grep -q 'docker compose exec ciallopa ciallopa login' <<<"$out"
-grep -qF 'Wrote /etc/ciallopa/config.toml (mode 0600; config/config.toml on the host, with the example compose file)' <<<"$out"
+grep -q "Admin key: $KEY" <<<"$out"
+grep -qF 'Created /etc/ciallopa/config.toml (listen 0.0.0.0:8317)' <<<"$out"
 cfg="$WORK/config/config.toml"
 test "$(sudo stat -c '%u %a' "$cfg")" = "$U 600"
 sudo grep -q '^listen = "0.0.0.0:8317"' "$cfg"
@@ -85,7 +83,6 @@ curl -fsS -X PUT -H "X-Api-Key: $KEY" -H "If-Match: \"$version\"" -H 'Content-Ty
     -d '{"changes":{"routing.strategy":"fill-first"}}' "http://127.0.0.1:$PORT/admin/v1/config"; echo
 sudo grep -q '^strategy = "fill-first"' "$cfg"
 sudo test -f "$cfg.bak"
-sudo test -f "$cfg.audit.jsonl"
 # Files the server created are private to its user, whatever the runtime's umask.
 test -z "$(sudo find "$WORK/config" "$WORK/data" -mindepth 1 -perm /077)"
 if sudo find "$WORK/config" -name '.config.toml.tmp-*' | grep . >/dev/null; then exit 1; fi

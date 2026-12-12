@@ -83,3 +83,67 @@ pub(crate) async fn require_account(
         Err(err(StatusCode::NOT_FOUND, "unknown account"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn csrf_ignores_cookies_and_checks_origin() {
+        let j = ("content-type", "application/json");
+        let ok = |p: &[(&str, &str)]| csrf(&hm(p)).is_none();
+        // Cloudflare Access cookie: irrelevant
+        assert!(ok(&[j, ("cookie", "CF_Authorization=x")]));
+        // no browser provenance (curl): fine; JSON still required
+        assert!(ok(&[j]));
+        assert!(!ok(&[("cookie", "CF_Authorization=x")]));
+        assert!(!ok(&[("content-type", "text/plain")]));
+        // Sec-Fetch-Site decides when present
+        assert!(ok(&[
+            j,
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "https://x.example")
+        ]));
+        assert!(ok(&[j, ("sec-fetch-site", "none")]));
+        assert!(!ok(&[j, ("sec-fetch-site", "cross-site")]));
+        assert!(!ok(&[j, ("sec-fetch-site", "same-site")]));
+        // otherwise Origin must name Host / X-Forwarded-Host (default ports folded)
+        assert!(ok(&[
+            j,
+            ("origin", "http://127.0.0.1:8317"),
+            ("host", "127.0.0.1:8317")
+        ]));
+        assert!(ok(&[
+            j,
+            ("origin", "https://cpa.example.com"),
+            ("host", "cpa.example.com:443")
+        ]));
+        assert!(ok(&[
+            j,
+            ("origin", "https://cpa.example.com"),
+            ("host", "127.0.0.1:8317"),
+            ("x-forwarded-host", "cpa.example.com")
+        ]));
+        assert!(!ok(&[
+            j,
+            ("origin", "https://evil.example"),
+            ("host", "127.0.0.1:8317")
+        ]));
+        assert!(!ok(&[j, ("origin", "null"), ("host", "127.0.0.1:8317")]));
+        assert!(!ok(&[
+            j,
+            ("origin", "https://cpa.example.com.evil"),
+            ("host", "cpa.example.com")
+        ]));
+    }
+}

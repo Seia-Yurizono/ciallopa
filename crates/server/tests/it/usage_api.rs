@@ -33,6 +33,10 @@ async fn seeded_records_summary_and_observation_contracts() {
         Arc::new(super::support::RecordingRouter::default()),
         Some(rec.clone()),
     ));
+    let window = format!("from={}&to={now}", now - 3_600_000);
+    let summary =
+        format!("/usage/v1/summary?{window}&group=error,err_source&compare=1&bucket=hour&tz=0");
+    let records = format!("/usage/v1/records?{window}&failure_class=network");
     for (path, auth, status) in [
         ("/usage/v1/summary", false, 401),
         ("/usage/v1/quota", false, 401),
@@ -40,16 +44,9 @@ async fn seeded_records_summary_and_observation_contracts() {
         ("/usage/v1/records/xyz/observation", true, 400),
         ("/usage/v1/records/0000000000000001/observation", true, 404),
         ("/usage/v1/records?failure_class=bogus", true, 400),
-        (
-            "/usage/v1/summary?range=1h&group=error,err_source&compare=1&bucket=hour&tz=0",
-            true,
-            200,
-        ),
-        (
-            "/usage/v1/records?range=1h&failure_class=network",
-            true,
-            200,
-        ),
+        (&summary, true, 200),
+        (&records, true, 200),
+        ("/usage/v1/records?from=2&to=1", true, 400),
     ] {
         let mut req = Request::get(path);
         if auth {

@@ -18,11 +18,9 @@ pub mod affinity_store;
 pub use reset_credits::auto_reset;
 pub mod client_fp;
 pub mod doctor;
-pub mod estimate_reset;
 pub mod host;
 mod http;
 pub mod init;
-pub mod memory;
 pub mod prices;
 pub mod refresh_sched;
 pub mod reset_credits;
@@ -76,6 +74,18 @@ async fn live_body_limit(
     }
 }
 
+fn admin_required() -> Response {
+    let error = serde_json::json!({
+        "type": "admin_required",
+        "message": "this client key is not an admin key; set admin = true on its [[api_keys]] entry in the config file"
+    });
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({"error":error})),
+    )
+        .into_response()
+}
+
 async fn require_key(State(keys): State<Keys>, mut req: Request<Body>, next: Next) -> Response {
     // Current snapshot on every request: added / removed keys apply immediately.
     let keys = keys.0.keys();
@@ -86,14 +96,7 @@ async fn require_key(State(keys): State<Keys>, mut req: Request<Body>, next: Nex
             // Management API (settings, keys, accounts, reset-credit consume): admin keys only.
             // No admin key configured ⇒ nobody can call it (never falls back to "any key").
             if is_admin_path(req.uri().path()) && !keys[i].admin {
-                return (
-                    StatusCode::FORBIDDEN,
-                    axum::Json(serde_json::json!({"error": {
-                        "type": "admin_required",
-                        "message": "this client key is not an admin key; set admin = true on its [[api_keys]] entry in the config file"
-                    }})),
-                )
-                    .into_response();
+                return admin_required();
             }
             // Learn the Codex client fingerprint (validated UA + originator pair; HTTP and WS).
             ciallopa_core::fingerprint::observe(req.headers(), Some(&label));
@@ -211,10 +214,8 @@ pub fn build_router(s: Arc<settings::Settings>) -> Router {
     let live_cfg = state.config.clone();
     let admin = usage
         .merge(resets)
-        .merge(estimate_reset::routes(state.clone()))
         .merge(runtime_api::routes(state.clone()))
         .merge(client_fp::routes())
-        .merge(memory::routes(state.clone(), s.memory.clone()))
         .merge(settings::routes(s.clone()))
         .merge(accounts_api::routes(s))
         .layer(middleware::from_fn_with_state(live_cfg, live_body_limit))
@@ -259,13 +260,10 @@ impl Drop for Background {
 pub async fn spawn_background(settings: Arc<settings::Settings>) -> Background {
     settings.init_known_accounts().await;
     let (st, rc) = (settings.st.clone(), settings.rc.clone());
-    let mut handles = vec![
-        reset_credits::spawn_poller(st.clone(), rc.clone()),
-        settings.memory.spawn_sampler(st.clone()),
-    ];
+    let mut handles = vec![reset_credits::spawn_poller(st.clone(), rc.clone())];
     if let Some(rec) = &st.usage {
         handles.extend([
-            rc.auto.switches.spawn_persist(rec.clone()),
+            rc.auto.spawn_persist(rec.clone()),
             rc.quota_auto.spawn_persist(rec.clone()),
             reset_credits::spawn_quota_poller(st.clone(), rc.clone()),
             auto_reset::spawn(st, rc),

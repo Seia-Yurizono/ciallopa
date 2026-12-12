@@ -306,7 +306,6 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
- "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tokio-tungstenite",
@@ -362,7 +361,6 @@ dependencies = [
 name = "ciallopa-forward"
 version = "0.8.4"
 dependencies = [
- "async-trait",
  "axum",
  "base64",
  "bytes",

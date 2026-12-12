@@ -1,6 +1,7 @@
 //! A WebSocket pinned to an account whose window is full (the upstream keeps serving from
 //! purchased credits) moves to an account with quota at the start of the next turn.
 #![allow(clippy::unwrap_used)]
+use super::support::{completed, dial_ws, ws_turns, Ws};
 use super::support::{http_client, proxy_state, serve, FixedStore as Store};
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::{routing::get, Router};
@@ -10,7 +11,6 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as C};
 
 const KEY: &str = "sk-cpa-0123456789abcdef";
@@ -40,17 +40,9 @@ async fn env_with(
                     .map(|v| v.to_str().unwrap().to_string())
                     .unwrap_or_default();
                 l.lock().unwrap().push((a.clone(), "handshake"));
-                ws.on_upgrade(move |mut s| async move {
-                    while let Some(Ok(m)) = s.recv().await {
-                        if let Message::Text(_) = m {
-                            l.lock().unwrap().push((a.clone(), "turn"));
-                            let _ = s
-                                .send(Message::Text(
-                                    r#"{"type":"response.completed","response":{"id":"r"}}"#.into(),
-                                ))
-                                .await;
-                        }
-                    }
+                ws_turns(ws, move |_| {
+                    l.lock().unwrap().push((a.clone(), "turn"));
+                    vec![completed("r")]
                 })
             },
         )
@@ -96,9 +88,6 @@ fn full(r: &ciallopa_routing::CpaRouter, id: &str) {
     );
 }
 
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 async fn connect(proxy: &str) -> Ws {
     dial(proxy).await.unwrap()
 }
@@ -108,14 +97,7 @@ async fn dial(proxy: &str) -> Result<Ws, WsError> {
 }
 
 async fn dial_as(proxy: &str, key: &str) -> Result<Ws, WsError> {
-    let mut req = format!("ws://{proxy}/v1/responses")
-        .into_client_request()
-        .unwrap();
-    req.headers_mut()
-        .insert("authorization", format!("Bearer {key}").parse().unwrap());
-    tokio_tungstenite::connect_async(req)
-        .await
-        .map(|(ws, _)| ws)
+    dial_ws(proxy, key, &[]).await.map(|(ws, _)| ws)
 }
 
 async fn turn(s: &mut Ws, extra: &str) -> String {
@@ -235,6 +217,8 @@ async fn ws_key_share_redials_blocks_and_hot_reload_resumes_same_socket() {
             r#"
 upstream = "http://{up}/backend-api"
 api_keys = [{{label="rin", key="{KEY}", admin=true, quota_share_percent=50}}]
+[routing]
+strategy = "weighted-round-robin"
 [usage]
 enabled = false
 [ui]
@@ -250,7 +234,9 @@ reset_credits_refresh_mins = 0
     for id in ["a", "b"] {
         router.observe_quota(&id.into(), &week(0.0), SystemTime::now());
     }
-    let state = proxy_state(cfg, Arc::new(Store::new(&["a", "b"])), router.clone(), None);
+    let store = Store::new(&["a", "b", "zero"]);
+    store.update(|accounts| accounts[2].weight = 0);
+    let state = proxy_state(cfg, Arc::new(store), router.clone(), None);
     let settings = ciallopa::settings::Settings::new(state, Some(path), None);
     let proxy = serve(ciallopa::build_app_with(settings)).await;
 
@@ -284,6 +270,25 @@ reset_credits_refresh_mins = 0
             .get(format!("http://{proxy}{path}"))
             .bearer_auth(KEY)
     };
+    let status: Value = get("/admin/v1/keys/status")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!status.to_string().contains(KEY));
+    let key = &status["keys"][0];
+    assert_eq!(key["pool_share"]["n"], 2);
+    assert_eq!(key["pool_share"]["out"], 2);
+    assert_eq!(key["pool_share"]["ratio"], 1.0);
+    assert_eq!(key["pool_share"]["icon"], "lock");
+    for row in key["accounts"].as_array().unwrap() {
+        assert_eq!(row["budget"], 50.0);
+        assert_eq!(row["used"], 60.0);
+        assert_eq!(row["spent"], true);
+        assert_eq!(row["available"], false);
+    }
     let config = get("/admin/v1/config")
         .send()
         .await
@@ -355,14 +360,6 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
         r#"[{{label="illya", key="{KEY}", admin=true}}, {{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="full", key="{FULL_SHARE}", quota_share_percent=100}}]"#
     );
     let (proxy, router, log) = env_with(&["a"], &keys, Some(rec.clone())).await;
-    let admin_summary = format!("http://{proxy}/admin/v1/usage/summary");
-    let forbidden = http_client()
-        .get(admin_summary)
-        .bearer_auth(RIN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), 403);
     let mut rin = dial_as(&proxy, RIN).await.unwrap();
     let mut full_share = dial_as(&proxy, FULL_SHARE).await.unwrap();
     let id = "a".to_string();
@@ -427,6 +424,22 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
         .await
         .unwrap();
     assert_eq!(account["accounts"][0]["quota_full"], true);
+    let status: Value = get("/admin/v1/keys/status")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["keys"][0]["pool_share"]["kind"], "unlimited");
+    assert_eq!(status["keys"][0]["accounts"][0]["available"], true);
+    for key in &status["keys"].as_array().unwrap()[1..] {
+        let row = &key["accounts"][0];
+        assert_eq!(row["full"], true);
+        assert_eq!(row["temp"], true);
+        assert_eq!(row["spent"], false);
+        assert_eq!(key["pool_share"]["icon"], "clock");
+    }
     assert_eq!(
         account["accounts"][0]["cycle_share"]["current_used_pct"],
         30.0
@@ -442,15 +455,11 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
             3,
         ),
         (
-            "/admin/v1/usage/summary?group=key&key=rin&error=key_account_cap&exclude_prewarm=false",
-            3,
-        ),
-        (
-            "/admin/v1/usage/summary?group=key&key=rin&error=key_account_cap&exclude_prewarm=1",
+            "/usage/v1/summary?group=key&key=rin&error=key_account_cap&exclude_prewarm=1",
             2,
         ),
         (
-            "/admin/v1/usage/summary?group=key&key=rin&exclude_prewarm=false",
+            "/usage/v1/summary?group=key&key=rin&exclude_prewarm=false",
             2,
         ),
     ] {
@@ -467,6 +476,10 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
         assert_eq!(groups.len(), 1, "{data}");
         assert_eq!(groups[0]["group"], json!({"key": "rin"}));
         assert_eq!(groups[0]["count"], expected, "{path}: {data}");
+        assert_eq!(
+            groups[0]["key_cap_count"],
+            if path.ends_with("=1") { 2 } else { 3 }
+        );
     }
     for key in [RIN, FULL_SHARE] {
         let Err(WsError::Http(rejected)) = dial_as(&proxy, key).await else {

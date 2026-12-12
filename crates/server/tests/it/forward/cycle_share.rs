@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError, Message};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 const LIMITED_KEY: &str = "sk-rin-0123456789abcdef";
 const MODEL: &str = "gpt-6.3-astra";
@@ -386,9 +386,7 @@ fn quota_events(account: &str, body: &Value, reset: i64) -> Vec<Value> {
 }
 
 type ReplayLog = Arc<Mutex<Vec<(String, &'static str)>>>;
-type ClientWs =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
+use crate::support::Ws as ClientWs;
 struct ReplayFixture {
     config: Config,
     calls: ReplayLog,
@@ -536,13 +534,7 @@ impl ReplayProxy {
     }
 
     async fn dial(&self, key: &str) -> Result<ClientWs, WsError> {
-        let mut request = format!("ws://{}/v1/responses", self.addr)
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("authorization", format!("Bearer {key}").parse().unwrap());
-        tokio_tungstenite::connect_async(request)
+        crate::support::dial_ws(&self.addr.to_string(), key, &[])
             .await
             .map(|(ws, _)| ws)
     }
@@ -864,4 +856,608 @@ async fn mixed_two_key_traffic_preserves_attribution_and_429s_after_full_restart
     }
     check_enforcement(&restarted, &fixture.calls).await;
     restarted.shutdown().await;
+}
+
+mod edges {
+    //! Cases requiring no recorder or a deliberately frozen pre-request checkpoint.
+    use super::{http_client, proxy_state, serve, Store};
+    use axum::{
+        extract::ws::{Message, WebSocketUpgrade},
+        response::{IntoResponse, Response},
+        routing::{get, post},
+        Json, Router,
+    };
+    use ciallopa_core::{Config, CycleShareEvent, QuotaSnapshot, QuotaWindow, Router as _};
+    use ciallopa_forward::{AppState, ClientKey};
+    use ciallopa_routing::CpaRouter;
+    use futures::{SinkExt, StreamExt};
+    use http::HeaderMap;
+    use serde_json::{json, Value};
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, SystemTime},
+    };
+    use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
+
+    use super::limits;
+
+    fn scenario(mode: &str) -> Option<Vec<Value>> {
+        let created = json!({"type":"response.created","response":{"model":"gpt-6.2-astra","service_tier":"priority"}});
+        let usage = json!({"input_tokens":100,"output_tokens":25});
+        Some(match mode {
+            "interrupted" | "max_output_tokens" | "content_filter" => vec![
+                created,
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":mode},"usage":usage}}),
+            ],
+            "no-image" => {
+                vec![json!({"type":"response.completed","response":{"usage":usage,"output":[]}})]
+            }
+            _ => return None,
+        })
+    }
+
+    async fn upstream(
+        h: HeaderMap,
+        axum::Extension(hits): axum::Extension<Arc<AtomicUsize>>,
+    ) -> Response {
+        hits.fetch_add(1, Ordering::Relaxed);
+        let id = h["chatgpt-account-id"]
+            .to_str()
+            .unwrap()
+            .trim_start_matches("acct-");
+        let mode = h
+            .get("x-test-mode")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let content = json!({"type":"response.output_text.delta","delta":"result"});
+        let usage = json!({"input_tokens":100,"output_tokens":25});
+        if id == "a" && matches!(mode, "refresh" | "overload") {
+            let (status, code) = if mode == "refresh" {
+                (http::StatusCode::UNAUTHORIZED, "unauthorized")
+            } else {
+                (
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "server_is_overloaded",
+                )
+            };
+            return (
+                status,
+                [
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-primary-window-minutes", "300"),
+                    ("x-codex-primary-reset-after-seconds", "3600"),
+                    ("retry-after", "0.01"),
+                ],
+                Json(json!({"error":{"code":code}})),
+            )
+                .into_response();
+        }
+        if mode == "json" {
+            return Json(json!({"usage":usage})).into_response();
+        }
+        let data = scenario(mode).unwrap_or_else(|| match mode {
+        "image" => {
+            vec![json!({"type":"image_generation.completed","usage":usage,"b64_json":"YQ=="})]
+        }
+        _ => vec![
+            content,
+            limits(if mode == "wrapped" { 0 } else { 60 }),
+            json!({"type":"response.completed","response":{"usage":usage,"output":[{"type":"image_generation_call","result":"YQ=="}]}}),
+        ],
+    });
+        super::sse(&data)
+    }
+
+    async fn ws(h: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+        let id = h["chatgpt-account-id"]
+            .to_str()
+            .unwrap()
+            .trim_start_matches("acct-")
+            .to_string();
+        let full = id == "full";
+        let mut response = upgrade.on_upgrade(move |mut socket| async move {
+        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+            let request: Value = serde_json::from_str(&text).expect("turn");
+            let mode = request["model"].as_str().unwrap_or_default();
+            let done = json!({"type":"response.completed","response":{"id":id,"usage":{"output_tokens":50}}});
+            for v in scenario(mode).unwrap_or_else(|| vec![limits(60),done]) {
+                if socket.send(Message::Text(v.to_string().into())).await.is_err() { return; }
+            }
+        }
+    });
+        if full {
+            let headers = response.headers_mut();
+            headers.insert(
+                "x-codex-primary-used-percent",
+                "100".parse().expect("value"),
+            );
+            headers.insert(
+                "x-codex-primary-window-minutes",
+                "10080".parse().expect("value"),
+            );
+            headers.insert(
+                "x-codex-primary-reset-after-seconds",
+                "3600".parse().expect("value"),
+            );
+        }
+        response
+    }
+
+    struct Env {
+        addr: String,
+        state: AppState,
+        _dir: tempfile::TempDir,
+        hits: Arc<AtomicUsize>,
+    }
+    impl Env {
+        fn observe(&self, id: &str, pct: f64) {
+            let now = SystemTime::now();
+            self.state.router.observe_quota(
+                &id.to_owned(),
+                &QuotaSnapshot {
+                    primary: Some(QuotaWindow {
+                        window_minutes: Some(10080),
+                        resets_at: Some(now + Duration::from_secs(3600)),
+                        used_percent: pct,
+                    }),
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        async fn new(ids: &[&str]) -> Self {
+            Self::configured(ids, false).await
+        }
+        async fn configured(ids: &[&str], record: bool) -> Self {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let backend = serve(
+                Router::new()
+                    .route("/codex/responses", post(upstream).get(ws))
+                    .route("/codex/images/generations", post(upstream))
+                    .route("/codex/responses/compact", post(upstream))
+                    .route(
+                        "/codex/models",
+                        get(|| async { Json(json!({"models":[{"slug":"m"}]})) }),
+                    )
+                    .route("/wham/usage", get(|| async { "usage" }))
+                    .layer(axum::Extension(hits.clone())),
+            )
+            .await;
+            let mut cfg = Config::parse(
+                "api_keys=[{label='rin',key='sk-forward-test-key',quota_share_percent=50}]",
+            )
+            .expect("config");
+            cfg.upstream = format!("http://{backend}");
+            cfg.usage.enabled = record;
+            let dir = tempfile::tempdir().unwrap();
+            cfg.usage.path = dir.path().join("usage.db");
+            let usage = record.then(|| {
+                let recorder =
+                    ciallopa_usage::Recorder::open_as(&cfg.usage, "test").expect("open recorder");
+                // Force monotonic IDs ahead of wall time. Legacy id + prep cannot pass as attempt_at_ms.
+                recorder.ids.next_at(ciallopa_usage::now_ms() + 60_000);
+                // Freeze a pre-request checkpoint so reads exercise SQL replay of the entire tail.
+                let before = Arc::new(CpaRouter::new(cfg.routing.clone()));
+                for id in ids {
+                    before.reset_account_quota(
+                        &id.to_string(),
+                        SystemTime::now() - Duration::from_secs(1),
+                    );
+                }
+                recorder.track_cycle_share_baselines(before);
+                recorder
+            });
+            let router = Arc::new(CpaRouter::new(cfg.routing.clone()));
+            let state = proxy_state(cfg, Arc::new(Store::new(ids)), router, usage);
+            let addr = serve(
+                ciallopa_forward::routes(state.clone()).layer(axum::Extension(ClientKey {
+                    label: "rin".into(),
+                    admin: false,
+                    quota_share_percent: Some(50),
+                })),
+            )
+            .await;
+            let env = Self {
+                addr,
+                state,
+                _dir: dir,
+                hits,
+            };
+            for id in ids {
+                env.observe(id, 0.);
+            }
+            env
+        }
+
+        async fn replay(&self, id: &str) -> Vec<CycleShareEvent> {
+            let db = self.state.usage.as_ref().expect("recorder enabled");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while db.stats().accepted == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("request submitted");
+            db.flush_blocking().expect("flush recorder");
+            assert_eq!(db.stats().write_errors, 0);
+            db.load_cycle_shares([id.to_string()])
+                .await
+                .expect("load cycle shares")
+                .pop()
+                .expect("account checkpoint")
+                .1
+                .events
+        }
+        async fn post(&self, path: &str, model: &str, mode: &str) -> reqwest::Response {
+            http_client()
+                .post(format!("http://{}{path}", self.addr))
+                .header("x-test-mode", mode)
+                .json(&json!({"model":model,"prompt":"x"}))
+                .send()
+                .await
+                .expect("post")
+        }
+        fn ws_url(&self) -> String {
+            format!("ws://{}/v1/responses", self.addr)
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            if let Some(db) = &self.state.usage {
+                db.shutdown();
+            }
+        }
+    }
+
+    fn unix_ms(at: SystemTime) -> i64 {
+        at.duration_since(SystemTime::UNIX_EPOCH)
+            .expect("attempt after epoch")
+            .as_millis() as i64
+    }
+
+    fn assert_cap(body: &Value) {
+        assert_eq!(body["error"]["code"], "api_key_spend_limit_exceeded");
+        assert_eq!(body["error"]["type"], "api_key_spend_limit_exceeded");
+    }
+
+    #[tokio::test]
+    async fn http_and_image_routes_filter_and_attribute_without_recorder() {
+        let env = Env::new(&["a", "b"]).await;
+        env.observe("a", 100.);
+        for (path, model, mode) in [
+            ("/v1/responses", "m", "sse"),
+            ("/v1/responses/compact", "m", "json"),
+            ("/v1/images/generations", "gpt-image-2", "json"),
+            ("/v1/images/generations", "gpt-image-2", "image"),
+            ("/v1/images/generations", "wrapper", "sse"),
+        ] {
+            let b = "b".to_owned();
+            env.state.router.reset_account_quota(&b, SystemTime::now());
+            env.observe("b", 0.);
+            let ok = env.post(path, model, mode).await;
+            assert_eq!(ok.status(), 200);
+            let text = ok.text().await.expect("body");
+            env.observe("b", 60.);
+            let snapshot = env.state.router.cycle_share_snapshot(&b).expect("cycle");
+            assert_eq!(snapshot.keys.len(), 1, "{path} {mode}: {text}");
+            assert_eq!(snapshot.keys[0].label, "rin");
+            assert_eq!(snapshot.keys[0].used_pct, 60.);
+            let blocked = env.post(path, model, mode).await;
+            assert_eq!(blocked.status(), 429, "{path}");
+            assert!(!blocked.headers().contains_key("retry-after"));
+            assert_cap(&blocked.json().await.expect("error"));
+            assert!(env.state.router.cooling_until(&b).is_none());
+        }
+        for path in [
+            "/v1/models",
+            "/backend-api/wham/usage",
+            "/api/codex/usage?x=1",
+        ] {
+            assert_eq!(
+                http_client()
+                    .get(format!("http://{}{path}", env.addr))
+                    .send()
+                    .await
+                    .expect("get")
+                    .status(),
+                200,
+                "{path}"
+            );
+        }
+        assert_eq!(env.post("/backend-api/other", "m", "").await.status(), 429);
+    }
+
+    type Ws = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn turn(ws: &mut Ws, previous: bool) -> Value {
+        let mut v = json!({"type":"response.create","model":"m","input":[]});
+        if previous {
+            v["previous_response_id"] = "id".into();
+        }
+        send_turn(ws, v).await
+    }
+    async fn send_turn(ws: &mut Ws, v: Value) -> Value {
+        ws.send(Frame::text(v.to_string())).await.expect("send");
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("turn deadline")
+                .expect("frame")
+                .expect("read");
+            if let Frame::Close(Some(f)) = frame {
+                return json!({"close":u16::from(f.code)});
+            }
+            let v: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+            if v["type"] != "codex.rate_limits" && v["type"] != "response.created" {
+                return v;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_replayable_turn_moves_but_pinned_history_requires_1012() {
+        for previous in [false, true] {
+            let env = Env::new(&["a", "b"]).await;
+            let (mut ws, _) = connect_async(env.ws_url()).await.expect("handshake");
+            let first = turn(&mut ws, false).await;
+            assert_eq!(first["type"], "response.completed");
+            let second = turn(&mut ws, previous).await;
+            if previous {
+                assert_eq!(second["close"], 1012);
+            } else {
+                assert_eq!(second["type"], "response.completed");
+                assert_ne!(first["response"]["id"], second["response"]["id"]);
+                assert_cap(&turn(&mut ws, false).await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_redial_checks_new_quota_from_upgrade_before_sending_input() {
+        let env = Env::new(&["a", "full"]).await;
+        let (mut ws, _) = connect_async(env.ws_url()).await.expect("handshake");
+        assert_eq!(turn(&mut ws, false).await["response"]["id"], "a");
+        assert_cap(&turn(&mut ws, false).await);
+        assert_eq!(
+            env.state
+                .router
+                .cycle_share_snapshot(&"full".into())
+                .expect("cycle")
+                .current_used_pct,
+            100.
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_uses_included_model_rates_for_weighted_split() {
+        let env = Env::new(&["a"]).await;
+        let id = "a".to_owned();
+        // 100 input and 25 output cost 0.045 credits on Astra, 0.01125 on Sol.
+        env.state
+            .router
+            .record_key_usage(&id, "other", 0.01125, SystemTime::now());
+        let response = env
+            .post("/v1/responses/compact", "gpt-6.2-astra", "json")
+            .await;
+        assert_eq!(response.status(), 200);
+        response.bytes().await.expect("body");
+        env.observe("a", 40.);
+        let snapshot = env
+            .state
+            .router
+            .cycle_share_snapshot(&id)
+            .expect("snapshot");
+        let rin = snapshot
+            .keys
+            .iter()
+            .find(|k| k.label == "rin")
+            .expect("attribution");
+        assert!((rin.used_pct - 32.).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn ws_prewarm_never_consumes_share() {
+        for record in [false, true] {
+            let env = Env::configured(&["a"], record).await;
+            let (mut ws, _) = connect_async(env.ws_url()).await.expect("handshake");
+            let response = send_turn(
+                &mut ws,
+                json!({"type":"response.create","model":"m","generate":false}),
+            )
+            .await;
+            assert_eq!(response["type"], "response.completed");
+            let ledger = &env.state.router.cycle_share_baselines()["a"];
+            assert!(ledger.settled_pct.is_empty(), "record={record}");
+            assert_eq!(ledger.pending_pct, 60.);
+            if record {
+                assert!(matches!(
+                    env.replay("a").await.as_slice(),
+                    [CycleShareEvent::Quota { .. }]
+                ));
+            }
+            assert_eq!(turn(&mut ws, false).await["type"], "response.completed");
+            assert_cap(&turn(&mut ws, false).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_and_created_metadata_match_sql_replay() {
+        for ws in [false, true] {
+            for mode in ["max_output_tokens", "content_filter", "interrupted"] {
+                let env = Env::configured(&["a"], true).await;
+                if ws {
+                    let (mut socket, _) = connect_async(env.ws_url()).await.expect("handshake");
+                    let event =
+                        send_turn(&mut socket, json!({"type":"response.create","model":mode}))
+                            .await;
+                    assert_eq!(event["type"], "response.incomplete");
+                } else {
+                    let body = env
+                        .post("/v1/responses", "m", mode)
+                        .await
+                        .text()
+                        .await
+                        .expect("response body");
+                    assert!(body.contains("response.incomplete"));
+                }
+                let events = env.replay("a").await;
+                let ledger = &env.state.router.cycle_share_baselines()["a"];
+                if mode == "interrupted" {
+                    // 100 input + 25 output at Astra priority rates.
+                    assert_eq!(ledger.interval_weights["rin"], 0.09);
+                    assert!(
+                        matches!(
+                            events.as_slice(),
+                            [CycleShareEvent::Usage { weight: 0.09, .. }]
+                        ),
+                        "{events:?}"
+                    );
+                } else {
+                    assert!(ledger.settled_pct.is_empty(), "ws={ws}, mode={mode}");
+                    assert!(events.is_empty(), "{events:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapper_missing_image_is_never_attributed() {
+        let env = Env::configured(&["a"], true).await;
+        let response = env
+            .post("/v1/images/generations", "wrapper", "no-image")
+            .await;
+        assert_eq!(response.status(), 502);
+        response.bytes().await.expect("response body");
+        assert!(env.state.router.cycle_share_baselines()["a"]
+            .settled_pct
+            .is_empty());
+        assert!(env.replay("a").await.is_empty());
+    }
+
+    async fn retry_after_full_header(mode: &str) {
+        let env = Env::new(&["a"]).await;
+        let response = env.post("/v1/responses", "m", mode).await;
+        assert_eq!(env.hits.load(Ordering::Relaxed), 1);
+        if mode == "overload" {
+            // Reselection preserves the upstream refusal already saved before the wait.
+            assert_eq!(response.status(), 503);
+            assert_eq!(
+                response.json::<Value>().await.expect("upstream error")["error"]["code"],
+                "server_is_overloaded"
+            );
+        } else {
+            assert_eq!(response.status(), 429);
+            assert!(!response.headers().contains_key("retry-after"));
+            assert_cap(&response.json().await.expect("cap error"));
+        }
+        assert!(env.state.router.cooling_until(&"a".into()).is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_reselects_a_cooling_alternative_after_full_header() {
+        let env = Env::new(&["a", "b"]).await;
+        env.state.router.report(
+            &ciallopa_core::RouteRequest {
+                model: "m".into(),
+                ..Default::default()
+            },
+            &"b".into(),
+            &ciallopa_core::Outcome::NotFound {
+                retry_after: None,
+                cooldown: Duration::from_millis(500),
+            },
+        );
+        let response = env.post("/v1/responses", "m", "refresh").await;
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .text()
+            .await
+            .expect("body")
+            .contains("response.completed"));
+        assert!(env.state.router.has_full_window(&"a".into()));
+        assert_eq!(env.hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_redial_exhausted_account() {
+        retry_after_full_header("refresh").await;
+    }
+
+    #[tokio::test]
+    async fn overload_wait_does_not_redial_exhausted_account() {
+        retry_after_full_header("overload").await;
+    }
+
+    #[tokio::test]
+    async fn removed_key_rejects_next_ws_turn() {
+        let env = Env::new(&["a"]).await;
+        let (mut ws, _) = connect_async(env.ws_url()).await.expect("handshake");
+        let mut cfg = (*env.state.config.load()).clone();
+        cfg.api_keys.clear();
+        env.state.config.store(cfg);
+        let event = turn(&mut ws, false).await;
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["status"], 401);
+        assert_eq!(event["error"]["code"], "invalid_api_key");
+        assert!(env.state.router.cycle_share_baselines()["a"]
+            .settled_pct
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn created_model_and_tier_apply_without_recorder() {
+        for ws in [false, true] {
+            let env = Env::new(&["a"]).await;
+            if ws {
+                let (mut socket, _) = connect_async(env.ws_url()).await.expect("handshake");
+                send_turn(
+                    &mut socket,
+                    json!({"type":"response.create","model":"interrupted"}),
+                )
+                .await;
+            } else {
+                env.post("/v1/responses", "m", "interrupted")
+                    .await
+                    .bytes()
+                    .await
+                    .expect("response body");
+            }
+            assert_eq!(
+                env.state.router.cycle_share_baselines()["a"].interval_weights["rin"],
+                0.09
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapped_image_uses_request_model_and_exact_send_time() {
+        let env = Env::configured(&["a"], true).await;
+        let response = env
+            .post("/v1/images/generations", "gpt-6.2-astra", "wrapped")
+            .await;
+        assert_eq!(response.status(), 200);
+        response.bytes().await.expect("response body");
+        let events = env.replay("a").await;
+        let [CycleShareEvent::Quota { at, .. }, CycleShareEvent::Usage {
+            sent_at, weight, ..
+        }] = events.as_slice()
+        else {
+            panic!("{events:?}")
+        };
+        assert_eq!(at, sent_at);
+        assert_eq!(*weight, 0.045);
+        assert_eq!(
+            env.state.router.cycle_share_baselines()["a"].interval_weights["rin"],
+            0.045
+        );
+        assert_eq!(
+            env.state.router.cycle_share_baselines()["a"].checkpoint_at_ms,
+            Some(unix_ms(*sent_at))
+        );
+    }
 }

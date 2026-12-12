@@ -225,7 +225,7 @@ async fn usage_sse_rows() {
 
     let s: serde_json::Value = e
         .http
-        .get(format!("http://{}/usage/v1/summary?range=1h", e.proxy))
+        .get(format!("http://{}/usage/v1/summary", e.proxy))
         .bearer_auth(KEY)
         .send()
         .await
@@ -511,7 +511,7 @@ async fn usage_captures_response_model_effort_and_tier() {
     let v: serde_json::Value = e
         .http
         .get(format!(
-            "http://{}/usage/v1/summary?range=1h&group=response_model",
+            "http://{}/usage/v1/summary?group=response_model",
             e.proxy
         ))
         .bearer_auth(KEY)

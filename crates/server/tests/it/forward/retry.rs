@@ -148,11 +148,7 @@ async fn bounded_preparation_budget_is_shared_across_sse_replay() {
     assert_eq!(status, 200);
     assert!(obs["prep_ms"].is_u64() && obs["cred_ms"].is_u64(), "{obs}");
     // The previous attempt got headers. The final send timed out before them.
-    for key in [
-        "headers_at_ms",
-        "send_to_headers_ms",
-        "down_first_content_ms",
-    ] {
+    for key in ["headers_at_ms", "send_to_headers_ms"] {
         assert_eq!(obs.get(key), Some(&serde_json::Value::Null), "{key}: {obs}");
     }
 }
@@ -416,10 +412,6 @@ async fn upstream_5xx_passed_through_with_provenance() {
     assert!(
         ms(&obs, "send_to_headers_ms") <= ms(&obs, "headers_at_ms"),
         "{obs}"
-    );
-    assert_eq!(
-        obs.get("down_first_content_ms"),
-        Some(&serde_json::Value::Null)
     );
     let v: serde_json::Value = detail_of(&e, &id, true).await.json().await.unwrap();
     assert_eq!(v["upstream_request_id"], "req_down");

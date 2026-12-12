@@ -207,7 +207,6 @@ pub const SCHEMA: &[Field] = &[
     f("usage.batch_size", "int", Restart, true, "usage", "每批写入行数", "每个数据库事务最多写入的记录数").number(Some("count"), 1.0, None).advanced(),
     f("usage.flush_ms", "int", Restart, true, "usage", "写入最长等待", "不满一批时最多等待该时长后写入").number(Some("ms"), 0.0, None).advanced(),
     f("usage.prices", "path", Hot, false, "usage", "价格表文件", "用于估算参考费用，内容变化时自动重新加载"),
-    f("usage.prices_source", "string", Hot, true, "usage", "价格数据来源", "点击「检查更新」时从该地址下载；留空 = 不检查"),
     f("ui.enabled", "bool", Restart, false, "ui", "管理页", "关闭后管理页面均不可用"),
     f("ui.allow_reset_consume", "bool", Hot, false, "ui", "允许手动使用重置卡", "关闭时页面不显示使用按钮，接口也会拒绝；不影响订阅页按订阅开启的自动使用"),
     f("ui.reset_credits_auto_lead_mins", "int", Hot, true, "ui", "自动使用提前量", "订阅页开启「快到期时自动使用」的订阅，在重置卡到期前的该分钟数内自动使用；取值 5–1440").number(Some("min"), 5.0, Some(1440.0)),

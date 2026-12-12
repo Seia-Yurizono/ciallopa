@@ -141,11 +141,11 @@ http://127.0.0.1:{front} {{
         if preserved:
             # Completion does not itself retire a reusable Codex socket. Keep the
             # actual client alive and observe Caddy's old connection until expiry.
-            retained = cli.get(listen, '/admin/v1/config')['runtime']
+            retained = cli.get(listen, '/admin/v1/runtime')
             require(retained['inflight'] == 1 and retained['ws_connections'] == 1,
                     'expected one idle old WebSocket retaining its admission slot')
             deadline = reload_started + grace + 5
-            while cli.get(listen, '/admin/v1/config')['runtime']['ws_connections']:
+            while cli.get(listen, '/admin/v1/runtime')['ws_connections']:
                 require(time.monotonic() < deadline, 'old idle WebSocket outlived its finite grace')
                 time.sleep(0.025)
             timeline['idle_socket_closed_ms'] = round((time.monotonic() - reload_started) * 1000)

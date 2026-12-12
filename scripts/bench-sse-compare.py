@@ -150,7 +150,7 @@ level = "warn"
         rec = None
         if usage:
             time.sleep(1.0)  # let the writer flush (flush_ms default)
-            st, b = get(listen, "/usage/v1/summary?range=1m")
+            st, b = get(listen, f"/usage/v1/summary?from={int(time.time()*1000)-60_000}")
             rec = json.loads(b).get("recorder") if st == 200 else {"status": st}
         final = proc(gw.pid)
         out = {"build": build, "scenario": name, "rep": rep, "valid": valid,

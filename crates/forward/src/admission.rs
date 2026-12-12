@@ -23,7 +23,10 @@ pub(crate) const BUSY_RETRY_AFTER_SECS: u64 = 3;
 
 pub(crate) fn refused(reason: Refused) -> Response {
     let (code, message) = match reason {
-        Refused::Busy => ("gateway_busy", "Gateway is busy; retry shortly."),
+        Refused::Busy => (
+            ErrorCode::GatewayBusy.as_str(),
+            "Gateway is busy; retry shortly.",
+        ),
         Refused::Draining => (
             ErrorCode::Shutdown.as_str(),
             "Gateway is shutting down; retry shortly.",
@@ -64,11 +67,7 @@ pub(crate) async fn admit(
         drain.admit_exempt()
     } else {
         let limit = st.config.load().max_inflight_requests;
-        drain.admit(limit).inspect_err(|r| {
-            if *r == Refused::Busy {
-                note_inflight(&st, &req, limit);
-            }
-        })
+        drain.admit(limit)
     };
     let lease = match admitted {
         Ok(lease) => lease,
@@ -114,28 +113,6 @@ fn is_ws_upgrade(req: &Request<Body>) -> bool {
         .get(http::header::UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-}
-
-fn note_inflight(st: &AppState, req: &Request<Body>, limit: usize) {
-    let ws = is_ws_upgrade(req);
-    let key = req
-        .extensions()
-        .get::<crate::ClientKey>()
-        .map(|k| &*k.label);
-    crate::refusal::note(
-        st,
-        crate::refusal::Refusal {
-            kind: ciallopa_upstream::drain::RefusalKind::Inflight,
-            ws,
-            key,
-            path: req.uri().path(),
-            headers: req.headers(),
-            model: None,
-            account: None,
-            limit: limit as u64,
-            bytes: None,
-        },
-    );
 }
 
 /// Last frame for a body cut by shutdown (a retryable Responses `response.failed`), set by

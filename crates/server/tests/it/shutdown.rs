@@ -1,6 +1,7 @@
 //! One process contract: the second signal closes an unfinished response and exits.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
+use super::support::{start_server_with_logs, wait_log};
 use axum::{
     body::{Body, Bytes},
     response::Response,
@@ -8,25 +9,7 @@ use axum::{
     Router,
 };
 use futures::StreamExt;
-use std::{process::Stdio, time::Duration};
-use tokio::io::{AsyncBufReadExt, BufReader};
-
-/// Waits for a log line containing `text` and returns it.
-async fn wait_log(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
-    text: &str,
-) -> String {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains(text) {
-                return line;
-            }
-        }
-        panic!("server exited before logging {text}");
-    })
-    .await
-    .expect("server lifecycle notification")
-}
+use std::time::Duration;
 
 #[tokio::test]
 async fn second_signal_bounds_shutdown_with_an_unfinished_response() {
@@ -75,23 +58,7 @@ level = "info"
         ),
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ciallopa"))
-        .arg("-c")
-        .arg(path)
-        .arg("serve")
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let line = wait_log(&mut lines, "ciallopa listening").await;
-    let addr = line.split("listen=").nth(1).expect("listen field");
-    let addr: String = addr
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
-        .collect();
+    let (mut child, addr, mut lines) = start_server_with_logs(&path, &[]).await;
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/v1/responses"))
         .bearer_auth("sk-local-shutdown-test-0123456789")
@@ -104,7 +71,7 @@ level = "info"
     let pid = child.id().unwrap() as libc::pid_t;
     // This PID belongs to the child above; kill_on_drop also cleans up on assertion failure.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    wait_log(&mut lines, "draining forwarded requests").await;
+    wait_log(&mut lines, "draining forwarded requests", 5).await;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     let exited = tokio::time::timeout(Duration::from_secs(15), child.wait())
         .await

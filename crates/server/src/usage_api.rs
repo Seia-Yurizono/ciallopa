@@ -1,5 +1,5 @@
 //! Read-only usage API (behind the client key): records, record metadata/detail,
-//! summary, quota, local-limit refusals, occupancy history and scope-filter suggestions under `/usage/v1`.
+//! summary, quota, and scope-filter suggestions under `/usage/v1`.
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -49,11 +49,8 @@ pub fn routes(
         .route("/usage/v1/records/{id}/detail", get(detail))
         .route("/usage/v1/records/{id}/observation", get(observation))
         .route("/usage/v1/summary", get(summary))
-        .route("/admin/v1/usage/summary", get(summary))
         .route("/usage/v1/quota", get(quota))
         .route("/usage/v1/quota/history", get(quota_history))
-        .route("/usage/v1/refusals", get(refusals))
-        .route("/usage/v1/occupancy", get(occupancy))
         .route("/usage/v1/scope-values", get(scope_values))
         .with_state(St {
             rec,
@@ -71,6 +68,12 @@ struct FiltersQ {
     /// Client key **label**.
     key: Option<String>,
     instance: Option<String>,
+    #[serde(default, deserialize_with = "flag")]
+    exact_key: bool,
+    #[serde(default, deserialize_with = "flag")]
+    exact_model: bool,
+    #[serde(default, deserialize_with = "flag")]
+    exact_instance: bool,
 }
 impl From<FiltersQ> for Filters {
     fn from(q: FiltersQ) -> Self {
@@ -79,6 +82,9 @@ impl From<FiltersQ> for Filters {
             model: q.model,
             key: q.key,
             instance: q.instance,
+            exact_model: q.exact_model,
+            exact_key: q.exact_key,
+            exact_instance: q.exact_instance,
         }
     }
 }
@@ -119,25 +125,17 @@ fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({"error": {"message": msg}}))).into_response()
 }
 
-/// Query flags retain the legacy summary spelling: any nonempty value except `0` is on.
 fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     let value = String::deserialize(d)?;
     let value = value.trim();
-    Ok(!value.is_empty() && value != "0")
+    Ok(!value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"))
 }
 
 #[derive(Deserialize)]
 struct RecordsQ {
     limit: Option<usize>,
-    before: Option<i64>,
-    since: Option<i64>,
-    /// Inclusive time window (ms); aliases of `since` / `before` (= `to` + 1).
     from: Option<i64>,
     to: Option<i64>,
-    /// `24h`, `7d`, … ending now (ignored when `from`/`since` is given).
-    range: Option<String>,
-    offset: Option<usize>,
-    /// Exclusive record-id cursor (16 hex chars); takes precedence over offset.
     before_id: Option<String>,
     /// completed / failed / cancelled / incomplete / unknown / prewarm.
     outcome: Option<String>,
@@ -149,8 +147,6 @@ struct RecordsQ {
     /// `1` ⇒ only requested Fast/Flex that was not served.
     #[serde(default, deserialize_with = "flag")]
     downgraded: bool,
-    #[serde(default, deserialize_with = "flag")]
-    errors: bool,
     /// Comma-separated error sources (`client,local,network,upstream,stream`).
     source: Option<String>,
     /// Exact error code.
@@ -161,7 +157,7 @@ struct RecordsQ {
     /// Failure class (`quota,rate_limit,upstream,network,stream,local,other`); implies failed.
     failure_class: Option<String>,
     /// Problem chip: `all`, `error` (报错), `upstream` (上游出错, rescued included) or
-    /// `unfinished` (没答完). `refused` lives in `/usage/v1/refusals`.
+    /// `unfinished` (没答完).
     problem: Option<String>,
     /// Cause within `problem` (`quota`, `rescued`, `client_closed`, …).
     cause: Option<String>,
@@ -175,23 +171,12 @@ struct RecordsQ {
 struct RecordsReq {
     rq: RecentQuery,
     limit: usize,
-    offset: usize,
-    before_id: Option<i64>,
 }
 
 fn records_query(q: RecordsQ) -> Result<RecordsReq, String> {
-    let since = match (q.since.or(q.from), q.range.as_deref()) {
-        (Some(s), _) => Some(s),
-        (None, None) => None,
-        (None, Some(r)) => match parse_range(r) {
-            Some(d) => Some(q.to.unwrap_or_else(now_ms) - d),
-            None => return Err("bad range (use e.g. 30m, 24h, 7d)".to_string()),
-        },
-    };
-    let before = match (q.before, q.to) {
-        (Some(b), Some(t)) => Some(b.min(t.saturating_add(1))),
-        (b, t) => b.or(t.map(|t| t.saturating_add(1))),
-    };
+    if q.from.zip(q.to).is_some_and(|(from, to)| from > to) {
+        return Err("from > to".into());
+    }
     let before_id = match q.before_id.as_deref().map(parse_id) {
         Some(Some(id)) => Some(id),
         Some(None) => return Err("invalid before_id".to_string()),
@@ -226,9 +211,7 @@ fn records_query(q: RecordsQ) -> Result<RecordsReq, String> {
         None | Some("") => None,
         Some(p) => match Problem::parse(p) {
             Some(p) => Some(p),
-            None => {
-                return Err("bad problem (all, error, upstream, unfinished, refused)".to_string())
-            }
+            None => return Err("bad problem (all, error, upstream, unfinished)".to_string()),
         },
     };
     let cause = match (problem, q.cause.as_deref().map(str::trim)) {
@@ -241,19 +224,12 @@ fn records_query(q: RecordsQ) -> Result<RecordsReq, String> {
         }
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = if before_id.is_some() {
-        0
-    } else {
-        q.offset.unwrap_or(0)
-    };
     let rq = RecentQuery {
         limit: limit + 1,
-        before_ms: before,
+        before_ms: q.to.map(|t| t.saturating_add(1)),
         before_id,
-        since_ms: since,
+        since_ms: q.from,
         filters: q.f.into(),
-        errors_only: q.errors,
-        offset,
         tier: q.tier,
         downgraded: q.downgraded,
         sources: q
@@ -276,13 +252,9 @@ fn records_query(q: RecordsQ) -> Result<RecordsReq, String> {
             .thread
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty()),
+        ..Default::default()
     };
-    Ok(RecordsReq {
-        rq,
-        limit,
-        offset,
-        before_id,
-    })
+    Ok(RecordsReq { rq, limit })
 }
 
 /// Replace a pasted session id or fragment with the full id. An unknown one is kept as is
@@ -321,21 +293,10 @@ async fn records(
     if !resolve_account(&mut q.f.account, accounts.as_ref(), is_admin(&key)) {
         return err(StatusCode::BAD_REQUEST, "invalid account filter");
     }
-    let RecordsReq {
-        mut rq,
-        limit,
-        offset,
-        before_id,
-    } = match records_query(q) {
+    let RecordsReq { mut rq, limit } = match records_query(q) {
         Ok(r) => r,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m),
     };
-    if rq.problem == Some(Problem::Refused) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "refused requests have no record rows; use /usage/v1/refusals",
-        );
-    }
     if let Err(r) = resolve_thread(&rec, &mut rq).await {
         return r;
     }
@@ -349,7 +310,6 @@ async fn records(
             }
             let more = rows.len() > limit;
             rows.truncate(limit);
-            let next = offset + rows.len();
             let next_before_id = if more {
                 rows.last().map(|r| r.request_id.clone())
             } else {
@@ -358,8 +318,6 @@ async fn records(
             Json(serde_json::json!({
                 "records": rows,
                 "total": total,
-                "offset": offset,
-                "next_offset": if more && before_id.is_none() { Some(next) } else { None },
                 "next_before_id": next_before_id,
                 "thread": thread,
             }))
@@ -370,9 +328,6 @@ async fn records(
 }
 
 /// Request counts per problem chip and cause, under the same filters as `/usage/v1/records`
-/// (its `problem`, `cause` and paging ignored). `refused` and its reasons come from the
-/// refusals table over the same range, key and instance; null when an account, model, session or
-/// another request-only filter is set, because a refusal happens before any of those is known.
 async fn record_counts(
     State(St { rec, accounts, .. }): State<St>,
     key: Option<axum::Extension<ClientKey>>,
@@ -391,26 +346,7 @@ async fn record_counts(
     if let Err(r) = resolve_thread(&rec, &mut rq).await {
         return r;
     }
-    let f = &rq.filters;
-    let request_only = f.account.is_some()
-        || f.model.is_some()
-        || rq.errors_only
-        || rq.tier.as_deref().is_some_and(|t| !t.trim().is_empty())
-        || rq.downgraded
-        || !rq.sources.is_empty()
-        || rq.error.is_some()
-        || rq.retried
-        || rq.outcome.is_some()
-        || rq.failure_class.is_some()
-        || rq.thread.is_some();
-    let refusals = (!request_only).then(|| ciallopa_usage::RefusalQuery {
-        from_ms: rq.since_ms.unwrap_or(0),
-        to_ms: rq.before_ms.map(|b| b - 1).unwrap_or_else(now_ms),
-        key: f.key.clone(),
-        instance: f.instance.clone(),
-        ..Default::default()
-    });
-    let counts = match rec.problem_counts_with_refusals(rq, refusals).await {
+    let counts = match rec.problem_counts(rq).await {
         Ok(counts) => counts,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
@@ -494,8 +430,6 @@ async fn observation(State(St { rec, .. }): State<St>, Path(id): Path<String>) -
 
 #[derive(Deserialize)]
 struct SummaryQ {
-    /// `24h`, `7d`, `30m`, … (ignored when `from` is given). Default 24h.
-    range: Option<String>,
     from: Option<i64>,
     to: Option<i64>,
     /// Exact stored error code, e.g. key_account_cap.
@@ -506,29 +440,12 @@ struct SummaryQ {
     bucket: Option<String>,
     /// Minutes east of UTC for day boundaries (e.g. 480). String: `flatten` breaks numbers.
     tz: Option<String>,
-    /// `1` / `true` excludes prewarm rows. `0` / `false` includes them.
-    exclude_prewarm: Option<String>,
-    /// `1` ⇒ also return `previous`: the total (and buckets, with `bucket`) and refusal
-    /// totals of the equal-length window right before `from`.
+    #[serde(default, deserialize_with = "flag")]
+    exclude_prewarm: bool,
     #[serde(default, deserialize_with = "flag")]
     compare: bool,
     #[serde(flatten)]
     f: FiltersQ,
-}
-
-/// `90s` / `30m` / `24h` / `7d` → ms.
-pub fn parse_range(s: &str) -> Option<i64> {
-    let s = s.trim();
-    let (n, u) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
-    let n: i64 = n.parse().ok()?;
-    let mul = match u {
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        _ => return None,
-    };
-    n.checked_mul(mul)
 }
 
 async fn summary(
@@ -543,13 +460,7 @@ async fn summary(
         return err(StatusCode::BAD_REQUEST, "invalid account filter");
     }
     let to = q.to.unwrap_or_else(now_ms);
-    let from = match (q.from, q.range.as_deref()) {
-        (Some(f), _) => f,
-        (None, r) => match parse_range(r.unwrap_or("24h")) {
-            Some(d) => to - d,
-            None => return err(StatusCode::BAD_REQUEST, "bad range (use e.g. 30m, 24h, 7d)"),
-        },
-    };
+    let from = q.from.unwrap_or_else(|| to.saturating_sub(86_400_000));
     if from > to {
         return err(StatusCode::BAD_REQUEST, "from > to");
     }
@@ -595,27 +506,23 @@ async fn summary(
         filters: q.f.into(),
         bucket_day,
         bucket_hour: q.bucket.as_deref() == Some("hour"),
-        exclude_prewarm: q
-            .exclude_prewarm
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")),
+        exclude_prewarm: q.exclude_prewarm,
         total_only: false,
-        bucket_refusals: true,
     };
     // Previous period: same length, ending 1 ms before `from`; no groups.
     let prev = q.compare.then(|| SummaryQuery {
-        from_ms: from - (to - from) - 1,
-        to_ms: from - 1,
+        from_ms: from
+            .saturating_sub(to.saturating_sub(from))
+            .saturating_sub(1),
+        to_ms: from.saturating_sub(1),
         group_by: vec![],
         total_only: true,
         ..sq.clone()
     });
-    let periods = match rec.summary_with_refusals(sq, prev).await {
+    let mut s = match rec.summary(sq).await {
         Ok(p) => p,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    let mut s = periods.current.summary;
     if !is_admin(&key) {
         for group in &mut s.groups {
             if let Some(id) = group.group.get_mut("account") {
@@ -623,150 +530,20 @@ async fn summary(
             }
         }
     }
-    let refusals = periods.current.refusals;
-    let previous = periods.previous.map(|p| {
-        serde_json::json!({
-            "from": p.summary.from_ms, "to": p.summary.to_ms, "total": p.summary.total,
-            "buckets": p.summary.buckets, "refusals": p.refusals,
-        })
-    });
+    let previous = if let Some(prev) = prev {
+        match rec.summary(prev).await {
+            Ok(p) => Some(
+                serde_json::json!({"from":p.from_ms,"to":p.to_ms,"total":p.total,"buckets":p.buckets}),
+            ),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        }
+    } else {
+        None
+    };
     Json(serde_json::json!({
-        "summary": s, "refusals": refusals, "previous": previous, "recorder": rec.stats(),
+        "summary": s, "previous": previous, "recorder": rec.stats(),
     }))
     .into_response()
-}
-
-#[derive(Deserialize)]
-struct RefusalsQ {
-    from: Option<i64>,
-    to: Option<i64>,
-    range: Option<String>,
-    /// `inflight`, `ws`, `body` or `ws_msg`.
-    reason: Option<String>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    key: Option<String>,
-    instance: Option<String>,
-}
-
-/// Local-limit refusals aggregated per minute: `{totals, rows}`, newest minute first.
-async fn refusals(
-    State(St { rec, .. }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
-    Query(q): Query<RefusalsQ>,
-) -> Response {
-    let Some(rec) = rec else {
-        return err(StatusCode::NOT_FOUND, "usage log disabled");
-    };
-    let to = q.to.unwrap_or_else(now_ms);
-    let from = match (q.from, q.range.as_deref()) {
-        (Some(f), _) => f,
-        (None, r) => match parse_range(r.unwrap_or("24h")) {
-            Some(d) => to - d,
-            None => return err(StatusCode::BAD_REQUEST, "bad range (use e.g. 30m, 24h, 7d)"),
-        },
-    };
-    if from > to {
-        return err(StatusCode::BAD_REQUEST, "from > to");
-    }
-    let reason = match q.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-        None => None,
-        Some(r) => match ciallopa_usage::RefusalReason::parse(r) {
-            Some(r) => Some(r),
-            None => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "bad reason (inflight,ws,body,ws_msg)",
-                )
-            }
-        },
-    };
-    let nonempty = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
-    let rq = ciallopa_usage::RefusalQuery {
-        from_ms: from,
-        to_ms: to,
-        key: nonempty(q.key),
-        instance: nonempty(q.instance),
-        reason,
-        limit: q.limit.unwrap_or(100),
-        offset: q.offset.unwrap_or(0),
-    };
-    let totals = match rec.refusal_totals(rq.clone()).await {
-        Ok(t) => t,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-    match rec.refusal_rows(rq).await {
-        Ok(mut rows) => {
-            if !is_admin(&key) {
-                for row in &mut rows {
-                    mask(&mut row.account);
-                }
-            }
-            Json(serde_json::json!({"totals": totals, "rows": rows})).into_response()
-        }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
-}
-
-#[derive(Deserialize)]
-struct OccupancyQ {
-    from: Option<i64>,
-    to: Option<i64>,
-    range: Option<String>,
-    /// Bucket width (`1m`, `5m`, `1h`); widened so a range has at most 1440 buckets.
-    step: Option<String>,
-    instance: Option<String>,
-    /// Minutes east of UTC that buckets align to (like the summary's `tz`).
-    tz: Option<i32>,
-}
-
-/// Process occupancy history (inflight, WebSocket connections, buffered body bytes and the
-/// limits in effect): `{from, to, step_min, rows}`, oldest bucket first, one row per bucket
-/// and instance.
-async fn occupancy(State(St { rec, .. }): State<St>, Query(q): Query<OccupancyQ>) -> Response {
-    let Some(rec) = rec else {
-        return err(StatusCode::NOT_FOUND, "usage log disabled");
-    };
-    let to = q.to.unwrap_or_else(now_ms);
-    let from = match (q.from, q.range.as_deref()) {
-        (Some(f), _) => f,
-        (None, r) => match parse_range(r.unwrap_or("24h")) {
-            Some(d) => to - d,
-            None => return err(StatusCode::BAD_REQUEST, "bad range (use e.g. 30m, 24h, 7d)"),
-        },
-    };
-    if from > to {
-        return err(StatusCode::BAD_REQUEST, "from > to");
-    }
-    let step_min = match q.step.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => 1,
-        Some(s) => match parse_range(s) {
-            Some(d) if d >= 60_000 && d % 60_000 == 0 => {
-                u32::try_from(d / 60_000).unwrap_or(u32::MAX)
-            }
-            _ => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "bad step (whole minutes, e.g. 1m, 5m, 1h)",
-                )
-            }
-        },
-    };
-    let oq = ciallopa_usage::OccupancyQuery {
-        from_ms: from,
-        to_ms: to,
-        instance: q.instance.filter(|v| !v.trim().is_empty()),
-        step_min,
-        tz_min: q.tz.unwrap_or(0).clamp(-840, 840),
-    };
-    let step = ciallopa_usage::occupancy_step(&oq);
-    match rec.occupancy_rows(oq).await {
-        Ok(rows) => {
-            Json(serde_json::json!({"from": from, "to": to, "step_min": step, "rows": rows}))
-                .into_response()
-        }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
 }
 
 /// Suggestions for the model / key / instance scope inputs: distinct values of recent rows
@@ -898,8 +675,6 @@ async fn quota(
 #[derive(Deserialize)]
 struct HistoryQ {
     account: Option<String>,
-    /// Default 30, max 90. Ignored when `from` is set.
-    days: Option<u32>,
     from: Option<i64>,
     to: Option<i64>,
 }
@@ -918,13 +693,7 @@ async fn quota_history(
         return err(StatusCode::BAD_REQUEST, "invalid account filter");
     }
     let to = q.to.unwrap_or_else(now_ms);
-    let from = match q.from {
-        Some(f) => f,
-        None => {
-            let days = q.days.unwrap_or(30).clamp(1, 90);
-            to.saturating_sub(i64::from(days) * 86_400_000)
-        }
-    };
+    let from = q.from.unwrap_or_else(|| to.saturating_sub(30 * 86_400_000));
     if from > to {
         return err(StatusCode::BAD_REQUEST, "from must be <= to");
     }
@@ -1020,8 +789,8 @@ mod tests {
             }],
         );
         for (args, length) in [
-            ("range=7d&bucket=day&tz=480&group=account", 10),
-            ("range=24h&bucket=hour&tz=0&group=account", 13),
+            ("bucket=day&tz=480&group=account", 10),
+            ("bucket=hour&tz=0&group=account", 13),
         ] {
             let (status, v) = query(&app, &format!("/usage/v1/summary?{args}")).await;
             assert_eq!(status, StatusCode::OK, "{v}");
@@ -1091,8 +860,7 @@ mod tests {
         for (args, expected) in [
             ("key=alpha", 2),
             ("key=other", 0),
-            ("range=1h", 3),
-            ("offset=3", 3),
+            ("from=1", 3),
             ("from=1&to=2", 0),
             ("tier=fast", 1),
             ("tier=standard", 2),
@@ -1105,18 +873,9 @@ mod tests {
             let (status, v) = query(&app, &format!("/usage/v1/records?{args}")).await;
             assert_eq!(status, StatusCode::OK, "{args}: {v}");
             assert_eq!(v["total"], expected, "{args}: {v}");
-            if args == "offset=3" {
-                assert!(v["records"].as_array().unwrap().is_empty());
-            }
         }
-        let (_, counts) = query(&app, "/usage/v1/records/counts?range=1h").await;
-        for (name, n) in [
-            ("all", 3),
-            ("error", 1),
-            ("upstream", 2),
-            ("unfinished", 0),
-            ("refused", 0),
-        ] {
+        let (_, counts) = query(&app, "/usage/v1/records/counts?from=1").await;
+        for (name, n) in [("all", 3), ("error", 1), ("upstream", 2), ("unfinished", 0)] {
             assert_eq!(counts[name], n, "{counts}");
         }
         assert_eq!(counts["causes"]["error"]["quota"], 1);
@@ -1124,7 +883,6 @@ mod tests {
         assert_eq!(counts["causes"]["upstream"]["unrescued"], 1);
         let (_, counts) = query(&app, "/usage/v1/records/counts?account=b&problem=error").await;
         assert_eq!(counts["all"], 1);
-        assert!(counts["refused"].is_null());
         for bad in [
             "?problem=slow",
             "?problem=error&cause=rescued",
@@ -1138,28 +896,9 @@ mod tests {
                 "{bad}"
             );
         }
-        for reason in [
-            ciallopa_usage::RefusalReason::Inflight,
-            ciallopa_usage::RefusalReason::Inflight,
-            ciallopa_usage::RefusalReason::Ws,
-        ] {
-            rec.refuse(ciallopa_usage::Refusal {
-                ts_ms: now_ms(),
-                reason: Some(reason),
-                ..Default::default()
-            });
-        }
-        rec.flush_blocking().unwrap();
-        let (_, counts) = query(&app, "/usage/v1/records/counts?range=1h").await;
-        assert_eq!(counts["refused"], 3);
-        assert_eq!(
-            counts["causes"]["refused"],
-            serde_json::json!({"inflight":2,"ws":1,"body":0,"ws_msg":0})
-        );
         // Retain summary's legacy nonempty/nonzero flags and extend records to accept them.
         for value in ["0", "1", "2", "255", "true", "false", "yes", ""] {
             for path in [
-                "/usage/v1/records?errors=",
                 "/usage/v1/records?downgraded=",
                 "/usage/v1/records?retried=",
                 "/usage/v1/records?exclude_prewarm=",
@@ -1282,16 +1021,13 @@ mod tests {
         let (status, v) = query(&app, "/usage/v1/records?thread=nope").await;
         assert_eq!((status, v["total"].clone()), (StatusCode::OK, 0.into()));
         assert!(v["thread"].is_string());
-        // Counts follow the session; refusals carry no session, so refused is null.
         let (status, c) = query(&app, "/usage/v1/records/counts?thread=bbbb3333").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!((c["all"].clone(), c["error"].clone()), (1.into(), 0.into()));
-        assert!(c["refused"].is_null());
         let (_, c) = query(&app, &format!("/usage/v1/records/counts?thread={a}")).await;
         assert_eq!((c["all"].clone(), c["error"].clone()), (2.into(), 1.into()));
         let (_, c) = query(&app, "/usage/v1/records/counts").await;
         assert_eq!(c["all"], 3);
-        assert!(!c["refused"].is_null());
     }
 
     fn urlencoding(s: &str) -> String {
@@ -1323,6 +1059,8 @@ mod tests {
             "literalXXYpath",
             "Straße-é",
             "café",
+            "dev",
+            "dev-test",
         ];
         for (i, name) in labels.iter().enumerate() {
             let r = Recorder::open_as(&cfg, name).unwrap();
@@ -1333,17 +1071,6 @@ mod tests {
             row.key = Some((*name).into());
             row.thread_id = Some(format!("019abcdef-1234-1234-1234-{i:012}"));
             assert!(r.record(row));
-            r.refuse(ciallopa_usage::Refusal {
-                ts_ms: base + i as i64,
-                reason: Some(ciallopa_usage::RefusalReason::Inflight),
-                key: Some((*name).into()),
-                ..Default::default()
-            });
-            r.occupancy(ciallopa_usage::OccupancySample {
-                ts_ms: base,
-                inflight: 1,
-                ..Default::default()
-            });
             r.shutdown();
         }
         let rec = Recorder::open_as(&cfg, "reader").unwrap();
@@ -1354,6 +1081,20 @@ mod tests {
             None,
         );
         let range = format!("from={base}&to={}", base + 59_999);
+        for field in ["key", "model", "instance"] {
+            for (exact, expected) in [(1, 1), (0, 2)] {
+                let scope = format!("{range}&{field}=dev&exact_{field}={exact}");
+                for (path, pointer) in [
+                    ("records", "/total"),
+                    ("summary", "/summary/total/count"),
+                    ("records/counts", "/all"),
+                ] {
+                    let (status, body) = query(&app, &format!("/usage/v1/{path}?{scope}")).await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(body.pointer(pointer).unwrap(), expected, "{path} {scope}");
+                }
+            }
+        }
         // Full values also use contains (terra matches terra-plus); punctuation is literal.
         for (needle, expected) in [
             ("terra", 2),
@@ -1400,37 +1141,6 @@ mod tests {
                 }
                 let (_, counts) = query(&app, &format!("/usage/v1/records/counts?{scope}")).await;
                 assert_eq!(counts["all"], expected);
-                if field != "model" {
-                    let (_, refusals) = query(&app, &format!("/usage/v1/refusals?{scope}")).await;
-                    assert_eq!(
-                        refusals["totals"]["count"], expected,
-                        "{field}={needle}: refusals"
-                    );
-                    let row_n: u64 = refusals["rows"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|r| r["count"].as_u64().unwrap())
-                        .sum();
-                    assert_eq!(row_n, expected, "{field}={needle}: refusal rows");
-                    assert_eq!(sums["refusals"]["count"], expected);
-                    assert_eq!(counts["refused"], expected);
-                    let bucket_n: u64 = sums["summary"]["buckets"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|b| b["refusals"]["inflight"].as_u64().unwrap_or(0))
-                        .sum();
-                    assert_eq!(bucket_n, expected, "{field}={needle}: refusal buckets");
-                }
-                if field == "instance" {
-                    let (_, occ) = query(&app, &format!("/usage/v1/occupancy?{scope}")).await;
-                    assert_eq!(
-                        occ["rows"].as_array().unwrap().len() as u64,
-                        expected,
-                        "instance={needle}: occupancy"
-                    );
-                }
             }
         }
         for (scope, expected) in [
@@ -1443,15 +1153,6 @@ mod tests {
             let (_, rows) = query(&app, &format!("/usage/v1/records?{range}&{scope}")).await;
             assert_eq!(rows["total"], expected, "AND / exact account: {scope}");
         }
-        let (_, refusals) = query(
-            &app,
-            &format!("/usage/v1/refusals?{range}&key=terra&instance=sol"),
-        )
-        .await;
-        assert_eq!(
-            refusals["totals"]["count"], 0,
-            "refusal conditions AND together"
-        );
         let (_, rows) = query(&app, &format!("/usage/v1/records?{range}&model=terra&thread=019abcdef-1234-1234-1234-000000000000")).await;
         assert_eq!(
             rows["total"], 1,
@@ -1461,7 +1162,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_and_keyset_share_scope_and_keep_offset_compatibility() {
+    async fn metadata_and_keyset_share_scope_with_cursor() {
         let temp = tempfile::tempdir().unwrap();
         let rec = Recorder::open_as(
             &ciallopa_core::config::UsageConfig {
@@ -1515,7 +1216,6 @@ mod tests {
         assert_eq!(first["total"], 3);
         assert_eq!(first["records"][0]["request_id"], did);
         assert_eq!(first["next_before_id"], bid);
-        assert_eq!(first["next_offset"], 2);
         let (_, summary) = query(&app, &format!("/usage/v1/summary?{scope}&bucket=hour")).await;
         assert_eq!(summary["summary"]["total"]["count"], first["total"]);
         let (status, metadata) = query(&app, &format!("/usage/v1/records/{did}")).await;
@@ -1533,7 +1233,7 @@ mod tests {
         rec.flush_blocking().unwrap();
         let (_, next) = query(
             &app,
-            &format!("/usage/v1/records?{business}&limit=2&before_id={bid}&offset=999"),
+            &format!("/usage/v1/records?{business}&limit=2&before_id={bid}"),
         )
         .await;
         assert_eq!(
@@ -1543,14 +1243,6 @@ mod tests {
         assert_eq!(next["records"].as_array().unwrap().len(), 1);
         assert_eq!(next["records"][0]["request_id"], aid);
         assert!(next["next_before_id"].is_null());
-        assert!(next["next_offset"].is_null());
-        let (_, legacy) = query(
-            &app,
-            &format!("/usage/v1/records?{business}&limit=2&offset=2"),
-        )
-        .await;
-        assert_eq!(legacy["records"][0]["request_id"], bid);
-        assert_eq!(legacy["records"][1]["request_id"], aid);
         assert_eq!(
             query(&app, "/usage/v1/records?before_id=broken").await.0,
             StatusCode::BAD_REQUEST
@@ -1710,12 +1402,5 @@ mod tests {
         let (_, again) = query(&app, "/usage/v1/scope-values").await;
         assert_eq!(again["model"].as_array().unwrap().len(), 2);
         rec.shutdown();
-    }
-
-    #[test]
-    fn ranges() {
-        assert_eq!(super::parse_range("24h"), Some(86_400_000));
-        assert_eq!(super::parse_range("7d"), Some(7 * 86_400_000));
-        assert_eq!(super::parse_range("x"), None);
     }
 }

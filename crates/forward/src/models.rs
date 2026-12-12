@@ -409,7 +409,7 @@ pub(crate) async fn handler(
                     return errors::local(
                         StatusCode::GATEWAY_TIMEOUT,
                         errors::SRC_LOCAL,
-                        "models_timeout",
+                        ErrorCode::ModelsTimeout.as_str(),
                         None,
                     );
                 }
@@ -446,7 +446,7 @@ pub(crate) async fn handler(
             Err(FetchFailure::Body(failure, h)) => {
                 let code = failure.code(true);
                 tracing::warn!(account = %a.id, code, "skipping incomplete model catalog");
-                if body_failure.is_none() || code == "models_body_too_large" {
+                if body_failure.is_none() || code == ErrorCode::ModelsBodyTooLarge.as_str() {
                     body_failure = Some((failure, h));
                 }
             }
@@ -459,7 +459,7 @@ pub(crate) async fn handler(
             None => errors::local(
                 StatusCode::BAD_GATEWAY,
                 errors::SRC_LOCAL,
-                "models_unavailable",
+                ErrorCode::ModelsUnavailable.as_str(),
                 None,
             ),
         };
@@ -472,7 +472,7 @@ pub(crate) async fn handler(
             return errors::local(
                 StatusCode::BAD_GATEWAY,
                 errors::SRC_LOCAL,
-                "models_encode_error",
+                ErrorCode::ModelsEncodeError.as_str(),
                 None,
             );
         }

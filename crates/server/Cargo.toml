@@ -9,6 +9,7 @@ homepage = "https://github.com/Seia-Yurizono/ciallopa"
 readme = "../../README.md"
 
 [dependencies]
+futures = { workspace = true }
 ciallopa-core = { workspace = true }
 ciallopa-auth = { workspace = true }
 ciallopa-routing = { workspace = true }
@@ -37,15 +38,12 @@ chrono = { version = "=0.4.43", default-features = false, features = ["clock", "
 # Release builds are musl: its allocator costs about 1.7x the CPU per request.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "=0.7.0"
-# `stats` for the dashboard memory panel (`stats.allocated` / `stats.resident`).
-tikv-jemalloc-sys = { version = "=0.7.1", features = ["stats"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { workspace = true }
 reqwest = { workspace = true }
-futures = { workspace = true }
 
 zstd = { workspace = true }
 async-trait = { workspace = true }

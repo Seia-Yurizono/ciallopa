@@ -77,8 +77,7 @@ def fixture_config(config, gateway, port):
     config = replace_once(config, r'^proxy_enabled = .*$', 'proxy_enabled = true')
     config = replace_once(config, r'^allow_config_write = .*$', 'allow_config_write = true')
     config = replace_once(config, r'^reset_credits_refresh_mins = .*$', 'reset_credits_refresh_mins = 0')
-    for section, key, value in [('usage', 'prices_source', '\"\"'),
-                                ('usage', 'flush_ms', '20'),
+    for section, key, value in [('usage', 'flush_ms', '20'),
                                 ('upstream_opts', 'compress_requests', 'false')]:
         config = set_section_value(config, section, key, value)
     tomllib.loads(config)
@@ -392,7 +391,7 @@ class Smoke:
     def persisted(self, row_id):
         cfg = self.request('/admin/v1/config')
         require(cfg['running']['routing.strategy'] == 'fill-first', 'setting did not persist')
-        require(cfg['runtime']['inflight'] == 0, 'unexpected inflight request')
+        require(self.request('/admin/v1/runtime')['inflight'] == 0, 'unexpected inflight request')
         accounts = self.request('/admin/v1/accounts')['accounts']
         require(len(accounts) == 1 and accounts[0]['id'] == 'fixture', 'account did not persist')
         records = self.request('/usage/v1/records?limit=10')
@@ -470,8 +469,7 @@ class Smoke:
         self.request('/admin/v1/config', 'PUT', {'changes': {'routing.strategy': 'fill-first'}},
                      {'If-Match': '"' + cfg['version'] + '"'})
         config_hash = digest(config_path)
-        require(config_path.with_suffix('.toml.bak').is_file()
-                and config_path.with_suffix('.toml.audit.jsonl').is_file(), 'settings backup/audit missing')
+        require(config_path.with_suffix('.toml.bak').is_file(), 'settings backup missing')
         output = self.request('/v1/responses', 'POST', {'model': 'smoke-model', 'stream': True,
                                                        'input': 'Compose fixture'}, raw=True)
         require(b'compose fixture ok' in output and b'response.completed' in output, 'SSE response incomplete')
@@ -605,7 +603,7 @@ class Smoke:
                 client.start()
             for flow in flows:
                 require(flow.received.wait(10), f'{flow.model}: client did not receive first delta: {flow.client}')
-            runtime = self.request('/admin/v1/config')['runtime']
+            runtime = self.request('/admin/v1/runtime')
             require(runtime['inflight'] == 2 and runtime['ws_connections'] == 1, f'wrong active counts: {runtime}')
             cid = self.inspect()['Id']
             marker = 'draining forwarded requests'
@@ -658,7 +656,7 @@ class Smoke:
                                     self.evidence['record']['request_id'], force)
             self.compose('start', 'ciallopa')
             self.ready()
-            runtime = self.request('/admin/v1/config')['runtime']
+            runtime = self.request('/admin/v1/runtime')
             require(runtime['inflight'] == 0 and runtime['ws_connections'] == 0, f'restart retained occupancy: {runtime}')
             records = self.request('/usage/v1/records?limit=20')['records']
             ids = {row['request_id'] for row in rows}

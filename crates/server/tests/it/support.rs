@@ -151,8 +151,18 @@ pub fn proxy_state(
     usage: Option<Arc<ciallopa_usage::Recorder>>,
 ) -> ciallopa_forward::AppState {
     config.upstream_opts.time_unit = TIME_UNIT;
+    let state = app_state(config, accounts, router, usage);
+    state.upstream.pools.allow_any_cookie_host_for_tests();
+    state
+}
+
+pub fn app_state(
+    config: Config,
+    accounts: Arc<dyn AccountStore>,
+    router: Arc<dyn Router>,
+    usage: Option<Arc<ciallopa_usage::Recorder>>,
+) -> ciallopa_forward::AppState {
     let upstream = ciallopa_upstream::UpstreamClient::new(&config).unwrap();
-    upstream.pools.allow_any_cookie_host_for_tests();
     ciallopa_forward::AppState {
         accounts,
         router,
@@ -174,7 +184,31 @@ pub async fn start_server(
     config: &std::path::Path,
     env: &[(&str, &str)],
 ) -> (tokio::process::Child, std::net::SocketAddr) {
-    use std::{process::Stdio, time::Duration};
+    let (child, addr, mut lines) = start_server_with_logs(config, env).await;
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    (child, addr)
+}
+
+type Logs = tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>;
+
+pub async fn wait_log(lines: &mut Logs, text: &str, seconds: u64) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains(text) {
+                return line;
+            }
+        }
+        panic!("server exited before logging {text}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("server did not log {text} within {seconds}s"))
+}
+
+pub async fn start_server_with_logs(
+    config: &std::path::Path,
+    env: &[(&str, &str)],
+) -> (tokio::process::Child, std::net::SocketAddr, Logs) {
+    use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ciallopa"))
@@ -189,21 +223,51 @@ pub async fn start_server(
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let addr = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("ciallopa listening") {
-                let at = line.split("listen=").nth(1).expect("listen field");
-                let addr: String = at
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
-                    .collect();
-                return addr.parse().unwrap();
+    let line = wait_log(&mut lines, "ciallopa listening", 10).await;
+    let at = line.split("listen=").nth(1).expect("listen field");
+    let addr: String = at
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
+        .collect();
+    (child, addr.parse().unwrap(), lines)
+}
+
+pub type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub async fn dial_ws(
+    proxy: &str,
+    key: &str,
+    headers: &[(&'static str, &str)],
+) -> Result<(Ws, http::Response<Option<Vec<u8>>>), tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{proxy}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {key}").parse().unwrap());
+    for (k, v) in headers {
+        req.headers_mut().insert(*k, v.parse().unwrap());
+    }
+    tokio_tungstenite::connect_async(req).await
+}
+
+pub fn completed(id: &str) -> String {
+    serde_json::json!({"type":"response.completed","response":{"id":id}}).to_string()
+}
+
+pub fn ws_turns(
+    ws: axum::extract::WebSocketUpgrade,
+    mut frames: impl FnMut(&str) -> Vec<String> + Send + 'static,
+) -> axum::response::Response {
+    use axum::extract::ws::Message;
+    ws.on_upgrade(move |mut socket| async move {
+        while let Some(Ok(m)) = socket.recv().await {
+            let Message::Text(t) = m else { continue };
+            for frame in frames(t.as_str()) {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    return;
+                }
             }
         }
-        panic!("server exited before listening");
     })
-    .await
-    .expect("server start");
-    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    (child, addr)
 }
