@@ -14,10 +14,10 @@ cd "$WORK"
 sudo apt-get install -y -qq "$DEB" 2>&1 | tee apt.log
 grep -q 'sudo ciallopa -c /etc/ciallopa/config.toml init' apt.log
 sudo stat -c '%U:%G %a %n' /etc/ciallopa /var/lib/ciallopa
-# No config yet: the unit's condition keeps it inactive, the binary points at init.
+# No config yet: the unit stays inactive and the service user sees the init hint.
 sudo systemctl start ciallopa
 test "$(systemctl is-active ciallopa || true)" = inactive
-if ciallopa -c "$CFG" 2>err; then exit 1; fi
+if sudo -u ciallopa ciallopa -c "$CFG" 2>err; then exit 1; fi
 grep -q "Create a config with ciallopa -c $CFG init" err
 # An unprivileged user cannot create the service configuration.
 if ciallopa -c "$CFG" init 2>err; then exit 1; fi

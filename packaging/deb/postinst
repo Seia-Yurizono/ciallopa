@@ -23,7 +23,7 @@ fi
 
 if [ "$1" = "configure" ]; then
     # Remove the example from earlier packages. The service hot-reloads its local prices.toml
-    # (defaults to /var/lib/ciallopa/prices.toml, configurable under [usage] prices).
+    # (defaults to /var/lib/ciallopa/.ciallopa/prices.toml, configurable under [usage] prices).
     rm -f /etc/ciallopa/prices.example.toml
 fi
 
