@@ -5,8 +5,8 @@
 
 // ---------- vocabulary shared by Overview and Requests (backend enums, not error codes) ----------
 const FAILURE_CLASSES = [
-  ["quota", "额度", "warn"], ["rate_limit", "限流", "s4"], ["upstream", "上游", "err"], ["network", "网络", "s2"],
-  ["stream", "流中断", "s1"], ["local", "本地", "other"], ["other", "其他", "neutral"]];
+  ["quota", "额度", "warn"], ["rate_limit", "限流", "s4"], ["request", "请求内容", "s3"], ["upstream", "上游", "err"],
+  ["network", "网络", "s2"], ["stream", "流中断", "s1"], ["local", "本地", "other"], ["other", "其他", "neutral"]];
 const FAILURE_LABEL = Object.fromEntries(FAILURE_CLASSES.map(([k, l]) => [k, l]));
 const SOURCE_LABEL = {client: "客户端", local: "本地", network: "网络", upstream: "上游", stream: "流"};
 const TIER_LABEL = {priority: "Fast", fast: "Fast", flex: "Flex", standard: "标准", default: "标准"};
@@ -39,18 +39,20 @@ function filterChips(q) {
   if (v("tier")) out.push({id: "tier", label: "服务档位", value: TIER_LABEL[v("tier")] || v("tier"), clear: {tier: null}});
   if (v("retried") === "1") out.push({id: "retried", label: "重试或换号", value: "是", clear: {retried: null}});
   if (v("downgraded") === "1") out.push({id: "downgraded", label: "档位降级", value: "是", clear: {downgraded: null}});
+  if (v("exclude_prewarm") === "1") out.push({id: "exclude_prewarm", label: "预热", value: "不含", clear: {exclude_prewarm: null}});
   return out;
 }
-const scopeHref = (path, s, patch) => {
+// Overview numbers exclude prewarm, so every drill-down into Requests does too (totals reconcile).
+function rqHref(s, patch) {
   const q = new URLSearchParams();
   if (s.from !== null) {
     q.set("from", s.from);
     q.set("to", s.to);
   } else q.set("range", s.range);
-  const base = Object.assign(Scope.filters(s), patch || {});
+  const base = Object.assign({exclude_prewarm: 1}, Scope.filters(s), patch);
   for (const k in base) if (base[k] !== null && base[k] !== undefined && base[k] !== "") q.set(k, base[k]);
-  return path + "?" + q.toString();
-};
+  return "/ui/requests?" + q.toString();
+}
 
 // The time range and (unless the page lists them itself) the active filters.
 function ScopeBar({route, children, chips: own}) {
@@ -108,12 +110,13 @@ function Overview({route}) {
     const j = await Api.get("/usage/v1/summary" + Api.qs(Object.assign({from: w.from, to: w.to, group, bucket: Scope.bucket(w),
       tz: tzOffset(), compare: 1, exclude_prewarm: 1}, f)), {signal});
     return Object.assign(j, {w});
-  }, [s, group]);
+  }, [s, group], {clearOnError: true});
   const acc = useFetch(signal => Api.get("/admin/v1/accounts", {signal}), []);
   const recent = useFetch(signal => {
     const w = Scope.span(s);
-    return Api.get("/usage/v1/records" + Api.qs(Object.assign({from: w.from, to: w.to, problem: "error", limit: 6}, f)), {signal});
-  }, [s]);
+    return Api.get("/usage/v1/records" + Api.qs(Object.assign({from: w.from, to: w.to, problem: "error", limit: 6, exclude_prewarm: 1}, f)),
+      {signal});
+  }, [s], {clearOnError: true});
   const pickGroup = g => {
     setGroup(g);
     Store.set("ciallopa_ov_group", g);
@@ -123,16 +126,16 @@ function Overview({route}) {
   const prev = d && d.previous && d.previous.total;
   const accounts = acc.data ? acc.data.accounts : null;
   const count = st => (accounts || []).filter(a => a.status === st).length;
-  const go = (path, patch) => Router.go(scopeHref(path, s, patch));
+  const go = patch => Router.go(rqHref(s, patch));
   return html`<div class="page">
     <${ScopeBar} route=${route} />
     ${sum.error && html`<${Failed} error=${sum.error} onRetry=${sum.reload} />`}
     <div class="kpis">
       <${Kpi} label="请求量" value=${t ? Fmt.exact(t.count) : Fmt.NONE} delta=${t && prev && delta(t.count, prev.count)}
-        sub=${t ? " 不含预热" : ""} onClick=${() => go("/ui/requests")} />
+        sub=${t ? " 不含预热" : ""} onClick=${() => go()} />
       <${Kpi} label="失败率" tone=${t && t.failure_rate > 0.05 ? "bad" : ""} value=${t ? Fmt.pct(t.failure_rate, 1) : Fmt.NONE}
         delta=${t && prev && delta(t.failure_rate, prev.failure_rate, {points: true})}
-        sub=${t ? " 失败 " + Fmt.exact(t.failures) + " · 报错 " + Fmt.exact(t.errors) : ""} onClick=${() => go("/ui/requests", {problem: "error"})} />
+        sub=${t ? " 失败 " + Fmt.exact(t.failures) + " · 报错 " + Fmt.exact(t.errors) : ""} onClick=${() => go({problem: "error"})} />
       <${Kpi} label="可用容量" value=${accounts ? count("normal") + " / " + accounts.length : Fmt.NONE}
         tone=${accounts && !count("normal") ? "bad" : ""}
         sub=${accounts ? "冷却 " + count("cooling") + " · 停用 " + count("disabled") + " · 需重登 " + count("token_invalid") : ""}
@@ -144,18 +147,18 @@ function Overview({route}) {
       <${Trend} data=${d} loading=${sum.loading} metric=${metric} setMetric=${setMetric} s=${s} />
       <${Card} title="失败分类" cls="span-1">
         ${t ? html`<${SegBar} label="失败分类" parts=${FAILURE_CLASSES.map(([k, l, c]) => ({key: k, label: l, color: c,
-          value: (t.failure_classes || {})[k] || 0}))} onPick=${p => go("/ui/requests", {failure_class: p.key})} />
+          value: (t.failure_classes || {})[k] || 0}))} onPick=${p => go({failure_class: p.key})} />
           <p class="muted small">失败 ${Fmt.exact(t.failures)} 次；未完成 ${Fmt.exact(t.incomplete)}、客户端取消 ${Fmt.exact(t.cancelled)} 不计入失败率。</p>`
-          : html`<${Skeleton} />`}
+          : !sum.error && html`<${Skeleton} />`}
       </${Card}>
     </div>
     <${Card} title="分组" extra=${html`<${Seg} label="分组" value=${group} onChange=${pickGroup}
       options=${GROUPS.map(([v, l]) => ({value: v, label: l}))} />`}>
-      ${d ? html`<${GroupTable} d=${d} group=${group} onPick=${v => go("/ui/requests", Scope.pick(group, v))} />` : html`<${Skeleton} rows=${5} />`}
+      ${d ? html`<${GroupTable} d=${d} group=${group} onPick=${v => go(Scope.pick(group, v))} />` : !sum.error && html`<${Skeleton} rows=${5} />`}
     </${Card}>
     <div class="grid-2">
-      <${Card} title="性能明细">${t ? html`<${Perf} t=${t} />` : html`<${Skeleton} />`}</${Card}>
-      <${Card} title="近期报错" extra=${html`<a class="link" href=${scopeHref("/ui/requests", s, {problem: "error"})}>全部报错</a>`}>
+      <${Card} title="性能明细">${t ? html`<${Perf} t=${t} />` : !sum.error && html`<${Skeleton} />`}</${Card}>
+      <${Card} title="近期报错" extra=${html`<a class="link" href=${rqHref(s, {problem: "error"})}>全部报错</a>`}>
         ${recent.data ? html`<${RecentErrors} rows=${recent.data.records} s=${s} />` : recent.error ? html`<${Failed} error=${recent.error} />` :
           html`<${Skeleton} />`}
       </${Card}>
@@ -176,7 +179,7 @@ function Trend({data, loading, metric, setMetric, s}) {
       lines=${m.prev && p.length === b.length ? [m.prev(p)] : []} height=${220} yFormat=${m.fmt} loading=${loading}
       tipValue=${(sr, v) => (v === null || v === undefined ? Fmt.NONE : fmt(v))} label=${"趋势：" + m.label}
       hint="拖动选择时间段，点击查看该时段请求" onBrush=${fixRange}
-      onClick=${i => Router.go(scopeHref("/ui/requests", {from: b[i].start_ms, to: (b[i].end_ms || b[i].start_ms + bucketMs) - 1}, Scope.filters(s)))} />
+      onClick=${i => Router.go(rqHref({from: b[i].start_ms, to: (b[i].end_ms || b[i].start_ms + bucketMs) - 1}, Scope.filters(s)))} />
   </${Card}>`;
 }
 
@@ -214,7 +217,7 @@ function RecentErrors({rows, s}) {
   if (!rows.length) return html`<${Empty} icon="check" title="该范围内没有报错" />`;
   return html`<ul class="list">${rows.map(r => {
     const e = Meta.err(r.error);
-    return html`<li key=${r.request_id}><a class="list-row" href=${scopeHref("/ui/requests", s, {problem: "error", id: r.request_id})}>
+    return html`<li key=${r.request_id}><a class="list-row" href=${rqHref(s, {problem: "error", id: r.request_id})}>
       <span class="num muted">${Fmt.time(r.ts_ms)}</span><span class="tag err">${e.label || "失败"}</span>
       <span class="trunc grow">${r.model || Fmt.NONE}</span><span class="trunc muted p2">${r.account || ""}</span></a></li>`;
   })}</ul>`;

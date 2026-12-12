@@ -8,9 +8,11 @@ Each check drives the admin pages the way a user does in Chromium and states its
 independently of the page code (from the demo's fixed data or from the API): login, no console /
 page / CSP errors, old paths redirect, names containing markup stay text, the overview drills into
 requests with exact filters (user `dev` lists no `dev-test` rows), a `?range=24h` link survives a
-remembered 7-day range and a reload, request search / problem tabs / filter chips / detail, a failed
-distribution refresh shows no stale chart, both account tabs, settings `@modified`, save and the
-leave guard, runtime counters, and no sideways scrolling at 390 px and 1280 px.
+remembered 7-day range and a reload, request search / problem tabs / filter chips / more filters /
+detail, the 请求内容 failure class and an overview total that matches the list it opens, a failed
+distribution refresh shows no stale chart, both account tabs with reset-card refresh and consume
+answers that used no card, settings `@modified`, save, the leave guard (links and Back) and restart-only
+field names, runtime counters, and no sideways scrolling at 390 px and 1280 px.
 
 `--self-test` also runs a check against a fault injected at a boundary the page does not control (an
 HTTP reply, a DOM API, a style) and requires that run to fail with the expected message, so a check
@@ -147,6 +149,28 @@ async def column_texts(page, table, header):
     return [t.strip() for t in await table.locator(f"tbody tr[data-key] td:nth-child({i})").all_text_contents()]
 
 
+def is_list_reply(r, **want):
+    """The first page of the filtered request list for exactly these query fields."""
+    u = urlsplit(r.url)
+    q = {k: v[0] for k, v in parse_qs(u.query).items()}
+    return (r.request.method == "GET" and u.path == "/usage/v1/records" and "before_id" not in q
+            and all(q.get(k) == v for k, v in want.items()))
+
+
+async def rows_of(page, records):
+    """Waits until the list shows exactly the rows of one reply (never an older table); returns its 用户 column."""
+    table = results(page).get_by_role("table", name="请求列表")
+    ids = [r["request_id"] for r in records]
+    await page.wait_for_function("""(ids) => { const rows = [...document.querySelectorAll(
+        '[aria-label="筛选结果"] table tbody tr[data-key]')].map(r => r.dataset.key);
+        return rows.length === ids.length && rows.every((k, i) => k === ids[i]); }""", arg=ids)
+    return await column_texts(page, table, "用户")
+
+
+def answering(body):
+    return lambda route: route.fulfill(json=body)
+
+
 async def settled(page):
     await page.evaluate("() => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)))")
 
@@ -249,6 +273,26 @@ async def check_overview_drilldown(run, fault=None):
         await page.locator(".kpi").filter(has=page.get_by_text(label, exact=True)).first.wait_for()
     want = api(run.base, "/usage/v1/summary?group=&from=0&to=%d&exclude_prewarm=1" % (time.time() * 1000 + 6e4))
     run.check(want["summary"]["total"]["count"] > 0, "the demo has no requests")
+    run.step("failure classes")
+    classes = page.get_by_role("region", name="失败分类", exact=True)
+    request = classes.get_by_role("button", name=re.compile("^请求内容"))
+    await request.wait_for()
+    run.check(await request.is_enabled(), "the 请求内容 failure class shows no failures")
+    await request.click()
+    await page.wait_for_url(re.compile(r"/ui/requests\?"))
+    q = query(page)
+    run.check(q.get("failure_class") == "request" and q.get("exclude_prewarm") == "1", f"drill-down URL {page.url}")
+    run.step("KPI total reconciles with the request list")
+    await page.go_back()
+    kpi = page.get_by_role("button", name=re.compile("^请求量"))
+    value = kpi.locator(".kpi-v").filter(has_text=re.compile(r"\d"))
+    count = re.sub(r"\D", "", await value.text_content())
+    async with page.expect_response(lambda r: is_list_reply(r, exclude_prewarm="1", limit="50")) as reply:
+        await kpi.click()
+    total = (await (await reply.value).json())["total"]
+    run.check(str(total) == count, f"the overview counts {count} requests, the list it opens has {total}")
+    await results(page).get_by_text(re.compile("共 [\\d,]+ 条")).wait_for()
+    await page.go_back()
     run.step("group by user")
     await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
     groups = page.get_by_role("table", name="分组统计", exact=True)
@@ -301,11 +345,10 @@ async def check_request_search(run, fault=None):
     box = page.get_by_role("combobox", name="搜索请求", exact=True)
     run.step("search a user")
     await box.fill("dev-t")
-    await page.get_by_role("listbox", name="搜索建议").get_by_role("option").filter(has_text="dev-test").first.click()
-    await page.wait_for_function("() => new URLSearchParams(location.search).get('key') === 'dev-test'")
+    async with page.expect_response(lambda r: is_list_reply(r, key="dev-test", exact_key="1")) as reply:
+        await page.get_by_role("listbox", name="搜索建议").get_by_role("option").filter(has_text="dev-test").first.click()
     run.check(query(page).get("exact_key") == "1", f"choosing a user did not filter exactly: {page.url}")
-    await record_rows(page)
-    users = await column_texts(page, results(page).get_by_role("table", name="请求列表"), "用户")
+    users = await rows_of(page, (await (await reply.value).json())["records"])
     run.check(set(users) == {"dev-test"}, f"rows other than dev-test: {sorted(set(users))}")
     run.step("remove the chip")
     await page.get_by_role("button", name="移除筛选 用户 dev-test", exact=True).click()
@@ -331,6 +374,22 @@ async def check_request_search(run, fault=None):
     await tabs.get_by_role("tab", name=re.compile("^全部")).click()
     await page.wait_for_function("() => !new URLSearchParams(location.search).has('problem')")
     run.check("cause" not in query(page), f"switching to 全部 kept the cause: {page.url}")
+    run.step("more filters")
+    async with page.expect_response(lambda r: is_list_reply(r, tier="flex")) as reply:
+        await results(page).locator("summary", has_text="更多筛选").click()
+        await page.get_by_label("服务档位").select_option(label="Flex")
+    flex = (await (await reply.value).json())
+    await rows_of(page, flex["records"])
+    more = results(page).get_by_role("group", name="更多筛选", exact=True)
+    async with page.expect_response(lambda r: is_list_reply(r, tier="flex", retried="1", source="upstream")) as reply:
+        await more.locator("label.switch", has_text="重试或换号").click()  # the input itself takes no pointer
+        await more.get_by_role("checkbox", name="上游").click()
+    both = (await (await reply.value).json())
+    await rows_of(page, both["records"])
+    run.check(both["total"] < flex["total"], f"retried + upstream source did not narrow {flex['total']} Flex rows")
+    chips = results(page).get_by_role("group", name="筛选条件", exact=True)
+    for chip in ["服务档位 Flex", "重试或换号 是", "错误来源 上游"]:
+        run.check(await chips.get_by_role("button", name="移除筛选 " + chip, exact=True).count() == 1, f"no chip for {chip}")
     run.step("D4: one removal clears one filter")
     await page.goto(run.base + "/ui/requests?range=7d&failure_class=quota&model=gpt-5.5")
     chip = page.get_by_role("button", name="移除筛选 失败 额度", exact=True)
@@ -399,6 +458,22 @@ async def check_accounts(run, fault=None):
     await drawer.get_by_role("table", name="周期历史").locator("tbody tr").first.wait_for()
     await page.keyboard.press("Escape")
     await drawer.wait_for(state="detached")
+    run.step("refresh reset cards")
+    async with page.expect_response(lambda r: urlsplit(r.url).path == "/usage/v1/reset-credits/refresh") as refreshed:
+        await page.get_by_role("button", name="刷新重置卡", exact=True).click()
+    run.check((await refreshed.value).ok, f"reset-card refresh answered {(await refreshed.value).status}")
+    await alice.locator(".acct-cards").get_by_text(re.compile(r"重置卡 \d+ 张")).wait_for()
+    for code, text in [("no_credit", "没有可用的重置卡"), ("already_redeemed", "该重置卡已被使用")]:
+        run.step(f"consume answered {code}")
+        # 200 like the real route; no card is used
+        await page.route("**/reset-credits/consume", answering({"code": code, "windows_reset": 0}))
+        await alice.get_by_role("button", name="使用重置卡", exact=True).click()
+        await page.get_by_role("dialog", name="使用重置卡？", exact=True).get_by_role("button", name="使用", exact=True).click()
+        shown = page.locator(".toast").filter(has_text=re.compile(text + "|已使用"))
+        said = (await shown.text_content()).strip()
+        run.check(said == text, f"{code} was reported as {said!r}")
+        run.check("err" in (await shown.get_attribute("class")).split(), f"{code} is not shown as an error")
+        await page.unroute("**/reset-credits/consume")
     run.step("users tab")
     await page.get_by_role("tab", name="用户份额", exact=True).click()
     table = page.get_by_role("table", name="用户份额", exact=True)
@@ -430,7 +505,8 @@ async def check_accounts(run, fault=None):
 async def check_settings(run, fault=None):
     """D5: @modified follows edits at once; saving writes the file; leaving with edits asks first."""
     page = await run.open()
-    await login(run, "/ui/settings")
+    await login(run, "/ui")
+    await nav(page).get_by_role("link", name="设置").click()
     field = "shutdown_drain_secs"
     row = page.locator(f'.setting[data-key="{field}"]')
     box = page.locator(f"#set-{field}")
@@ -454,6 +530,12 @@ async def check_settings(run, fault=None):
     guard = page.get_by_role("dialog", name="放弃未保存的修改？", exact=True)
     await guard.get_by_role("button", name="取消", exact=True).click()
     run.check(urlsplit(page.url).path == "/ui/settings", f"left the page with unsaved edits: {page.url}")
+    run.step("leave guard on Back")
+    await page.go_back()
+    await guard.get_by_role("button", name="取消", exact=True).click()
+    await guard.wait_for(state="detached")
+    run.check(urlsplit(page.url).path == "/ui/settings", f"Back left the page with unsaved edits: {page.url}")
+    run.check(await box.input_value() == "7", "Back lost the unsaved edit")
     run.step("save")
     bar = page.get_by_role("region", name="未保存的修改", exact=True)
     await bar.get_by_role("button", name="保存", exact=True).click()
@@ -464,6 +546,21 @@ async def check_settings(run, fault=None):
     await bar.get_by_role("button", name="保存", exact=True).click()
     await bar.wait_for(state="detached")
     run.check(api(run.base, "/admin/v1/config")["values"][field] == 5, "the default was not saved back")
+    run.step("pending restart names its fields")
+    restart = "usage.flush_ms"  # takes effect after a restart
+    before = api(run.base, "/admin/v1/config")["values"][restart]
+    rbox = page.locator(f'.setting[data-key="{restart}"] input')
+    await search.fill(restart)
+    await rbox.fill(str(before + 1))
+    await bar.get_by_role("button", name="保存", exact=True).click()
+    await bar.wait_for(state="detached")
+    pending = page.locator(".banner").filter(has_text="以下修改需重启后生效")
+    await pending.wait_for()
+    names = [t.strip() for t in await pending.locator("code").all_text_contents()]
+    run.check(names == [restart], f"pending restart shows {names}, want [{restart!r}]")
+    await rbox.fill(str(before))
+    await bar.get_by_role("button", name="保存", exact=True).click()
+    await pending.wait_for(state="detached")
     run.step("runtime counters")
     runtime = page.get_by_role("region", name="运行状态", exact=True)
     await runtime.get_by_text("2 / 64").wait_for()

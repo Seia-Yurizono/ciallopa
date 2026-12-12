@@ -238,8 +238,16 @@ const Router = (() => {
   let fix = () => {}; // URL fixups (replaceState) before views see a new location
   const cur = () => ({path: location.pathname.replace(/\/+$/, "") || "/ui", query: new URLSearchParams(location.search),
     hash: decodeURIComponent(location.hash.slice(1))});
-  addEventListener("popstate", () => {
+  // The location on screen: Back / Forward to another page asks the guard first and, when it says
+  // stay, puts that location back.
+  let shown = location.href;
+  addEventListener("popstate", async () => {
+    if (guard && new URL(shown).pathname !== location.pathname) {
+      const back = shown;
+      if (!(await guard())) return history.pushState(null, "", back);
+    }
     fix();
+    shown = location.href;
     loc.set(x => x + 1);
   });
   // Old paths keep working: they are rewritten before the first render.
@@ -247,6 +255,7 @@ const Router = (() => {
     const p = cur().path;
     if (p === "/ui/keys") history.replaceState(null, "", "/ui/accounts?tab=keys");
     else if (p === "/ui/system") history.replaceState(null, "", "/ui/settings#runtime");
+    shown = location.href;
   }
   async function go(url, opts) {
     opts = opts || {};
@@ -255,6 +264,7 @@ const Router = (() => {
     const moved = target.pathname !== location.pathname;
     history[opts.replace ? "replaceState" : "pushState"](null, "", target.pathname + target.search + target.hash);
     fix();
+    shown = location.href;
     loc.set(x => x + 1);
     if (moved) scrollTo(0, 0);
     return true;

@@ -79,11 +79,17 @@ function Settings({route}) {
   const invalid = meta.schema.filter(f => f.key in draft && parseField(f, draft[f.key]).error);
   const [save, saving] = useAction(async () => {
     const changes = {};
-    for (const f of meta.schema) if (f.key in draft) changes[f.key] = parseField(f, draft[f.key]).value;
+    const sent = Object.assign({}, draft);
+    for (const f of meta.schema) if (f.key in sent) changes[f.key] = parseField(f, sent[f.key]).value;
     setErrors(null);
     try {
       const r = await Api.send("PUT", "/admin/v1/config", {changes}, {ifMatch: c.version});
-      setDraft({});
+      // Only the saved edits leave the draft: a field edited again while saving stays unsaved.
+      setDraft(d => {
+        const next = Object.assign({}, d);
+        for (const k in sent) if (same(next[k], sent[k])) delete next[k];
+        return next;
+      });
       toast("已保存" + (r.pending_restart && r.pending_restart.length ? "，部分修改需重启后生效" : ""));
       cfg.reload();
     } catch (e) {
@@ -113,7 +119,7 @@ function Settings({route}) {
     ${!write && html`<div class="banner warn">管理页只读：配置文件中 [ui] allow_config_write = false${!c.path ? "，或没有配置文件" : ""}。</div>`}
     ${c.file_error && html`<div class="banner err">配置文件有错误，显示的是运行中的值：${JSON.stringify(c.file_error)}</div>`}
     ${c.pending_restart && c.pending_restart.length > 0 && html`<div class="banner warn">以下修改需重启后生效：
-      ${c.pending_restart.map(k => html`<code key=${k}>${k}</code> `)}</div>`}
+      ${c.pending_restart.map(ch => html`<code key=${ch.key}>${ch.key}</code> `)}</div>`}
     ${errors && html`<div class="banner err" role="alert"><ul>${errors.map((e, i) => html`<li key=${i}>${typeof e === "object" ?
       (e.key ? e.key + "：" : "") + (e.message || JSON.stringify(e)) : String(e)}</li>`)}</ul></div>`}
     ${!shown.length && html`<${Empty} title="没有匹配的设置">${onlyModified ? "所有设置都是默认值。" : "换个关键词试试。"}</${Empty}>`}

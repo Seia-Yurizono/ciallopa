@@ -488,6 +488,13 @@ fn error_code_rows(rec: &Recorder, now: i64) {
             "",
         ),
         (
+            "invalid_request_error",
+            "upstream",
+            Transport::Sse,
+            "Invalid value for 'reasoning.effort'.",
+            "",
+        ),
+        (
             "image_output_too_large",
             "stream",
             Transport::Http,
@@ -508,6 +515,10 @@ fn error_code_rows(rec: &Recorder, now: i64) {
             r.resp_model = r.model.clone();
             r.key = Some("dev-test".into());
             r.status = 502;
+        }
+        if src == "upstream" {
+            r.status = 400;
+            r.upstream_status = Some(400);
         }
         r.error = Some(code.into());
         r.err_source = Some(src);

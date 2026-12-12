@@ -8,9 +8,9 @@ function Icon({name, cls}) {
   return html`<svg class=${cx("icon", cls)} aria-hidden="true"><use href=${"#i-" + name} /></svg>`;
 }
 
-function Btn({kind, size, icon, children, busy, cls, ...rest}) {
+function Btn({kind, size, icon, children, busy, cls, disabled, ...rest}) {
   return html`<button type="button" class=${cx("btn", kind && "btn-" + kind, size && "btn-" + size, busy && "busy", cls,
-    !children && "btn-icon")} aria-busy=${busy ? "true" : null} ...${rest}>${icon && html`<${Icon} name=${icon} />`}${children}</button>`;
+    !children && "btn-icon")} aria-busy=${busy ? "true" : null} disabled=${!!(disabled || busy)} ...${rest}>${icon && html`<${Icon} name=${icon} />`}${children}</button>`;
 }
 
 // Segmented single choice (radiogroup). options: [{value, label, title?}]
@@ -232,7 +232,7 @@ function ConfirmDialog({d}) {
 function ToastHost() {
   const list = useObservable(Toasts);
   return html`<div class="toasts" role="status" aria-live="polite">${list.map(t => html`<div key=${t.id} class=${cx("toast", t.kind)}>
-    <${Icon} name=${t.kind === "err" ? "alert" : "check"} /><span>${t.text}</span></div>`)}</div>`;
+    <${Icon} name=${t.kind === "ok" ? "check" : "alert"} /><span>${t.text}</span></div>`)}</div>`;
 }
 
 // Key/value grid (detail panes).

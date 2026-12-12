@@ -8,6 +8,9 @@
 const STATUS = {normal: ["正常", "ok"], cooling: ["冷却中", "warn"], disabled: ["已停用", ""], token_invalid: ["需重新登录", "err"]};
 const CLOSE_KIND = {natural: "自然重置", early_reset: "提前重置", manual_card: "手动用卡", auto_card: "自动用卡", external_card: "外部用卡",
   limit_change: "额度调整"};
+// POST …/reset-credits/consume answers 200 with one of these codes; only `reset` used a card.
+const CONSUME = {reset: ["已使用重置卡，额度窗口已重置", "ok"], nothing_to_reset: ["当前没有需要重置的额度窗口，未使用重置卡", "info"],
+  no_credit: ["没有可用的重置卡", "err"], already_redeemed: ["该重置卡已被使用", "err"]};
 function winLabel(m) {
   if (m === 300) return "5 小时";
   if (m === 10080) return "每周";
@@ -47,6 +50,11 @@ function Subscriptions() {
     toast(`目录已重新扫描：新增 ${r.added.length}，移除 ${r.removed.length}`);
     reload();
   }, "重新扫描");
+  const [refreshCards, busyCards] = useAction(async () => {
+    await Api.send("POST", "/usage/v1/reset-credits/refresh", {});
+    toast("重置卡已刷新");
+    rc.reload();
+  }, "刷新重置卡");
   if (acc.error && !acc.data) return html`<${Failed} error=${acc.error} onRetry=${reload} />`;
   if (!acc.data) return html`<${Skeleton} rows=${6} />`;
   const d = acc.data;
@@ -57,6 +65,7 @@ function Subscriptions() {
       <span class="muted small">策略 <code>${d.strategy}</code> · ${d.accounts.length} 个订阅${!d.write_enabled ? " · 只读（allow_config_write = false）" : ""}</span>
       <span class="grow" />
       <${Btn} size="sm" icon="refresh" busy=${busyAll} onClick=${refreshAll}>刷新全部额度</${Btn}>
+      ${rc.data && rc.data.is_admin && html`<${Btn} size="sm" busy=${busyCards} onClick=${refreshCards}>刷新重置卡</${Btn}>`}
       <${Btn} size="sm" busy=${busyScan} onClick=${rescan}>重新扫描目录</${Btn}>
       <${Btn} size="sm" kind="primary" icon="plus" disabled=${!d.write_enabled} onClick=${() => setAdding(true)}>添加订阅</${Btn}>
     </div>
@@ -89,7 +98,8 @@ function AccountCard({a, rc, meta, write, reload, onHistory, onEdit}) {
   const [label, tone] = STATUS[a.status] || [a.status, ""];
   const u = a.usage_24h;
   const credits = rc && rc.reset_credits;
-  const available = credits ? credits.available_count || 0 : 0;
+  // null until the first listing succeeds (cache is empty after a restart), unlike a real 0.
+  const available = credits && Fmt.isNum(credits.available_count) ? credits.available_count : null;
   const [act, busy] = useAction(async (what, fn) => {
     await fn();
     reload();
@@ -102,7 +112,8 @@ function AccountCard({a, rc, meta, write, reload, onHistory, onEdit}) {
   const consume = () => act("使用重置卡", async () => {
     if (!(await ask({title: "使用重置卡？", body: `将为 ${a.email || a.id} 使用最早到期的一张重置卡，立即重置额度窗口。`, ok: "使用"}))) return;
     const r = await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/reset-credits/consume`, {confirm: a.id});
-    toast(r && r.ok === false ? "未能使用：" + (r.code || r.error || "") : "已使用重置卡", r && r.ok === false ? "err" : "ok");
+    const [text, kind] = CONSUME[r && r.code] || ["使用结果未知：" + JSON.stringify(r), "err"];
+    toast(text, kind);
   });
   const toggle = (path, on, what) => act(what, async () => {
     await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/${path}`, {enabled: on});
@@ -133,8 +144,9 @@ function AccountCard({a, rc, meta, write, reload, onHistory, onEdit}) {
       ${(a.model_cooldowns || []).filter(m => m.model).map(m => html`<span key=${m.model} class="tag warn">${m.model} 冷却 · ${Fmt.rel(m.until_ms)}恢复</span>`)}
     </div>
     ${rc && html`<div class="acct-cards small">
-      <span>重置卡 <b class="num">${available}</b> 张${credits && credits.nearest_expires_at ? " · 最近 " + Fmt.rel(Date.parse(credits.nearest_expires_at)) +
-        "到期" : ""}${credits && credits.error ? html` · <span class="t-err">${credits.error}</span>` : ""}</span>
+      <span>重置卡 ${available === null ? html`<span class="muted" title="点「刷新重置卡」获取">未获取</span>` :
+        html`<b class="num">${available}</b> 张`}${credits && credits.nearest_expires_at ? " · 最近 " +
+        Fmt.rel(Date.parse(credits.nearest_expires_at)) + "到期" : ""}${credits && credits.error ? html` · <span class="t-err">${credits.error}</span>` : ""}</span>
       ${meta && meta.auto_available && html`<${Switch} label="快到期时自动使用" checked=${rc.auto} busy=${busy}
         onChange=${on => toggle("reset-credits/auto", on, "自动使用重置卡")} />
         <${Switch} label="自动刷新额度" checked=${rc.quota_auto} busy=${busy} onChange=${on => toggle("quota-refresh/auto", on, "自动刷新额度")} />`}

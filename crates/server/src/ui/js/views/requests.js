@@ -12,7 +12,8 @@
 const PROBLEMS = [["all", "全部"], ["error", "报错"], ["upstream", "上游出错"], ["unfinished", "未完成"]];
 const OUTCOME = {completed: ["成功", "ok"], failed: ["失败", "err"], cancelled: ["取消", ""], incomplete: ["未完成", "warn"],
   unknown: ["未知", ""], prewarm: ["预热", ""]};
-const RQ_KEYS = ["problem", "cause", "failure_class", "error", "source", "thread", "tier", "retried", "downgraded"];
+const RQ_KEYS = ["problem", "cause", "failure_class", "error", "source", "thread", "tier", "retried", "downgraded", "exclude_prewarm"];
+const TIERS = [["", "全部"], ["priority", "Fast"], ["flex", "Flex"], ["standard", "标准"]];
 const PAGE = 50;
 const isId = t => /^[0-9a-f]{16}$/i.test(t);
 
@@ -141,6 +142,24 @@ function SearchBox({onLocal}) {
   </div>`;
 }
 
+// Less common filters (tier, flags, error sources) behind one compact toggle; same reducer.
+function MoreFilters({q}) {
+  const v = k => q.get(k) || "";
+  const set = (field, value) => dispatch({type: "text", field, value: value || null});
+  const src = v("source") ? v("source").split(",") : [];
+  const n = ["tier", "downgraded", "retried", "source", "exclude_prewarm"].filter(v).length;
+  const flag = (k, label) => html`<${Switch} label=${label} checked=${v(k) === "1"} onChange=${on => set(k, on)} />`;
+  return html`<details class="more-f"><summary class="small">更多筛选${n ? `（${n}）` : ""}</summary>
+    <div class="more-f-b" role="group" aria-label="更多筛选">
+      <label class="row small">服务档位<select class="input" value=${v("tier")} onChange=${e => set("tier", e.currentTarget.value)}>
+        ${TIERS.map(([k, l]) => html`<option key=${k} value=${k}>${l}</option>`)}</select></label>
+      ${flag("downgraded", "档位降级")}${flag("retried", "重试或换号")}${flag("exclude_prewarm", "不含预热")}
+      <span class="row wrap small" role="group" aria-label="错误来源">错误来源${Object.entries(SOURCE_LABEL).map(([k, l]) => html`<label key=${k}
+        class="row"><input type="checkbox" checked=${src.includes(k)}
+        onChange=${e => set("source", (e.currentTarget.checked ? src.concat(k) : src.filter(x => x !== k)).join(","))} />${l}</label>`)}</span>
+    </div></details>`;
+}
+
 // ---------- page ----------
 function Requests({route}) {
   const q = route.query;
@@ -193,6 +212,7 @@ function Requests({route}) {
           <div class="card-x"><${SearchBox} onLocal=${setLocal} /></div></header>
         <${Tabs} label="问题分组" value=${problem} onChange=${v => dispatch({type: "problem", value: v})}
           options=${PROBLEMS.map(([v, l]) => ({value: v, label: l, count: c ? c[v] : null}))} />
+        <${MoreFilters} q=${q} />
         ${problem !== "all" && causes.length > 0 && html`<div class="causes" role="group" aria-label="原因">
           <button type="button" class=${cx("pill", !q.get("cause") && "on")} aria-pressed=${!q.get("cause") ? "true" : "false"}
             onClick=${() => dispatch({type: "cause", value: null})}>全部原因</button>
@@ -210,7 +230,8 @@ function Requests({route}) {
         ${list.pending > 0 && html`<button type="button" class="banner info newrows" onClick=${list.showNew}>
           <${Icon} name="arrow-up" />有 ${list.pending >= PAGE ? PAGE + "+" : list.pending} 条新请求，点击显示</button>`}
         ${list.error && html`<${Failed} error=${list.error} onRetry=${list.reload} />`}
-        ${list.loading && !list.rows.length ? html`<${Skeleton} rows=${8} />` : html`<${RecordTable} rows=${rows} active=${id}
+        ${list.loading && !list.rows.length ? html`<${Skeleton} rows=${8} />` : (!list.error || list.rows.length > 0) &&
+          html`<${RecordTable} rows=${rows} active=${id}
           onRow=${r => Router.setQuery({id: r.request_id})}
           empty=${html`<${Empty} title=${local ? "已加载结果中没有匹配“" + local + "”的请求" : "没有符合条件的请求"} />`} />`}
         ${list.next && html`<div class="more"><${Btn} busy=${list.loading} onClick=${list.more}>加载更多</${Btn}>
@@ -235,7 +256,8 @@ function useRecordList(s, f, listKey) {
     set(x => Object.assign({}, x, {loading: true, error: null}));
     Api.get("/usage/v1/records" + query()).then(
       j => id === seq.current && set({rows: j.records, next: j.next_before_id, total: j.total, loading: false, error: null, pending: 0}),
-      e => id === seq.current && !e.aborted && set(x => Object.assign({}, x, {loading: false, error: e})));
+      // A failed query shows no rows of the previous one (D6): no stale total or next page.
+      e => id === seq.current && !e.aborted && set({rows: [], next: null, total: null, loading: false, error: e, pending: 0}));
   };
   useEffect(load, [listKey]);
   // Auto refresh never moves rows under the reader: it only counts what is newer.
@@ -255,12 +277,17 @@ function useRecordList(s, f, listKey) {
       set(x => Object.assign({}, x, {pending: n, total: n ? x.total : j.total}));
     }, () => {});
   }, [refresh]);
+  // One page at a time: a second click before the reply would append the same page twice.
+  const paging = useRef(false);
   const more = () => {
+    if (paging.current || st.loading || !st.next) return;
+    paging.current = true;
     const id = seq.current;
     set(x => Object.assign({}, x, {loading: true}));
     Api.get("/usage/v1/records" + query(st.next)).then(
       j => id === seq.current && set(x => Object.assign({}, x, {rows: x.rows.concat(j.records), next: j.next_before_id, loading: false})),
-      e => id === seq.current && set(x => Object.assign({}, x, {loading: false, error: e})));
+      e => id === seq.current && set(x => Object.assign({}, x, {loading: false, error: e})))
+      .finally(() => (paging.current = false));
   };
   return Object.assign({}, st, {more, reload: load, showNew: load});
 }

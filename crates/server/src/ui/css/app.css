@@ -245,6 +245,15 @@
   margin-top: var(--s3);
 }
 .rq .chips { margin-top: var(--s3); }
+.more-f { margin-top: var(--s3); }
+.more-f-b {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2) var(--s4);
+  padding-top: var(--s2);
+}
+.more-f-b .input { width: auto; }
 .newrows {
   width: 100%;
   margin-top: var(--s3);
