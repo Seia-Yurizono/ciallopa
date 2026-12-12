@@ -81,6 +81,8 @@ pub(super) async fn run(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let stream = payload.get("stream").and_then(Value::as_bool) == Some(true);
+    let mut route = session_route(&headers, None, key);
+    route.images = true;
     if DIRECT_MODELS.contains(&base_model.as_str()) {
         // Keep native fields intact so the Images endpoint can accept new inputs.
         payload["model"] = Value::String(base_model.clone());
@@ -91,7 +93,6 @@ pub(super) async fn run(
         } else {
             "/codex/images/generations"
         };
-        let mut route = session_route(&headers, None, key);
         route.model = base_model;
         let ob = Outbound {
             method: Method::POST,
@@ -114,7 +115,6 @@ pub(super) async fn run(
         Ok(request) => request,
         Err(e) => return e.into_response(),
     };
-    let mut route = session_route(&headers, None, key);
     route.model = main_model;
     let ob = Outbound {
         method: Method::POST,

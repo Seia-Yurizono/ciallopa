@@ -2,6 +2,126 @@ use super::scaffold::*;
 use super::*;
 use serde_json::{json, Value};
 
+// Use the real router so a later request observes any cooldown set by the first.
+async fn image_failover_proxy(status: u16) -> (String, Mock) {
+    let mock = Mock::default();
+    let images = post(
+        move |State(m): State<Mock>, h: HeaderMap, b: Bytes| async move {
+            m.record(&h, &b);
+            let response = Response::builder().header("content-type", "application/json");
+            if h["chatgpt-account-id"] == "acct-b" {
+                return response
+                    .body(Body::from(r#"{"data":[{"b64_json":"X"}]}"#))
+                    .unwrap();
+            }
+            if status == 429 {
+                return response
+                    .status(429)
+                    .header("x-codex-active-limit", "image_gen")
+                    .body(Body::from(
+                        r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":120}}"#,
+                    ))
+                    .unwrap();
+            }
+            response
+                .status(status)
+                .body(Body::from(ENDPOINT_ERROR))
+                .unwrap()
+        },
+    );
+    let up = serve(
+        Router::new()
+            .route("/backend-api/codex/images/generations", images)
+            .route("/backend-api/codex/responses", post(up_responses))
+            .with_state(mock.clone()),
+    )
+    .await;
+    let cfg = Config::parse(&format!(
+        "api_keys = [\"{KEY}\"]\nupstream = \"http://{up}/backend-api\"\n[routing]\nstrategy = \"fill-first\""
+    )).unwrap();
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
+    let state = proxy_state(cfg, Arc::new(Store::new(&["a", "b"])), router, None);
+    let proxy = serve(ciallopa::build_app(state)).await;
+    (format!("http://{proxy}/v1"), mock)
+}
+
+const ENDPOINT_ERROR: &str = r#"{"detail":{"code":"missing_resource"}}"#;
+
+#[tokio::test]
+async fn image_quota_switches_accounts_without_blocking_text() {
+    let (base, mock) = image_failover_proxy(429).await;
+    let client = http_client();
+    let generate = || {
+        client
+            .post(format!("{base}/images/generations"))
+            .bearer_auth(KEY)
+    };
+    let image = generate()
+        .json(&json!({"prompt":"cat"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(image.status(), 200);
+    assert_eq!(
+        image.json::<Value>().await.unwrap()["data"][0]["b64_json"],
+        "X"
+    );
+
+    let text = client
+        .post(format!("{base}/responses"))
+        .bearer_auth(KEY)
+        .header("x-test-mode", "usage")
+        .json(&json!({"model":"gpt-6.1-sol","stream":true,"input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(text.status(), 200);
+    assert!(text.text().await.unwrap().contains(r#""delta":"hi""#));
+
+    // The wrapper uses the same text model, but must still skip the image-limited account.
+    let wrapped = generate()
+        .header("x-test-mode", "image")
+        .json(&json!({"model":"gpt-image-1","prompt":"cat"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrapped.status(), 200);
+    assert_eq!(
+        wrapped.json::<Value>().await.unwrap()["data"][0]["b64_json"],
+        "SU1H"
+    );
+    let seen = mock.seen.lock().unwrap();
+    let accounts: Vec<_> = seen
+        .iter()
+        .map(|(headers, _)| {
+            headers
+                .iter()
+                .find(|(k, _)| k == "chatgpt-account-id")
+                .unwrap()
+                .1
+                .as_str()
+        })
+        .collect();
+    assert_eq!(accounts, ["acct-a", "acct-b", "acct-a", "acct-b"]);
+}
+
+#[tokio::test]
+async fn image_endpoint_errors_pass_through_without_switching_accounts() {
+    for status in [404, 405] {
+        let (base, mock) = image_failover_proxy(status).await;
+        let r = http_client()
+            .post(format!("{base}/images/generations"))
+            .bearer_auth(KEY)
+            .json(&json!({"prompt":"cat"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status);
+        assert_eq!(r.text().await.unwrap(), ENDPOINT_ERROR);
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[tokio::test]
 async fn images_wrap_and_direct() {
     let e = env(300).await;
