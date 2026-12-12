@@ -47,6 +47,7 @@ fn broad_scope_contains_has_no_bind_variable_limit() {
         &db,
         &SummaryQuery {
             filters,
+            to_ms: 2000,
             total_only: true,
             ..Default::default()
         },
@@ -96,9 +97,11 @@ fn read_snapshot_keeps_labels_and_rows_together_during_write() {
             .count,
         0
     );
-    assert!(crate::quota::quota(&reader, &prices, now)
-        .unwrap()
-        .is_empty());
+    assert!(
+        crate::quota::quota(&reader, &mut crate::cycles::Read::test(&prices), now)
+            .unwrap()
+            .is_empty()
+    );
     drop(reader);
 
     let fresh = crate::schema::open_ro(r.path()).unwrap();
@@ -114,7 +117,12 @@ fn read_snapshot_keeps_labels_and_rows_together_during_write() {
             .count,
         1
     );
-    assert_eq!(crate::quota::quota(&fresh, &prices, now).unwrap().len(), 1);
+    assert_eq!(
+        crate::quota::quota(&fresh, &mut crate::cycles::Read::test(&prices), now)
+            .unwrap()
+            .len(),
+        1
+    );
     drop(fresh);
     r.shutdown();
 }
@@ -411,7 +419,6 @@ async fn problem_filters_counts_and_rows_agree_with_classify() {
     }
     let counts = r.problem_counts(RecentQuery::default()).await.unwrap();
     assert_eq!(counts.all, facts.len() as u64);
-    assert_eq!(counts.refused, None, "refusals are filled by the API");
     for (p, cause) in pairs {
         let want: std::collections::BTreeSet<_> = ids
             .iter()
@@ -435,14 +442,13 @@ async fn problem_filters_counts_and_rows_agree_with_classify() {
         assert_eq!(r.recent_count(q).await.unwrap(), want.len() as u64);
         let n = want.len() as u64;
         match (p, cause) {
-            (Problem::Refused, _) => assert_eq!(n, 0),
             (Problem::All, None) => assert_eq!(counts.all, n),
             (Problem::Error, None) => assert_eq!(counts.error, n),
             (Problem::Upstream, None) => assert_eq!(counts.upstream, n),
             (Problem::Unfinished, None) => assert_eq!(counts.unfinished, n),
             (_, Some(c)) => assert_eq!(counts.causes[p.name()][c], n, "{} {c}", p.name()),
         }
-        if p != Problem::Refused && p != Problem::All {
+        if p != Problem::All {
             assert!(n > 0, "problem={} cause={cause:?} has no sample", p.name());
         }
     }
@@ -630,4 +636,44 @@ fn stream_error_codes_classify_by_meaning() {
     let q = c("usage_limit");
     assert_eq!(q.cause, Some("quota"));
     assert!(q.upstream_fault);
+}
+
+#[tokio::test]
+async fn drill_down_is_exact_but_search_still_matches_substrings() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(dir.path()), "dev-test").unwrap();
+    for name in ["dev", "dev-test"] {
+        let mut row = Record::new(r.ids.next(), Transport::Sse, "responses");
+        row.model = Some(name.into());
+        row.key = Some(name.into());
+        r.record_blocking(row);
+    }
+    r.flush_blocking().unwrap();
+    for (exact, expected) in [(false, 2), (true, 1)] {
+        let filters = Filters {
+            key: Some("dev".into()),
+            model: Some("dev".into()),
+            exact_model: exact,
+            exact_key: exact,
+            ..Default::default()
+        };
+        let q = RecentQuery {
+            filters: filters.clone(),
+            limit: 10,
+            ..Default::default()
+        };
+        assert_eq!(r.recent(q).await.unwrap().len(), expected, "exact={exact}");
+        assert_eq!(
+            r.summary(SummaryQuery {
+                filters,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .total
+            .count,
+            expected as u64
+        );
+    }
+    r.shutdown();
 }

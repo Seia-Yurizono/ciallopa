@@ -146,6 +146,7 @@ fn timings<T>(mut query: impl FnMut() -> T) -> (T, serde_json::Value) {
         let result = std::hint::black_box(query());
         (result, start.elapsed().as_secs_f64() * 1000.0)
     };
+    let cold = run().1;
     let mut times = [0.0; 5];
     let mut last = run();
     times[0] = last.1;
@@ -158,7 +159,7 @@ fn timings<T>(mut query: impl FnMut() -> T) -> (T, serde_json::Value) {
     (
         last.0,
         serde_json::json!({
-            "ms_runs": times, "ms_min": sorted[0], "ms_median": sorted[2], "ms_max": sorted[4],
+            "ms_cold":cold,"ms_hot_median":sorted[2],"ms_runs": times, "ms_min": sorted[0], "ms_median": sorted[2], "ms_max": sorted[4],
         }),
     )
 }
@@ -231,6 +232,9 @@ fn finish_writer(
     io0: Option<[u64; 3]>,
     io1: Option<[u64; 3]>,
 ) -> serde_json::Value {
+    let wal_before_checkpoint = std::fs::metadata(format!("{}-wal", p.display()))
+        .map(|m| m.len())
+        .unwrap_or(0);
     let t = Instant::now();
     r.shutdown();
     let stats = r.stats();
@@ -252,7 +256,7 @@ fn finish_writer(
     assert_eq!(stats.dropped, 0);
     serde_json::json!({"rows":rows, "secs":elapsed.as_secs_f64(), "enqueue_to_flush_secs":elapsed.as_secs_f64(), "shutdown_final_checkpoint_secs":shutdown_secs,
         "rows_per_s":rows as f64 / elapsed.as_secs_f64(), "written":stats.written, "dropped":stats.dropped, "write_errors":stats.write_errors,
-        "persisted_rows":persisted, "database_bytes":database, "wal_bytes":wal, "bytes_per_row":stored, "stored_bytes_per_row":stored,
+        "persisted_rows":persisted, "database_bytes":database, "wal_bytes":wal,"wal_before_checkpoint":wal_before_checkpoint, "bytes_per_row":stored, "stored_bytes_per_row":stored,
         "bytes_per_row_basis":"database_plus_wal_after_final_checkpoint", "io_enqueue_to_flush":io_delta(io0,io1), "io_shutdown_final_checkpoint":io_delta(io1,io2),
         "sqlite_version":rusqlite::version(), "seed":42})
 }
@@ -411,6 +415,7 @@ fn main() {
             let r = Recorder::open(&cfg(p, 1024, 256, 50)).unwrap();
             r.set_prices(prices(a.iter().any(|arg| arg == "--synthetic-models")));
             let now = now_ms();
+            let mut day_requests = 0;
             for (name, ms, mode) in [
                 ("24h", 86_400_000i64, "full"),
                 ("7d", 7 * 86_400_000, "full"),
@@ -428,7 +433,30 @@ fn main() {
                     }))
                     .unwrap()
                 });
+                // Moving a bound forces edge recomputation even when the database is idle.
+                let start = Instant::now();
+                let shifted = rt
+                    .block_on(r.summary(SummaryQuery {
+                        from_ms: now - ms + 1,
+                        to_ms: now + 1,
+                        total_only: mode == "total_only",
+                        bucket_day: (mode == "bucket=day").then_some(0),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+                result["ms_shifted"] = (start.elapsed().as_secs_f64() * 1000.).into();
+                result["shifted_rows"] = shifted.total.count.into();
                 result["bench"] = "summary".into();
+                if name == "24h" {
+                    day_requests = summary.total.count;
+                }
+                result["cost_usd"] = summary.total.cost_usd.into();
+                result["credits"] = summary.total.credits.into();
+                result["duration_ms"] = serde_json::json!([
+                    summary.total.duration_p50_ms,
+                    summary.total.duration_p90_ms,
+                    summary.total.duration_p99_ms
+                ]);
                 result["range"] = name.into();
                 result["mode"] = mode.into();
                 result["rows_in_range"] = summary.total.count.into();
@@ -436,40 +464,56 @@ fn main() {
                 result["unknown_credits"] = summary.total.unknown_credits.into();
                 println!("{result}");
             }
-            let t = Instant::now();
-            let rows = rt
-                .block_on(r.recent(RecentQuery {
-                    limit: 100,
-                    ..Default::default()
-                }))
-                .unwrap();
-            println!(
-                "{{\"bench\":\"recent\",\"limit\":100,\"got\":{},\"ms\":{:.2}}}",
-                rows.len(),
-                t.elapsed().as_secs_f64() * 1e3
-            );
-            let t = Instant::now();
-            let rows = rt
-                .block_on(r.recent(RecentQuery {
-                    limit: 100,
-                    filters: ciallopa_usage::Filters {
-                        account: Some("codex-00000003-user3@example.com-plus".into()),
+            for (name, account) in [
+                ("recent", None),
+                (
+                    "recent_filtered",
+                    Some("codex-00000003-user3@example.com-plus"),
+                ),
+            ] {
+                let (rows, mut result) = timings(|| {
+                    rt.block_on(r.recent(RecentQuery {
+                        limit: 100,
+                        filters: Filters {
+                            account: account.map(str::to_owned),
+                            ..Default::default()
+                        },
+                        errors_only: account.is_some(),
                         ..Default::default()
-                    },
-                    errors_only: true,
-                    ..Default::default()
-                }))
-                .unwrap();
+                    }))
+                    .unwrap()
+                });
+                result["bench"] = name.into();
+                result["got"] = rows.len().into();
+                println!("{result}");
+            }
+            let usage = measure("account_usage_24h", || {
+                rt.block_on(r.account_usage_24h(now - 86_400_000, now, true))
+                    .unwrap()
+            });
             println!(
-                "{{\"bench\":\"recent_filtered\",\"got\":{},\"ms\":{:.2}}}",
-                rows.len(),
-                t.elapsed().as_secs_f64() * 1e3
+                "{}",
+                serde_json::json!({"accounts_24h":usage.len(),"requests_24h":usage.values().map(|a|a.requests).sum::<u64>()})
+            );
+            assert_eq!(
+                usage.values().map(|a| a.requests).sum::<u64>(),
+                day_requests
             );
             let quota = measure("quota", || rt.block_on(r.quota()).unwrap());
+            // Start with an empty cycle cache so history has a genuine first read too.
+            let history_rec = Recorder::open(&cfg(p, 1024, 256, 50)).unwrap();
+            history_rec.set_prices(prices(a.iter().any(|x| x == "--synthetic-models")));
             let history = measure("quota_history", || {
+                rt.block_on(history_rec.quota_history(None, now - 30 * 86_400_000, now))
+                    .unwrap()
+            });
+            let shared = measure("history_after_quota", || {
                 rt.block_on(r.quota_history(None, now - 30 * 86_400_000, now))
                     .unwrap()
             });
+            assert_eq!(shared, history);
+            history_rec.shutdown();
+            drop(history_rec);
             let quota_estimates = quota
                 .iter()
                 .flat_map(|a| [&a.primary.estimate, &a.secondary.estimate])

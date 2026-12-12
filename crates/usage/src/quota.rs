@@ -10,12 +10,6 @@ pub struct Estimate {
     /// `no_window`.
     pub status: &'static str,
     pub delta_pct: Option<f64>,
-    pub weighted_tokens: Option<f64>,
-    pub tokens_per_pct: Option<f64>,
-    /// Estimated capacity of the whole window (100%), in weighted tokens.
-    pub capacity_tokens: Option<f64>,
-    /// Estimated remaining weighted tokens until 100%.
-    pub remaining_tokens: Option<f64>,
     pub sample_from_ms: Option<i64>,
     pub sample_to_ms: Option<i64>,
     pub requests: Option<i64>,
@@ -47,9 +41,6 @@ pub struct Estimate {
     pub over_credits: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub over_api_usd: Option<f64>,
-    /// Start of the current estimate epoch when the estimate was reset by hand.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub since_ms: Option<i64>,
 }
 
 /// Purchased credits (点数) as last reported upstream (like Codex `/status` "Credits").
@@ -101,10 +92,6 @@ pub(crate) fn empty_estimate(status: &'static str) -> Estimate {
     Estimate {
         status,
         delta_pct: None,
-        weighted_tokens: None,
-        tokens_per_pct: None,
-        capacity_tokens: None,
-        remaining_tokens: None,
         sample_from_ms: None,
         sample_to_ms: None,
         requests: None,
@@ -120,21 +107,20 @@ pub(crate) fn empty_estimate(status: &'static str) -> Estimate {
         api_cost_usd: None,
         over_credits: None,
         over_api_usd: None,
-        since_ms: None,
     }
 }
 
 /// Latest snapshot + capacity estimate per account (see docs/USAGE.md "Quota").
 pub(crate) fn quota(
     c: &Connection,
-    prices: &crate::prices::PriceTable,
+    cache: &mut crate::cycles::Read,
     now_ms: i64,
 ) -> Result<Vec<AccountQuota>, UsageError> {
     let mut names = LabelNames::new(c);
     let mut st = c.prepare(
         "SELECT q.id,q.account,q.instance,q.plan,q.p_pct,q.p_reset,q.p_win,q.s_pct,q.s_reset,q.s_win,\
          q.cr_flags,q.cr_balance \
-         FROM quota_obs q WHERE q.id = (SELECT max(id) FROM quota_obs WHERE account = q.account)",
+         FROM quota_obs q WHERE q.id IN (SELECT (SELECT max(id) FROM quota_obs WHERE account = t.account) FROM (SELECT DISTINCT account FROM quota_obs) t)",
     )?;
     type Latest = (
         i64,
@@ -163,28 +149,33 @@ pub(crate) fn quota(
     let mut out = vec![];
     for (id, account, inst, plan, pcts, resets, wins, credits) in latest {
         names.load([Some(account), inst, plan])?;
-        let win = |which: WindowKind| -> Result<WindowQuota, UsageError> {
+        let data = cache.load(
+            c,
+            account,
+            std::array::from_fn(|i| pcts[i].map(|_| resets[i])),
+        )?;
+        let win = |which: WindowKind| {
             let i = which.index();
             let (used, reset, minutes) = (pcts[i], resets[i], wins[i]);
             let estimate = match (used, reset) {
                 (None, _) => empty_estimate("no_window"),
                 (Some(_), Some(r)) if r * 1000 <= now_ms => empty_estimate("window_reset"),
-                (Some(_), r) => estimate(c, prices, account, which, r)?,
+                (Some(_), _) => estimate(&data[i]),
             };
-            Ok(WindowQuota {
+            WindowQuota {
                 used_pct: used,
                 resets_at: reset,
                 window_minutes: minutes,
                 estimate,
-            })
+            }
         };
         out.push(AccountQuota {
             account: names.get(&account).cloned().unwrap_or_default(),
             plan: plan.and_then(|p| names.get(&p).cloned()),
             observed_at_ms: id >> SEQ_BITS,
             observed_by: inst.and_then(|p| names.get(&p).cloned()),
-            primary: win(WindowKind::Primary)?,
-            secondary: win(WindowKind::Secondary)?,
+            primary: win(WindowKind::Primary),
+            secondary: win(WindowKind::Secondary),
             credits,
         });
     }
@@ -201,30 +192,17 @@ pub(crate) fn price_capacity(e: &mut Estimate, usd_per_credit: f64) {
     }
 }
 
-/// Weighted tokens between the first and last snapshot of the current window.
-fn estimate(
-    c: &Connection,
-    prices: &crate::prices::PriceTable,
-    account: i64,
-    which: WindowKind,
-    reset: Option<i64>,
-) -> Result<Estimate, UsageError> {
-    let data = crate::history::load_cycle(c, prices, account, which, reset, None)?;
+fn estimate(data: &crate::cycles::CycleData) -> Estimate {
     let mut e = empty_estimate("insufficient_data");
-    e.since_ms = crate::epoch::since(c, account, which)?.map(|id| id >> SEQ_BITS);
     let (Some(&(first, first_pct)), Some(&(last, used))) = (data.obs.first(), data.obs.last())
     else {
-        return Ok(e);
+        return e;
     };
     let delta = used - first_pct;
     e.delta_pct = Some(delta);
     e.sample_from_ms = Some(first >> SEQ_BITS);
     e.sample_to_ms = Some(last >> SEQ_BITS);
-    let [inp, cached, out] = data.tokens;
-    // Fixed historical defaults for the token-based estimate.
-    let weighted = inp + 0.1 * cached + 4.0 * out;
-    e.requests = Some(data.token_requests);
-    e.weighted_tokens = Some(weighted);
+    e.requests = Some(data.sampled());
     let cap = data.capacity();
     e.capacity_credits = cap.capacity;
     e.credits_used = Some(cap.credits_used);
@@ -236,16 +214,11 @@ fn estimate(
     e.coverage_gap = cap.coverage_gap;
     e.confidence = Some(cap.confidence.as_str());
     e.api_cost_usd = data.api_cost();
-    e.over_credits = data.over_credits;
-    e.over_api_usd = data.over_api_cost;
+    e.over_credits = data.over_credits();
+    e.over_api_usd = data.over_api_cost();
     e.remaining_credits = cap.remaining;
-    if delta < 5.0 || weighted <= 0.0 {
-        return Ok(e);
+    if cap.capacity.is_some() {
+        e.status = "ok"
     }
-    let tpp = weighted / delta;
-    e.status = "ok";
-    e.tokens_per_pct = Some(tpp);
-    e.capacity_tokens = Some(tpp * 100.0);
-    e.remaining_tokens = Some((100.0 - used).max(0.0) * tpp);
-    Ok(e)
+    e
 }

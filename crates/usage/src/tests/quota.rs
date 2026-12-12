@@ -67,17 +67,13 @@ async fn keys_instances_quota_and_cost() {
     assert_eq!(lap.group["instance"].as_deref(), Some("host-a"));
 
     // estimate: first obs at %10 (req 0) .. last at %18 (req 8): reqs 0..8 → 8 requests
-    // weighted = 8 * (1.0*500 + 0.1*500 + 4.0*100) = 7600, Δ=8% → 950/%.
     let q = r.quota().await.unwrap();
     let a = q.iter().find(|x| x.account == "a").unwrap();
     assert_eq!(a.plan.as_deref(), Some("plus"));
     assert_eq!(a.primary.used_pct, Some(18.0));
     let e = &a.primary.estimate;
-    assert_eq!(e.status, "ok");
+    assert_eq!(e.confidence, Some("unpriced"));
     assert_eq!(e.requests, Some(8));
-    assert!((e.tokens_per_pct.unwrap() - 950.0).abs() < 1e-6);
-    assert!((e.capacity_tokens.unwrap() - 95_000.0).abs() < 1e-6);
-    assert!((e.remaining_tokens.unwrap() - 82.0 * 950.0).abs() < 1e-6);
     assert_eq!(a.secondary.estimate.status, "no_window");
     let b = q.iter().find(|x| x.account == "b").unwrap();
     assert_eq!(b.primary.estimate.status, "insufficient_data");
@@ -176,8 +172,6 @@ async fn prewarm_does_not_spend_cycle_capacity() {
         (e.credits_used, e.capacity_credits),
         (Some(15.), Some(100.))
     );
-    // Prewarm tokens never enter the legacy weighted-token sample either.
-    assert_eq!((e.weighted_tokens, e.requests), (Some(200_000.), Some(2)));
 }
 
 #[tokio::test]

@@ -1,20 +1,19 @@
 pub(crate) mod classify;
 pub mod credits;
 mod cycle_share;
+mod cycles;
 pub mod detail;
-mod epoch;
 pub(crate) mod estimate;
 mod filter;
 mod history;
 pub mod observation;
-pub mod occupancy;
 mod pool;
 pub mod prices;
 pub mod problem;
 mod quota;
 mod records;
-pub mod refusals;
 pub mod reset;
+mod rollup;
 mod schema;
 mod summary;
 mod write;
@@ -22,21 +21,16 @@ mod writer;
 
 pub use classify::WindowKind;
 pub use detail::{DetailRow, ErrorDetail};
-pub use epoch::{EpochReset, EpochRow, UNDO_WINDOW_MS};
 pub use filter::{Filters, RecentQuery, ThreadMatch, THREAD_FRAGMENT_MIN};
 pub use history::{AccountHistory, CycleRow, ResetEvent};
 pub use observation::{Observation, ObservationRow};
-pub use occupancy::{occupancy_step, OccupancyQuery};
-pub use occupancy::{OccupancyRow, Sample as OccupancySample};
 pub use prices::{PriceTable, Tier};
 pub use problem::FAILURE_CLASSES;
 pub use problem::{Outcome, Problem, ProblemCounts};
 pub use quota::{AccountQuota, CreditState, Estimate, WindowQuota};
 pub use records::{RecordRow, ScopeValue};
-pub use refusals::RefusalQuery;
-pub use refusals::{Reason as RefusalReason, Refusal, RefusalRow, RefusalTotals};
 pub use schema::SCHEMA_VERSION;
-pub use summary::{DayBucket, Dim, Summary, SummaryGroup, SummaryQuery};
+pub use summary::{AccountUsage, DayBucket, Dim, Summary, SummaryGroup, SummaryQuery};
 pub use write::{integrity_check, purge_db};
 /// Endpoint label of a Codex WS prewarm turn.
 pub const PREWARM_ENDPOINT: &str = "prewarm";
@@ -293,8 +287,6 @@ pub(crate) enum Msg {
     Rec(Box<Record>),
     /// Quota snapshot read on request (not from a proxied response): `(id, account, by, obs)`.
     Quota(Box<QuotaSnapshot>),
-    /// Manual estimate reset / undo, applied in its own transaction and acknowledged.
-    Epoch(Box<epoch::Command>),
     Flush(SyncSender<()>),
     Stop,
 }
@@ -309,6 +301,8 @@ pub(crate) struct QuotaSnapshot {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
+    #[error("unsupported usage schema v{0} (expected v24 or v25). For older databases, upgrade via v0.8.4 first or delete the database to rebuild it.")]
+    Schema(i64),
     #[error("sqlite: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("io: {0}")]
@@ -334,6 +328,8 @@ pub struct Recorder {
     fast: SyncSender<Msg>,
     path: PathBuf,
     reads: Arc<pool::ReadPool>,
+    summaries: Arc<summary::Cache>,
+    cycles: Arc<Mutex<cycles::Cache>>,
     quota_read: Mutex<Option<WeakShared<QuotaRead>>>,
     cycle_share: Arc<OnceLock<cycle_share::Source>>,
     kv: Mutex<Option<rusqlite::Connection>>,
@@ -341,8 +337,6 @@ pub struct Recorder {
     prices: Arc<arc_swap::ArcSwap<PriceTable>>,
     pub ids: RequestIds,
     counters: Arc<Counters>,
-    refusals: Arc<refusals::Aggregator>,
-    occupancy: Arc<occupancy::Aggregator>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -361,14 +355,10 @@ impl Recorder {
         let (tx, rx) = sync_channel(cfg.queue_size.max(1));
         let counters = Arc::new(Counters::default());
         let retention_days = Arc::new(std::sync::atomic::AtomicU32::new(cfg.retention_days));
-        let refusals = Arc::new(refusals::Aggregator::default());
-        let occupancy = Arc::new(occupancy::Aggregator::default());
         let prices = Arc::new(arc_swap::ArcSwap::from_pointee(PriceTable::default()));
         let cycle_share = Arc::new(OnceLock::new());
         let w = writer::Writer {
             cycle_share: cycle_share.clone(),
-            refusals: refusals.clone(),
-            occupancy: occupancy.clone(),
             conn,
             rx,
             batch_size: cfg.batch_size.max(1),
@@ -385,14 +375,14 @@ impl Recorder {
             fast: tx,
             path: cfg.path.clone(),
             reads: pool::ReadPool::new(cfg.path.clone()),
+            summaries: Default::default(),
+            cycles: Default::default(),
             quota_read: Mutex::new(None),
             cycle_share,
             kv: Mutex::new(None),
             retention_days,
             ids: RequestIds::default(),
             counters,
-            refusals,
-            occupancy,
             prices,
             join: Mutex::new(Some(join)),
         }))
@@ -413,33 +403,6 @@ impl Recorder {
                 false
             }
         }
-    }
-
-    /// Aggregate refusals in memory; the writer flushes periodically and on shutdown.
-    pub fn refuse(&self, r: Refusal) {
-        self.refusals.add(r);
-    }
-
-    /// Aggregate occupancy in memory; persist completed minutes or an explicit flush.
-    pub fn occupancy(&self, s: occupancy::Sample) {
-        self.occupancy.add(s);
-    }
-
-    /// Occupancy buckets for a range, oldest first, one per bucket and instance.
-    pub async fn occupancy_rows(&self, q: OccupancyQuery) -> Result<Vec<OccupancyRow>, UsageError> {
-        self.read(move |c| Ok(occupancy::occupancy_rows(c, &q)?))
-            .await
-    }
-
-    /// Refusal totals by reason for a range (key / instance filters only).
-    pub async fn refusal_totals(&self, q: RefusalQuery) -> Result<RefusalTotals, UsageError> {
-        self.read(move |c| Ok(refusals::refusal_totals(c, &q)?))
-            .await
-    }
-
-    /// Per-minute refusal groups, newest first.
-    pub async fn refusal_rows(&self, q: RefusalQuery) -> Result<Vec<RefusalRow>, UsageError> {
-        self.read(move |c| Ok(refusals::refusal_rows(c, &q)?)).await
     }
 
     /// Persist management quota observations even when unchanged so freshness stays visible.
@@ -575,36 +538,9 @@ impl Recorder {
         self.read(move |c| records::record(c, id, &prices)).await
     }
 
-    /// Request counts per problem chip and cause; refused is filled by the HTTP caller.
+    /// Request counts per problem chip and cause.
     pub async fn problem_counts(&self, q: RecentQuery) -> Result<ProblemCounts, UsageError> {
         self.read(move |c| filter::problem_counts(c, &q)).await
-    }
-
-    pub async fn problem_counts_with_refusals(
-        &self,
-        q: RecentQuery,
-        refusals: Option<RefusalQuery>,
-    ) -> Result<ProblemCounts, UsageError> {
-        self.read(move |c| {
-            let mut counts = filter::problem_counts(c, &q)?;
-            if let Some(q) = refusals {
-                let totals = crate::refusals::refusal_totals(c, &q)?;
-                counts.refused = Some(totals.count);
-                counts.causes.insert(
-                    "refused",
-                    [
-                        ("inflight", totals.inflight),
-                        ("ws", totals.ws),
-                        ("body", totals.body),
-                        ("ws_msg", totals.ws_msg),
-                    ]
-                    .into_iter()
-                    .collect(),
-                );
-            }
-            Ok(counts)
-        })
-        .await
     }
 
     /// Resolve a pasted session id or unique fragment.
@@ -619,53 +555,31 @@ impl Recorder {
 
     pub async fn summary(&self, q: SummaryQuery) -> Result<Summary, UsageError> {
         let prices = self.prices();
+        let cache = self.summaries.clone();
         self.read(move |c| {
-            let mut summary = summary::summary(c, &q, &prices)?;
-            summary.price_models = prices.models.len();
-            Ok(summary)
+            summary::query(
+                c,
+                &q,
+                &prices,
+                &mut credits::CreditSnapshot::new(),
+                Some(&cache),
+                true,
+            )
         })
         .await
     }
 
-    /// Current and optional previous period, including refusal totals, share one snapshot.
-    pub async fn summary_with_refusals(
+    pub async fn account_usage_24h(
         &self,
-        q: SummaryQuery,
-        previous: Option<SummaryQuery>,
-    ) -> Result<SummaryPeriods, UsageError> {
+        from_ms: i64,
+        to_ms: i64,
+        exclude_prewarm: bool,
+    ) -> Result<std::collections::HashMap<String, AccountUsage>, UsageError> {
         let prices = self.prices();
-        self.read(move |c| {
-            let period = |q: &SummaryQuery| -> Result<SummaryPeriod, UsageError> {
-                let mut summary = summary::summary(c, q, &prices)?;
-                summary.price_models = prices.models.len();
-                let refusals = if q.error.is_none()
-                    && q.filters.account.is_none()
-                    && q.filters.model.is_none()
-                {
-                    Some(refusals::refusal_totals(
-                        c,
-                        &RefusalQuery {
-                            from_ms: q.from_ms,
-                            to_ms: q.to_ms,
-                            key: q.filters.key.clone(),
-                            instance: q.filters.instance.clone(),
-                            ..Default::default()
-                        },
-                    )?)
-                } else {
-                    None
-                };
-                Ok(SummaryPeriod { summary, refusals })
-            };
-            Ok(SummaryPeriods {
-                current: period(&q)?,
-                previous: previous.as_ref().map(period).transpose()?,
-            })
-        })
-        .await
+        self.read(move |c| summary::account_usage(c, &prices, from_ms, to_ms, exclude_prewarm))
+            .await
     }
 
-    /// Gateway observation by numeric request id; parse external ids at the HTTP edge.
     pub async fn observation(&self, id: i64) -> Result<Option<ObservationRow>, UsageError> {
         self.read(move |c| Ok(observation::read(c, id)?)).await
     }
@@ -684,12 +598,15 @@ impl Recorder {
             {
                 read
             } else {
-                let prices = self.prices();
+                let mut read = cycles::Read::new(self.cycles.clone(), self.prices());
                 let pool = self.reads.clone();
                 let read = async move {
-                    pool.read(move |c| quota::quota(c, &prices, now_ms()))
+                    let (value, read) = pool
+                        .read(move |c| Ok((quota::quota(c, &mut read, now_ms())?, read)))
                         .await
-                        .map_err(Arc::new)
+                        .map_err(Arc::new)?;
+                    read.publish();
+                    Ok(value)
                 }
                 .boxed()
                 .shared();
@@ -706,65 +623,25 @@ impl Recorder {
         *self.quota_read.lock().expect("quota read lock") = None;
     }
 
-    /// Start a new estimate epoch for `account` (one window, or both when `None`). Older
-    /// snapshots and requests stop counting for those windows; nothing is deleted.
-    pub async fn reset_estimate(
-        &self,
-        account: &str,
-        window: Option<WindowKind>,
-        by_key: Option<String>,
-    ) -> Result<EpochReset, UsageError> {
-        let from_id = self.ids.next();
-        let op = epoch::Op::Reset {
-            account: account.to_owned(),
-            windows: window.map_or(WindowKind::ALL.to_vec(), |w| vec![w]),
-            from_id,
-            by_key,
-        };
-        self.epoch(op).await?.reset()
-    }
-
-    /// Undo a reset (all windows it covered) within [`UNDO_WINDOW_MS`]; returns rows restored.
-    pub async fn undo_estimate_reset(&self, account: &str, epoch: i64) -> Result<u64, UsageError> {
-        let op = epoch::Op::Undo {
-            account: account.to_owned(),
-            grp: epoch,
-        };
-        self.epoch(op).await?.undone()
-    }
-
-    async fn epoch(&self, op: epoch::Op) -> Result<epoch::Reply, UsageError> {
-        let fast = self.fast.clone();
-        let reply = tokio::task::spawn_blocking(move || {
-            let (tx, rx) = sync_channel(1);
-            fast.send(Msg::Epoch(Box::new(epoch::Command { op, reply: tx })))
-                .map_err(|_| UsageError::Gone)?;
-            rx.recv().map_err(|_| UsageError::Gone)?
-        })
-        .await??;
-        self.invalidate_quota_read();
-        Ok(reply)
-    }
-
     pub async fn quota_history(
         &self,
         account: Option<&str>,
         from_ms: i64,
         to_ms: i64,
     ) -> Result<Vec<AccountHistory>, UsageError> {
-        let (prices, account) = (self.prices(), account.map(str::to_string));
-        self.read(move |c| history::history(c, &prices, account.as_deref(), from_ms, to_ms))
-            .await
+        let mut read = cycles::Read::new(self.cycles.clone(), self.prices());
+        let account = account.map(str::to_owned);
+        let (value, read) = self
+            .read(move |c| {
+                Ok((
+                    history::history(c, &mut read, account.as_deref(), from_ms, to_ms)?,
+                    read,
+                ))
+            })
+            .await?;
+        read.publish();
+        Ok(value)
     }
-}
-
-pub struct SummaryPeriod {
-    pub summary: Summary,
-    pub refusals: Option<RefusalTotals>,
-}
-pub struct SummaryPeriods {
-    pub current: SummaryPeriod,
-    pub previous: Option<SummaryPeriod>,
 }
 
 #[cfg(test)]

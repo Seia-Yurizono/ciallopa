@@ -311,6 +311,41 @@ pub fn current_override() -> Arc<CreditTable> {
     override_slot().load_full()
 }
 
+/// One immutable override table for an entire query or writer transaction.
+pub(crate) struct CreditSnapshot {
+    pub table: Arc<CreditTable>,
+    rates: std::collections::HashMap<String, Option<CreditRates>>,
+}
+
+impl CreditSnapshot {
+    pub fn new() -> Self {
+        Self {
+            table: current_override(),
+            rates: Default::default(),
+        }
+    }
+    fn get(&mut self, model: Option<&str>) -> Option<CreditRates> {
+        let model = model?;
+        if let Some(&rate) = self.rates.get(model) {
+            return rate;
+        }
+        let rate = rates_in(&self.table, model);
+        self.rates.insert(model.to_owned(), rate);
+        rate
+    }
+    pub fn included(&mut self, model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
+        let r = self.get(model)?;
+        Some(r.at(r.included_multiplier(tier)?, u))
+    }
+    pub fn bought(&mut self, model: Option<&str>, tier: Tier, at_ms: i64, u: Usage) -> Option<f64> {
+        let r = self.get(model)?;
+        Some(r.at(r.purchased_multiplier(tier, at_ms)?, u))
+    }
+    pub fn weight(&mut self, model: Option<&str>, tier: Tier, u: Usage) -> f64 {
+        weight(self.get(model), tier, u)
+    }
+}
+
 fn rates_in(table: &CreditTable, model: &str) -> Option<CreditRates> {
     let key = crate::strip_snapshot(model.trim()).to_ascii_lowercase();
     if key.is_empty() {
@@ -339,8 +374,12 @@ fn credits_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) 
 }
 
 fn credits_or_weighted_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) -> f64 {
+    weight(model.and_then(|m| rates_in(table, m)), tier, u)
+}
+
+fn weight(rate: Option<CreditRates>, tier: Tier, u: Usage) -> f64 {
     const FALLBACK: CreditRates = CreditRates::new(50.0, 5.0, 200.0, Gpt62);
-    let r = model.and_then(|m| rates_in(table, m)).unwrap_or(FALLBACK);
+    let r = rate.unwrap_or(FALLBACK);
     r.at(
         r.included_multiplier(tier)
             .or(r.standard_included)
@@ -378,6 +417,28 @@ pub fn purchased(model: Option<&str>, tier: Tier, at_ms: i64, u: Usage) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_pins_even_models_first_seen_after_reload() {
+        let mut snapshot = CreditSnapshot::new();
+        let usage = u(1_000_000, 0, 0);
+        let model = Some("snapshot-test");
+        assert_eq!(snapshot.included(model, Tier::Standard, usage), None);
+        set_override(
+            CreditTable::parse(
+                "[models.snapshot-test]\ninput=22\ncached=1\noutput=3\nspeed='standard_fast'",
+            )
+            .unwrap(),
+        );
+        let mut new = CreditSnapshot::new();
+        override_slot().store(snapshot.table.clone());
+        assert_eq!(
+            snapshot.included(Some("SNAPSHOT-TEST"), Tier::Standard, usage),
+            None
+        );
+        assert_eq!(new.included(model, Tier::Standard, usage), Some(22.));
+        assert_eq!(new.bought(model, Tier::Standard, 0, usage), Some(22.));
+    }
 
     fn u(input: i64, cached: i64, output: i64) -> Usage {
         Usage {

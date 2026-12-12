@@ -1,9 +1,7 @@
-//! Shared Rust/SQL classification for request problems, causes, rescued outcomes and next steps.
-//! Local refusals are aggregated separately from request rows.
-use crate::filter::label_id;
+//! Request classification shared by ingestion, backfill and display.
 use crate::PREWARM_ENDPOINT;
 use ciallopa_core::catalog;
-use rusqlite::Connection;
+
 use serde::Serialize;
 
 /// Bucket request failures by quota/rate-limit/request code, then by source.
@@ -70,6 +68,7 @@ pub(crate) fn row_failure_class(
 /// Mutually exclusive request outcome; the summary counts use the same rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(i64)]
 pub enum Outcome {
     Completed,
     Failed,
@@ -80,6 +79,19 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    pub(crate) fn from_id(id: usize) -> rusqlite::Result<Self> {
+        [
+            Self::Completed,
+            Self::Failed,
+            Self::Cancelled,
+            Self::Incomplete,
+            Self::Unknown,
+            Self::Prewarm,
+        ]
+        .get(id)
+        .copied()
+        .ok_or(rusqlite::Error::InvalidQuery)
+    }
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "completed" => Some(Self::Completed),
@@ -106,17 +118,14 @@ pub enum Problem {
     /// 没答完: client disconnect, upstream `response.incomplete` or an unconfirmed end. Not
     /// counted as failures.
     Unfinished,
-    /// 本地拒绝: refused by a local limit before a request row existed (refusals table).
-    Refused,
 }
 
 impl Problem {
-    pub const ALL: [Problem; 5] = [
+    pub const ALL: [Problem; 4] = [
         Problem::All,
         Problem::Error,
         Problem::Upstream,
         Problem::Unfinished,
-        Problem::Refused,
     ];
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.name() == value.trim())
@@ -127,17 +136,14 @@ impl Problem {
             Problem::Error => "error",
             Problem::Upstream => "upstream",
             Problem::Unfinished => "unfinished",
-            Problem::Refused => "refused",
         }
     }
-    /// Causes in display order (refusal reasons for [`Problem::Refused`]).
     pub fn causes(self) -> &'static [&'static str] {
         match self {
             Problem::All => &[],
             Problem::Error => ERROR_CAUSES,
             Problem::Upstream => UPSTREAM_CAUSES,
             Problem::Unfinished => UNFINISHED_CAUSES,
-            Problem::Refused => &["inflight", "ws", "body", "ws_msg"],
         }
     }
 }
@@ -301,7 +307,6 @@ pub fn matches(c: &Class, problem: Problem, cause: Option<&str>) -> bool {
         Problem::Error => c.problem == Some("error"),
         Problem::Unfinished => c.problem == Some("unfinished"),
         Problem::Upstream => c.upstream_fault,
-        Problem::Refused => false,
     };
     inb && match (problem, cause) {
         (_, None) => true,
@@ -312,197 +317,13 @@ pub fn matches(c: &Class, problem: Problem, cause: Option<&str>) -> bool {
     }
 }
 
-/// SQL predicates over `requests` columns with label ids resolved once. Ids are integers read
-/// from this database, inlined as literals so predicates compose without parameter order.
-/// An unknown label is `-1`, which no row has.
-pub(crate) struct Preds {
-    prewarm: i64,
-    client: i64,
-    closed: i64,
-    obs: i64,
-    interrupted: i64,
-    filtered: i64,
-    local: i64,
-    upstream: i64,
-    network: i64,
-    stream: i64,
-    quota: String,
-    rate_limit: String,
-    request: String,
-    lifecycle: String,
-}
-
-impl Preds {
-    pub(crate) fn new(c: &Connection) -> rusqlite::Result<Self> {
-        let id = |n: &str| label_id(c, n).map(|x| x.unwrap_or(-1));
-        let ids = |matches: fn(&catalog::ErrorSpec) -> bool| -> rusqlite::Result<String> {
-            let mut v = vec![];
-            for spec in catalog::ERROR_CATALOG.iter().filter(|s| matches(s)) {
-                v.push(id(spec.code)?.to_string());
-            }
-            Ok(v.join(","))
-        };
-        Ok(Self {
-            prewarm: id(PREWARM_ENDPOINT)?,
-            client: id("client")?,
-            closed: id("client_closed")?,
-            obs: id("observation_incomplete")?,
-            interrupted: id(INCOMPLETE_INTERRUPTED)?,
-            filtered: id(INCOMPLETE_CONTENT_FILTER)?,
-            local: id("local")?,
-            upstream: id("upstream")?,
-            network: id("network")?,
-            stream: id("stream")?,
-            quota: ids(|spec| spec.is_quota)?,
-            rate_limit: ids(|spec| spec.is_rate_limit)?,
-            request: ids(|spec| spec.is_request)?,
-            lifecycle: ids(|spec| spec.is_lifecycle)?,
-        })
-    }
-    fn not_prewarm(&self) -> String {
-        format!("(endpoint IS NULL OR endpoint != {})", self.prewarm)
-    }
-    fn cancelled(&self) -> String {
-        format!(
-            "(coalesce(err_source = {}, 0) OR coalesce(error = {}, 0) OR {})",
-            self.client,
-            self.closed,
-            self.is_lifecycle()
-        )
-    }
-    fn is_lifecycle(&self) -> String {
-        format!("coalesce(error IN ({}), 0)", self.lifecycle)
-    }
-    fn is_request(&self) -> String {
-        format!("coalesce(error IN ({}), 0)", self.request)
-    }
-    fn unknown(&self) -> String {
-        format!(
-            "(coalesce(error = {}, 0) AND coalesce(err_source = {}, 0) AND status < 400)",
-            self.obs, self.local
-        )
-    }
-    fn errored() -> &'static str {
-        "(error IS NOT NULL OR status >= 400)"
-    }
-    /// Rows of one outcome; mirrors [`outcome`].
-    pub(crate) fn outcome(&self, o: Outcome) -> String {
-        if o == Outcome::Prewarm {
-            return format!("coalesce(endpoint = {}, 0)", self.prewarm);
-        }
-        let (np, ca, un, er) = (
-            self.not_prewarm(),
-            self.cancelled(),
-            self.unknown(),
-            Self::errored(),
-        );
-        match o {
-            Outcome::Cancelled => format!("({np} AND {ca})"),
-            Outcome::Unknown => format!("({np} AND NOT {ca} AND {un})"),
-            Outcome::Failed => format!("({np} AND NOT {ca} AND NOT {un} AND {er})"),
-            Outcome::Incomplete => format!(
-                "({np} AND NOT {ca} AND NOT {er} AND incomplete IS NOT NULL AND incomplete != {})",
-                self.interrupted
-            ),
-            Outcome::Completed => format!(
-                "({np} AND NOT {ca} AND NOT {er} AND (incomplete IS NULL OR incomplete = {}))",
-                self.interrupted
-            ),
-            Outcome::Prewarm => unreachable!(),
-        }
-    }
-    fn is_quota(&self) -> String {
-        format!("coalesce(error IN ({}), 0)", self.quota)
-    }
-    fn is_rate_limit(&self) -> String {
-        format!(
-            "(status = 429 OR coalesce(err_source = {} AND up_status = 429, 0) OR coalesce(error IN ({}), 0))",
-            self.upstream, self.rate_limit
-        )
-    }
-    /// Failed rows of one [`failure_class`]; mirrors that function.
-    pub(crate) fn failure_class(&self, class: &str) -> Option<String> {
-        let failed = self.outcome(Outcome::Failed);
-        let (q, rl, rq) = (self.is_quota(), self.is_rate_limit(), self.is_request());
-        let rest = format!("{failed} AND NOT {q} AND NOT {rl} AND NOT {rq}");
-        let srcs = format!(
-            "{},{},{},{}",
-            self.upstream, self.network, self.stream, self.local
-        );
-        Some(match class {
-            "quota" => format!("({failed} AND {q})"),
-            "rate_limit" => format!("({failed} AND NOT {q} AND {rl})"),
-            "request" => format!("({failed} AND NOT {q} AND NOT {rl} AND {rq})"),
-            "upstream" => format!("({rest} AND err_source = {})", self.upstream),
-            "network" => format!("({rest} AND err_source = {})", self.network),
-            "stream" => format!("({rest} AND err_source = {})", self.stream),
-            "local" => format!("({rest} AND err_source = {})", self.local),
-            "other" => format!("({rest} AND (err_source IS NULL OR err_source NOT IN ({srcs})))"),
-            _ => return None,
-        })
-    }
-    fn rescued(&self) -> String {
-        format!(
-            "({} AND (retries > 0 OR switches > 0))",
-            self.outcome(Outcome::Completed)
-        )
-    }
-    fn unrescued(&self) -> String {
-        format!(
-            "({} AND coalesce(err_source IN ({},{},{}), 0) AND NOT {})",
-            self.outcome(Outcome::Failed),
-            self.upstream,
-            self.stream,
-            self.network,
-            self.failure_class("request").expect("known class")
-        )
-    }
-    /// Rows in `problem` (and `cause`); mirrors [`matches`]. `None`: the pair is invalid or
-    /// names refusals, which are not request rows.
-    pub(crate) fn problem(&self, problem: Problem, cause: Option<&str>) -> Option<String> {
-        Some(match (problem, cause) {
-            (Problem::Refused, _) | (Problem::All, Some(_)) => return None,
-            (Problem::All, None) => "1".into(),
-            (Problem::Error, None) => self.outcome(Outcome::Failed),
-            (Problem::Error, Some("gateway")) => format!(
-                "({} OR {})",
-                self.failure_class("local")?,
-                self.failure_class("other")?
-            ),
-            (Problem::Error, Some(c)) if ERROR_CAUSES.contains(&c) => self.failure_class(c)?,
-            (Problem::Upstream, None) => format!("({} OR {})", self.unrescued(), self.rescued()),
-            (Problem::Upstream, Some("rescued")) => self.rescued(),
-            (Problem::Upstream, Some("unrescued")) => self.unrescued(),
-            (Problem::Unfinished, None) => format!(
-                "({} OR {} OR {})",
-                self.outcome(Outcome::Cancelled),
-                self.outcome(Outcome::Incomplete),
-                self.outcome(Outcome::Unknown)
-            ),
-            (Problem::Unfinished, Some("client_closed")) => format!(
-                "({} AND NOT {})",
-                self.outcome(Outcome::Cancelled),
-                self.is_lifecycle()
-            ),
-            (Problem::Unfinished, Some("reconnect")) => format!(
-                "({} AND {})",
-                self.outcome(Outcome::Cancelled),
-                self.is_lifecycle()
-            ),
-            (Problem::Unfinished, Some("truncated")) => format!(
-                "({} AND incomplete != {})",
-                self.outcome(Outcome::Incomplete),
-                self.filtered
-            ),
-            (Problem::Unfinished, Some("content_filter")) => format!(
-                "({} AND incomplete = {})",
-                self.outcome(Outcome::Incomplete),
-                self.filtered
-            ),
-            (Problem::Unfinished, Some("unconfirmed")) => self.outcome(Outcome::Unknown),
-            _ => return None,
-        })
-    }
+// The order is part of the v25 on-disk format.
+pub(crate) fn cause_id(cause: &str) -> Option<i64> {
+    ERROR_CAUSES
+        .iter()
+        .chain(UNFINISHED_CAUSES)
+        .position(|&x| x == cause)
+        .map(|n| n as i64)
 }
 
 /// Request counts per problem and cause under one query (the request list's chips).
@@ -512,9 +333,6 @@ pub struct ProblemCounts {
     pub error: u64,
     pub upstream: u64,
     pub unfinished: u64,
-    /// Refusals over the same range, key and instance; null when another filter is set,
-    /// since refusals happen before an account or model is known.
-    pub refused: Option<u64>,
     /// `{problem: {cause: count}}`, every cause present (zero included).
     pub causes:
         std::collections::BTreeMap<&'static str, std::collections::BTreeMap<&'static str, u64>>,
@@ -533,18 +351,6 @@ impl ProblemCounts {
     }
 }
 
-/// The SUM(CASE…) columns for [`ProblemCounts`], in the order [`counts_from`] reads them.
-pub(crate) fn count_columns(p: &Preds) -> String {
-    let mut cols = vec!["count(*)".to_string()];
-    for (problem, cause) in count_keys() {
-        let pred = p.problem(problem, cause).expect("valid count key");
-        cols.push(format!(
-            "coalesce(sum(CASE WHEN {pred} THEN 1 ELSE 0 END), 0)"
-        ));
-    }
-    cols.join(",")
-}
-
 fn count_keys() -> Vec<(Problem, Option<&'static str>)> {
     let mut v = vec![];
     for p in [Problem::Error, Problem::Upstream, Problem::Unfinished] {
@@ -554,28 +360,6 @@ fn count_keys() -> Vec<(Problem, Option<&'static str>)> {
         }
     }
     v
-}
-
-pub(crate) fn counts_from(r: &rusqlite::Row) -> rusqlite::Result<ProblemCounts> {
-    let mut out = ProblemCounts {
-        all: r.get::<_, i64>(0)?.max(0) as u64,
-        ..Default::default()
-    };
-    for (i, (problem, cause)) in count_keys().into_iter().enumerate() {
-        let n = r.get::<_, i64>(i + 1)?.max(0) as u64;
-        match cause {
-            None => match problem {
-                Problem::Error => out.error = n,
-                Problem::Upstream => out.upstream = n,
-                Problem::Unfinished => out.unfinished = n,
-                _ => {}
-            },
-            Some(c) => {
-                out.causes.entry(problem.name()).or_default().insert(c, n);
-            }
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

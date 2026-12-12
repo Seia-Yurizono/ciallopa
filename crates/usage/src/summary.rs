@@ -1,12 +1,14 @@
+use crate::credits::CreditSnapshot;
 use crate::filter::{label_id, Filters, LabelNames};
 use crate::prices::{QueryPrices, Usage};
-use crate::problem::{failure_class, Outcome};
-use crate::refusals::refusal_minutes;
-use crate::{RefusalQuery, PREWARM_ENDPOINT};
+use crate::rollup::{self, Counts, Histogram, HOUR};
 use crate::{Transport, UsageError, SEQ_BITS};
 use rusqlite::{params_from_iter, types::Value, Connection};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dim {
@@ -66,7 +68,7 @@ impl Dim {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryQuery {
     pub from_ms: i64,
     pub to_ms: i64,
@@ -85,9 +87,6 @@ pub struct SummaryQuery {
     pub exclude_prewarm: bool,
     /// Only the total: no groups (cheaper; used for the previous-period comparison).
     pub total_only: bool,
-    /// With `bucket_day` and no account / model filter: add local-limit refusals per bucket
-    /// (key / instance scope only, like the refusal totals).
-    pub bucket_refusals: bool,
 }
 impl Default for SummaryQuery {
     fn default() -> Self {
@@ -101,7 +100,6 @@ impl Default for SummaryQuery {
             bucket_hour: false,
             exclude_prewarm: false,
             total_only: false,
-            bucket_refusals: false,
         }
     }
 }
@@ -111,11 +109,12 @@ pub struct SummaryGroup {
     /// Group key: dimension name → value (only the requested dimensions).
     pub group: std::collections::BTreeMap<&'static str, Option<String>>,
     pub count: u64,
+    pub key_cap_count: u64,
     pub errors: u64,
     pub error_rate: f64,
     /// Failures exclude cancellations. Prewarm rejections count in `key_account_cap` summaries.
     pub failures: u64,
-    /// `failures` by [`failure_class`] (classes with no failure are omitted).
+    /// `failures` by failure class (classes with no failure are omitted).
     pub failure_classes: std::collections::BTreeMap<&'static str, u64>,
     /// Failures whose error came from the upstream HTTP response (`err_source = upstream`,
     /// including upstream quota and rate-limit 429s); local, network and stream errors excluded.
@@ -167,7 +166,7 @@ pub struct SummaryGroup {
     pub cache_input_tokens: i64,
     /// Σ notional cost of the priced rows; null when no row is priced (never a fake 0).
     pub cost_usd: Option<f64>,
-    /// Rows with tokens but no price (model/tier/date missing from the table). > 0 ⇒
+    /// Rows with tokens but no price (model/tier missing from the table). > 0 ⇒
     /// `cost_usd` is a lower bound.
     pub unknown_price: u64,
     /// Included-usage credits for rows with known rates; null when none have a rate.
@@ -203,7 +202,7 @@ pub struct DayBucket {
     pub count: u64,
     pub errors: u64,
     pub failures: u64,
-    /// `failures` by [`failure_class`].
+    /// `failures` by failure class.
     pub failure_classes: std::collections::BTreeMap<&'static str, u64>,
     /// Failures with `err_source = upstream` (see [`SummaryGroup::upstream_failures`]).
     pub upstream_failures: u64,
@@ -219,11 +218,6 @@ pub struct DayBucket {
     pub duration_p50_ms: Option<u32>,
     pub duration_p90_ms: Option<u32>,
     pub duration_p99_ms: Option<u32>,
-    /// Local-limit refusals in the bucket (only with `bucket_refusals`; not requests, never
-    /// failures). By reason in `refusals`.
-    pub refused: u64,
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub refusals: std::collections::BTreeMap<&'static str, u64>,
     /// Rows reporting input or output usage, including prewarm and explicit zero usage.
     pub usage_samples: u64,
     pub input_tokens: i64,
@@ -234,19 +228,12 @@ pub struct DayBucket {
     pub unknown_price: u64,
 }
 
+#[derive(Clone)]
 struct BucketAcc {
     view: DayBucket,
     acc: Acc,
-    incomplete: u64,
 }
 impl BucketAcc {
-    fn add(&mut self, facts: RowFacts) {
-        // Preserve the legacy day figure: unknown outcomes are excluded from incomplete.
-        self.incomplete += u64::from(
-            facts.counted && facts.incomplete && !facts.err && !facts.cancelled && !facts.unknown,
-        );
-        self.acc.add(facts);
-    }
     fn finish(mut self) -> DayBucket {
         let figures = self.acc.finish(Default::default());
         self.view.count = figures.count;
@@ -270,7 +257,7 @@ impl BucketAcc {
         self.view.reasoning_tokens = figures.reasoning_tokens;
         self.view.cost_usd = figures.cost_usd;
         self.view.unknown_price = figures.unknown_price;
-        self.view.incomplete = self.incomplete;
+        self.view.incomplete = figures.incomplete;
         self.view
     }
 }
@@ -289,236 +276,103 @@ fn civil(z: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Acc {
-    count: u64,
-    errors: u64,
-    failures: u64,
-    classes: std::collections::BTreeMap<&'static str, u64>,
-    upstream: u64,
-    retried: u64,
-    switched: u64,
-    downgraded: u64,
-    cancelled: u64,
-    incomplete: u64,
-    unknown_outcome: u64,
-    prewarm: u64,
-    ttft: Vec<u32>,
-    stream_ttft: Vec<u32>,
-    dur: Vec<u32>,
-    tok: [i64; 4],
-    gen_ms: i64,
-    gen_out: i64,
-    stream_gen_ms: i64,
-    stream_gen_out: i64,
-    tps_samples: u64,
-    usage_samples: u64,
-    no_usage: u64,
-    cache_samples: u64,
-    cache_input: i64,
-    cache_read: i64,
+    n: Counts,
+    hist: [Histogram; 3],
     cost: Option<f64>,
     unknown: u64,
     credits: Option<f64>,
     unknown_credits: u64,
 }
 
-#[derive(Clone, Copy)]
-struct RowFacts {
-    counted: bool,
-    prewarm: bool,
-    err: bool,
-    /// Set for failures.
-    class: Option<&'static str>,
-    upstream: bool,
-    retried: bool,
-    switched: bool,
-    downgraded: bool,
-    cancelled: bool,
-    incomplete: bool,
-    unknown: bool,
-    streaming: bool,
-    ttft: Option<u32>,
-    dur: u32,
-    tok: [Option<i64>; 4],
-    cost: (Option<f64>, &'static str),
-    credits: Option<f64>,
-}
-
-impl Acc {
-    fn add(&mut self, o: RowFacts) {
-        let RowFacts {
-            counted,
-            prewarm,
-            err,
-            class,
-            upstream,
-            retried,
-            switched,
-            downgraded,
-            cancelled,
-            incomplete,
-            unknown,
-            streaming,
-            ttft,
-            dur,
-            tok,
-            cost,
-            credits,
-        } = o;
-        for (a, t) in self.tok.iter_mut().zip(tok) {
-            *a += t.unwrap_or(0);
-        }
-        let has_usage = tok[0].is_some() || tok[1].is_some();
-        self.usage_samples += u64::from(has_usage);
-        if let Some(c) = credits {
-            *self.credits.get_or_insert(0.0) += c;
-        } else if has_usage {
-            self.unknown_credits += 1;
-        }
-        if let (Some(input), Some(cached)) = (tok[0], tok[2]) {
-            if input >= 0 && cached >= 0 && cached <= input {
-                self.cache_samples += 1;
-                self.cache_input += input;
-                self.cache_read += cached;
-            }
-        }
-        match cost {
-            (Some(c), _) => *self.cost.get_or_insert(0.0) += c,
-            (None, "unknown_price") => self.unknown += 1,
-            _ => {}
-        }
-        self.prewarm += u64::from(prewarm);
-        if !counted {
-            return;
-        }
-        self.count += 1;
-        self.errors += u64::from(err);
-        self.cancelled += u64::from(cancelled);
-        self.failures += u64::from(err && !cancelled && !unknown);
-        if let Some(c) = class {
-            *self.classes.entry(c).or_default() += 1;
-            self.upstream += u64::from(upstream);
-        }
-        self.retried += u64::from(retried);
-        self.switched += u64::from(switched);
-        self.downgraded += u64::from(downgraded);
-        self.unknown_outcome += u64::from(unknown);
-        self.incomplete += u64::from(incomplete && !err && !cancelled);
-        self.no_usage +=
-            u64::from(!err && !cancelled && !unknown && tok[0].is_none() && tok[1].is_none());
-        if let Some(t) = ttft {
-            self.ttft.push(t);
-            if streaming {
-                self.stream_ttft.push(t);
-            }
-        }
-        self.dur.push(dur);
-        if let Some(o) = tok[1].filter(|o| *o > 0) {
-            let g = i64::from(dur) - i64::from(ttft.unwrap_or(0));
-            if g > 0 {
-                self.gen_ms += g;
-                self.gen_out += o;
-            }
-            if streaming && !err && !cancelled && !incomplete && ttft.is_some() && g > 0 {
-                self.stream_gen_ms += g;
-                self.stream_gen_out += o;
-                self.tps_samples += 1;
-            }
-        }
+fn add(dest: &mut Option<f64>, value: Option<f64>) {
+    if let Some(v) = value {
+        *dest.get_or_insert(0.) += v
     }
-    fn merge(&mut self, o: &Acc) {
-        self.count += o.count;
-        self.errors += o.errors;
-        self.failures += o.failures;
-        for (c, n) in &o.classes {
-            *self.classes.entry(c).or_default() += n;
+}
+impl Acc {
+    fn merge(&mut self, other: &Self) {
+        self.n.merge(&other.n);
+        for (a, b) in self.hist.iter_mut().zip(&other.hist) {
+            a.merge(b)
         }
-        self.upstream += o.upstream;
-        self.retried += o.retried;
-        self.switched += o.switched;
-        self.downgraded += o.downgraded;
-        self.cancelled += o.cancelled;
-        self.incomplete += o.incomplete;
-        self.unknown_outcome += o.unknown_outcome;
-        self.prewarm += o.prewarm;
-        self.ttft.extend_from_slice(&o.ttft);
-        self.stream_ttft.extend_from_slice(&o.stream_ttft);
-        self.dur.extend_from_slice(&o.dur);
-        for i in 0..4 {
-            self.tok[i] += o.tok[i];
-        }
-        self.gen_ms += o.gen_ms;
-        self.gen_out += o.gen_out;
-        self.stream_gen_ms += o.stream_gen_ms;
-        self.stream_gen_out += o.stream_gen_out;
-        self.tps_samples += o.tps_samples;
-        self.usage_samples += o.usage_samples;
-        self.no_usage += o.no_usage;
-        self.cache_samples += o.cache_samples;
-        self.cache_input += o.cache_input;
-        self.cache_read += o.cache_read;
-        if let Some(c) = o.cost {
-            *self.cost.get_or_insert(0.0) += c;
-        }
-        self.unknown += o.unknown;
-        if let Some(c) = o.credits {
-            *self.credits.get_or_insert(0.0) += c;
-        }
-        self.unknown_credits += o.unknown_credits;
+        add(&mut self.cost, other.cost);
+        add(&mut self.credits, other.credits);
+        self.unknown += other.unknown;
+        self.unknown_credits += other.unknown_credits;
     }
     fn finish(
-        mut self,
+        self,
         group: std::collections::BTreeMap<&'static str, Option<String>>,
     ) -> SummaryGroup {
+        let n = self.n;
+        let [ttft, stream, duration] = self.hist.each_ref().map(Histogram::percentiles);
+        let classes = [
+            n.fc_quota,
+            n.fc_rate_limit,
+            n.fc_request,
+            n.fc_upstream,
+            n.fc_network,
+            n.fc_stream,
+            n.fc_local,
+            n.fc_other,
+        ];
         SummaryGroup {
             group,
-            count: self.count,
-            errors: self.errors,
-            failures: self.failures,
-            failure_classes: std::mem::take(&mut self.classes),
-            upstream_failures: self.upstream,
-            upstream_failure_rate: (self.count > 0)
-                .then(|| self.upstream as f64 / self.count as f64),
-            retried: self.retried,
-            switched: self.switched,
-            downgraded: self.downgraded,
-            cancelled: self.cancelled,
-            incomplete: self.incomplete,
-            unknown: self.unknown_outcome,
-            prewarm_count: self.prewarm,
-            failure_rate: (self.count > 0).then(|| self.failures as f64 / self.count as f64),
-            cancel_rate: (self.count > 0).then(|| self.cancelled as f64 / self.count as f64),
-            error_rate: if self.count == 0 {
+            key_cap_count: n.key_cap_count as u64,
+            count: n.req_count as u64,
+            errors: n.err_count as u64,
+            failures: n.fail_count as u64,
+            failure_classes: crate::FAILURE_CLASSES
+                .iter()
+                .copied()
+                .zip(classes)
+                .filter(|(_, n)| *n > 0)
+                .map(|(k, n)| (k, n as u64))
+                .collect(),
+            upstream_failures: n.upstream_fail_count as u64,
+            upstream_failure_rate: (n.req_count > 0)
+                .then(|| n.upstream_fail_count as f64 / n.req_count as f64),
+            retried: n.retried_count as u64,
+            switched: n.switched_count as u64,
+            downgraded: n.downgraded_count as u64,
+            cancelled: n.cancel_count as u64,
+            incomplete: n.incomplete_count as u64,
+            unknown: n.unknown_count as u64,
+            prewarm_count: n.prewarm_count as u64,
+            failure_rate: (n.req_count > 0).then(|| n.fail_count as f64 / n.req_count as f64),
+            cancel_rate: (n.req_count > 0).then(|| n.cancel_count as f64 / n.req_count as f64),
+            error_rate: if n.req_count == 0 {
                 0.0
             } else {
-                self.errors as f64 / self.count as f64
+                n.err_count as f64 / n.req_count as f64
             },
-            ttft_p50_ms: pct(&mut self.ttft, 0.5),
-            ttft_p90_ms: pct(&mut self.ttft, 0.9),
-            ttft_p99_ms: pct(&mut self.ttft, 0.99),
-            duration_p50_ms: pct(&mut self.dur, 0.5),
-            duration_p90_ms: pct(&mut self.dur, 0.9),
-            duration_p99_ms: pct(&mut self.dur, 0.99),
-            duration_samples: self.dur.len() as u64,
-            stream_ttft_p50_ms: pct(&mut self.stream_ttft, 0.5),
-            stream_ttft_p90_ms: pct(&mut self.stream_ttft, 0.9),
-            stream_ttft_p99_ms: pct(&mut self.stream_ttft, 0.99),
-            stream_ttft_samples: self.stream_ttft.len() as u64,
-            input_tokens: self.tok[0],
-            output_tokens: self.tok[1],
-            cached_tokens: self.tok[2],
-            reasoning_tokens: self.tok[3],
-            tps: (self.gen_ms > 0).then(|| self.gen_out as f64 * 1000.0 / self.gen_ms as f64),
-            generation_tps: (self.stream_gen_ms > 0)
-                .then(|| self.stream_gen_out as f64 * 1000.0 / self.stream_gen_ms as f64),
-            tps_samples: self.tps_samples,
-            usage_samples: self.usage_samples,
-            no_usage: self.no_usage,
-            cache_ratio: (self.cache_input > 0)
-                .then(|| self.cache_read as f64 / self.cache_input as f64),
-            cache_samples: self.cache_samples,
-            cache_input_tokens: self.cache_input,
+            ttft_p50_ms: ttft[0],
+            ttft_p90_ms: ttft[1],
+            ttft_p99_ms: ttft[2],
+            duration_p50_ms: duration[0],
+            duration_p90_ms: duration[1],
+            duration_p99_ms: duration[2],
+            duration_samples: self.hist[2].len,
+            stream_ttft_p50_ms: stream[0],
+            stream_ttft_p90_ms: stream[1],
+            stream_ttft_p99_ms: stream[2],
+            stream_ttft_samples: self.hist[1].len,
+            input_tokens: n.in_tok,
+            output_tokens: n.out_tok,
+            cached_tokens: n.cached_tok,
+            reasoning_tokens: n.reasoning_tok,
+            tps: (n.gen_ms > 0).then(|| n.gen_out as f64 * 1000.0 / n.gen_ms as f64),
+            generation_tps: (n.stream_gen_ms > 0)
+                .then(|| n.stream_gen_out as f64 * 1000.0 / n.stream_gen_ms as f64),
+            tps_samples: n.tps_samples as u64,
+            usage_samples: n.usage_samples as u64,
+            no_usage: n.no_usage_count as u64,
+            cache_ratio: (n.cache_input_tok > 0)
+                .then(|| n.cache_read as f64 / n.cache_input_tok as f64),
+            cache_samples: n.cache_samples as u64,
+            cache_input_tokens: n.cache_input_tok,
             cost_usd: self.cost,
             unknown_price: self.unknown,
             credits: self.credits,
@@ -527,243 +381,449 @@ impl Acc {
     }
 }
 
-/// Nearest-rank percentile (selection, O(n)).
-fn pct(v: &mut [u32], p: f64) -> Option<u32> {
-    if v.is_empty() {
-        return None;
+// Intervals are inclusive. A partial hour must never be counted twice.
+fn ranges(from: i64, to: i64, aggregate: bool) -> Vec<(bool, i64, i64)> {
+    let mut ranges = Vec::new();
+    let to = to.min(i64::MAX >> SEQ_BITS);
+    if from > to {
+        return ranges;
     }
-    let k = ((v.len() as f64 * p).ceil() as usize).clamp(1, v.len()) - 1;
-    Some(*v.select_nth_unstable(k).1)
+    let first = from.div_euclid(HOUR) * HOUR + if from.rem_euclid(HOUR) == 0 { 0 } else { HOUR };
+    let end = to.saturating_add(1).div_euclid(HOUR) * HOUR;
+    if aggregate && first < end {
+        ranges.push((true, first, end - 1));
+        if from < first {
+            ranges.push((false, from, first - 1))
+        }
+
+        if end <= to {
+            ranges.push((false, end, to))
+        }
+    } else if from <= to {
+        ranges.push((false, from, to))
+    }
+    ranges
+}
+fn bounds(agg: bool, lo: i64, hi: i64) -> [i64; 2] {
+    if agg {
+        [lo, hi]
+    } else {
+        [
+            lo << SEQ_BITS,
+            if hi >= i64::MAX >> SEQ_BITS {
+                i64::MAX
+            } else {
+                ((hi + 1) << SEQ_BITS) - 1
+            },
+        ]
+    }
 }
 
+// Retain one bounded, mergeable interior. A live dashboard can move both ends
+// and receive new requests without invalidating the completed hours. Counts
+// only increase between purges, including for late inserts.
+#[derive(Clone, Default)]
+struct Interior {
+    unknown: std::collections::BTreeSet<(i64, i64)>,
+    total: Acc,
+    groups: HashMap<[i64; 11], Acc>,
+    days: std::collections::BTreeMap<i64, BucketAcc>,
+}
+pub(crate) struct Cached {
+    query: SummaryQuery,
+    revision: (i64, i64),
+    prices: Arc<crate::PriceTable>,
+    rates: Arc<crate::credits::CreditTable>,
+    data: Arc<Interior>,
+    edge_rows: i64,
+    result: Summary,
+}
+pub(crate) type Cache = Mutex<Option<Arc<Cached>>>;
+
+#[cfg(test)]
 pub(crate) fn summary(
     c: &Connection,
     q: &SummaryQuery,
     prices: &crate::PriceTable,
 ) -> Result<Summary, UsageError> {
-    let mut names = LabelNames::new(c);
-    let dims = if q.total_only {
-        vec![]
-    } else if q.group_by.is_empty() {
-        vec![Dim::Account, Dim::Model]
-    } else {
-        q.group_by.clone()
-    };
-    let mut out = Summary {
+    let mut rates = CreditSnapshot::new();
+    query(c, q, &Arc::new(prices.clone()), &mut rates, None, true)
+}
+
+pub(crate) fn query(
+    c: &Connection,
+    q: &SummaryQuery,
+    prices: &Arc<crate::PriceTable>,
+    rates: &mut CreditSnapshot,
+    cache: Option<&Cache>,
+    use_rollup: bool,
+) -> Result<Summary, UsageError> {
+    let mut dims = Vec::new();
+    if !q.total_only {
+        for &d in &q.group_by {
+            if !dims.contains(&d) {
+                dims.push(d);
+            }
+        }
+        if dims.is_empty() {
+            dims.extend([Dim::Account, Dim::Model])
+        }
+    }
+    let mut result = Summary {
         from_ms: q.from_ms,
         to_ms: q.to_ms,
         group_by: dims.iter().map(|d| d.name()).collect(),
+        buckets: q.bucket_day.map(|_| Vec::new()),
+        price_models: prices.models.len(),
         ..Default::default()
     };
-    let Some((mut fsql, mut fparams)) = q.filters.sql(c)? else {
-        out.total = Acc::default().finish(Default::default());
-        out.buckets = q.bucket_day.map(|_| vec![]);
-        return Ok(out);
+    let Some((mut filter, mut args)) = q.filters.sql(c)? else {
+        return Ok(result);
     };
-    let count_prewarm_blocks = q.error.as_deref() == Some("key_account_cap");
     if let Some(error) = &q.error {
-        fsql.push_str(" AND error = ?");
-        fparams.push(label_id(c, error)?.unwrap_or(-1).into());
+        filter.push_str(" AND error=?");
+        args.push(label_id(c, error)?.unwrap_or(-1).into());
     }
-    if q.exclude_prewarm {
-        fsql.push_str(" AND (endpoint IS NULL OR endpoint != ?)");
-        fparams.push(label_id(c, PREWARM_ENDPOINT)?.unwrap_or(-1).into());
-    }
-    let dim_cols: String = dims.iter().map(|d| format!(",{}", d.col())).collect();
-    const DIM0: usize = 21;
-    let sql = format!(
-        "SELECT status,error,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,model,id,tier,cw_tok,endpoint,err_source,incomplete,transport,up_status,\
-         retries,switches,req_tier,coalesce(resp_model,model){dim_cols} FROM requests WHERE id BETWEEN ? AND ?{fsql}"
-    );
-    let prio = label_id(c, "priority")?;
-    let flex = label_id(c, "flex")?;
-    let interrupted = label_id(c, crate::problem::INCOMPLETE_INTERRUPTED)?;
-    let mut ps: Vec<Value> = vec![
-        (q.from_ms << SEQ_BITS).into(),
-        if q.to_ms >= i64::MAX >> SEQ_BITS {
-            i64::MAX
-        } else {
-            ((q.to_ms + 1) << SEQ_BITS) - 1
-        }
-        .into(),
-    ];
-    ps.extend(fparams);
-    let mut st = c.prepare(&sql)?;
-    let mut groups: HashMap<Vec<Option<i64>>, Acc> = HashMap::new();
-    let mut rows = st.query(params_from_iter(ps))?;
+    let cap = q.error.as_deref() == Some("key_account_cap");
+    let offset = i64::from(q.bucket_day.unwrap_or(0)) * 60_000;
+    let width = if q.bucket_hour { HOUR } else { 24 * HOUR };
+    let aggregate = use_rollup
+        && q.error.is_none()
+        && offset % HOUR == 0
+        && dims.iter().all(|d| {
+            matches!(
+                d,
+                Dim::Account | Dim::Model | Dim::Key | Dim::Instance | Dim::Tier
+            )
+        });
+    let mut names = LabelNames::new(c);
     let mut pricing = QueryPrices::new(prices);
-    let mut unknown_models = std::collections::BTreeSet::new();
-    let mut days: std::collections::BTreeMap<i64, BucketAcc> = Default::default();
-    let width = if q.bucket_hour { 3_600_000 } else { 86_400_000 };
-    let off = i64::from(q.bucket_day.unwrap_or(0)) * 60_000;
-    let bucket_of = |k: i64| {
-        let local = k * width;
-        BucketAcc {
-            view: DayBucket {
-                day: if q.bucket_hour {
-                    format!(
-                        "{} {:02}",
-                        civil(local.div_euclid(86_400_000)),
-                        local.rem_euclid(86_400_000) / 3_600_000
-                    )
-                } else {
-                    civil(k)
-                },
-                start_ms: k * width - off,
-                end_ms: (k + 1) * width - off,
-                ..Default::default()
-            },
-            acc: Acc::default(),
-            incomplete: 0,
+    let mut data = Interior::default();
+    let mut candidate = None;
+    let parts = ranges(q.from_ms, q.to_ms, aggregate);
+    let dim_sql: String = dims.iter().map(|d| format!(",{}", d.col())).collect();
+    for (agg, lo, hi) in parts {
+        let mut stamp = None;
+        if let (true, Some(cache)) = (agg, cache) {
+            let (revision, edge_rows): ((i64, i64), i64) = c
+                .prepare_cached(
+                    "SELECT coalesce(sum(rows) FILTER (WHERE hour_ms BETWEEN ?1 AND ?2),0),
+                        coalesce((SELECT CAST(v AS INTEGER) FROM kv WHERE k='usage_purge'),0),
+                        coalesce(sum(rows) FILTER (WHERE hour_ms NOT BETWEEN ?1 AND ?2),0)
+                 FROM hourly_scope WHERE hour_ms BETWEEN ?3 AND ?4",
+                )?
+                .query_row([lo, hi, lo - HOUR, hi + HOUR], |r| {
+                    Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
+                })?;
+            let key = SummaryQuery {
+                from_ms: lo,
+                to_ms: hi,
+                ..q.clone()
+            };
+            let saved = cache.lock().expect("summary cache").clone();
+            if let Some(saved) = saved.filter(|v| {
+                v.query == key
+                    && v.revision == revision
+                    && Arc::ptr_eq(&v.prices, prices)
+                    && Arc::ptr_eq(&v.rates, &rates.table)
+            }) {
+                // Reuse the finished view only when the precise bounds and both
+                // boundary-hour row counts still match this transaction.
+                if saved.edge_rows == edge_rows
+                    && (q.from_ms, q.to_ms) == (saved.result.from_ms, saved.result.to_ms)
+                {
+                    return Ok(saved.result.clone());
+                }
+                data = (*saved.data).clone();
+                candidate = Some((key, revision, edge_rows, saved.data.clone(), cache));
+                continue;
+            }
+            stamp = Some((key, revision, edge_rows, cache));
         }
-    };
-    while let Some(r) = rows.next()? {
-        let key: Vec<Option<i64>> = (0..dims.len())
-            .map(|i| r.get(DIM0 + i))
-            .collect::<rusqlite::Result<_>>()?;
-        let status: u16 = r.get(0)?;
-        let err: Option<i64> = r.get(1)?;
-        let tok: [Option<i64>; 4] = [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?];
-        let m: Option<i64> = r.get(8)?;
-        let t: Option<i64> = r.get(10)?;
-        let served_model: Option<i64> = r.get(20)?;
-        names.load([err, m, t, r.get(12)?, r.get(13)?, served_model])?;
+        let Interior {
+            unknown,
+            total,
+            groups,
+            days,
+        } = &mut data;
+        let (cols, table, ts, prewarm) = if agg {
+            (
+                format!(
+                    "hour_ms,model,tier,{},max_input,{}",
+                    Counts::COLUMNS.join(","),
+                    rollup::HIST
+                ),
+                "hourly_rollup",
+                "hour_ms",
+                " AND prewarm=0",
+            )
+        } else {
+            (rollup::RAW.to_owned(), "requests", "id", " AND outcome!=5")
+        };
+        let exclusion = if q.exclude_prewarm { prewarm } else { "" };
+        let mut st = c.prepare_cached(&format!(
+            "SELECT {cols}{dim_sql} FROM {table} WHERE {ts} BETWEEN ? AND ?{filter}{exclusion}"
+        ))?;
+        let dim0 = st.column_count() - dims.len();
+        let params = bounds(agg, lo, hi).map(Value::from);
+        let mut rows = st.query(params_from_iter(params.iter().chain(&args)))?;
+        while let Some(r) = rows.next()? {
+            let (at, model, tier, served, n, latency) = if agg {
+                let n = Counts::read(r, 3)?;
+                let model = r.get(1)?;
+                (r.get(0)?, model, r.get(2)?, model, n, [None; 3])
+            } else {
+                let row = rollup::raw(r, &mut names, cap, None)?;
+                (
+                    row.id >> SEQ_BITS,
+                    row.key[2],
+                    row.key[5],
+                    row.served,
+                    row.counts,
+                    row.latency,
+                )
+            };
+            let mut key = [0; 11];
+            for (i, k) in key[..dims.len()].iter_mut().enumerate() {
+                *k = r.get::<_, Option<i64>>(dim0 + i)?.unwrap_or(0)
+            }
+            let mut cost = None;
+            let mut credits = None;
+            if n.usage_samples > 0 {
+                names.load([Some(model), Some(tier), Some(served)])?;
+                let lbl = |i| names.get(&i).map(String::as_str);
+                let price = pricing.resolve((Some(model), Some(tier)), lbl(model), lbl(tier));
+                let speed = pricing.tier(Some(tier), lbl(tier));
+                // Model substitution and per-request long-context thresholds are not linear.
+                let max_input = if agg { r.get(dim0 - 4)? } else { n.in_tok };
+                if agg && (n.raw_pricing > 0 || price.needs_rows(max_input)) {
+                    return query(c, q, prices, rates, None, false);
+                }
+                let mut u = Usage {
+                    input: if agg {
+                        n.fresh + n.cached_tok + n.cw_tok
+                    } else {
+                        n.in_tok
+                    },
+                    cached: n.cached_tok,
+                    cache_write: n.cw_tok,
+                    output: n.out_tok,
+                };
+                cost = price.cost_at(u, max_input);
+                if agg {
+                    u.input = n.credit_fresh + n.cached_tok;
+                }
+                credits = rates.included(lbl(served), speed, u);
+                if cost.is_none() {
+                    unknown.insert((model, tier));
+                }
+            }
+            let apply = |acc: &mut Acc| -> rusqlite::Result<()> {
+                acc.n.merge(&n);
+                add(&mut acc.cost, cost);
+                add(&mut acc.credits, credits);
+                if cost.is_none() {
+                    acc.unknown += n.usage_samples as u64
+                }
+                if credits.is_none() {
+                    acc.unknown_credits += n.usage_samples as u64
+                }
+                for (i, h) in acc.hist.iter_mut().enumerate() {
+                    if agg {
+                        h.decode(r.get_ref(dim0 - 3 + i)?.as_blob()?)?
+                    } else if let Some(ms) = latency[i] {
+                        h.sample(ms)
+                    }
+                }
+                Ok(())
+            };
+            if q.total_only {
+                apply(total)?
+            } else {
+                apply(groups.entry(key).or_default())?
+            }
+            if q.bucket_day.is_some() {
+                let k = (at + offset).div_euclid(width);
+                let b = days.entry(k).or_insert_with(|| {
+                    let local = k * width;
+                    let day = if q.bucket_hour {
+                        format!(
+                            "{} {:02}",
+                            civil(local.div_euclid(24 * HOUR)),
+                            local.rem_euclid(24 * HOUR) / HOUR
+                        )
+                    } else {
+                        civil(k)
+                    };
+                    BucketAcc {
+                        view: DayBucket {
+                            day,
+                            start_ms: local - offset,
+                            end_ms: local - offset + width,
+                            ..Default::default()
+                        },
+                        acc: Acc::default(),
+                    }
+                });
+                apply(&mut b.acc)?;
+            }
+        }
+        if let Some((key, revision, edge_rows, cache)) = stamp {
+            // At most 513 accumulators with three 4 KiB histograms each.
+            if groups.len() + days.len() <= 512 && unknown.len() <= 512 {
+                candidate = Some((key, revision, edge_rows, Arc::new(data.clone()), cache));
+            }
+        }
+    }
+    let Interior {
+        unknown,
+        mut total,
+        groups,
+        days,
+    } = data;
+    for (key, acc) in groups {
+        total.merge(&acc);
         names.load(
             dims.iter()
-                .zip(&key)
-                .filter_map(|(dim, id)| (*dim != Dim::Transport).then_some(*id)),
+                .zip(key)
+                .filter_map(|(d, id)| (*d != Dim::Transport && id != 0).then_some(Some(id))),
         )?;
-        let lbl = |x: Option<i64>| x.and_then(|x| names.get(&x)).map(String::as_str);
-        let price = pricing.resolve((m, t), r.get::<_, i64>(9)? >> SEQ_BITS, lbl(m), lbl(t));
-        let (cost, credits) = if tok[0].is_none() && tok[1].is_none() {
-            ((None, "no_tokens"), None)
+        let group = dims
+            .iter()
+            .zip(key)
+            .map(|(d, id)| {
+                let value = match d {
+                    Dim::Transport => Some(Transport::from_i64(id).into()),
+                    _ => names.get(&id).cloned(),
+                };
+                (d.name(), value)
+            })
+            .collect();
+        result.groups.push(acc.finish(group));
+    }
+    result
+        .groups
+        .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.group.cmp(&b.group)));
+    result.total = total.finish(Default::default());
+    let mut models = std::collections::BTreeSet::new();
+    for (m, t) in unknown {
+        names.load([Some(m), Some(t)])?;
+        let model = names.get(&m).map_or("?", String::as_str);
+        let tier = pricing.tier(Some(t), names.get(&t).map(String::as_str));
+        models.insert(if tier == crate::Tier::Standard {
+            model.to_owned()
         } else {
-            let usage = Usage {
-                input: tok[0].unwrap_or(0),
-                output: tok[1].unwrap_or(0),
-                cached: tok[2].unwrap_or(0),
-                cache_write: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
-            };
-            (
-                (price.cost(usage), price.status()),
-                crate::credits::credits(lbl(served_model), pricing.tier(t, lbl(t)), usage),
-            )
-        };
-        let prewarm = lbl(r.get(12)?) == Some(PREWARM_ENDPOINT);
-        let (src, up): (Option<i64>, Option<u16>) = (r.get(13)?, r.get(16)?);
-        // Same outcome rules as the request list ([`crate::problem::outcome`]).
-        let o = crate::problem::outcome(&crate::problem::Facts {
-            status,
-            error: lbl(err),
-            source: lbl(src),
-            upstream_status: up,
-            ..Default::default()
+            format!("{model} ({})", tier.name())
         });
-        let cancelled = o == Outcome::Cancelled;
-        let unknown = o == Outcome::Unknown;
-        let failed = o == Outcome::Failed;
-        let class = failed.then(|| failure_class(status, lbl(err), lbl(src), up));
-        let upstream = failed && lbl(src) == Some("upstream") && class != Some("request");
-        // `interrupted` is a normal end (Codex), not a truncated answer.
-        let incomplete = r
-            .get::<_, Option<i64>>(14)?
-            .is_some_and(|i| Some(i) != interrupted);
-        let streaming = matches!(r.get::<_, i64>(15)?, 1 | 2);
-        let (retries, switches, req_tier): (i64, i64, Option<i64>) =
-            (r.get(17)?, r.get(18)?, r.get(19)?);
-        let downgraded =
-            req_tier.is_some() && (req_tier == prio || req_tier == flex) && t != req_tier;
-        let ttft: Option<u32> = r.get(2)?;
-        let dur: u32 = r.get(3)?;
-        if cost.1 == "unknown_price" {
-            let k = match lbl(t) {
-                Some(t) if pricing.tier(r.get(10)?, Some(t)) != crate::Tier::Standard => {
-                    format!(
-                        "{} ({})",
-                        lbl(m).unwrap_or("?"),
-                        pricing.tier(r.get(10)?, Some(t)).name()
-                    )
-                }
-                _ => lbl(m).unwrap_or("?").to_string(),
-            };
-            unknown_models.insert(k);
-        }
-        let facts = RowFacts {
-            counted: !prewarm || count_prewarm_blocks,
-            prewarm,
-            err: err.is_some() || status >= 400,
-            class,
-            upstream,
-            retried: retries > 0 || switches > 0,
-            switched: switches > 0,
-            downgraded,
-            cancelled,
-            incomplete,
-            unknown,
-            streaming,
-            ttft,
-            dur,
-            tok,
-            cost,
-            credits,
-        };
-        if q.bucket_day.is_some() {
-            let id: i64 = r.get(9)?;
-            let k = ((id >> SEQ_BITS) + off).div_euclid(width);
-            days.entry(k).or_insert_with(|| bucket_of(k)).add(facts);
-        }
-        groups.entry(key).or_default().add(facts);
     }
-    let value = |d: Dim, id: Option<i64>| -> Option<String> {
-        match d {
-            Dim::Transport => id.map(|t| Transport::from_i64(t).to_string()),
-            _ => id.and_then(|i| names.get(&i).cloned()),
-        }
-    };
-    let mut total = Acc::default();
-    let mut gs: Vec<SummaryGroup> = groups
-        .into_iter()
-        .map(|(k, acc)| {
-            total.merge(&acc);
-            let g = dims
-                .iter()
-                .zip(k)
-                .map(|(d, id)| (d.name(), value(*d, id)))
-                .collect();
-            acc.finish(g)
-        })
-        .collect();
-    gs.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.group.cmp(&b.group)));
-    out.total = total.finish(Default::default());
-    if !q.total_only {
-        out.groups = gs;
-    }
-    out.unknown_price_models = unknown_models.into_iter().collect();
-    if q.bucket_day.is_some()
-        && q.bucket_refusals
-        && q.error.is_none()
-        && q.filters.account.is_none()
-        && q.filters.model.is_none()
-    {
-        let rq = RefusalQuery {
-            from_ms: q.from_ms,
-            to_ms: q.to_ms,
-            key: q.filters.key.clone(),
-            instance: q.filters.instance.clone(),
-            ..Default::default()
-        };
-        for (minute, reason, n) in refusal_minutes(c, &rq)? {
-            // A minute row belongs to the bucket holding its start, clipped to the window.
-            let k = (minute.max(q.from_ms) + off).div_euclid(width);
-            let b = days.entry(k).or_insert_with(|| bucket_of(k));
-            b.view.refused += n;
-            *b.view.refusals.entry(reason.as_str()).or_default() += n;
-        }
-    }
-    out.buckets = q
+    result.unknown_price_models = models.into_iter().collect();
+    result.buckets = q
         .bucket_day
         .map(|_| days.into_values().map(BucketAcc::finish).collect());
-    Ok(out)
+    if let Some((query, revision, edge_rows, data, cache)) = candidate {
+        if result.groups.len() + result.buckets.as_ref().map_or(0, Vec::len) <= 512
+            && result.unknown_price_models.len() <= 512
+        {
+            let entry = Cached {
+                query,
+                revision,
+                edge_rows,
+                data,
+                prices: prices.clone(),
+                rates: rates.table.clone(),
+                result: result.clone(),
+            };
+            *cache.lock().expect("summary cache") = Some(Arc::new(entry));
+        }
+    }
+    Ok(result)
 }
 
-// ---------------------------------------------------------------- quota
+#[derive(Default, Debug, Clone, Serialize, PartialEq)]
+pub struct AccountUsage {
+    pub requests: u64,
+    pub errors: u64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+pub fn account_usage(
+    c: &Connection,
+    prices: &crate::PriceTable,
+    from: i64,
+    to: i64,
+    exclude: bool,
+) -> Result<HashMap<String, AccountUsage>, UsageError> {
+    let mut names = LabelNames::new(c);
+    let mut pricing = QueryPrices::new(prices);
+    let mut accounts = HashMap::<i64, AccountUsage>::new();
+    let mut parts = ranges(from, to, true);
+    parts.reverse();
+    while let Some((agg, lo, hi)) = parts.pop() {
+        let (sql, exclude_clause) = if agg {
+            (
+                "SELECT account,model,tier,req_count,err_count,in_tok,out_tok,
+                        fresh+cached_tok+cw_tok,cached_tok,cw_tok,usage_samples>0,max_input,raw_pricing
+                 FROM hourly_rollup WHERE hour_ms BETWEEN ? AND ? AND account!=0",
+                " AND prewarm=0",
+            )
+        } else {
+            (
+                "SELECT account,model,tier,outcome!=5,outcome!=5 AND (status>=400 OR error IS NOT NULL),
+                        coalesce(in_tok,0),coalesce(out_tok,0),coalesce(in_tok,0),coalesce(cached_tok,0),
+                        coalesce(cw_tok,0),in_tok IS NOT NULL OR out_tok IS NOT NULL
+                 FROM requests WHERE id BETWEEN ? AND ? AND account IS NOT NULL",
+                " AND outcome!=5",
+            )
+        };
+        let mut st = c.prepare_cached(&format!(
+            "{sql}{}",
+            if exclude { exclude_clause } else { "" }
+        ))?;
+        let mut rows = st.query(bounds(agg, lo, hi))?;
+        while let Some(r) = rows.next()? {
+            let id = r.get(0)?;
+            let a = accounts.entry(id).or_default();
+            a.requests += r.get::<_, i64>(3)? as u64;
+            a.errors += r.get::<_, i64>(4)? as u64;
+            a.input_tokens += r.get::<_, i64>(5)?;
+            let output = r.get(6)?;
+            a.output_tokens += output;
+            if r.get(10)? {
+                let m = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
+                let t = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+                names.load([Some(m), Some(t)])?;
+                let price = pricing.resolve(
+                    (Some(m), Some(t)),
+                    names.get(&m).map(String::as_str),
+                    names.get(&t).map(String::as_str),
+                );
+                let max_input = if agg { r.get(11)? } else { r.get(7)? };
+                if agg && (price.needs_rows(max_input) || r.get::<_, i64>(12)? > 0) {
+                    // Re-read the interior once at request granularity before either edge.
+                    accounts.clear();
+                    parts.push((false, lo, hi));
+                    break;
+                }
+                add(
+                    &mut a.cost_usd,
+                    price.cost_at(
+                        Usage {
+                            input: r.get(7)?,
+                            cached: r.get(8)?,
+                            cache_write: r.get(9)?,
+                            output,
+                        },
+                        max_input,
+                    ),
+                );
+            }
+        }
+    }
+    names.load(accounts.keys().copied().map(Some))?;
+    Ok(accounts
+        .into_iter()
+        .filter_map(|(id, a)| Some((names.get(&id)?.clone(), a)))
+        .collect())
+}

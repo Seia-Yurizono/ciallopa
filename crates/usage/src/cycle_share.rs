@@ -1,7 +1,5 @@
 //! Restart checkpoints for key quota shares, using the existing usage tables.
-use crate::{
-    credits::credits_or_weighted, prices::Usage, problem, QuotaObs, Recorder, Tier, UsageError,
-};
+use crate::{credits::CreditSnapshot, prices::Usage, QuotaObs, Recorder, Tier, UsageError};
 use ciallopa_core::{
     AccountId, CycleShareCheckpoint, CycleShareEvent, CycleShareHydration, QuotaSnapshot,
     QuotaWindow, Router,
@@ -23,17 +21,22 @@ impl Source {
     pub(crate) fn persist(
         &self,
         conn: &Connection,
-        saved: Option<&Checkpoints>,
-    ) -> Result<Option<Checkpoints>, UsageError> {
-        let checkpoints = self.router.cycle_share_baselines();
-        if saved == Some(&checkpoints) {
+        saved: Option<&(u64, Checkpoints)>,
+    ) -> Result<Option<(u64, Checkpoints)>, UsageError> {
+        // Zero is the Router default for implementations without change tracking.
+        let generation = self.router.cycle_share_generation();
+        if generation != 0 && saved.is_some_and(|s| s.0 == generation) {
             return Ok(None);
         }
+        let checkpoints = self.router.cycle_share_baselines();
+        if saved.is_some_and(|s| s.1 == checkpoints) {
+            return Ok(Some((generation, checkpoints)));
+        }
         crate::reset::write_kv(conn, CHECKPOINTS_KEY, &serde_json::to_string(&checkpoints)?)?;
-        Ok(Some(checkpoints))
+        Ok(Some((generation, checkpoints)))
     }
 
-    pub(crate) fn flush(&self, conn: &Connection, saved: &mut Option<Checkpoints>) {
+    pub(crate) fn flush(&self, conn: &Connection, saved: &mut Option<(u64, Checkpoints)>) {
         match self.persist(conn, saved.as_ref()) {
             Ok(Some(checkpoints)) => *saved = Some(checkpoints),
             Ok(None) => {}
@@ -58,7 +61,7 @@ impl Recorder {
                 )
                 .optional()?;
             let mut checkpoints: Checkpoints = raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
-            let preds = problem::Preds::new(c)?;
+            let mut rates=CreditSnapshot::new();
             let now = crate::now_ms();
             let mut result = Vec::new();
             for id in accounts {
@@ -104,7 +107,7 @@ impl Recorder {
                             .into_iter()
                             .map(|(quota, at)| CycleShareEvent::Quota { quota, at }),
                     );
-                    events.extend(usage_events(c, &preds, account, cursor, &mut baseline)?);
+                    events.extend(usage_events(c, &mut rates, account, cursor, &mut baseline)?);
                     // Stable ordering keeps quota before usage within the same millisecond,
                     // and preserves each query's row-id order for equal timestamps.
                     events.sort_by_key(|event| match event {
@@ -235,7 +238,7 @@ fn latest_quota(
 
 fn usage_events(
     c: &Connection,
-    preds: &problem::Preds,
+    rates: &mut CreditSnapshot,
     account: i64,
     cursor: Option<i64>,
     baseline: &mut CycleShareCheckpoint,
@@ -261,11 +264,10 @@ fn usage_events(
          LEFT JOIN labels model ON model.id=r.model
          LEFT JOIN labels tier ON tier.id=r.tier
          LEFT JOIN labels req_tier ON req_tier.id=r.req_tier
-         WHERE r.account=?1 AND sent_ms>=?2 AND {}
+         WHERE r.account=?1 AND sent_ms>=?2 AND r.outcome=0
            AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)
          ORDER BY sent_ms, r.id",
         sent_ms("r"),
-        preds.outcome(problem::Outcome::Completed),
     );
     let mut st = c.prepare_cached(&sql)?;
     let mut rows = st.query(params![account, since_ms])?;
@@ -281,7 +283,7 @@ fn usage_events(
             cache_write: r.get(5)?,
             output: r.get(6)?,
         };
-        let weight = credits_or_weighted(
+        let weight = rates.weight(
             model.as_deref(),
             Tier::from_service_tier(tier.as_deref()),
             usage,
@@ -422,7 +424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrated_v23_replays_legacy_and_exact_milliseconds_from_v1_baseline() {
+    async fn checkpoint_replays_legacy_and_exact_milliseconds_from_v1_baseline() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::tests::cfg(dir.path());
         let start = crate::now_ms() - 5000;
@@ -435,9 +437,7 @@ mod tests {
             let c = Connection::open(&config.path).unwrap();
             c.execute_batch(crate::schema::LATEST).unwrap();
             c.execute_batch(
-                "ALTER TABLE requests DROP COLUMN attempt_at_ms;
-                 ALTER TABLE quota_obs DROP COLUMN attempt_at_ms;
-                 PRAGMA user_version=23;
+                "PRAGMA user_version=25;
                  INSERT INTO labels VALUES (1, 'quota-account'), (2, 'legacy'),
                                            (3, 'interrupted'), (4, 'pro');",
             )
@@ -495,11 +495,6 @@ mod tests {
         ));
         recorder.shutdown();
 
-        // Reapply v24 with both columns already present and populated.
-        Connection::open(&config.path)
-            .unwrap()
-            .pragma_update(None, "user_version", 23)
-            .unwrap();
         let recorder = Recorder::open(&config).unwrap();
         let hydration = load(&recorder).await;
         assert_eq!(hydration.baseline.checkpoint_at_ms, None);
@@ -517,7 +512,7 @@ mod tests {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            24
+            crate::SCHEMA_VERSION
         );
         for (table, id, expected) in [
             ("requests", legacy_id, None),
@@ -539,11 +534,28 @@ mod tests {
         recorder.shutdown();
     }
 
-    struct CheckpointRouter(std::sync::Mutex<CycleShareCheckpoint>);
+    struct CheckpointRouter(
+        std::sync::Mutex<CycleShareCheckpoint>,
+        std::sync::atomic::AtomicU64,
+    );
+    impl CheckpointRouter {
+        fn new(checkpoint: CycleShareCheckpoint) -> Self {
+            Self(checkpoint.into(), Default::default())
+        }
+    }
 
     impl Router for CheckpointRouter {
+        fn cycle_share_generation(&self) -> u64 {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
         fn cycle_share_baselines(&self) -> Checkpoints {
-            BTreeMap::from([(ACCOUNT.into(), self.0.lock().unwrap().clone())])
+            BTreeMap::from([(
+                ACCOUNT.into(),
+                self.0
+                    .try_lock()
+                    .expect("redundant checkpoint clone")
+                    .clone(),
+            )])
         }
         fn select(&self, _: &RouteRequest, _: &[Account]) -> Result<Selection, RouteError> {
             unreachable!()
@@ -563,6 +575,23 @@ mod tests {
         fn content_ok(&self, _: &AccountId, _: &str) {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn unchanged_generation_skips_pool_lock_and_checkpoint_write() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::schema::migrate(&mut c).unwrap();
+        let router = Arc::new(CheckpointRouter::new(Default::default()));
+        router.1.store(1, std::sync::atomic::Ordering::Relaxed);
+        let source = Source {
+            router: router.clone(),
+        };
+        let saved = source.persist(&c, None).unwrap().unwrap();
+        // The test router rejects a redundant clone while the pool lock is held.
+        let _guard = router.0.lock().unwrap();
+        let before = c.total_changes();
+        assert!(source.persist(&c, Some(&saved)).unwrap().is_none());
+        assert_eq!(before, c.total_changes());
     }
 
     #[tokio::test]
@@ -718,21 +747,18 @@ mod tests {
         let start = crate::now_ms() - 30_000;
         let a = completion(r.ids.next_at(start + 10_000), "a", start + 10_000);
         let b = completion(r.ids.next_at(start + 20_000), "b", start + 20_000);
-        let router = Arc::new(CheckpointRouter(
-            CycleShareCheckpoint {
-                window_minutes: 10080,
-                resets_at_ms: start + 604_800_000,
-                baseline_started_ms: start,
-                checkpoint_at_ms: b.attempt_at_ms,
-                checkpoint_usage_count: 1,
-                checkpoint_usage_ids: vec![b.id],
-                interval_weights: [("b".into(), 50.)].into(),
-                key_credits: [("b".into(), 50.)].into(),
-                key_credits_complete: true,
-                ..Default::default()
-            }
-            .into(),
-        ));
+        let router = Arc::new(CheckpointRouter::new(CycleShareCheckpoint {
+            window_minutes: 10080,
+            resets_at_ms: start + 604_800_000,
+            baseline_started_ms: start,
+            checkpoint_at_ms: b.attempt_at_ms,
+            checkpoint_usage_count: 1,
+            checkpoint_usage_ids: vec![b.id],
+            interval_weights: [("b".into(), 50.)].into(),
+            key_credits: [("b".into(), 50.)].into(),
+            key_credits_complete: true,
+            ..Default::default()
+        }));
         r.track_cycle_share_baselines(router.clone());
         assert!(r.record_blocking(b));
         r.flush_blocking().unwrap();
@@ -785,7 +811,7 @@ mod tests {
             checkpoint_usage_count: 1,
             checkpoint_usage_ids: vec![],
         };
-        recorder.track_cycle_share_baselines(Arc::new(CheckpointRouter(checkpoint.clone().into())));
+        recorder.track_cycle_share_baselines(Arc::new(CheckpointRouter::new(checkpoint.clone())));
         assert!(recorder.observe_quota_with_id_at(
             recorder.ids.next_at(start),
             ACCOUNT,

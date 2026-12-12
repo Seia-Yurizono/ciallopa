@@ -1,5 +1,5 @@
-use crate::problem::{Outcome, Preds, Problem};
-use crate::PREWARM_ENDPOINT;
+use crate::problem::{cause_id, Outcome, Problem};
+
 use crate::{UsageError, SEQ_BITS};
 use rusqlite::{params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -101,9 +101,12 @@ pub(crate) fn contains_filters(
 }
 
 /// Account is exact; model, key label and instance are literal, case-insensitive
-/// substrings. An unknown exact account or a substring with no labels matches nothing.
-#[derive(Debug, Clone, Default)]
+/// substrings unless the respective exact flag is set. An unknown exact account or a substring with no labels matches nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filters {
+    pub exact_model: bool,
+    pub exact_key: bool,
+    pub exact_instance: bool,
     pub account: Option<String>,
     pub model: Option<String>,
     pub key: Option<String>,
@@ -113,23 +116,24 @@ impl Filters {
     pub(crate) fn sql(&self, c: &Connection) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
         let mut s = String::new();
         let mut p = vec![];
-        if let Some(v) = &self.account {
-            let Some(id) = label_id(c, v)? else {
-                return Ok(None);
-            };
-            s.push_str(" AND account = ?");
-            p.push(id.into());
+        let mut partial = Vec::new();
+        for (col, value, exact) in [
+            ("account", &self.account, true),
+            ("model", &self.model, self.exact_model),
+            ("key", &self.key, self.exact_key),
+            ("instance", &self.instance, self.exact_instance),
+        ] {
+            if !exact {
+                partial.push((col, value));
+            } else if let Some(v) = value {
+                let Some(id) = label_id(c, v)? else {
+                    return Ok(None);
+                };
+                s.push_str(&format!(" AND {col} = ?"));
+                p.push(id.into());
+            }
         }
-        if !contains_filters(
-            c,
-            &mut s,
-            &mut p,
-            &[
-                ("model", &self.model),
-                ("key", &self.key),
-                ("instance", &self.instance),
-            ],
-        )? {
+        if !contains_filters(c, &mut s, &mut p, &partial)? {
             return Ok(None);
         }
         Ok(Some((s, p)))
@@ -165,7 +169,7 @@ pub struct RecentQuery {
     /// Only failures of this [`failure_class`] (implies `outcome = failed`; another outcome
     /// matches nothing). An unknown class matches nothing.
     pub failure_class: Option<String>,
-    /// Problem bucket ([`crate::problem`]); `Refused` matches no request row.
+    /// Problem bucket ([`crate::problem`]).
     pub problem: Option<Problem>,
     /// Cause within `problem`; a cause that `problem` does not have matches nothing.
     pub cause: Option<String>,
@@ -178,14 +182,6 @@ pub struct RecentQuery {
 pub(crate) fn recent_where(
     c: &Connection,
     q: &RecentQuery,
-) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
-    recent_where_with(c, q, &Preds::new(c)?)
-}
-
-fn recent_where_with(
-    c: &Connection,
-    q: &RecentQuery,
-    preds: &Preds,
 ) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
     let Some((fsql, fparams)) = q.filters.sql(c)? else {
         return Ok(None);
@@ -260,27 +256,62 @@ fn recent_where_with(
         s.push_str(" AND (retries > 0 OR switches > 0)");
     }
     if q.exclude_prewarm {
-        s.push_str(" AND (endpoint IS NULL OR endpoint != ?)");
-        ps.push(label_id(c, PREWARM_ENDPOINT)?.unwrap_or(-1).into());
+        s.push_str(" AND outcome != ?");
+        ps.push((Outcome::Prewarm as i64).into());
     }
-    let outcome = match (q.failure_class.as_deref(), q.outcome) {
-        (None, o) => o,
-        (Some(_), None | Some(Outcome::Failed)) => Some(Outcome::Failed),
-        (Some(_), Some(_)) => return Ok(None),
-    };
+    if let Some(outcome) = q.outcome {
+        s.push_str(" AND outcome = ?");
+        ps.push((outcome as i64).into());
+    }
     if let Some(class) = q.failure_class.as_deref() {
-        match preds.failure_class(class) {
-            Some(p) => s.push_str(&format!(" AND {p}")),
-            None => return Ok(None),
+        if !crate::FAILURE_CLASSES.contains(&class) {
+            return Ok(None);
         }
-    } else if let Some(outcome) = outcome {
-        s.push_str(&format!(" AND {}", preds.outcome(outcome)));
+        s.push_str(" AND outcome = ? AND cause = ?");
+        ps.push((Outcome::Failed as i64).into());
+        ps.push(
+            cause_id(crate::problem::error_cause(class))
+                .expect("known failure class")
+                .into(),
+        );
+        if matches!(class, "local" | "other") {
+            s.push_str(if class == "local" {
+                " AND err_source = ?"
+            } else {
+                " AND err_source IS NOT ?"
+            });
+            ps.push(label_id(c, "local")?.unwrap_or(-1).into());
+        }
     }
     if let Some(problem) = q.problem {
-        let cause = q.cause.as_deref().map(str::trim).filter(|c| !c.is_empty());
-        match preds.problem(problem, cause) {
-            Some(p) => s.push_str(&format!(" AND {p}")),
-            None => return Ok(None),
+        let cause = q.cause.as_deref().map(str::trim).filter(|x| !x.is_empty());
+        if cause.is_some_and(|x| !problem.causes().contains(&x)) {
+            return Ok(None);
+        }
+        match problem {
+            Problem::All => {}
+            Problem::Upstream => {
+                let pred = match cause {
+                    Some("rescued") => RESCUED,
+                    Some(_) => UNRESCUED,
+                    None => {
+                        s.push_str(&format!(" AND ({RESCUED} OR {UNRESCUED})"));
+                        return Ok(Some((s, ps)));
+                    }
+                };
+                s.push_str(&format!(" AND {pred}"));
+            }
+            Problem::Error | Problem::Unfinished => {
+                s.push_str(if problem == Problem::Error {
+                    " AND outcome=1"
+                } else {
+                    " AND outcome IN (2,3,4)"
+                });
+                if let Some(id) = cause.and_then(cause_id) {
+                    s.push_str(" AND cause=?");
+                    ps.push(id.into());
+                }
+            }
         }
     }
     Ok(Some((s, ps)))
@@ -364,26 +395,55 @@ pub(crate) fn recent_count(c: &Connection, q: &RecentQuery) -> Result<u64, Usage
     Ok(n as u64)
 }
 
-/// Requests per problem and cause under `q` (its own `problem`/`cause` and paging ignored);
-/// `refused` is left for the caller, which reads the refusals table.
+// Materialized outcomes (v25). A completed retry also counts as an upstream fault.
+const RESCUED: &str = "(outcome=0 AND (retries>0 OR switches>0))";
+const UNRESCUED: &str = "(outcome=1 AND cause != 2 AND err_source IN (SELECT id FROM labels WHERE name IN ('upstream','network','stream')))";
+
 pub(crate) fn problem_counts(
     c: &Connection,
     q: &RecentQuery,
-) -> Result<crate::problem::ProblemCounts, UsageError> {
+) -> Result<crate::ProblemCounts, UsageError> {
     let q = RecentQuery {
         before_id: None,
         problem: None,
         cause: None,
         ..q.clone()
     };
-    let preds = Preds::new(c)?;
-    let Some((w, ps)) = recent_where_with(c, &q, &preds)? else {
-        return Ok(crate::problem::ProblemCounts::zero());
+    let mut out = crate::ProblemCounts::zero();
+    let Some((w, ps)) = recent_where(c, &q)? else {
+        return Ok(out);
     };
-    let cols = crate::problem::count_columns(&preds);
-    Ok(c.query_row(
-        &format!("SELECT {cols} FROM requests WHERE {w}"),
-        params_from_iter(ps),
-        crate::problem::counts_from,
-    )?)
+    let mut st=c.prepare(&format!("SELECT cause, {RESCUED}, coalesce({UNRESCUED},0), count(*) FROM requests WHERE {w} GROUP BY 1,2,3"))?;
+    let mut rows = st.query(params_from_iter(ps))?;
+    while let Some(r) = rows.next()? {
+        let n = r.get::<_, i64>(3)? as u64;
+        out.all += n;
+        if let Some(id) = r.get::<_, Option<u8>>(0)?.map(usize::from) {
+            let (problem, cause) = if id < crate::problem::ERROR_CAUSES.len() {
+                out.error += n;
+                ("error", crate::problem::ERROR_CAUSES[id])
+            } else {
+                out.unfinished += n;
+                (
+                    "unfinished",
+                    crate::problem::UNFINISHED_CAUSES[id - crate::problem::ERROR_CAUSES.len()],
+                )
+            };
+            *out.causes
+                .entry(problem)
+                .or_default()
+                .entry(cause)
+                .or_default() += n;
+        }
+        if r.get(1)? || r.get(2)? {
+            out.upstream += n;
+            let cause = if r.get(1)? { "rescued" } else { "unrescued" };
+            *out.causes
+                .entry("upstream")
+                .or_default()
+                .entry(cause)
+                .or_default() += n;
+        }
+    }
+    Ok(out)
 }

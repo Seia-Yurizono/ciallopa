@@ -6,7 +6,7 @@
 //! Card expiry alone never restores quota.
 use serde::Serialize;
 
-pub use ciallopa_core::{same_reset, RESET_TOLERANCE_SECS as RESET_TOLERANCE_S};
+use ciallopa_core::{same_reset, RESET_TOLERANCE_SECS};
 
 /// Minimum drop in used % counted as a real decrease (integer percent is coarse).
 pub const DROP_PCT: f64 = 5.0;
@@ -191,7 +191,7 @@ fn delayed_rollover(t: &Transition) -> bool {
             let left = r - t.now_s;
             let win = m * 60;
             // Near the beginning of the window (most of it still ahead).
-            left >= win - RESET_TOLERANCE_S * 4 || left > win * 8 / 10
+            left >= win - RESET_TOLERANCE_SECS * 4 || left > win * 8 / 10
         }
         _ => true,
     }
@@ -207,7 +207,7 @@ pub fn classify(t: &Transition) -> Class {
     let reset_due = t
         .prev
         .reset
-        .is_some_and(|r| t.now_s + RESET_TOLERANCE_S >= r);
+        .is_some_and(|r| t.now_s + RESET_TOLERANCE_SECS >= r);
 
     if pct_dropped {
         if !reset_moved && !dropped_far(t.prev.pct, t.next.pct) && !delayed_rollover(t) {
@@ -505,9 +505,9 @@ mod tests {
             let reset = 1_700_000_000 + g.below(86_400);
             let same_window = g.below(2) == 0;
             let next_reset = if same_window {
-                reset + g.below(2 * RESET_TOLERANCE_S as u64 + 1) - RESET_TOLERANCE_S
+                reset + g.below(2 * RESET_TOLERANCE_SECS as u64 + 1) - RESET_TOLERANCE_SECS
             } else {
-                reset + RESET_TOLERANCE_S + 1 + g.below(7 * 86_400)
+                reset + RESET_TOLERANCE_SECS + 1 + g.below(7 * 86_400)
             };
             let window_min = [None, Some(300), Some(10_080)][g.below(3) as usize];
             let mut cards = || [None, Some(0), Some(1), Some(2)][g.below(4) as usize];

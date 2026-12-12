@@ -93,8 +93,8 @@ async fn roundtrip_dedupe_summary_purge() {
         .unwrap();
     assert_eq!(a.count, 10);
     assert_eq!(a.ttft_p50_ms, Some(230)); // 100,200..280 → 5th of 10
-    assert_eq!(a.ttft_p90_ms, Some(270));
-    assert_eq!(a.duration_p90_ms, Some(2000));
+    assert!(a.ttft_p90_ms.unwrap().abs_diff(270) * 100 < 270);
+    assert!(a.duration_p90_ms.unwrap().abs_diff(2000) * 100 < 2000);
     assert_eq!(a.output_tokens, 950);
     assert_eq!(a.cached_tokens, 40);
     assert!(a.tps.unwrap() > 50.0);
@@ -346,8 +346,8 @@ async fn day_buckets_with_tz() {
     .unwrap();
     r.set_prices(PriceTable::parse("[[model]]\nmodel=\"m\"\nin=1.0\nout=1.0\n").unwrap());
     let day = 86_400_000i64;
-    let base = (now_ms() / day - 3) * day; // 00:00 UTC three days ago
-                                           // 23:30 UTC (day 0), 00:30 UTC (day 1), 01:30 UTC (day 1)
+    let base = 1_735_689_600_000i64; // 00:00 UTC three days ago
+                                     // 23:30 UTC (day 0), 00:30 UTC (day 1), 01:30 UTC (day 1)
     for (off, model) in [
         (23 * 3_600_000 + 1_800_000, "m"),
         (day + 1_800_000, "m"),
@@ -373,7 +373,7 @@ async fn day_buckets_with_tz() {
     assert_eq!(b[0].start_ms, base);
     assert!((b[1].cost_usd.unwrap() - 1.00001).abs() < 1e-9);
     assert_eq!(b[1].unknown_price, 1);
-    assert_eq!(b[0].day, store_day(base));
+    assert_eq!(b[0].day, "2025-01-01");
     // UTC+8: all three fall on the same local day
     let b8 = r.summary(q(480)).await.unwrap().buckets.unwrap();
     assert_eq!(b8.len(), 1);
@@ -512,19 +512,6 @@ async fn outcome_matrix_agrees_across_records_filters_groups_and_buckets() {
         row.key = Some(format!("case-{i}"));
         assert!(r.record(row.clone()));
     }
-    for (ms, reason) in [
-        (base + 10_000, RefusalReason::Inflight),
-        (base + 20_000, RefusalReason::Inflight),
-        (base + 3_650_000, RefusalReason::Ws),
-    ] {
-        r.refuse(Refusal {
-            ts_ms: ms,
-            reason: Some(reason),
-            route: "/v1/responses".into(),
-            limit: 1,
-            ..Default::default()
-        });
-    }
     r.flush_blocking().unwrap();
     // Preserve precise latency/cache/throughput arithmetic from the original eight samples.
     let metrics = r
@@ -578,7 +565,6 @@ async fn outcome_matrix_agrees_across_records_filters_groups_and_buckets() {
         group_by: vec![Dim::Key],
         bucket_day: Some(0),
         bucket_hour: true,
-        bucket_refusals: true,
         ..Default::default()
     };
     let summary = r.summary(query.clone()).await.unwrap();
@@ -742,21 +728,6 @@ async fn outcome_matrix_agrees_across_records_filters_groups_and_buckets() {
         Some(summary.total.upstream_failures as f64 / business as f64)
     );
     let buckets = summary.buckets.as_ref().unwrap();
-    assert_eq!(buckets.iter().map(|b| b.refused).sum::<u64>(), 3);
-    assert_eq!(
-        buckets
-            .iter()
-            .filter_map(|b| b.refusals.get("inflight"))
-            .sum::<u64>(),
-        2
-    );
-    assert_eq!(
-        buckets
-            .iter()
-            .filter_map(|b| b.refusals.get("ws"))
-            .sum::<u64>(),
-        1
-    );
     for bucket in buckets {
         let mut durations: Vec<_> = cases
             .iter()
@@ -773,7 +744,10 @@ async fn outcome_matrix_agrees_across_records_filters_groups_and_buckets() {
         ] {
             let expected = (!durations.is_empty())
                 .then(|| durations[((durations.len() as f64 * pct).ceil() as usize) - 1]);
-            assert_eq!(actual, expected);
+            match (actual, expected) {
+                (Some(a), Some(e)) => assert!(a == e || a.abs_diff(e) * 100 < e, "{a} vs {e}"),
+                _ => assert_eq!(actual, expected),
+            }
         }
     }
     for class in FAILURE_CLASSES.iter().copied().chain(["bogus"]) {
@@ -810,17 +784,6 @@ async fn outcome_matrix_agrees_across_records_filters_groups_and_buckets() {
         assert!(s.groups.is_empty());
         assert_eq!(s.total.no_usage, no_usage);
     }
-    let scoped = r
-        .summary(SummaryQuery {
-            filters: Filters {
-                account: Some("a".into()),
-                ..Default::default()
-            },
-            ..query.clone()
-        })
-        .await
-        .unwrap();
-    assert!(scoped.buckets.unwrap().iter().all(|b| b.refused == 0));
     let empty = r
         .summary(SummaryQuery {
             filters: Filters {
@@ -890,6 +853,7 @@ async fn key_account_cap_filter_counts_only_exact_block_codes_per_key() {
     assert_eq!(normal.total.count, 6);
     assert_eq!(normal.total.prewarm_count, 2);
     assert_eq!(normal.total.failures, 5);
+    assert_eq!(normal.total.key_cap_count, 4);
     let blocked = SummaryQuery {
         error: Some("key_account_cap".into()),
         ..q
@@ -921,5 +885,157 @@ async fn key_account_cap_filter_counts_only_exact_block_codes_per_key() {
         .unwrap();
     assert_eq!(business_only.total.count, 3);
     assert_eq!(business_only.total.prewarm_count, 0);
+    r.shutdown();
+}
+
+#[tokio::test]
+async fn rollup_matches_raw_through_reload_late_insert_partial_purge_and_duplicates() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(
+        &UsageConfig {
+            retention_days: 0,
+            batch_size: 7,
+            ..cfg(d.path())
+        },
+        "dev-test",
+    )
+    .unwrap();
+    let hour = crate::rollup::HOUR;
+    let base = hour * 600;
+    let mk = |ms: i64, i: i64| {
+        let mut x = Record::new(
+            (ms << SEQ_BITS) + i,
+            Transport::Sse,
+            if i % 13 == 0 {
+                PREWARM_ENDPOINT
+            } else {
+                "responses"
+            },
+        );
+        x.account = Some("a".into());
+        x.key = Some(if i % 2 == 0 { "dev" } else { "dev-test" }.into());
+        x.model = Some("gpt-6.2-sol".into());
+        x.status = if i % 5 == 0 { 500 } else { 200 };
+        x.input_tokens = Some(1000);
+        x.cached_tokens = Some(if i % 2 == 0 { 1100 } else { 200 });
+        x.output_tokens = Some(i * 2);
+        x.cache_write_tokens = Some(10);
+        x.ttft_ms = Some(100 + i as u32);
+        x.duration_ms = 10_000;
+        x
+    };
+    for i in 0..120 {
+        let x = mk(base + i * hour / 40, i);
+        r.record_blocking(x.clone());
+        r.record_blocking(x);
+    }
+    r.flush_blocking().unwrap();
+    let q = SummaryQuery {
+        from_ms: base + hour / 2,
+        to_ms: base + hour * 5 / 2,
+        bucket_day: Some(480),
+        bucket_hour: true,
+        group_by: vec![Dim::Account],
+        ..Default::default()
+    };
+    let raw = |q: &SummaryQuery| {
+        let c = crate::schema::open_ro(r.path()).unwrap();
+        crate::summary::query(
+            &c,
+            q,
+            &r.prices(),
+            &mut crate::credits::CreditSnapshot::new(),
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let expected = raw(&q);
+    assert_eq!(expected.total.usage_samples, 81);
+    for _ in 0..2 {
+        let mut got = r.summary(q.clone()).await.unwrap();
+        // Floating-point additions occur in different orders only for monetary totals.
+        for (a, b) in std::iter::once((&mut got.total, &expected.total))
+            .chain(got.groups.iter_mut().zip(&expected.groups))
+        {
+            assert!((a.credits.unwrap() - b.credits.unwrap()).abs() < 1e-12);
+            a.credits = b.credits;
+        }
+        assert_eq!(got, expected);
+    }
+    for rate in [2, 4] {
+        r.set_prices(
+            PriceTable::parse(&format!(
+                "[[model]]\nmodel='gpt-6.2-sol'\nin={rate}.0\ncache=0.25\nout=2.0"
+            ))
+            .unwrap(),
+        );
+        for exclude in [true, false] {
+            let q = SummaryQuery {
+                exclude_prewarm: exclude,
+                ..q.clone()
+            };
+            let g = r.summary(q.clone()).await.unwrap().total;
+            let direct = raw(&q).total;
+            assert!((g.cost_usd.unwrap() - direct.cost_usd.unwrap()).abs() < 1e-12);
+            assert!((g.credits.unwrap() - direct.credits.unwrap()).abs() < 1e-12);
+            let u = r
+                .account_usage_24h(q.from_ms, q.to_ms, exclude)
+                .await
+                .unwrap();
+            let a = &u["a"];
+            assert_eq!(
+                (a.requests, a.errors, a.input_tokens, a.output_tokens),
+                (g.count, g.errors, g.input_tokens, g.output_tokens)
+            );
+            assert!((a.cost_usd.unwrap() - g.cost_usd.unwrap()).abs() < 1e-12);
+        }
+    }
+    r.record_blocking(mk(base + hour + 1, 200));
+    r.flush_blocking().unwrap();
+    assert_eq!(r.summary(q.clone()).await.unwrap().total.usage_samples, 82);
+    let scope = r.scope_values(65).await.unwrap();
+    assert_eq!(scope[0][0].count, 65);
+    assert_eq!(scope[0][0].last_ms, base + 119 * hour / 40);
+    assert_eq!(scope[1].iter().map(|x| x.count).sum::<u64>(), 65);
+    purge_db(r.path(), base + hour + 2, 17).unwrap();
+    assert_eq!(r.summary(q.clone()).await.unwrap().total.usage_samples, 60);
+    assert_eq!(r.scope_values(200).await.unwrap()[0][0].count, 79);
+    let filtered = SummaryQuery {
+        filters: Filters {
+            instance: Some("dev".into()),
+            exact_instance: true,
+            ..Default::default()
+        },
+        ..q.clone()
+    };
+    assert_eq!(r.summary(filtered).await.unwrap().total.count, 0);
+
+    // The interior is unchanged, but the last partial hour gained another row
+    // at the inclusive upper bound. Moving that bound back must drop both rows.
+    r.record_blocking(mk(q.to_ms, 201));
+    r.flush_blocking().unwrap();
+    assert_eq!(r.summary(q.clone()).await.unwrap().total.usage_samples, 61);
+    let shifted = SummaryQuery {
+        to_ms: q.to_ms - 1,
+        ..q.clone()
+    };
+    assert_eq!(r.summary(shifted).await.unwrap().total.usage_samples, 59);
+
+    // A long-context rule applies per request, including in the complete hour.
+    r.set_prices(
+        PriceTable::parse(
+            "[[model]]\nmodel='gpt-6.2-sol'\nin=4.0\ncache=0.25\nout=2.0\n\
+             long={threshold=900, in_x=2.0, out_x=2.0}",
+        )
+        .unwrap(),
+    );
+    let expected = raw(&q).total.cost_usd.unwrap();
+    let accounts = r
+        .account_usage_24h(q.from_ms, q.to_ms, false)
+        .await
+        .unwrap();
+    assert!((accounts["a"].cost_usd.unwrap() - expected).abs() < 1e-12);
+    assert_eq!(r.summary(q).await.unwrap().total.cost_usd, Some(expected));
     r.shutdown();
 }

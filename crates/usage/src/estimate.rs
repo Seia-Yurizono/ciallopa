@@ -30,7 +30,7 @@ impl Confidence {
 
 /// One aligned observation: `used_percent` at this snapshot and credits accumulated since
 /// the first snapshot of the cycle (`credits == 0` at the first point).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub pct: f64,
     pub credits: f64,
@@ -184,31 +184,6 @@ fn weighted_median(pairs: &mut [(f64, f64)]) -> f64 {
 /// Snapshots at or above this percent are censored: the window may be full while purchased
 /// credits keep serving, so the true used share is only known to be ≥ this value.
 pub const FULL_PCT: f64 = 99.5;
-
-/// Build aligned `(percent, cumulative credits)` points.
-/// `obs` is `(id, used_percent)` in id order; `reqs` is `(id, credits)` of requests whose
-/// tokens landed after the snapshot they share an id with (so credits at snapshot `I` sum
-/// requests with `first_id ≤ req.id < I`). The first snapshot is the origin (credits = 0).
-pub fn points_from(obs: &[(i64, f64)], reqs: &[(i64, f64)]) -> Vec<Point> {
-    if obs.is_empty() {
-        return Vec::new();
-    }
-    let first_id = obs[0].0;
-    let mut pts = Vec::with_capacity(obs.len());
-    let mut ri = 0;
-    let mut cum = 0.0;
-    // Requests at/after the first snapshot and before the current one.
-    for &(id, pct) in obs {
-        while ri < reqs.len() && reqs[ri].0 < id {
-            if reqs[ri].0 >= first_id {
-                cum += reqs[ri].1;
-            }
-            ri += 1;
-        }
-        pts.push(Point { pct, credits: cum });
-    }
-    pts
-}
 
 /// Historical-median band used to flag a capacity change (no smoothing).
 pub(crate) fn trend_flag(capacity: f64, historical_median: f64) -> Option<&'static str> {
@@ -442,17 +417,6 @@ mod tests {
         assert!(e.capacity.is_none());
         assert_eq!(e.confidence, Confidence::Insufficient);
         assert!(e.remaining.is_none());
-    }
-
-    #[test]
-    fn points_align_to_snapshot_ids() {
-        let obs = [(100, 10.0), (200, 20.0), (300, 40.0)];
-        let reqs = [(100, 5.0), (150, 10.0), (200, 15.0), (250, 20.0)];
-        let p = points_from(&obs, &reqs);
-        assert_eq!(p.len(), 3);
-        assert!((p[0].credits - 0.0).abs() < 1e-9);
-        assert!((p[1].credits - 15.0).abs() < 1e-9); // reqs 100 and 150
-        assert!((p[2].credits - 50.0).abs() < 1e-9); // +200 +250
     }
 
     #[test]

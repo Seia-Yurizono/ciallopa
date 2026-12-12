@@ -5,10 +5,8 @@ use crate::problem::failure_class;
 mod credits;
 mod cycles;
 mod migrate;
-mod occupancy;
 mod quota;
 mod records;
-mod refusals;
 mod retention;
 mod summary;
 
@@ -53,16 +51,4 @@ fn qrec(r: &Recorder, ms: i64, acct: &str, key: &str, out: i64, p: f64, reset: i
         ..Default::default()
     });
     assert!(r.record(x));
-}
-
-fn store_day(ms: i64) -> String {
-    let days = ms.div_euclid(86_400_000);
-    let p = |d: &str| prices::parse_date(d).unwrap();
-    // find via parse_date round-trip over a small range
-    (2020..2100)
-        .flat_map(|y| {
-            (1..=12).flat_map(move |m| (1..=31).map(move |d| format!("{y:04}-{m:02}-{d:02}")))
-        })
-        .find(|s| prices::parse_date(s).is_some_and(|x| x == days) && p(s) == days)
-        .unwrap()
 }

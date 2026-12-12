@@ -164,14 +164,10 @@ async fn observation_stored_nullable_and_purged() {
         id
     };
     let full = Observation {
-        up_first_text_ms: Some(0), // a real 0 stays 0
-        up_terminal_ms: Some(42),
-        up_bytes: Some(u64::MAX), // clamped, not wrapped
+        prep_ms: Some(0),
+        cred_ms: Some(42),
         response_id: Some("resp_1".into()),
-        ws_sink_blocked_us: Some(7),
         down_incomplete: Some(false),
-        ws_deflate_down: Some(true),
-        ws_ext_down: Some("permessage-deflate".into()),
         ..Default::default()
     };
     let old = mk(now_ms() - 200 * 86_400_000, Some(full.clone()));
@@ -181,13 +177,9 @@ async fn observation_stored_nullable_and_purged() {
     r.flush_blocking().unwrap();
     let got = r.observation(with).await.unwrap().unwrap();
     assert_eq!(got.request_id, format!("{with:016x}"));
-    assert_eq!(got.obs.up_first_text_ms, Some(0));
-    assert_eq!(got.obs.up_bytes, Some(i64::MAX as u64));
-    assert_eq!(got.obs.up_first_reasoning_ms, None);
-    assert_eq!(got.obs.ws_deflate_up, None);
-    assert_eq!(got.obs.down_incomplete, Some(false));
+    assert_eq!(got.obs, full);
     let j = serde_json::to_value(&got).unwrap();
-    assert!(j["sse_first_yield_ms"].is_null() && j["up_first_text_ms"] == 0);
+    assert!(j["headers_at_ms"].is_null() && j["prep_ms"] == 0);
     assert!(r.observation(none).await.unwrap().is_none());
     assert!(r.observation(empty).await.unwrap().is_none());
     r.shutdown();
@@ -256,24 +248,6 @@ async fn purge_reclaims_threads_keeps_labels_and_writer_reloads_dictionary_ids()
             .unwrap()
             > 0
     );
-    r.refuse(Refusal {
-        ts_ms: now_ms(),
-        reason: Some(RefusalReason::Inflight),
-        route: "responses".into(),
-        ua: Some("account".into()),
-        ..Default::default()
-    });
-    r.flush_blocking().unwrap();
-    let refusals = r
-        .refusal_rows(RefusalQuery {
-            to_ms: now_ms(),
-            limit: 10,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(refusals[0].route.as_deref(), Some("responses"));
-    assert_eq!(refusals[0].ua.as_deref(), Some("account"));
     row.id = r.ids.next();
     row.thread_id = Some("session-new".into());
     assert!(r.record(row));

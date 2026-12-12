@@ -99,28 +99,55 @@ pub struct ScopeValue {
 
 /// Distinct `model`, `key` and `instance` labels over the newest `max_rows` rows (the table
 /// only holds the retention window), each sorted by use count, then most recent.
-/// One bounded scan of the primary key; callers cache the result.
+/// Use the hourly projection for complete hours and exact row ids at the cutoff.
 pub(crate) fn scope_values(
     c: &Connection,
     max_rows: u32,
 ) -> Result<[Vec<ScopeValue>; 3], UsageError> {
-    let mut st = c.prepare(
-        "SELECT model,key,instance,count(*),max(id) FROM \
-         (SELECT model,key,instance,id FROM requests ORDER BY id DESC LIMIT ?) \
-         GROUP BY model,key,instance",
-    )?;
     let mut acc: [HashMap<i64, (u64, i64)>; 3] = Default::default();
-    let mut rows = st.query([max_rows])?;
-    while let Some(r) = rows.next()? {
-        let n: i64 = r.get(3)?;
+    let mut add = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+        let n = r.get::<_, i64>(3)? as u64;
         let last: i64 = r.get(4)?;
         for (i, m) in acc.iter_mut().enumerate() {
-            if let Some(id) = r.get::<_, Option<i64>>(i)? {
-                let e = m.entry(id).or_insert((0, 0));
-                e.0 += n.max(0) as u64;
+            if let Some(id) = r.get::<_, Option<i64>>(i)?.filter(|&id| id != 0) {
+                let e = m.entry(id).or_default();
+                e.0 += n;
                 e.1 = e.1.max(last >> SEQ_BITS);
             }
         }
+        Ok(())
+    };
+    let mut left = i64::from(max_rows);
+    let mut st = c.prepare_cached(
+        "SELECT hour_ms,sum(rows) FROM hourly_scope GROUP BY hour_ms ORDER BY hour_ms DESC",
+    )?;
+    let mut hours = st.query([])?;
+    let mut first = i64::MAX;
+    while left > 0 {
+        let Some(r) = hours.next()? else { break };
+        let hour: i64 = r.get(0)?;
+        let count: i64 = r.get(1)?;
+        if count > left {
+            let mut tail=c.prepare_cached("SELECT model,key,instance,1,id FROM requests WHERE id>=? AND id<? ORDER BY id DESC LIMIT ?")?;
+            let mut rows = tail.query([
+                hour << SEQ_BITS,
+                (hour + crate::rollup::HOUR) << SEQ_BITS,
+                left,
+            ])?;
+            while let Some(row) = rows.next()? {
+                add(row)?
+            }
+            break;
+        }
+        first = hour;
+        left -= count;
+    }
+    let mut st = c.prepare_cached(
+        "SELECT model,key,instance,rows,last_id FROM hourly_scope WHERE hour_ms>=?",
+    )?;
+    let mut rows = st.query([first])?;
+    while let Some(r) = rows.next()? {
+        add(r)?
     }
     let names = names_for(c, "labels", acc.iter().flat_map(|a| a.keys().copied()))?;
     Ok(acc.map(|m| {
@@ -150,7 +177,6 @@ pub(crate) fn row_cost(
     prices: &crate::PriceTable,
     model: Option<&str>,
     tier: Option<&str>,
-    id: i64,
     tok: [Option<i64>; 4],
     cw: Option<i64>,
 ) -> (Option<f64>, &'static str) {
@@ -166,12 +192,7 @@ pub(crate) fn row_cost(
         cached: tok[2].unwrap_or(0),
         cache_write: cw.unwrap_or(0),
     };
-    match prices.cost(
-        model,
-        crate::Tier::from_service_tier(tier),
-        id >> SEQ_BITS,
-        u,
-    ) {
+    match prices.cost(model, crate::Tier::from_service_tier(tier), u) {
         Some(c) => (Some(c), "ok"),
         None => (None, "unknown_price"),
     }
@@ -260,7 +281,6 @@ fn record_rows(
                 prices,
                 model.as_deref(),
                 tier.as_deref(),
-                id,
                 [inp, out, cached, reasoning],
                 cw,
             );

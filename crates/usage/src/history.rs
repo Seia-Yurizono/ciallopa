@@ -1,18 +1,18 @@
-//! Reset-event and per-cycle capacity persistence (schema v15).
+//! Reset-event and per-cycle capacity persistence.
 //!
 //! A cycle-closing classification writes the event and the estimate in the same transaction
 //! as the triggering `quota_obs` row. In-progress cycles are computed at read time.
 use crate::classify::{self, CardSource, Class, Side, Transition, WindowKind};
-use crate::credits;
-use crate::estimate::{self, Capacity, Confidence};
-use crate::prices::{PriceTable, QueryPrices, Usage};
+use crate::credits::CreditSnapshot;
+use crate::cycles::{load_cycle, CycleData, Read};
+use crate::estimate;
+use crate::prices::PriceTable;
 use crate::{QuotaObs, UsageError, SEQ_BITS};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const CARD_LOOKBACK_MS: i64 = 5 * 60_000;
-const UNPRICED_SHARE_LIMIT: f64 = 0.10;
 
 pub(crate) fn purge(c: &Connection, cutoff_ms: i64) -> rusqlite::Result<()> {
     c.execute(
@@ -57,9 +57,11 @@ fn recent_card(
 }
 
 /// After a new `quota_obs` row: classify each window and persist a close when needed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn on_new_obs(
     tx: &Transaction,
     prices: &PriceTable,
+    rates: &mut CreditSnapshot,
     account_id: i64,
     account_name: &str,
     obs_id: i64,
@@ -85,6 +87,7 @@ pub(crate) fn on_new_obs(
             close_one(
                 tx,
                 prices,
+                rates,
                 account_id,
                 obs_id,
                 now_ms,
@@ -103,6 +106,7 @@ pub(crate) fn on_new_obs(
 fn close_one(
     tx: &Transaction,
     prices: &PriceTable,
+    rates: &mut CreditSnapshot,
     account_id: i64,
     obs_id: i64,
     now_ms: i64,
@@ -138,6 +142,10 @@ fn close_one(
         return Ok(());
     }
     let event_id = tx.last_insert_rowid();
+    tx.execute(
+        "UPDATE cycle_revision SET generation=generation+1 WHERE account=?",
+        [account_id],
+    )?;
     if let Some(id) = consume_id.filter(|_| src.is_some()) {
         let column = match which {
             WindowKind::Primary => "p_reset_obs_id",
@@ -150,7 +158,7 @@ fn close_one(
             params![id, obs_id],
         )?;
     }
-    let data = load_cycle(tx, prices, account_id, which, prev.reset, Some(obs_id))?;
+    let data = load_cycle(tx, prices, rates, account_id, which, prev.reset, 0..obs_id)?;
     let cap = data.capacity();
     let started_ms = data
         .obs
@@ -175,15 +183,15 @@ fn close_one(
             cap.lo,
             cap.hi,
             data.delta_pct(),
-            data.credits_used,
-            data.api_cost,
+            cap.credits_used,
+            data.api_cost(),
             data.requests,
             data.obs.len() as i64,
             cap.coverage_gap as i64,
             cap.confidence.as_str(),
             src,
-            data.over_credits,
-            data.over_api_cost,
+            data.over_credits(),
+            data.over_api_cost(),
         ],
     )?;
     let cycle_id = tx.last_insert_rowid();
@@ -212,18 +220,10 @@ pub(crate) fn affected_cycles(
     Ok(())
 }
 
-pub(crate) fn migrate_v23(tx: &Transaction) -> rusqlite::Result<()> {
-    let ids = tx
-        .prepare("SELECT id FROM quota_cycle_estimates")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    // No historical API price table is available during schema migration.
-    replay_cycles(tx, &PriceTable::default(), ids)
-}
-
 pub(crate) fn replay_cycles(
     tx: &Transaction,
     prices: &PriceTable,
+    rates: &mut CreditSnapshot,
     ids: impl IntoIterator<Item = i64>,
 ) -> rusqlite::Result<()> {
     for id in ids {
@@ -253,16 +253,14 @@ pub(crate) fn replay_cycles(
         let Some(which) = WindowKind::ALL.into_iter().find(|w| w.as_str() == window) else {
             continue;
         };
-        // The original start includes any manual estimate reset effective at close;
-        // today's active epoch may be much later (including after an undo).
-        let data = load_cycle_since(
+        let data = load_cycle(
             tx,
             prices,
+            rates,
             account,
             which,
             reset,
-            start << SEQ_BITS,
-            Some(end),
+            (start << SEQ_BITS)..end,
         )?;
         if data.obs.first().map(|o| o.0 >> SEQ_BITS) != Some(start)
             || (data.obs.len() as i64) < snapshots
@@ -283,327 +281,19 @@ pub(crate) fn replay_cycles(
                 cap.lo,
                 cap.hi,
                 data.delta_pct(),
-                data.credits_used,
-                data.over_credits,
+                cap.credits_used,
+                data.over_credits(),
                 cap.coverage_gap,
                 cap.confidence.as_str(),
                 data.requests,
                 data.obs.len() as i64,
                 !prices.is_empty(),
-                data.api_cost,
-                data.over_api_cost
+                data.api_cost(),
+                data.over_api_cost()
             ],
         )?;
     }
     Ok(())
-}
-
-pub(crate) struct CycleData {
-    pub obs: Vec<(i64, f64)>,
-    req_credits: Vec<(i64, f64)>,
-    /// Included usage (额度) only; requests served after the window was full are excluded.
-    credits_used: f64,
-    unpriced_weight: f64,
-    /// USD and credits of the included requests that have both; their ratio is the cycle's
-    /// average $/credit, so requests missing either side never skew it.
-    paired_usd: f64,
-    paired_credits: f64,
-    /// API list price of the included (额度) requests only; credit-funded ones are in over_api_cost.
-    api_cost: Option<f64>,
-    /// Purchased credits (点数) of requests served while the window was full.
-    pub over_credits: Option<f64>,
-    pub over_api_cost: Option<f64>,
-    pub over_requests: i64,
-    pub requests: i64,
-    pub token_requests: i64,
-    pub tokens: [f64; 3],
-}
-
-/// One request of a cycle, before the included / credit-funded split.
-struct CycleReq {
-    id: i64,
-    is_prewarm: bool,
-    unpriced_weight: f64,
-    credits: Option<f64>,
-    bought: Option<f64>,
-    usd: Option<f64>,
-    tokens: [f64; 3],
-    own_pct: Option<f64>,
-    own_full: bool,
-    other_full: bool,
-}
-
-/// A window whose own snapshot on the request says it is full (and not yet reset).
-fn full(pct: Option<f64>, reset: Option<i64>, at_s: i64) -> bool {
-    pct.is_some_and(|p| p >= estimate::FULL_PCT) && reset.is_none_or(|r| r > at_s)
-}
-
-/// Requests served while this window, or the other one, was full: the upstream keeps
-/// answering from purchased credits, so they are not included usage of this window.
-/// When only the other window is full (Plus 5h at 100%), a run counts as included if this
-/// window's percent still moved across it.
-fn credit_funded(reqs: &[CycleReq]) -> Vec<bool> {
-    let n = reqs.len();
-    let mut over = vec![false; n];
-    let mut i = 0;
-    while i < n {
-        if reqs[i].own_full {
-            over[i] = true;
-            i += 1;
-            continue;
-        }
-        if !reqs[i].other_full {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < n && !reqs[i].own_full && reqs[i].other_full {
-            i += 1;
-        }
-        let end = if i < n { i + 1 } else { i };
-        let moved = reqs[start].own_pct.is_some_and(|first| {
-            reqs[start..end]
-                .iter()
-                .filter_map(|r| r.own_pct)
-                .any(|p| p - first >= 1.0)
-        });
-        if !moved {
-            over[start..i].iter_mut().for_each(|o| *o = true);
-        }
-    }
-    over
-}
-
-pub(crate) fn load_cycle(
-    c: &Connection,
-    prices: &PriceTable,
-    account_id: i64,
-    which: WindowKind,
-    reset: Option<i64>,
-    end_exclusive: Option<i64>,
-) -> rusqlite::Result<CycleData> {
-    let since = crate::epoch::since(c, account_id, which)?.unwrap_or(i64::MIN);
-    load_cycle_since(c, prices, account_id, which, reset, since, end_exclusive)
-}
-
-fn load_cycle_since(
-    c: &Connection,
-    prices: &PriceTable,
-    account_id: i64,
-    which: WindowKind,
-    reset: Option<i64>,
-    since: i64,
-    end_exclusive: Option<i64>,
-) -> rusqlite::Result<CycleData> {
-    let (pc, rc) = which.cols();
-    let (lo, hi) = match reset {
-        Some(r) => (
-            r - classify::RESET_TOLERANCE_S,
-            r + classify::RESET_TOLERANCE_S,
-        ),
-        None => (i64::MIN / 4, i64::MAX / 4),
-    };
-    let sql = format!(
-        "SELECT id, {pc} FROM quota_obs WHERE account=?1 AND {pc} IS NOT NULL AND id >= ?6 \
-         AND id < ?2 AND ({rc} BETWEEN ?3 AND ?4 OR (?5 AND {rc} IS NULL)) ORDER BY id"
-    );
-    let mut st = c.prepare(&sql)?;
-    let obs: Vec<(i64, f64)> = st
-        .query_map(
-            params![
-                account_id,
-                end_exclusive.unwrap_or(i64::MAX),
-                lo,
-                hi,
-                reset.is_none(),
-                since
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    let last = obs.last().map(|(id, _)| *id).unwrap_or(0);
-    // A repeated percent is not persisted as a snapshot. Include later requests
-    // in the open cycle total, while fitting only costs aligned to observations.
-    let end_exclusive = end_exclusive.unwrap_or_else(|| {
-        reset.map_or(i64::MAX, |s| {
-            s.saturating_mul(1000 << SEQ_BITS)
-                .max(last.saturating_add(1))
-        })
-    });
-    let first = obs.first().map(|(id, _)| *id).unwrap_or(end_exclusive);
-    let mut names = crate::filter::LabelNames::new(c);
-    let mut pricing = QueryPrices::new(prices);
-    let mut rst = c.prepare(
-        "SELECT r.id, coalesce(r.in_tok,0), coalesce(r.cached_tok,0), coalesce(r.cw_tok,0), \
-         coalesce(r.out_tok,0), r.tier, coalesce(r.resp_model, r.model), \
-         r.p_pct, r.p_reset, r.s_pct, r.s_reset, r.endpoint \
-         FROM requests r \
-         WHERE r.account=?1 AND r.id>=?2 AND r.id<?3 ORDER BY r.id",
-    )?;
-    type Row = (
-        i64,
-        [i64; 4],
-        Option<i64>,
-        Option<i64>,
-        [Option<f64>; 2],
-        [Option<i64>; 2],
-        Option<i64>,
-    );
-    let rows = rst.query_map(params![account_id, first, end_exclusive], |r| {
-        Ok::<Row, _>((
-            r.get(0)?,
-            [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?],
-            r.get(5)?,
-            r.get(6)?,
-            [r.get(7)?, r.get(9)?],
-            [r.get(8)?, r.get(10)?],
-            r.get(11)?,
-        ))
-    })?;
-    let (own, other) = (which.index(), 1 - which.index());
-    let mut reqs = Vec::new();
-    for row in rows {
-        let (id, [inp, cached, cw, out], tier, model, pct, rst, endpoint) = row?;
-        let u = Usage {
-            input: inp,
-            cached,
-            cache_write: cw,
-            output: out,
-        };
-        names.load([model, tier, endpoint])?;
-        let endpoint_name = endpoint.and_then(|id| names.get(&id)).map(String::as_str);
-        let model_name = model.and_then(|id| names.get(&id)).map(String::as_str);
-        let tier_name = tier.and_then(|id| names.get(&id)).map(String::as_str);
-        let at_ms = id >> SEQ_BITS;
-        let price = pricing.resolve((model, tier), at_ms, model_name, tier_name);
-        let tier = pricing.tier(tier, tier_name);
-        let at_s = at_ms.div_euclid(1000);
-        let credits = credits::credits(model_name, tier, u);
-        let unpriced_weight = if credits.is_none() && (inp > 0 || out > 0) {
-            credits::credits_or_weighted(model_name, tier, u)
-        } else {
-            0.0
-        };
-        reqs.push(CycleReq {
-            id,
-            is_prewarm: endpoint_name == Some(crate::PREWARM_ENDPOINT),
-            credits,
-            unpriced_weight,
-            bought: credits::purchased(model_name, tier, at_ms, u),
-            usd: price.cost(u),
-            tokens: [(inp - cached).max(0) as f64, cached as f64, out as f64],
-            own_pct: pct[own],
-            // A bounced header from the previous reset says nothing about this cycle.
-            own_full: full(pct[own], rst[own], at_s)
-                && (reset.is_none() || rst[own].is_none() || classify::same_reset(rst[own], reset)),
-            other_full: full(pct[other], rst[other], at_s),
-        });
-    }
-    // Replay checks the physical row count. Exclude prewarms from both
-    // the funding runs and the totals only after recording that count.
-    let requests = reqs.len() as i64;
-    reqs.retain(|r| !r.is_prewarm);
-    let over = credit_funded(&reqs);
-    let mut d = CycleData {
-        obs,
-        req_credits: Vec::new(),
-        credits_used: 0.0,
-        unpriced_weight: 0.0,
-        paired_usd: 0.0,
-        paired_credits: 0.0,
-        api_cost: None,
-        over_credits: None,
-        over_api_cost: None,
-        over_requests: 0,
-        requests,
-        token_requests: 0,
-        tokens: [0.0; 3],
-    };
-    let add = |acc: &mut Option<f64>, v: f64| *acc = Some(acc.unwrap_or(0.0) + v);
-    for (r, over) in reqs.iter().zip(over) {
-        if over {
-            d.over_requests += 1;
-            if let Some(c) = r.bought {
-                add(&mut d.over_credits, c);
-            }
-            if let Some(usd) = r.usd {
-                add(&mut d.over_api_cost, usd);
-            }
-            continue;
-        }
-        // Legacy weighted-token estimates exclude the request observing the last snapshot.
-        if r.id < last {
-            d.token_requests += 1;
-            for (t, v) in d.tokens.iter_mut().zip(r.tokens) {
-                *t += v;
-            }
-        }
-        if let Some(usd) = r.usd {
-            add(&mut d.api_cost, usd);
-        }
-        if let Some(c) = r.credits {
-            d.req_credits.push((r.id, c));
-            d.credits_used += c;
-        } else {
-            d.unpriced_weight += r.unpriced_weight;
-        }
-        if let (Some(usd), Some(c)) = (r.usd, r.credits) {
-            d.paired_usd += usd;
-            d.paired_credits += c;
-        }
-    }
-    Ok(d)
-}
-
-impl CycleData {
-    pub fn capacity(&self) -> Capacity {
-        if self.unpriced_weight > 0.0
-            && (self.credits_used <= 0.0
-                || self.unpriced_weight / (self.credits_used + self.unpriced_weight)
-                    >= UNPRICED_SHARE_LIMIT)
-        {
-            return Capacity {
-                capacity: None,
-                remaining: None,
-                lo: (self.credits_used > 0.0).then_some(self.credits_used),
-                hi: None,
-                credits_used: self.credits_used,
-                coverage_gap: false,
-                confidence: Confidence::Unpriced,
-            };
-        }
-        let full = self
-            .obs
-            .last()
-            .is_some_and(|(_, p)| *p >= estimate::FULL_PCT);
-        // Censored snapshots (window full) carry no percent information for the slope.
-        let obs: Vec<(i64, f64)> = self
-            .obs
-            .iter()
-            .copied()
-            .filter(|(_, p)| *p < estimate::FULL_PCT)
-            .collect();
-        estimate::estimate(
-            &estimate::points_from(&obs, &self.req_credits),
-            self.credits_used,
-            full,
-        )
-    }
-
-    fn delta_pct(&self) -> Option<f64> {
-        self.obs
-            .first()
-            .zip(self.obs.last())
-            .map(|(a, b)| b.1 - a.1)
-    }
-
-    pub fn api_cost(&self) -> Option<f64> {
-        self.api_cost
-    }
-    /// Average API list price per included credit of this cycle.
-    pub fn usd_per_credit(&self) -> Option<f64> {
-        (self.paired_credits > 0.0).then(|| self.paired_usd / self.paired_credits)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -646,8 +336,6 @@ pub struct CycleRow {
     /// Purchased credits (点数) used while the window was full; None before v19.
     pub over_credits: Option<f64>,
     pub over_api_usd: Option<f64>,
-    /// Ended before the active manual reset of this window: kept, not used for trends.
-    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -657,14 +345,12 @@ pub struct AccountHistory {
     pub to_ms: i64,
     pub events: Vec<ResetEvent>,
     pub cycles: Vec<CycleRow>,
-    /// Manual estimate resets: active ones and those still undoable.
-    pub epochs: Vec<crate::epoch::EpochRow>,
 }
 
 /// Persisted events + cycles in `[from_ms, to_ms]`, plus the in-progress cycle when present.
 pub(crate) fn history(
     c: &Connection,
-    prices: &PriceTable,
+    cache: &mut Read,
     account: Option<&str>,
     from_ms: i64,
     to_ms: i64,
@@ -680,7 +366,6 @@ pub(crate) fn history(
                     to_ms,
                     events: vec![],
                     cycles: vec![],
-                    epochs: vec![],
                 }]);
             }
         },
@@ -742,7 +427,6 @@ pub(crate) fn history(
                     open: false,
                     over_credits: r.get(18)?,
                     over_api_usd: r.get(19)?,
-                    archived: false,
                 },
                 r.get(20)?,
             ))
@@ -769,7 +453,6 @@ pub(crate) fn history(
         to_ms,
         events: vec![],
         cycles: vec![],
-        epochs: vec![],
     };
     for (id, e) in ev_rows {
         by.entry(id).or_insert_with(|| blank(id)).events.push(e);
@@ -779,38 +462,32 @@ pub(crate) fn history(
         let regime = closed_regime(c, id, &row, end)?;
         cycles.entry(id).or_default().push((row, regime));
     }
-    let now = crate::now_ms();
-    // In-progress cycle for each (requested) account that has a latest snapshot.
     for id in targets {
-        // Keep an account with a recent estimate reset listed so the reset can be undone.
-        if !crate::epoch::rows(c, id, now)?.is_empty() {
-            by.entry(id).or_insert_with(|| blank(id));
-        }
+        let mut latest = [None, None];
         for which in WindowKind::ALL {
-            if let Some((open, regime)) = open_cycle(c, prices, id, which)? {
-                if open.ended_ms >= from_ms && open.started_ms <= to_ms {
-                    cycles.entry(id).or_default().push((open, regime));
+            latest[which.index()] = latest_window(c, id, which)?;
+        }
+        let data = cache.load(
+            c,
+            id,
+            latest
+                .each_ref()
+                .map(|w| w.as_ref().map(|(_, reset, _)| *reset)),
+        )?;
+        for (which, window) in WindowKind::ALL.into_iter().zip(latest) {
+            if let Some((last, reset, regime)) = window {
+                if let Some(open) = open_cycle(&data[which.index()], which, last, reset) {
+                    if open.ended_ms >= from_ms && open.started_ms <= to_ms {
+                        cycles.entry(id).or_default().push((open, regime));
+                    }
                 }
             }
         }
     }
     for (id, mut rows) in cycles {
-        for which in WindowKind::ALL {
-            if let Some(from) = crate::epoch::since(c, id, which)? {
-                let from_ms = from >> SEQ_BITS;
-                for (cy, _) in &mut rows {
-                    if cy.window == which.as_str() {
-                        cy.archived = !cy.open && cy.ended_ms < from_ms;
-                    }
-                }
-            }
-        }
         apply_trend(&mut rows);
         by.entry(id).or_insert_with(|| blank(id)).cycles =
             rows.into_iter().map(|(c, _)| c).collect();
-    }
-    for (id, h) in &mut by {
-        h.epochs = crate::epoch::rows(c, *id, now)?;
     }
     Ok(by.into_values().collect())
 }
@@ -852,7 +529,7 @@ fn closed_regime(
                 row.started_ms << SEQ_BITS,
                 end,
                 row.cycle_reset_at,
-                classify::RESET_TOLERANCE_S
+                ciallopa_core::RESET_TOLERANCE_SECS
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -860,50 +537,44 @@ fn closed_regime(
         .unwrap_or_default())
 }
 
-fn open_cycle(
+type LatestWindow = (i64, Option<i64>, Regime);
+fn latest_window(
     c: &Connection,
-    prices: &PriceTable,
     account_id: i64,
     which: WindowKind,
-) -> Result<Option<(CycleRow, Regime)>, UsageError> {
+) -> rusqlite::Result<Option<LatestWindow>> {
     let (pc, rc) = which.cols();
     let win = win_col(which);
-    let latest: Option<(i64, Option<i64>, Regime)> = c
-        .query_row(
-            &format!(
-                "SELECT id, {rc}, (SELECT name FROM labels WHERE id=q.plan), {win}
+    let latest: Option<LatestWindow> = c
+        .prepare_cached(&format!(
+            "SELECT id, {rc}, (SELECT name FROM labels WHERE id=q.plan), {win}
                  FROM quota_obs q WHERE account=?1 AND {pc} IS NOT NULL ORDER BY id DESC LIMIT 1"
-            ),
-            [account_id],
-            |r| Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?))),
-        )
+        ))?
+        .query_row([account_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?)))
+        })
         .optional()?;
     let Some((last_id, reset, regime)) = latest else {
         return Ok(None);
     };
     // Already closed at this snapshot.
     let window = which.as_str();
-    let closed: bool = c
-        .query_row(
-            "SELECT 1 FROM quota_cycle_estimates WHERE account=?1 AND window=?2 AND ended_obs_id=?3",
-            params![account_id, window, last_id],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if closed {
-        return Ok(None);
-    }
-    let data = load_cycle(c, prices, account_id, which, reset, None)?;
+    let closed:bool=c.prepare_cached("SELECT EXISTS(SELECT 1 FROM quota_cycle_estimates WHERE account=? AND window=? AND ended_obs_id=?)")?
+        .query_row(params![account_id,window,last_id],|r|r.get(0))?;
+    Ok((!closed).then_some((last_id, reset, regime)))
+}
+
+fn open_cycle(
+    data: &CycleData,
+    which: WindowKind,
+    last_id: i64,
+    reset: Option<i64>,
+) -> Option<CycleRow> {
+    let window = which.as_str();
     let cap = data.capacity();
-    let since = crate::epoch::since(c, account_id, which)?.unwrap_or(i64::MIN);
-    let Some(&(start_id, _)) = data.obs.first() else {
-        return Ok(None);
-    };
-    // Right after an estimate reset the cycle has one snapshot and no usage yet; still list it
-    // (as 估算中) so the reset is visible.
-    if start_id == last_id && cap.credits_used <= 0.0 && since == i64::MIN {
-        return Ok(None);
+    let start_id = data.obs.first()?.0;
+    if start_id == last_id && cap.credits_used <= 0.0 {
+        return None;
     }
     let row = CycleRow {
         id: None,
@@ -925,18 +596,17 @@ fn open_cycle(
         card_source: None,
         trend: None,
         open: true,
-        over_credits: data.over_credits,
-        over_api_usd: data.over_api_cost,
-        archived: false,
+        over_credits: data.over_credits(),
+        over_api_usd: data.over_api_cost(),
     };
-    Ok(Some((row, regime)))
+    Some(row)
 }
 
 fn apply_trend(cycles: &mut [(CycleRow, Regime)]) {
     let mut seen = HashSet::new();
     let mut hist = HashMap::new();
     for (row, (plan, minutes)) in cycles {
-        if row.archived || row.close_kind == "limit_change" {
+        if row.close_kind == "limit_change" {
             continue;
         }
         // Closed rows arrive in end order. Later closes for the same start
@@ -1004,7 +674,17 @@ mod tests {
             params![id, primary, reset, secondary],
         )
         .unwrap();
-        on_new_obs(&tx, &PriceTable::default(), 1, "a", id, old.as_ref(), &obs).unwrap();
+        on_new_obs(
+            &tx,
+            &PriceTable::default(),
+            &mut CreditSnapshot::new(),
+            1,
+            "a",
+            id,
+            old.as_ref(),
+            &obs,
+        )
+        .unwrap();
         tx.commit().unwrap();
     }
 
@@ -1133,8 +813,17 @@ mod tests {
             params![id, reset + 600],
         )
         .unwrap();
-        let error =
-            on_new_obs(&tx, &PriceTable::default(), 1, "a", id, Some(&old), &new).unwrap_err();
+        let error = on_new_obs(
+            &tx,
+            &PriceTable::default(),
+            &mut CreditSnapshot::new(),
+            1,
+            "a",
+            id,
+            Some(&old),
+            &new,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("injected cycle failure"));
         tx.rollback().unwrap();
         for sql in [
@@ -1217,7 +906,7 @@ mod tests {
 
     #[test]
     fn reset_bounce_does_not_reopen_a_closed_cycle() {
-        use crate::write::{insert_batch, insert_quota, WriterState};
+        use crate::write::{insert_batch, WriterState};
         let base = 1_800_000_000_000_i64;
         let prices = PriceTable::default();
         for old in [base / 1000 - 600, base / 1000 + 600] {
@@ -1263,20 +952,20 @@ mod tests {
                             attempt_at_ms: None,
                             obs: r.quota.clone().unwrap(),
                         };
-                        insert_quota(&tx, &mut ws, &[snap], &prices).unwrap();
+                        insert_batch(&tx, &mut ws, &[], &[snap], &prices).unwrap();
                     } else {
-                        insert_batch(&tx, &mut ws, chunk, &prices).unwrap();
+                        insert_batch(&tx, &mut ws, chunk, &[], &prices).unwrap();
                     }
                     tx.commit().unwrap();
                 }
                 drop(c);
                 let mut c = crate::schema::open_rw(&path).unwrap();
-                let h = history(&c, &prices, Some("a"), 0, i64::MAX).unwrap();
+                let h = history(&c, &mut Read::test(&prices), Some("a"), 0, i64::MAX).unwrap();
                 assert_eq!(h[0].events.len(), 1, "{mode} old={old}: {:?}", h[0].events);
                 let closed: Vec<_> = h[0].cycles.iter().filter(|c| !c.open).collect();
                 assert_eq!(closed.len(), 1);
                 assert_eq!(closed[0].credits_used, Some(10.0));
-                let q = crate::quota::quota(&c, &prices, base + 4000).unwrap();
+                let q = crate::quota::quota(&c, &mut Read::test(&prices), base + 4000).unwrap();
                 assert_eq!(q[0].primary.resets_at, Some(new));
                 assert_eq!(q[0].primary.used_pct, Some(1.0));
                 let bounced: (i64, f64, f64) = c
@@ -1293,11 +982,12 @@ mod tests {
                     &tx,
                     &mut WriterState::new("test".into()),
                     &[row(4, 0.0, new + 18000, 12.0)],
+                    &[],
                     &prices,
                 )
                 .unwrap();
                 tx.commit().unwrap();
-                let h = history(&c, &prices, Some("a"), 0, i64::MAX).unwrap();
+                let h = history(&c, &mut Read::test(&prices), Some("a"), 0, i64::MAX).unwrap();
                 assert_eq!(h[0].cycles.iter().filter(|c| !c.open).count(), 2);
             }
         }
@@ -1374,7 +1064,14 @@ mod tests {
             [91_i64 << SEQ_BITS],
         )
         .unwrap();
-        let h = history(&c, &PriceTable::default(), Some("a"), 0, 100).unwrap();
+        let h = history(
+            &c,
+            &mut Read::test(&PriceTable::default()),
+            Some("a"),
+            0,
+            100,
+        )
+        .unwrap();
         let cycles = &h[0].cycles;
         let trend = |end| cycles.iter().find(|c| c.ended_ms == end).unwrap().trend;
         assert_eq!(trend(40), Some("ok"), "160 vs median(100, 300)");

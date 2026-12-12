@@ -38,7 +38,6 @@ impl PurgeState {
 struct Batch {
     rows: Vec<Record>,
     quotas: Vec<QuotaSnapshot>,
-    epochs: Vec<crate::epoch::Command>,
     acks: Vec<SyncSender<()>>,
     stop: bool,
 }
@@ -47,7 +46,6 @@ impl Batch {
         match msg {
             Msg::Rec(row) => self.rows.push(*row),
             Msg::Quota(q) => self.quotas.push(*q),
-            Msg::Epoch(e) => self.epochs.push(*e),
             Msg::Flush(ack) => self.acks.push(ack),
             Msg::Stop => self.stop = true,
         }
@@ -63,8 +61,6 @@ pub(crate) struct Writer {
     pub retention_days: Arc<std::sync::atomic::AtomicU32>,
     pub counters: Arc<Counters>,
     pub state: write::WriterState,
-    pub refusals: Arc<crate::refusals::Aggregator>,
-    pub occupancy: Arc<crate::occupancy::Aggregator>,
     pub prices: Arc<arc_swap::ArcSwap<crate::PriceTable>>,
 }
 
@@ -73,21 +69,19 @@ impl Writer {
         let cycle_share = self.cycle_share.clone();
         let mut saved_checkpoints = None;
         let mut purge = PurgeState::Idle(Instant::now());
-        let mut next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
+        let mut next_checkpoint = Instant::now() + Duration::from_secs(60);
         loop {
-            if Instant::now() >= next_refusals {
-                self.flush_refusals();
-                self.flush_occupancy(false);
+            if Instant::now() >= next_checkpoint {
                 if let Some(source) = cycle_share.get() {
                     source.flush(&self.conn, &mut saved_checkpoints);
                 }
-                next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
+                next_checkpoint = Instant::now() + Duration::from_secs(60);
             }
             // Invariant: the first purge chunk runs before receiving or acknowledging Flush.
             let days = self.retention_days.load(Ordering::Relaxed);
             let next_purge = purge.tick(days, || self.purge(days));
             let wait = next_purge
-                .min(next_refusals)
+                .min(next_checkpoint)
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
             let first = match self.rx.recv_timeout(wait) {
@@ -100,12 +94,7 @@ impl Writer {
                 let n = batch.rows.len() as u64;
                 let prices = self.prices.load_full();
                 let result = self.in_tx(|tx, state| {
-                    if !batch.rows.is_empty() {
-                        write::insert_batch(tx, state, &batch.rows, &prices)?;
-                    }
-                    if !batch.quotas.is_empty() {
-                        write::insert_quota(tx, state, &batch.quotas, &prices)?;
-                    }
+                    write::insert_batch(tx, state, &batch.rows, &batch.quotas, &prices)?;
                     match cycle_share.get() {
                         Some(source) => source.persist(tx, saved_checkpoints.as_ref()),
                         None => Ok(None),
@@ -123,12 +112,7 @@ impl Writer {
                     }
                 }
             }
-            for cmd in batch.epochs {
-                let _ = cmd.reply.send(self.epoch(&cmd.op));
-            }
             if batch.stop || !batch.acks.is_empty() {
-                self.flush_refusals();
-                self.flush_occupancy(true);
                 if let Some(source) = cycle_share.get() {
                     source.flush(&self.conn, &mut saved_checkpoints);
                 }
@@ -147,7 +131,6 @@ impl Writer {
         let mut batch = Batch {
             rows: Vec::with_capacity(self.batch_size),
             quotas: Vec::new(),
-            epochs: Vec::new(),
             acks: Vec::new(),
             stop: false,
         };
@@ -156,7 +139,6 @@ impl Writer {
         while !batch.stop
             && batch.rows.len() + batch.quotas.len() < self.batch_size
             && batch.acks.is_empty()
-            && batch.epochs.is_empty()
         {
             match self.rx.try_recv() {
                 Ok(msg) => batch.take(msg),
@@ -201,47 +183,6 @@ impl Writer {
         result
     }
 
-    /// One reset / undo per transaction, after the records queued before it.
-    fn epoch(&mut self, op: &crate::epoch::Op) -> Result<crate::epoch::Reply, crate::UsageError> {
-        let result = (|| {
-            let tx = self
-                .conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            self.state.refresh(&tx)?;
-            let reply = crate::epoch::apply(&tx, &mut self.state, op)?;
-            tx.commit()?;
-            Ok(reply)
-        })();
-        if result.is_err() {
-            self.state.reset();
-        }
-        result
-    }
-
-    fn flush_refusals(&mut self) {
-        if self.refusals.is_empty() {
-            return;
-        }
-        let rows = self.refusals.take();
-        if let Err(error) =
-            self.in_tx(|tx, state| crate::refusals::upsert_refusals(tx, state, &rows))
-        {
-            tracing::warn!(%error, groups=rows.len(), "refusal write failed; retrying later");
-            self.refusals.restore(rows);
-        }
-    }
-    fn flush_occupancy(&mut self, all: bool) {
-        let rows = self.occupancy.take((!all).then(crate::now_ms));
-        if rows.is_empty() {
-            return;
-        }
-        if let Err(error) =
-            self.in_tx(|tx, state| crate::occupancy::upsert_occupancy(tx, state, &rows))
-        {
-            tracing::warn!(%error, minutes=rows.len(), "occupancy write failed; retrying later");
-            self.occupancy.restore(rows);
-        }
-    }
     fn purge(&mut self, days: u32) -> bool {
         let cutoff = crate::now_ms() - i64::from(days) * 86_400_000;
         match write::purge_step(&mut self.conn, cutoff, PURGE_CHUNK) {
