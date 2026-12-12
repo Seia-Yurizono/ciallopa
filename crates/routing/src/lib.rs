@@ -10,9 +10,9 @@ pub mod session;
 #[cfg(test)]
 use quota::is_cloudflare_challenge;
 pub use quota::{
-    cloudflare_block, is_usage_limit, parse_codex_retry_after, parse_credits, parse_plan,
-    parse_quota, parse_quota_at, parse_quota_event_headers, retry_after_for_429, CloudflareBlock,
-    CreditsHeader,
+    cloudflare_block, is_usage_limit, long_window, parse_codex_retry_after, parse_credits,
+    parse_plan, parse_quota, parse_quota_at, parse_quota_event_headers, retry_after_for_429,
+    CloudflareBlock, CreditsHeader,
 };
 #[cfg(test)]
 use session::bound_session_identity;
@@ -22,9 +22,12 @@ pub use cache::AffinityBinding;
 use cache::SessionCache;
 use ciallopa_core::config::{RebindOn, RoutingConfig, Strategy};
 use ciallopa_core::{
-    Account, AccountId, Outcome, QuotaSnapshot, RouteError, RouteRequest, Router, Selection,
+    Account, AccountId, CooldownReason as ErrKind, CycleShareBaseline, CycleShareHydration,
+    CycleShareSnapshot, ModelCooldown, Outcome, QuotaSnapshot, RouteError, RouteRequest, Router,
+    Selection,
 };
-use std::collections::{HashMap, HashSet};
+use quota::{ms, CycleShareState};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -47,38 +50,6 @@ pub const NOT_FOUND_COOLDOWN: Duration = Duration::from_secs(12 * 3600);
 
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
-/// Failure classes that matter for `rebind-on: quota` (CPA `shouldRebindSessionAffinityOnError`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrKind {
-    Quota,
-    UsageLimit,
-    Auth,
-    ModelUnsupported,
-    NotFound,
-    PaymentRequired,
-    WorkspaceDeactivated,
-    Transient,
-    Overloaded,
-}
-impl ErrKind {
-    fn rebinds(self) -> bool {
-        self != ErrKind::Transient
-    }
-    fn reason(self) -> &'static str {
-        match self {
-            ErrKind::Quota => "rate_limited",
-            ErrKind::UsageLimit => "usage_limit",
-            ErrKind::Auth => "auth",
-            ErrKind::ModelUnsupported => "model_unsupported",
-            ErrKind::NotFound => "not_found",
-            ErrKind::PaymentRequired => "payment_required",
-            ErrKind::WorkspaceDeactivated => "workspace_deactivated",
-            ErrKind::Transient => "transient",
-            ErrKind::Overloaded => "overloaded",
-        }
-    }
-}
-
 /// Quota backoff is remembered after expiry, until success or a manual reset.
 #[derive(Debug, Clone, Copy)]
 enum Failure {
@@ -95,7 +66,7 @@ enum Failure {
 impl Failure {
     fn kind(self) -> ErrKind {
         match self {
-            Self::Quota { .. } => ErrKind::Quota,
+            Self::Quota { .. } => ErrKind::RateLimited,
             Self::UsageLimit { .. } => ErrKind::UsageLimit,
             Self::Auth => ErrKind::Auth,
             Self::ModelUnsupported => ErrKind::ModelUnsupported,
@@ -207,6 +178,9 @@ struct AccountState {
     health: Health,
     models: HashMap<String, Health>,
     quota: Option<QuotaSnapshot>,
+    quota_at: Option<SystemTime>,
+    quota_reset_at: Option<SystemTime>,
+    cycle: Option<CycleShareState>,
     observed_plan: Option<String>,
     observed_models: Option<HashSet<String>>,
     server_streak: u32,
@@ -222,6 +196,10 @@ impl AccountState {
             return false;
         }
         let upgraded = self.observed_plan.is_some() && plan != "free";
+        if self.observed_plan.is_some() {
+            self.quota = None;
+            self.cycle = None;
+        }
         self.observed_plan = Some(plan);
         self.observed_models = None;
         if upgraded {
@@ -230,13 +208,43 @@ impl AccountState {
         }
         true
     }
-    fn apply_quota(&mut self, q: &QuotaSnapshot) -> bool {
-        if q.primary.is_some() || q.secondary.is_some() {
-            self.quota = Some(q.clone());
+    fn stale(&self, at: SystemTime) -> bool {
+        self.quota_reset_at.is_some_and(|reset| at < reset)
+            || self.quota_at.is_some_and(|last| at < last)
+    }
+
+    fn apply_quota(&mut self, q: &QuotaSnapshot, at: SystemTime, now: SystemTime) -> bool {
+        if self.stale(at) {
+            return false;
         }
-        q.plan
+        let changed = q
+            .plan
             .as_deref()
-            .is_some_and(|plan| self.observe_plan(plan))
+            .is_some_and(|plan| self.observe_plan(plan));
+        if q.primary.is_some() || q.secondary.is_some() {
+            if let Some(window) = long_window(q, now) {
+                CycleShareState::observe(&mut self.cycle, window, at, now);
+            }
+            self.quota = Some(q.clone());
+            self.quota_at = Some(at);
+        } else if changed {
+            self.quota_at = Some(at);
+        }
+        changed
+    }
+
+    fn live_cycle(&self, now: SystemTime) -> Option<&CycleShareState> {
+        long_window(self.quota.as_ref()?, now)?;
+        self.cycle.as_ref()
+    }
+
+    fn clear_quota_cooldown(&mut self, now: SystemTime) -> bool {
+        let mut live = self.health.clear_quota(now);
+        self.models.retain(|_, s| {
+            live |= s.clear_quota(now);
+            !matches!(s, Health::Healthy)
+        });
+        live
     }
     fn bump(&mut self, now: SystemTime, attempts: u64, overloaded: u64) {
         let h = hour_of(now);
@@ -420,6 +428,7 @@ impl CpaRouter {
         accounts.iter().any(|a| {
             a.id != *current
                 && eligible(a, &req.exclude, weighted)
+                && !share_exhausted(&st, req, &a.id, now)
                 && blocked(&st, &a.id, &model, now).is_none()
                 && extra(&st, &a.id, now)
         })
@@ -532,6 +541,13 @@ impl CpaRouter {
     }
 }
 
+fn share_exhausted(st: &State, req: &RouteRequest, id: &str, now: SystemTime) -> bool {
+    st.accounts
+        .get(id)
+        .and_then(|a| a.live_cycle(now))
+        .is_some_and(|cycle| cycle.exhausted(req))
+}
+
 /// Error kind of the state that blocks the account the longest.
 fn blocked_kind(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Option<ErrKind> {
     let a = st.accounts.get(id)?;
@@ -577,7 +593,7 @@ fn blocked_by_quota_or_auth(st: &State, a: &Account, model: &str, now: SystemTim
         .models
         .get(model)
         .and_then(Health::failure)
-        .is_some_and(|f| f.kind().rebinds())
+        .is_some_and(|f| f.kind() != ErrKind::Transient)
 }
 
 impl Router for CpaRouter {
@@ -599,22 +615,14 @@ impl Router for CpaRouter {
     }
     fn cooling_until(&self, id: &AccountId) -> Option<SystemTime> {
         let now = (self.clock)();
-        self.lock()
-            .accounts
-            .get(id)?
-            .cooldowns()
-            .filter_map(|s| s.live_until(now))
-            .max()
+        self.lock().accounts.get(id)?.health.live_until(now)
     }
     fn cooling_reason(&self, id: &AccountId) -> Option<&'static str> {
         let now = (self.clock)();
-        self.lock()
-            .accounts
-            .get(id)?
-            .cooldowns()
-            .filter_map(|s| Some((s.live_until(now)?, s.failure()?.kind())))
-            .max_by_key(|(until, _)| *until)
-            .map(|(_, k)| k.reason())
+        let st = self.lock();
+        let health = &st.accounts.get(id)?.health;
+        health.live_until(now)?;
+        Some(health.failure()?.kind().as_str())
     }
     fn is_hard_cooling(&self, id: &AccountId) -> bool {
         let now = (self.clock)();
@@ -630,6 +638,26 @@ impl Router for CpaRouter {
         let now = (self.clock)();
         let model = canonical_model_key(model);
         blocked(&self.lock(), id, &model, now)
+    }
+    fn model_cooldowns(&self, id: &AccountId) -> Vec<ModelCooldown> {
+        let now = (self.clock)();
+        let st = self.lock();
+        let Some(a) = st.accounts.get(id) else {
+            return vec![];
+        };
+        let mut cooldowns: Vec<_> = a
+            .models
+            .iter()
+            .filter_map(|(model, health)| {
+                Some(ModelCooldown {
+                    model: model.clone(),
+                    until_ms: ms(health.live_until(now)?),
+                    reason: health.failure()?.kind(),
+                })
+            })
+            .collect();
+        cooldowns.sort_unstable_by(|a, b| a.model.cmp(&b.model));
+        cooldowns
     }
     fn usable_other(&self, req: &RouteRequest, current: &AccountId, accounts: &[Account]) -> bool {
         self.any_other(req, current, accounts, |_, _, _| true)
@@ -692,13 +720,95 @@ impl Router for CpaRouter {
         let Some(a) = st.accounts.get_mut(id) else {
             return false;
         };
-        let mut live = a.health.clear_quota(now);
-        a.models.retain(|_, s| {
-            live |= s.clear_quota(now);
-            !matches!(s, Health::Healthy)
-        });
-        live
+        a.clear_quota_cooldown(now)
     }
+    fn observe_quota(&self, id: &AccountId, quota: &QuotaSnapshot, at: SystemTime) {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        if st
+            .accounts
+            .entry(id.clone())
+            .or_default()
+            .apply_quota(quota, at, now)
+        {
+            st.plan_generation += 1;
+        }
+    }
+
+    fn reset_account_quota(&self, id: &AccountId, at: SystemTime) -> bool {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        let a = st.accounts.entry(id.clone()).or_default();
+        if a.quota_reset_at.is_some_and(|last| at <= last) {
+            return false;
+        }
+        let cleared = a.clear_quota_cooldown(now);
+        a.quota = None;
+        a.quota_at = None;
+        a.quota_reset_at = Some(at);
+        a.cycle = Some(CycleShareState::reset(at));
+        cleared
+    }
+
+    fn record_key_usage(&self, id: &AccountId, key_label: &str, weight: f64, sent_at: SystemTime) {
+        let mut st = self.lock();
+        let Some(a) = st.accounts.get_mut(id) else {
+            return;
+        };
+        if a.quota_reset_at.is_some_and(|reset| sent_at < reset) {
+            return;
+        }
+        // Before the initial observation there is no distributable delta to attribute.
+        if let Some(cycle) = &mut a.cycle {
+            if ms(sent_at) >= cycle.baseline.baseline_started_ms {
+                cycle.record(key_label, weight);
+            }
+        }
+    }
+
+    fn hydrate_cycle_share(&self, id: &AccountId, data: CycleShareHydration) {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        let a = st.accounts.entry(id.clone()).or_default();
+        let baseline = data.baseline;
+        let start =
+            SystemTime::UNIX_EPOCH + Duration::from_millis(baseline.baseline_started_ms as u64);
+        a.quota_at = Some(start);
+        if baseline.fresh_reset {
+            a.quota_reset_at = Some(start);
+        }
+        let mut cycle = CycleShareState::reset(start);
+        cycle.current_used_pct = baseline.baseline_used_pct;
+        cycle.baseline = baseline;
+        for (label, weight) in data.key_weights {
+            cycle.record(&label, weight);
+        }
+        a.cycle = Some(cycle);
+        if let Some((q, at)) = data.quota {
+            if a.apply_quota(&q, at, now) {
+                st.plan_generation += 1;
+            }
+        }
+    }
+
+    fn cycle_share_snapshot(&self, id: &AccountId) -> Option<CycleShareSnapshot> {
+        let now = (self.clock)();
+        Some(self.lock().accounts.get(id)?.live_cycle(now)?.snapshot())
+    }
+
+    fn cycle_share_baselines(&self) -> BTreeMap<AccountId, CycleShareBaseline> {
+        self.lock()
+            .accounts
+            .iter()
+            .filter_map(|(id, a)| Some((id.clone(), a.cycle.as_ref()?.baseline.clone())))
+            .collect()
+    }
+
+    fn key_share_exhausted(&self, req: &RouteRequest, id: &AccountId) -> bool {
+        let now = (self.clock)();
+        share_exhausted(&self.lock(), req, id, now)
+    }
+
     fn note_attempt(&self, id: &AccountId) {
         let now = (self.clock)();
         self.lock()
@@ -745,6 +855,22 @@ impl Router for CpaRouter {
                     health.expire(now);
                 }
             }
+        }
+        let before = cands.len();
+        cands.retain(|a| !share_exhausted(&st, req, &a.id, now));
+        // Confirmed model incompatibility cannot be fixed by waiting for quota.
+        if cands.len() < before
+            && cands.iter().all(|a| {
+                st.accounts
+                    .get(&a.id)
+                    .and_then(|a| a.models.get(&model))
+                    .is_some_and(|m| {
+                        m.live_until(now).is_some()
+                            && matches!(m.failure(), Some(Failure::ModelUnsupported))
+                    })
+            })
+        {
+            return Err(RouteError::KeyQuotaShareExhausted);
         }
         let mut earliest: Option<(SystemTime, &AccountId)> = None;
         let available: Vec<&Account> = cands
@@ -845,6 +971,7 @@ impl Router for CpaRouter {
         let bind = |st: &mut State, id: &str| keys.bind(&mut st.cache, id, now);
         let preserve = |st: &State, id: &str| {
             preserve_quota
+                && !share_exhausted(st, req, id, now)
                 && by_id
                     .get(id)
                     .is_some_and(|a| !blocked_by_quota_or_auth(st, a, &model, now))
@@ -919,9 +1046,20 @@ impl Router for CpaRouter {
             ..
         } = &mut *st;
         let a = accounts.entry(account.clone()).or_default();
+        let at = req.attempt_at.unwrap_or(now);
+        if matches!(
+            outcome,
+            Outcome::RateLimited {
+                usage_limit: true,
+                ..
+            }
+        ) && a.stale(at)
+        {
+            return;
+        }
         let kind = match outcome {
             Outcome::Success { quota } => {
-                if quota.as_ref().is_some_and(|q| a.apply_quota(q)) {
+                if quota.as_ref().is_some_and(|q| a.apply_quota(q, at, now)) {
                     *plan_generation += 1;
                 }
                 if !a.on_success(&model, req.attempt_at) {
@@ -934,7 +1072,7 @@ impl Router for CpaRouter {
                 usage_limit,
                 quota,
             } => {
-                if quota.as_ref().is_some_and(|q| a.apply_quota(q)) {
+                if quota.as_ref().is_some_and(|q| a.apply_quota(q, at, now)) {
                     *plan_generation += 1;
                 }
                 if *usage_limit {
@@ -959,7 +1097,7 @@ impl Router for CpaRouter {
                         .entry(model)
                         .or_default()
                         .on_rate_limit(now, *retry_after, false);
-                    Some(ErrKind::Quota)
+                    Some(ErrKind::RateLimited)
                 }
             }
             Outcome::AuthFailed => {
@@ -1057,7 +1195,9 @@ impl Router for CpaRouter {
         let Some(keys) = keys else {
             return;
         };
-        if kind.is_some_and(|k| cfg.session_affinity_rebind_on == RebindOn::Quota && !k.rebinds()) {
+        if kind.is_some_and(|k| {
+            cfg.session_affinity_rebind_on == RebindOn::Quota && k == ErrKind::Transient
+        }) {
             return;
         }
         for key in keys.reported_keys() {

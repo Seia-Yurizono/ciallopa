@@ -156,7 +156,8 @@ impl<T: Transport> Loop<'_, T> {
                         (_, Some(code)) => errors::network(code),
                     }));
                 }
-                Err(_) => {
+                Err(RouteError::KeyQuotaShareExhausted) => return Err(best.on_key_cap(last_net)),
+                Err(RouteError::NoAccounts) => {
                     let code = if accounts.is_empty() {
                         "no_account"
                     } else {
@@ -328,6 +329,16 @@ impl<T: Transport> Loop<'_, T> {
                                 quota: ciallopa_routing::parse_quota(headers),
                             },
                         );
+                        // A WS upgrade may be the first live quota observation. No turn
+                        // has been sent yet, so reselect before accepting this connection.
+                        if status == StatusCode::SWITCHING_PROTOCOLS.as_u16()
+                            && self.st.router.key_share_exhausted(self.route, &id)
+                        {
+                            if others_usable(self.st, &accounts, self.route, &id) {
+                                self.route.exclude.push(id);
+                            }
+                            continue 'select;
+                        }
                         self.record(&id, "http", |a| {
                             a.status = Some(status);
                             a.action = Next::Ok.into();
@@ -388,8 +399,18 @@ impl<T: Transport> Loop<'_, T> {
                         headers,
                         body,
                     } => {
-                        if let Some(plan) = ciallopa_routing::parse_plan(&headers) {
-                            self.st.router.observe_plan(&id, &plan);
+                        // RateLimited already carries its snapshot into report under the cooldown lock.
+                        if !matches!(
+                            seen,
+                            Seen::Refused(Refusal::Account(Outcome::RateLimited { .. }))
+                        ) {
+                            if let Some(quota) = ciallopa_routing::parse_quota(&headers) {
+                                self.st.router.observe_quota(
+                                    &id,
+                                    &quota,
+                                    self.route.attempt_at.expect("dial started"),
+                                );
+                            }
                         }
                         let cooled = self.report(&id, status, &headers, &seen, others);
                         self.record(&id, "http", |a| {
@@ -559,7 +580,7 @@ impl<T: Transport> Loop<'_, T> {
                 let secs = self
                     .st
                     .router
-                    .cooling_until(id)
+                    .model_cooling_until(id, &self.route.model)
                     .and_then(|t| t.duration_since(SystemTime::now()).ok())
                     .map(|d| d.as_secs() + 1)
                     .unwrap_or(0);
@@ -597,6 +618,10 @@ impl Candidate {
 struct Best(Option<Candidate>);
 
 impl Best {
+    fn on_key_cap(self, last_net: Option<&'static str>) -> Response {
+        self.or(|| last_net.map_or_else(errors::key_account_cap, errors::network))
+    }
+
     fn offer(&mut self, candidate: Candidate, preference: FinalError) {
         if preference == FinalError::Latest
             || self.0.as_ref().is_none_or(|old| old.rank <= candidate.rank)
@@ -656,6 +681,26 @@ mod tests {
             &HeaderMap::new(),
             Bytes::from(format!(r#"{{"error":{{"type":"{code}"}}}}"#)),
         )
+    }
+
+    #[test]
+    fn key_cap_is_local_and_never_replaces_a_real_attempt_error() {
+        let local = Best::default().on_key_cap(None);
+        assert_eq!(local.status(), 429);
+        let meta = local
+            .extensions()
+            .get::<errors::ErrMeta>()
+            .expect("local error metadata");
+        assert_eq!(meta.source, "local");
+        assert_eq!(meta.code, "key_account_cap");
+        assert_eq!(
+            Best::default().on_key_cap(Some("header_timeout")).status(),
+            504
+        );
+        for status in [404, 503] {
+            let best = Best(Some(candidate(status, "upstream")));
+            assert_eq!(best.on_key_cap(Some("header_timeout")).status(), status);
+        }
     }
 
     #[test]

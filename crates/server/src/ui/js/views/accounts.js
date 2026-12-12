@@ -301,6 +301,8 @@ Views.accounts = (() => {
           {time: fmt.time(a.cooling_until_ms)})},
         fmt.dur((a.cooling_until_ms - Date.now()) / 1000)));
     }
+    const partial = AccDetail.modelCooldownNote(a);
+    const note = partial ? h("div", {class: "c-sub muted trunc", title: partial}, partial) : null;
     const qcellS = qcell(ws.s, qq, t("accounts.w.5h"), true);
     const qcellL = qcell(ws.l, qq, t("accounts.w.week"), !ws.s);
     const cr = M.crText(qq && qq.credits);
@@ -314,7 +316,7 @@ Views.accounts = (() => {
       rowMenu(a.id, more);
     });
     Core.fill(row,
-      h("div", "c-who", UI.dot(kind === "off" ? "off" : kind, AccDetail.statusLabel(a.status)), h("div", "acc-who", name, sub)),
+      h("div", "c-who", UI.dot(kind === "off" ? "off" : kind, AccDetail.statusLabel(a.status)), h("div", "acc-who", name, sub, note)),
       qcellS, qcellL,
       h("div", "c-mini", h("span", "c-mini-label", t("accounts.col.miniShort")), AccHistory.mini(hist, AccHistory.wins(qq), M.nameOf(a))),
       useCell(a), cardCell(a),
@@ -376,7 +378,7 @@ Views.accounts = (() => {
       {label: t("accounts.menu.details"), icon: "panel", onSelect: () => openDetail(id, anchor)},
       {label: t("accounts.act.refreshQuota"), icon: "refresh", onSelect: busyRow(t("accounts.act.refreshQuota"),
           () => AccDetail.refreshQuota(a, env))},
-      a.status === "cooling" ? {label: t("accounts.act.clearCooldown"), icon: "clock",
+      (a.status === "cooling" || AccDetail.modelCooldownNote(a)) ? {label: t("accounts.act.clearCooldown"), icon: "clock",
         onSelect: busyRow(t("accounts.act.clearCooldown"), () => AccDetail.clearCooldown(a, env))} : null,
       W && a.status !== "token_invalid" ? {label: a.disabled ? t("accounts.act.enable") : t("accounts.act.disable"), icon: a.disabled ?
           "check" : "x",

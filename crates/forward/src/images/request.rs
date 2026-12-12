@@ -263,7 +263,7 @@ pub(super) fn out_headers(
     for (k, v) in client.iter() {
         if matches!(
             k.as_str(),
-            "content-type" | "content-encoding" | "content-length" | "accept"
+            "content-type" | "content-encoding" | "content-length" | "accept" | "accept-encoding"
         ) {
             continue;
         }
@@ -301,6 +301,18 @@ pub(super) fn out_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_images_do_not_request_compressed_usage_json() {
+        let mut client = HeaderMap::new();
+        client.insert(
+            "accept-encoding",
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+        let headers = out_headers(&Default::default(), &client, false);
+        assert!(!headers.contains_key("accept-encoding"));
+        assert_eq!(headers["accept"], "application/json");
+    }
 
     #[test]
     fn edit_form_to_json() {

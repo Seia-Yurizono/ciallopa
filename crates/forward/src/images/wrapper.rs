@@ -13,7 +13,7 @@ use crate::{
 use crate::{session_route, AppState};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -38,6 +38,7 @@ pub(super) async fn run(
     headers: HeaderMap,
     body: Bytes,
     kind: Kind,
+    key: &crate::Key,
     trk: &mut Option<Tracker>,
 ) -> Response {
     if !st.config.load().images.enabled {
@@ -129,7 +130,7 @@ pub(super) async fn run(
         } else {
             "/codex/images/generations"
         };
-        let mut route = session_route(&headers, None);
+        let mut route = session_route(&headers, None, key);
         route.model = base_model.clone();
         let ob = Outbound {
             method: Method::POST,
@@ -139,6 +140,7 @@ pub(super) async fn run(
             route,
             expect_sse: false,
             decode_response: false,
+            tier: crate::usage::request_tier(json_body.as_ref()),
         };
         return match crate::attempt::send_tracked(&st, ob, trk).await {
             Ok(c) => crate::http::pump::stream_back_tracked(&st, c, trk.take(), false, true),
@@ -185,7 +187,7 @@ pub(super) async fn run(
     }
     let main_model = st.config.load().images.main_model.clone();
     let req = responses_request(&main_model, &prompt, &images, tool);
-    let mut route = session_route(&headers, None);
+    let mut route = session_route(&headers, None, key);
     route.model = main_model;
     let ob = Outbound {
         method: Method::POST,
@@ -195,13 +197,37 @@ pub(super) async fn run(
         route,
         expect_sse: false,
         decode_response: false,
+        tier: ciallopa_usage::Tier::Standard,
     };
     let c = match crate::attempt::send_tracked(&st, ob, trk).await {
         Ok(c) if c.resp.status().is_success() => c,
         Ok(c) => return crate::http::pump::stream_back_tracked(&st, c, trk.take(), false, true),
         Err(r) => return r,
     };
-    let events = sse_events(c.resp, c.idle);
+    let router = st.router.clone();
+    let events = sse_events(c.resp, c.idle).inspect_ok(move |event| {
+        let attribution = crate::usage::Attribution {
+            router: router.as_ref(),
+            account: &c.account,
+            route: &c.route,
+            tier: c.tier,
+        };
+        match event.get("type").and_then(Value::as_str) {
+            Some("response.completed" | "response.incomplete") => {
+                if let Some(response) = event.get("response") {
+                    attribution.response(response);
+                }
+            }
+            Some("codex.rate_limits") => {
+                if let Some(h) =
+                    ciallopa_routing::parse_quota_event_headers(event.to_string().as_bytes())
+                {
+                    attribution.quota(&h);
+                }
+            }
+            _ => {}
+        }
+    });
     if stream {
         stream_images(&st, events, kind, response_format, trk.take())
     } else {
@@ -256,6 +282,16 @@ impl Collector {
             Some(ty @ ("response.completed" | "response.incomplete")) => {
                 let incomplete = ty == "response.incomplete";
                 Some(self.complete(event, incomplete, trk)?)
+            }
+            Some("codex.rate_limits") => {
+                if let Some(tracker) = trk.as_mut() {
+                    if let Some(headers) =
+                        ciallopa_routing::parse_quota_event_headers(event.to_string().as_bytes())
+                    {
+                        tracker.quota(&headers);
+                    }
+                }
+                None
             }
             Some("response.failed" | "error") => {
                 let code = errors::event_code(&event);
@@ -318,6 +354,9 @@ impl Collector {
                 );
             }
             return Ok(ImageStep::NoImage);
+        }
+        if let (Some(t), Some(response)) = (trk.as_mut(), event.get("response")) {
+            t.response_usage(response);
         }
         let created = event
             .pointer("/response/created_at")

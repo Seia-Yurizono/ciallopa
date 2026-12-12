@@ -23,7 +23,7 @@ const RequestsModel = (() => {
   const TIERS = ["priority", "flex", "standard", "dg"];
   const CHOICES = {foutcome: OUTCOMES, fclass: CLASSES, fsrc: SOURCES, ftier: TIERS};
   // Next steps the UI knows how to perform (backend `next`); others are ignored.
-  const NEXT = ["refresh_quota", "account", "cooldown", "attempts", "egress", "accounts", "new_session", "detail"];
+  const NEXT = ["refresh_quota", "account", "cooldown", "attempts", "egress", "accounts", "keys", "new_session", "detail"];
   const RECORD_ID = /^[0-9a-f]{16}$/;
 
   const emptyFilters = () => Object.fromEntries(FILTERS.map(k => [k, ""]));
@@ -204,14 +204,15 @@ const RequestsModel = (() => {
 
   // Usable next steps of a row: known keys, in backend order. `detail` / `new_session` are not
   // buttons (detail is the row itself, new_session is explained in the conclusion).
-  const nextSteps = r => (r.next || []).filter(k => NEXT.includes(k) && k !== "detail" && k !== "new_session");
+  const nextSteps = r => (r.next || []).map(k => k === "/ui/keys" ? "keys" : k)
+    .filter(k => NEXT.includes(k) && k !== "detail" && k !== "new_session");
 
   // Where a next step goes: {view, hash} for another page, "detail" / "attempts" inside this one.
   // 刷新额度 opens the account on the Accounts page (its normal refresh button); never a reset card.
   function nextTarget(k, r) {
     const acc = r && r.account ? "acc=" + encodeURIComponent(r.account) : "";
     if (k === "refresh_quota" || k === "account" || k === "cooldown") return {view: "accounts", hash: acc};
-    if (k === "accounts") return {view: "accounts", hash: ""};
+    if (k === "accounts" || k === "keys") return {view: k, hash: ""};
     if (k === "egress") return {view: "settings", hash: "network"};
     if (k === "attempts") return {inPage: "attempts"};
     return {inPage: "detail"};

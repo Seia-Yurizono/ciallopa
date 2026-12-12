@@ -115,6 +115,8 @@ pub struct SessionInfo {
 /// Input to `Router::select`.
 #[derive(Debug, Clone, Default)]
 pub struct RouteRequest {
+    pub client_key_label: Option<std::sync::Arc<str>>,
+    pub quota_share_percent: Option<u8>,
     pub model: String,
     pub session: SessionInfo,
     /// Accounts already tried in this request (failover within one request).
@@ -145,6 +147,81 @@ pub struct QuotaSnapshot {
     pub secondary: Option<QuotaWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+}
+
+/// Persist by account id. During an explicit reset, the next window is still unknown.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CycleShareBaseline {
+    pub window_minutes: u32,
+    pub resets_at_ms: i64,
+    pub baseline_used_pct: f64,
+    pub baseline_started_ms: i64,
+    pub fresh_reset: bool,
+}
+
+/// Startup only. Weights are sums of completed requests since baseline_started_ms.
+/// The quota timestamp is the start of the observation, not the time of hydration.
+#[derive(Debug)]
+pub struct CycleShareHydration {
+    pub baseline: CycleShareBaseline,
+    pub quota: Option<(QuotaSnapshot, SystemTime)>,
+    pub key_weights: std::collections::BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CycleShareSnapshot {
+    pub window_minutes: u32,
+    pub resets_at_ms: i64,
+    pub baseline_used_pct: f64,
+    pub current_used_pct: f64,
+    pub distributable_pct: f64,
+    pub baseline_started_ms: i64,
+    pub keys: Vec<CycleShareKeyUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CycleShareKeyUsage {
+    pub label: String,
+    /// Fraction in [0, 1]. used_pct is in percentage points of the account window.
+    pub weight_share: f64,
+    pub used_pct: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CooldownReason {
+    RateLimited,
+    UsageLimit,
+    Auth,
+    ModelUnsupported,
+    NotFound,
+    PaymentRequired,
+    WorkspaceDeactivated,
+    Transient,
+    Overloaded,
+}
+
+impl CooldownReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::UsageLimit => "usage_limit",
+            Self::Auth => "auth",
+            Self::ModelUnsupported => "model_unsupported",
+            Self::NotFound => "not_found",
+            Self::PaymentRequired => "payment_required",
+            Self::WorkspaceDeactivated => "workspace_deactivated",
+            Self::Transient => "transient",
+            Self::Overloaded => "overloaded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelCooldown {
+    pub model: String,
+    pub until_ms: i64,
+    pub reason: CooldownReason,
 }
 
 /// Result of one upstream attempt, reported by forwarding to the router.

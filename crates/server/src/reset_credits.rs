@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
 const LIST_PATH: &str = "/wham/rate-limit-reset-credits";
@@ -1118,24 +1118,26 @@ async fn consume_locked(
         http,
         body: payload,
     } = classify(res);
-    let was_reset = code == Some(ConsumeCode::Reset);
+    let was_reset = status == ConsumeStatus::Done && code == Some(ConsumeCode::Reset);
     let was_redeemed = code == Some(ConsumeCode::AlreadyRedeemed);
+    let mut extra = json!({});
+    if was_reset {
+        let cleared = st
+            .router
+            .reset_account_quota(&account.to_string(), SystemTime::now());
+        tracing::info!(%account, cleared, "reset credit used: quota invalidated");
+        extra["cooldown_cleared"] = json!(cleared);
+        flush_cycle_shares(st).await;
+    }
     if let Err(e) = rec.reset_finish(row, outcome).await {
         tracing::warn!(error = %e, "reset consume log write failed");
     }
-    // Refresh credits (and fetch the usage windows) after any definitive answer.
-    let mut extra = json!({});
-    if status == ConsumeStatus::Done && was_reset {
-        // The upstream reset clears usage-limit cooldowns. Per-model rate-limit and capacity
-        // cooldowns and other cooldowns stay.
-        let cleared = st.router.clear_quota_cooldown(&account.to_string());
-        tracing::info!(%account, cleared, "reset credit used: usage-limit cooldown cleared");
-        extra["cooldown_cleared"] = json!(cleared);
-    }
+    // Refresh credits (and fetch the usage windows) after a definitive answer.
     if status == ConsumeStatus::Done {
         let entry = refresh_account(st, rc, account).await;
         extra["reset_credits"] = json!(entry);
         if was_reset || was_redeemed {
+            let query = UsageQuery::start(st);
             if let Ok((200..=299, b)) = upstream_req(
                 st,
                 account,
@@ -1147,9 +1149,8 @@ async fn consume_locked(
             .await
             {
                 if let Ok(v) = serde_json::from_str::<Value>(&b) {
-                    if let Some(plan) = v.get("plan_type").and_then(Value::as_str) {
-                        st.router.observe_plan(&account.to_string(), plan);
-                    }
+                    let by = if auto { "auto" } else { QUOTA_MANUAL };
+                    query.sync(st, account, by, &v).await;
                     rc.note_usage(account, &v);
                     if was_redeemed {
                         let (_, allowed, reached) = usage_extras(&v);
@@ -1159,12 +1160,6 @@ async fn consume_locked(
                         }
                     }
                     extra["rate_limit"] = v.get("rate_limit").cloned().unwrap_or(Value::Null);
-                    if let Some(q) = usage_to_quota(&v, now_ms() / 1000) {
-                        let by = if auto { "auto" } else { QUOTA_MANUAL };
-                        if !rec.observe_quota(account, by, q) {
-                            tracing::warn!(%account, "post-consume quota snapshot dropped (usage queue full)");
-                        }
-                    }
                 }
             }
         }
@@ -1197,13 +1192,65 @@ const QUOTA_REFRESH_PARALLEL: usize = 4;
 /// Observer stored with snapshots read on request (`observed_by`).
 pub const QUOTA_MANUAL: &str = "manual";
 
+struct UsageQuery {
+    started_at: SystemTime,
+    record_id: Option<i64>,
+}
+
+impl UsageQuery {
+    fn start(st: &AppState) -> Self {
+        let started_at = SystemTime::now();
+        Self {
+            started_at,
+            record_id: st
+                .usage
+                .as_ref()
+                .map(|rec| rec.ids.next_at_time(started_at)),
+        }
+    }
+
+    async fn sync(self, st: &AppState, account: &str, by: &str, v: &Value) -> Option<QuotaObs> {
+        let decoded = usage_to_quota(v, now_ms() / 1000);
+        let plan_only = || {
+            Some(QuotaObs {
+                plan: Some(v.get("plan_type")?.as_str()?.to_string()),
+                ..Default::default()
+            })
+        };
+        if let Some(q) = decoded.clone().or_else(plan_only) {
+            st.router
+                .observe_quota(&account.to_string(), &q.routing_snapshot(), self.started_at);
+            if let (Some(rec), Some(id)) = (&st.usage, self.record_id) {
+                if !rec.observe_quota_with_id(id, account, by, q) {
+                    tracing::warn!(%account, "quota snapshot dropped (usage queue full)");
+                }
+            }
+            flush_cycle_shares(st).await;
+        }
+        decoded
+    }
+}
+
+async fn flush_cycle_shares(st: &AppState) {
+    if let Some(rec) = st.usage.clone() {
+        match tokio::task::spawn_blocking(move || rec.flush_blocking()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "cycle share flush failed"),
+            Err(error) => tracing::warn!(%error, "cycle share flush task failed"),
+        }
+    }
+}
+
 /// `GET /wham/usage` (codex-rs `backend-client` `get_rate_limits`) → snapshot. Windows map like
 /// the `x-codex-{primary,secondary}-*` headers: primary = short window, secondary = weekly.
 pub fn usage_to_quota(v: &Value, now_s: i64) -> Option<QuotaObs> {
     let rl = v.get("rate_limit").filter(|r| r.is_object())?;
     let win = |k: &str| {
         let w = rl.get(k).filter(|w| w.is_object())?;
-        let pct = w.get("used_percent").and_then(Value::as_f64)?;
+        let pct = w
+            .get("used_percent")
+            .and_then(Value::as_f64)
+            .filter(|p| (0.0..=100.0).contains(p))?;
         let reset = w
             .get("reset_at")
             .and_then(Value::as_i64)
@@ -1211,7 +1258,7 @@ pub fn usage_to_quota(v: &Value, now_s: i64) -> Option<QuotaObs> {
             .or_else(|| {
                 w.get("reset_after_seconds")
                     .and_then(Value::as_i64)
-                    .map(|a| now_s + a)
+                    .and_then(|a| now_s.checked_add(a))
             });
         let mins = w
             .get("limit_window_seconds")
@@ -1309,6 +1356,7 @@ async fn quota_refresh_account(st: &AppState, rc: &ResetCredits, account: &str) 
         tracing::warn!(%account, kind, ?status, %message, "quota refresh failed");
         json!({"account": account, "ok": false, "error": {"kind": kind, "status": status, "message": message}})
     };
+    let query = UsageQuery::start(st);
     match upstream_req(
         st,
         account,
@@ -1321,19 +1369,11 @@ async fn quota_refresh_account(st: &AppState, rc: &ResetCredits, account: &str) 
     {
         Ok((200..=299, body)) => {
             let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            if let Some(plan) = v.get("plan_type").and_then(Value::as_str) {
-                st.router.observe_plan(&account.to_string(), plan);
-            }
-            let Some(q) = usage_to_quota(&v, now_ms() / 1000) else {
+            let Some(q) = query.sync(st, account, QUOTA_MANUAL, &v).await else {
                 return fail("decode", None, "no rate_limit windows in the answer".into());
             };
             rc.note_usage(account, &v);
             let (cards, allowed, reached) = usage_extras(&v);
-            if let Some(rec) = &st.usage {
-                if !rec.observe_quota(account, QUOTA_MANUAL, q.clone()) {
-                    tracing::warn!(%account, "quota snapshot dropped (usage queue full)");
-                }
-            }
             // Clear usage-limit cooldowns when upstream confirms quota recovery, as after a
             // reset-credit consume. Per-model rate-limit and capacity cooldowns and other
             // cooldowns stay. Both flags must be present.

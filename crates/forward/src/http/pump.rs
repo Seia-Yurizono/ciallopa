@@ -3,7 +3,7 @@ use crate::classify::{classify, Class, Terminal};
 use crate::errors;
 use crate::headers::downstream_headers;
 use crate::sse::{Frame, Framer};
-use crate::usage::{End, StreamObservation, Tracker};
+use crate::usage::{Attribution, End, StreamObservation, Tracker};
 use crate::AppState;
 use axum::body::Body;
 use axum::response::Response;
@@ -11,7 +11,6 @@ use bytes::Bytes;
 use ciallopa_core::{AccountId, Outcome, RouteRequest};
 use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
-use std::sync::Arc;
 use std::time::Duration;
 
 // Images have their own event vocabulary and must not use Responses terminal policy.
@@ -53,6 +52,7 @@ pub(crate) fn stream_back_tracked(
         status,
         headers,
         c.route,
+        c.tier,
         c.account,
         Bytes::new(),
         Up::Live(c.resp.bytes_stream().boxed()),
@@ -141,22 +141,34 @@ impl ResponsesObserver {
         trk: &mut Option<Tracker>,
         observed: &mut u64,
         late_overload: &Outcome,
+        attribution: &Attribution<'_>,
     ) -> Option<Outcome> {
         let text = String::from_utf8_lossy(event);
         let data = crate::sse::data(text.as_bytes()).unwrap_or_default();
         let ty = crate::usage::event_type(&data);
         if let Some(ty) = ty.as_deref() {
-            if *observed > 0 {
+            let in_prelude = *observed > 0;
+            if in_prelude {
                 *observed -= 1;
             } else {
                 self.progress.event(ty);
             }
-            if crate::usage::is_terminal_type(ty) {
-                self.seen = Seen::Terminal;
+            if ty == "codex.rate_limits" {
+                if let Some(h) = ciallopa_routing::parse_quota_event_headers(data.as_bytes()) {
+                    if !in_prelude {
+                        attribution.quota(&h);
+                    }
+                    if let Some(t) = trk.as_mut() {
+                        t.quota(&h);
+                    }
+                }
             }
-        }
-        if let Some(t) = trk.as_mut() {
-            t.sse_event(&data, ty.as_deref());
+            if self.seen == Seen::Open {
+                Tracker::sse_event(trk, &data, ty, attribution);
+                if crate::usage::is_terminal_type(ty) {
+                    self.seen = Seen::Terminal;
+                }
+            }
         }
         if !self.account_reported
             && matches!(
@@ -188,6 +200,7 @@ impl ResponsesObserver {
         trk: &mut Option<Tracker>,
         observed: &mut u64,
         late_overload: &Outcome,
+        attribution: &Attribution<'_>,
     ) -> (Bytes, Option<Outcome>) {
         let pending = self.large.len().max(self.framer.buffered_len());
         let skip = pending.saturating_add(chunk.len()) > OBSERVATION_MAX;
@@ -210,7 +223,8 @@ impl ResponsesObserver {
             let (bytes, rewritten) = match frame {
                 Frame::Event(event) => {
                     if !skip {
-                        let outcome = self.on_event(&event, trk, observed, late_overload);
+                        let outcome =
+                            self.on_event(&event, trk, observed, late_overload, attribution);
                         report = report.or(outcome);
                     }
                     match crate::sse::rewrite_rejection(&event) {
@@ -223,7 +237,8 @@ impl ResponsesObserver {
                         self.large.extend_from_slice(&bytes);
                         if boundary {
                             let event = self.large.split().freeze();
-                            let outcome = self.on_event(&event, trk, observed, late_overload);
+                            let outcome =
+                                self.on_event(&event, trk, observed, late_overload, attribution);
                             report = report.or(outcome);
                         }
                     } else {
@@ -274,8 +289,9 @@ impl ResponsesObserver {
 
 enum Observer {
     Passthrough,
+    Json(bytes::BytesMut),
     Responses(ResponsesObserver),
-    Images(crate::image_events::ImageErrors, HeaderMap),
+    Images(crate::image_events::ImageEvents, HeaderMap),
 }
 
 impl Observer {
@@ -393,20 +409,30 @@ fn finish(observer: &Observer, end: &BodyEnd) -> Finish {
     result
 }
 
-struct BodyPump {
+struct BodyPump<'a> {
     up: Up,
     observer: Observer,
     trk: Option<Tracker>,
-    router: Arc<dyn ciallopa_core::Router>,
-    route: RouteRequest,
-    account: AccountId,
+    router: &'a dyn ciallopa_core::Router,
+    route: &'a RouteRequest,
+    tier: ciallopa_usage::Tier,
+    account: &'a AccountId,
     late_overload: Outcome,
     upstream_request_id: Option<String>,
     status: StatusCode,
     idle: Duration,
 }
 
-impl BodyPump {
+impl<'a> BodyPump<'a> {
+    fn attribution(&self) -> Attribution<'a> {
+        Attribution {
+            router: self.router,
+            account: self.account,
+            route: self.route,
+            tier: self.tier,
+        }
+    }
+
     async fn send_chunk(
         &mut self,
         tx: &crate::downstream::ObsTx,
@@ -425,10 +451,21 @@ impl BodyPump {
             }
         }
         let awaiting_content = self.trk.as_ref().is_some_and(|t| t.rec.ttft_ms.is_none());
+        let attribution = self.attribution();
         let (out, report) = match &mut self.observer {
+            Observer::Json(buf) => {
+                if buf.len().saturating_add(chunk.len()) <= JSON_MAX {
+                    buf.extend_from_slice(&chunk);
+                } else {
+                    self.observer = Observer::Passthrough;
+                }
+                (chunk, None)
+            }
             Observer::Passthrough => (chunk, None),
             Observer::Images(events, headers) => {
-                if let (Some(error), Some(t)) = (events.feed(&chunk), self.trk.as_mut()) {
+                let error =
+                    events.observe(&chunk, |data| attribution.json(data, self.trk.as_mut()));
+                if let (Some(error), Some(t)) = (error, self.trk.as_mut()) {
                     t.meta_err(&errors::ErrMeta {
                         source: errors::SRC_STREAM,
                         code: errors::sse_block_code(&error.event)
@@ -447,11 +484,17 @@ impl BodyPump {
                 if !prefix {
                     observer.progress.activity();
                 }
-                observer.on_chunk(chunk, &mut self.trk, &mut observed, &self.late_overload)
+                observer.on_chunk(
+                    chunk,
+                    &mut self.trk,
+                    &mut observed,
+                    &self.late_overload,
+                    &attribution,
+                )
             }
         };
         if let Some(outcome) = report {
-            self.router.report(&self.route, &self.account, &outcome);
+            self.router.report(self.route, self.account, &outcome);
         }
         if self.status.as_u16() >= 400 {
             if let Some(t) = self.trk.as_mut() {
@@ -473,21 +516,24 @@ impl BodyPump {
                 progress.warn(
                     "sse",
                     reason,
-                    &self.account,
+                    self.account,
                     self.upstream_request_id.as_deref(),
                     self.trk.as_ref(),
                 );
             } else {
-                tracing::warn!(account = %ciallopa_core::a(&self.account), record_id = self.trk.as_ref().map(Tracker::record_id), upstream_request_id = self.upstream_request_id.as_deref(), "upstream stream idle timeout");
+                tracing::warn!(account = %ciallopa_core::a(self.account), record_id = self.trk.as_ref().map(Tracker::record_id), upstream_request_id = self.upstream_request_id.as_deref(), "upstream stream idle timeout");
             }
         }
         if let Some(outcome) = &result.router {
-            self.router.report(&self.route, &self.account, outcome);
+            self.router.report(self.route, self.account, outcome);
         }
     }
 
     async fn end(mut self, tx: &crate::downstream::ObsTx, end: BodyEnd) {
         let eof = matches!(end, BodyEnd::Eof);
+        if let (true, Observer::Json(bytes)) = (eof, &self.observer) {
+            self.attribution().json(bytes, self.trk.as_mut());
+        }
         let mut result = finish(&self.observer, &end);
         if let End::Failed { message, .. } = &mut result.record {
             if matches!(end, BodyEnd::Idle) {
@@ -562,6 +608,7 @@ pub(crate) fn stream_body(
     status: StatusCode,
     headers: HeaderMap,
     route: RouteRequest,
+    tier: ciallopa_usage::Tier,
     account: AccountId,
     prefix: Bytes,
     up: Up,
@@ -602,25 +649,41 @@ pub(crate) fn stream_body(
         Observation::Responses(progress) => {
             Observer::Responses(ResponsesObserver::new(progress, account_reported))
         }
-        Observation::Images if trk.is_some() => {
-            Observer::Images(crate::image_events::ImageErrors::default(), headers.clone())
+        Observation::Http
+            if status.is_success()
+                && route.client_key_label.is_some()
+                && (!route.model.is_empty() || super::exchange::is_json(&headers)) =>
+        {
+            Observer::Json(bytes::BytesMut::new())
+        }
+        Observation::Images if trk.is_some() || route.client_key_label.is_some() => {
+            let events = if route.client_key_label.is_some() {
+                crate::image_events::ImageEvents::with_usage()
+            } else {
+                crate::image_events::ImageEvents::default()
+            };
+            Observer::Images(events, headers.clone())
         }
         _ => Observer::Passthrough,
     };
-    let pump = BodyPump {
-        up,
-        observer,
-        trk,
-        router: st.router.clone(),
-        route,
-        account,
-        late_overload: overload_outcome(st, false, None),
-        upstream_request_id,
-        status,
-        idle,
-    };
-    let body = crate::downstream::observed(st.upstream.drain.clone(), link, move |tx| {
-        pump.run(tx, prefix)
+    let router = st.router.clone();
+    let late_overload = overload_outcome(st, false, None);
+    let body = crate::downstream::observed(st.upstream.drain.clone(), link, move |tx| async move {
+        BodyPump {
+            up,
+            observer,
+            trk,
+            router: router.as_ref(),
+            tier,
+            route: &route,
+            account: &account,
+            late_overload,
+            upstream_request_id,
+            status,
+            idle,
+        }
+        .run(tx, prefix)
+        .await;
     });
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -637,6 +700,7 @@ pub(crate) fn stream_body(
     response
 }
 
+pub(crate) const JSON_MAX: usize = 20 << 20;
 const OBSERVATION_MAX: usize = 8 << 20;
 
 /// Missing/unknown Content-Type uses the SSE hint; explicit JSON/text/HTML/XML wins.
@@ -695,6 +759,7 @@ pub(crate) fn shutdown_failed_event() -> serde_json::Value {
 #[cfg(test)]
 mod stream_lifecycle_tests {
     use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn body_drop_cancels_an_idle_producer() {
@@ -780,7 +845,7 @@ mod finish_tests {
                     Observer::Responses(responses),
                     Observer::Passthrough,
                     Observer::Images(
-                        crate::image_events::ImageErrors::default(),
+                        crate::image_events::ImageEvents::default(),
                         HeaderMap::new(),
                     ),
                 ];
@@ -872,7 +937,18 @@ mod finish_tests {
     }
     fn push(observer: &mut ResponsesObserver, bytes: Bytes) -> Bytes {
         observer
-            .on_chunk(bytes, &mut None, &mut 0, &Outcome::Transport)
+            .on_chunk(
+                bytes,
+                &mut None,
+                &mut 0,
+                &Outcome::Transport,
+                &Attribution {
+                    router: &ciallopa_routing::CpaRouter::new(Default::default()),
+                    route: &RouteRequest::default(),
+                    account: &"a".into(),
+                    tier: Default::default(),
+                },
+            )
             .0
     }
 

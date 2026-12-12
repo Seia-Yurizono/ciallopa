@@ -313,6 +313,24 @@ pub(crate) fn local(
     r
 }
 
+pub(crate) fn key_account_cap() -> Response {
+    let code = "api_key_spend_limit_exceeded";
+    let mut response = with_json(
+        StatusCode::TOO_MANY_REQUESTS,
+        serde_json::json!({
+            "error": {"type": code, "code": code, "message": "The API key has reached its share of the current quota cycle."}
+        }),
+    );
+    response.extensions_mut().insert(ErrMeta {
+        source: SRC_LOCAL,
+        code: "key_account_cap".into(),
+        upstream_status: None,
+        upstream_request_id: None,
+        message: None,
+    });
+    response
+}
+
 /// Quota refusals include reset time; omit Retry-After because Codex stops on quota errors.
 pub(crate) fn quota_exhausted(retry: Duration, all: bool) -> Response {
     let secs = retry.as_secs().max(1);

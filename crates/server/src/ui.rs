@@ -1,5 +1,5 @@
 //! Built-in management UI: one static single-page document served at `/ui`, `/ui/requests`,
-//! `/ui/accounts`, `/ui/settings` and `/ui/system` (client-side routing). It is assembled from
+//! `/ui/accounts`, `/ui/keys`, `/ui/settings` and `/ui/system` (client-side routing). It is assembled from
 //! `ui/index.html` plus the stylesheets and scripts under `ui/` (see `ui/README.md`), all inline,
 //! no external resources. The page holds no data: it asks for the access key (sessionStorage, sent
 //! as `Authorization: Bearer`) and calls the key-protected `/usage/v1/*` and `/admin/v1/*` APIs.
@@ -27,6 +27,7 @@ const CSS: &str = concat!(
     include_str!("ui/css/overview.css"),
     include_str!("ui/css/requests.css"),
     include_str!("ui/css/accounts.css"),
+    include_str!("ui/css/keys.css"),
     include_str!("ui/css/settings.css"),
     include_str!("ui/css/system.css"),
 );
@@ -50,6 +51,9 @@ const JS: &str = concat!(
     include_str!("ui/js/views/accounts/detail.js"),
     include_str!("ui/js/views/accounts/add.js"),
     include_str!("ui/js/views/accounts.js"),
+    include_str!("ui/js/views/keys/text.js"),
+    include_str!("ui/js/views/keys/model.js"),
+    include_str!("ui/js/views/keys.js"),
     include_str!("ui/js/views/settings/text.js"),
     include_str!("ui/js/views/settings/model.js"),
     include_str!("ui/js/views/settings/controls.js"),
@@ -60,10 +64,11 @@ const JS: &str = concat!(
 );
 
 /// Client-side routes: every path serves the same document; the page routes with the History API.
-pub const PATHS: [&str; 5] = [
+pub const PATHS: [&str; 6] = [
     "/ui",
     "/ui/requests",
     "/ui/accounts",
+    "/ui/keys",
     "/ui/settings",
     "/ui/system",
 ];

@@ -80,8 +80,7 @@ fn rq_s(model: &str, key: &str) -> RouteRequest {
             key: Some(key.into()),
             ..Default::default()
         },
-        exclude: vec![],
-        attempt_at: None,
+        ..Default::default()
     }
 }
 fn pick(r: &CpaRouter, req: &RouteRequest, a: &[Account]) -> String {
@@ -128,7 +127,8 @@ fn clear_quota_keeps_other_cooldowns() {
     );
     assert_eq!(r.cooling_reason(&a), Some("usage_limit"));
     assert!(r.clear_quota_cooldown(&a));
-    assert_eq!(r.cooling_reason(&a), Some("rate_limited"));
+    assert_eq!(r.cooling_reason(&a), None);
+    assert_eq!(r.model_cooldowns(&a)[0].reason, ErrKind::RateLimited);
     assert_eq!(r.select(&rq("m"), &[acct("a")]).unwrap().account, "a");
     assert!(r.select(&rq("n"), &[acct("a")]).is_err());
     assert!(!r.clear_quota_cooldown(&a), "no usage limit left to clear");
@@ -190,7 +190,8 @@ fn shorter_usage_limit_keeps_rate_limit_after_clear() {
         );
     }
     assert!(r.clear_quota_cooldown(&a)); // Clears the account-level usage limit.
-    assert_eq!(r.cooling_reason(&a), Some("rate_limited"));
+    assert_eq!(r.cooling_reason(&a), None);
+    assert_eq!(r.model_cooldowns(&a)[0].reason, ErrKind::RateLimited);
     assert_eq!(
         r.model_cooling_until(&a, "m"),
         Some(t0() + Duration::from_secs(457))
@@ -654,7 +655,17 @@ fn cooldown_table() {
         for o in &c.outcomes {
             r.report(&rq("m"), &"a".into(), o);
         }
-        assert_eq!(r.cooling_reason(&"a".into()), c.reason, "{}", c.name);
+        let id = "a".into();
+        let account_reason = if c.model_scoped { None } else { c.reason };
+        assert_eq!(r.cooling_reason(&id), account_reason, "{}", c.name);
+        if c.model_scoped {
+            assert_eq!(
+                r.model_cooldowns(&id).first().map(|c| c.reason.as_str()),
+                c.reason,
+                "{}",
+                c.name
+            );
+        }
         let got = r
             .model_cooling_until(&"a".into(), "m")
             .map(|t| t.duration_since(t0()).unwrap());
@@ -768,7 +779,7 @@ fn later_shorter_failure_does_not_shorten_cooldown() {
             r.model_cooling_until(&"a".into(), "m"),
             Some(t0() + deadline)
         );
-        assert_eq!(r.cooling_reason(&"a".into()), Some(reason));
+        assert_eq!(r.model_cooldowns(&"a".into())[0].reason.as_str(), reason);
         if matches!(
             first,
             Outcome::AuthFailed
@@ -825,7 +836,7 @@ fn forget_account_resets_cooldowns_stats_quota_and_weighted_credits() {
         r.report(&rq("m"), &id, &failure);
     }
     assert_eq!(
-        r.cooling_until(&id),
+        r.model_cooling_until(&id, "m"),
         None,
         "a removed cooldown timestamp must not reject the new account's success"
     );
@@ -1063,8 +1074,7 @@ fn subagent_inherits_parent_binding_by_default_and_isolates_when_disabled() {
         let child = RouteRequest {
             model: "m".into(),
             session: extract_session(&h, None),
-            exclude: vec![],
-            attempt_at: None,
+            ..Default::default()
         };
         assert!(child.session.is_subagent);
         assert_eq!(child.session.parent_key.as_deref(), Some("codex:root"));
@@ -1104,8 +1114,7 @@ fn fork_inherits_parent_even_when_subagent_affinity_disabled() {
     let fork = RouteRequest {
         model: "m".into(),
         session: s,
-        exclude: vec![],
-        attempt_at: None,
+        ..Default::default()
     };
     assert_eq!(pick(&r, &fork, &a), "a");
     r.report(&fork, &"a".into(), &Outcome::AuthFailed);
@@ -1134,8 +1143,7 @@ fn prompt_cache_key_binds_conversation_alias() {
             &RouteRequest {
                 model: "m".into(),
                 session: s1,
-                exclude: vec![],
-                attempt_at: None
+                ..Default::default()
             },
             &a
         ),
@@ -1149,8 +1157,7 @@ fn prompt_cache_key_binds_conversation_alias() {
             &RouteRequest {
                 model: "m".into(),
                 session: s2,
-                exclude: vec![],
-                attempt_at: None
+                ..Default::default()
             },
             &a
         ),
@@ -2535,7 +2542,12 @@ fn hard_cooling_is_account_level_and_only_for_live_hard_failures() {
                 retry_after: Some(AUTH_COOLDOWN * 2),
             },
         );
-        assert_eq!(r.cooling_reason(&id), Some("model_unsupported"));
+        let expected = match name {
+            "auth" => "auth",
+            "payment" => "payment_required",
+            _ => "workspace_deactivated",
+        };
+        assert_eq!(r.cooling_reason(&id), Some(expected));
         assert!(r.is_hard_cooling(&id), "{name}");
     }
     clk.advance(AUTH_COOLDOWN);
@@ -2585,7 +2597,11 @@ fn hard_cooling_is_account_level_and_only_for_live_hard_failures() {
         for _ in 0..TRANSIENT_STREAK {
             r.report(&req, &id, &outcome);
         }
-        assert_eq!(r.cooling_reason(&id), Some(reason));
+        let scoped = matches!(name, "quota" | "transient");
+        assert_eq!(r.cooling_reason(&id), (!scoped).then_some(reason));
+        if scoped {
+            assert_eq!(r.model_cooldowns(&id)[0].reason.as_str(), reason);
+        }
         assert!(!r.is_hard_cooling(&id), "{name}");
     }
 }
@@ -2604,4 +2620,336 @@ fn parse_plan_from_headers_and_rate_limits_event() {
     .unwrap();
     let q2 = parse_quota_at(&ev, t0()).unwrap();
     assert_eq!(q2.plan.as_deref(), Some("free"));
+}
+
+fn limited(label: &str, share: u8) -> RouteRequest {
+    RouteRequest {
+        client_key_label: Some(label.into()),
+        quota_share_percent: Some(share),
+        ..rq_s("m", label)
+    }
+}
+
+fn cycle(pct: f64) -> QuotaSnapshot {
+    QuotaSnapshot {
+        primary: Some(ciallopa_core::QuotaWindow {
+            window_minutes: Some(10080),
+            resets_at: Some(t0() + Duration::from_secs(3600)),
+            used_percent: pct,
+        }),
+        ..Default::default()
+    }
+}
+
+fn burn(r: &CpaRouter, id: &AccountId, pct: f64) {
+    r.observe_quota(id, &cycle(0.0), t0());
+    r.record_key_usage(id, "rin", 100., t0());
+    r.observe_quota(id, &cycle(pct), t0());
+}
+
+#[test]
+fn long_window_requires_future_reset_and_more_than_a_day() {
+    let mut q = cycle(100.);
+    for minutes in [Some(10080), Some(43200)] {
+        q.primary.as_mut().unwrap().window_minutes = minutes;
+        assert_eq!(long_window(&q, t0()), q.primary.as_ref());
+    }
+    q.secondary = cycle(50.).primary;
+    q.primary.as_mut().unwrap().window_minutes = Some(300);
+    assert_eq!(long_window(&q, t0()), q.secondary.as_ref());
+    for reset in [Some(t0()), Some(t0() - Duration::from_secs(1)), None] {
+        q.secondary.as_mut().unwrap().resets_at = reset;
+        assert!(long_window(&q, t0()).is_none());
+    }
+    q.secondary = None;
+    for minutes in [Some(300), Some(1440), None] {
+        q.primary.as_mut().unwrap().window_minutes = minutes;
+        assert!(long_window(&q, t0()).is_none());
+    }
+}
+
+#[test]
+fn cycle_share_exact_boundary_fresh_and_partial_then_expired() {
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    let req = limited("rin", 50);
+    for (base, cap) in [(0., 50.), (20., 60.)] {
+        let (r, clk) = router(RoutingConfig::default());
+        r.observe_quota(id, &cycle(base), t0());
+        r.record_key_usage(id, "rin", 10., t0());
+        r.observe_quota(id, &cycle(cap - 0.1), t0());
+        assert_eq!(pick(&r, &req, &accounts), "a");
+        r.observe_quota(id, &cycle(cap), t0());
+        let snap = r.cycle_share_snapshot(id).unwrap();
+        assert_eq!(snap.baseline_used_pct, base);
+        assert_eq!(snap.distributable_pct, 100. - base);
+        assert_eq!(snap.keys[0].used_pct, cap - base);
+        assert_eq!(
+            r.select(&req, &accounts),
+            Err(RouteError::KeyQuotaShareExhausted)
+        );
+        assert_eq!(pick(&r, &rq_s("m", "illya"), &accounts), "a");
+        clk.advance(Duration::from_secs(3600));
+        assert!(r.cycle_share_snapshot(id).is_none());
+        assert_eq!(pick(&r, &req, &accounts), "a");
+        let mut new = cycle(2.);
+        new.primary.as_mut().unwrap().resets_at = Some(t0() + Duration::from_secs(3660));
+        r.observe_quota(id, &new, (r.clock)());
+        let snap = r.cycle_share_snapshot(id).unwrap();
+        assert_eq!(snap.baseline_used_pct, 0.);
+        assert!(snap.keys.is_empty());
+    }
+}
+
+#[test]
+fn unlimited_contributes_weight_but_only_unlimited_can_spend_credits() {
+    let (r, _) = router(RoutingConfig::default());
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    r.observe_quota(id, &cycle(0.), t0());
+    r.record_key_usage(id, "illya", 12000., t0());
+    r.observe_quota(id, &cycle(60.), t0());
+    assert_eq!(pick(&r, &limited("rin", 50), &accounts), "a");
+    r.record_key_usage(id, "rin", 8000., t0());
+    r.observe_quota(id, &cycle(99.9), t0());
+    assert_eq!(pick(&r, &limited("rin", 50), &accounts), "a");
+    r.observe_quota(id, &cycle(100.), t0());
+    assert_eq!(
+        r.select(&limited("rin", 100), &accounts),
+        Err(RouteError::KeyQuotaShareExhausted)
+    );
+    assert_eq!(pick(&r, &rq("m"), &accounts), "a");
+    assert!(r.cooling_until(id).is_none());
+}
+
+#[test]
+fn weighted_keys_are_independent_and_survive_hydration() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(20.), t0());
+    r.record_key_usage(id, "rin", 3000., t0());
+    r.record_key_usage(id, "illya", 1000., t0());
+    for invalid in [-1., 0., f64::NAN, f64::INFINITY] {
+        r.record_key_usage(id, "bad", invalid, t0());
+    }
+    r.observe_quota(id, &cycle(60.), t0());
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.keys.len(), 2);
+    assert_eq!(snap.keys[0].used_pct, 10.);
+    assert_eq!(snap.keys[1].weight_share, 0.75);
+    assert_eq!(snap.keys[1].used_pct, 30.);
+    let (restored, _) = router(RoutingConfig::default());
+    restored.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: r.cycle_share_baselines().remove(id).unwrap(),
+            quota: Some((cycle(60.), t0())),
+            key_weights: BTreeMap::from([("illya".into(), 1000.), ("rin".into(), 3000.)]),
+        },
+    );
+    assert_eq!(restored.cycle_share_snapshot(id), Some(snap));
+    assert!(!restored.key_share_exhausted(&limited("rin", 40), id));
+    assert!(restored.key_share_exhausted(&limited("rin", 30), id));
+    assert!(!restored.key_share_exhausted(&limited("illya", 30), id));
+    restored.record_key_usage(id, "bot2", 4000., t0());
+    restored.observe_quota(id, &cycle(80.), t0());
+    assert!(restored.key_share_exhausted(&limited("bot2", 30), id));
+    assert!(!restored.key_share_exhausted(&limited("rin", 40), id));
+}
+
+#[test]
+fn card_reset_keeps_post_reset_weights_and_rejects_stale_reports() {
+    let (r, clk) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    burn(&r, id, 70.);
+    let limit = Outcome::RateLimited {
+        retry_after: None,
+        usage_limit: true,
+        quota: Some(cycle(70.)),
+    };
+    let mut req = limited("rin", 50);
+    req.attempt_at = Some(t0());
+    r.report(&req, id, &limit);
+    r.report(
+        &rq("other"),
+        id,
+        &Outcome::ModelUnsupported { retry_after: None },
+    );
+    clk.advance(Duration::from_secs(1));
+    let at = (r.clock)();
+    r.reset_account_quota(id, at);
+    assert!(r.cycle_share_baselines()[id].fresh_reset);
+    r.report(&req, id, &limit);
+    r.observe_quota(id, &cycle(70.), t0());
+    r.record_key_usage(id, "late", 90., t0());
+    assert!(r.quota_snapshot(id).is_none());
+    assert!(r.cycle_share_snapshot(id).is_none());
+    assert!(r.model_cooling_until(id, "m").is_none());
+    assert!(r.model_cooling_until(id, "other").is_some());
+    assert_eq!(pick(&r, &req, &[acct(id)]), "a");
+    r.record_key_usage(id, "rin", 10., at);
+    clk.advance(Duration::from_secs(1));
+    r.observe_quota(id, &cycle(2.), (r.clock)());
+    req.attempt_at = Some(at);
+    r.report(&req, id, &limit);
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!((snap.baseline_used_pct, snap.current_used_pct), (0., 2.));
+    assert_eq!(snap.baseline_started_ms, ms(at));
+    assert_eq!(snap.keys.len(), 1);
+    assert_eq!(snap.keys[0].used_pct, 2.);
+    assert!(r.model_cooling_until(id, "m").is_none());
+}
+
+#[test]
+fn cycle_rollover_early_reset_and_plan_change() {
+    let id = &"a".to_owned();
+    for (pct, shift) in [(72., 121), (0., 0), (4., 0)] {
+        let (r, _) = router(RoutingConfig::default());
+        burn(&r, id, 70.);
+        let at = t0() + Duration::from_secs(1);
+        let mut q = cycle(pct);
+        q.plan = Some("plus".into());
+        q.primary.as_mut().unwrap().resets_at = Some(t0() + Duration::from_secs(3600 + shift));
+        r.observe_quota(id, &q, at);
+        r.observe_quota(id, &cycle(70.), t0());
+        r.record_key_usage(id, "late", 100., t0());
+        let snap = r.cycle_share_snapshot(id).unwrap();
+        assert_eq!(snap.baseline_used_pct, 0.);
+        assert_eq!(snap.current_used_pct, pct);
+        assert!(snap.keys.is_empty());
+        r.observe_quota(
+            id,
+            &QuotaSnapshot {
+                plan: Some("free".into()),
+                ..Default::default()
+            },
+            at,
+        );
+        assert!(r.cycle_share_baselines().is_empty());
+        assert!(r.quota_snapshot(id).is_none());
+    }
+}
+
+#[test]
+fn share_mixed_pool_model_and_wait_precedence() {
+    let accounts = [acct_p("pro", 10), acct("free")];
+    let [pro, free] = &accounts;
+    let req = limited("rin", 50);
+    let (r, _) = router(RoutingConfig::default());
+    burn(&r, &pro.id, 70.);
+    assert_eq!(pick(&r, &req, &accounts), "free");
+    r.report(
+        &req,
+        &free.id,
+        &Outcome::ModelUnsupported { retry_after: None },
+    );
+    assert_eq!(
+        r.select(&req, &accounts),
+        Err(RouteError::KeyQuotaShareExhausted)
+    );
+    r.clear_cooldown(&free.id);
+    let cool = |account: &Account, secs| {
+        r.report(
+            &req,
+            &account.id,
+            &Outcome::NotFound {
+                retry_after: None,
+                cooldown: Duration::from_secs(secs),
+            },
+        )
+    };
+    cool(pro, 1);
+    cool(free, 5);
+    assert_eq!(
+        r.select(&req, &accounts),
+        Err(RouteError::AllCoolingDown {
+            retry_after: Duration::from_secs(5),
+            quota: false,
+            earliest_quota: false
+        })
+    );
+    burn(&r, &free.id, 50.);
+    assert_eq!(
+        r.select(&req, &accounts),
+        Err(RouteError::KeyQuotaShareExhausted)
+    );
+}
+
+#[test]
+fn share_rebinds_without_bypassing_parent_limit_or_moving_other_sessions() {
+    let (r, _) = router(aff(RebindOn::Quota, true));
+    let accounts = [acct_p("a", 5), acct("b")];
+    let req = limited("rin", 50);
+    let other = rq_s("m", "illya");
+    assert_eq!(pick(&r, &req, &accounts), "a");
+    assert_eq!(pick(&r, &other, &accounts), "a");
+    burn(&r, &accounts[0].id, 50.);
+    for is_fork in [false, true] {
+        let mut child = limited("rin", 50);
+        child.session = SessionInfo {
+            key: Some(format!("child-{is_fork}")),
+            parent_key: Some("rin".into()),
+            is_fork,
+            is_subagent: !is_fork,
+        };
+        assert_eq!(pick(&r, &child, &accounts), "b");
+    }
+    assert_eq!(pick(&r, &req, &accounts), "b");
+    r.reset_account_quota(&accounts[0].id, t0());
+    assert_eq!(pick(&r, &req, &accounts), "b");
+    assert_eq!(pick(&r, &other, &accounts), "a");
+}
+
+#[test]
+fn share_filters_both_other_account_queries() {
+    let (r, _) = router(RoutingConfig::default());
+    let accounts = [acct("a"), acct("b")];
+    let id = &accounts[0].id;
+    burn(&r, id, 100.);
+    burn(&r, &accounts[1].id, 60.);
+    for (req, expected) in [(limited("rin", 50), false), (rq("m"), true)] {
+        assert_eq!(r.usable_other(&req, id, &accounts), expected);
+        assert_eq!(r.prefer_other(&req, id, &accounts), expected);
+    }
+}
+
+#[test]
+fn pending_reset_hydration_does_not_restore_the_old_window() {
+    let id = &"a".to_owned();
+    let (r, _) = router(RoutingConfig::default());
+    let at = t0() + Duration::from_secs(5);
+    r.reset_account_quota(id, at);
+    let encoded = serde_json::to_string(&r.cycle_share_baselines()).unwrap();
+    let mut baselines: BTreeMap<AccountId, CycleShareBaseline> =
+        serde_json::from_str(&encoded).unwrap();
+    let (restored, _) = router(RoutingConfig::default());
+    restored.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: baselines.remove(id).unwrap(),
+            quota: Some((cycle(100.), t0())),
+            key_weights: BTreeMap::from([("rin".into(), 200.)]),
+        },
+    );
+    assert!(restored.cycle_share_snapshot(id).is_none());
+    assert!(!restored.key_share_exhausted(&limited("rin", 50), id));
+    restored.observe_quota(id, &cycle(2.), at);
+    let snap = restored.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.baseline_used_pct, 0.);
+    assert_eq!(snap.keys[0].used_pct, 2.);
+    assert!(!restored.cycle_share_baselines()[id].fresh_reset);
+}
+
+#[test]
+fn model_unsupported_does_not_cool_the_account() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = "free".to_string();
+    r.report(
+        &rq("gpt-6.3-astra"),
+        &id,
+        &Outcome::ModelUnsupported { retry_after: None },
+    );
+    assert_eq!(r.cooling_until(&id), None);
+    assert_eq!(r.cooling_reason(&id), None);
+    assert!(r.model_cooling_until(&id, "gpt-6.3-astra").is_some());
 }

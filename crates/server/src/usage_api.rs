@@ -509,6 +509,8 @@ struct SummaryQ {
     range: Option<String>,
     from: Option<i64>,
     to: Option<i64>,
+    /// Exact stored error code, e.g. key_account_cap.
+    error: Option<String>,
     /// Comma list of account,model,key,instance,effort,transport,endpoint. Default `account,model`.
     group: Option<String>,
     /// `day` / `hour` ⇒ per-day / per-hour buckets (trend chart).
@@ -596,6 +598,10 @@ async fn summary(
         from_ms: from,
         to_ms: to,
         group_by,
+        error: q
+            .error
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty()),
         filters: q.f.into(),
         bucket_day,
         bucket_hour: q.bucket.as_deref() == Some("hour"),
@@ -1580,11 +1586,13 @@ mod tests {
                     label: "laptop".into(),
                     key: "sk-local-test-0000000000000000".into(),
                     admin: false,
+                    quota_share_percent: None,
                 },
                 ciallopa_core::config::ApiKeyEntry::Labeled {
                     label: "unused".into(),
                     key: "sk-local-test-1111111111111111".into(),
                     admin: false,
+                    quota_share_percent: None,
                 },
             ],
             ..Default::default()

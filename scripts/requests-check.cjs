@@ -417,6 +417,21 @@ test('auto refresh: several pages hold the list; fresh rows wait behind the pill
   assert.match(c.document.body.querySelector('.rq-foot').textContent, /自动刷新暂停更新列表/);
 });
 
+test('detail: a key_account_cap hint opens the API Keys page', async () => {
+  const c = sandbox();
+  const ctx = mountView(c);
+  const r = rec('000000000000000a', {problem: 'error', outcome: 'failed', status: 429, cause: 'quota',
+    error: 'key_account_cap', next: ['/ui/keys']});
+  await answerInitial(ctx, [r]);
+  S(c).rowsBox.querySelector('[data-key="000000000000000a"]').click();
+  await tick();
+  const button = c.document.body.querySelector('.rq-concl [data-next="keys"]');
+  assert.ok(button);
+  assert.match(button.textContent, /API Key/);
+  button.click();
+  assert.equal(c.visits.at(-1), '/ui/keys');
+});
+
 test('detail: late answers of another record are ignored; 404 is expired, other failures retry in place', async () => {
   const c = sandbox();
   const ctx = mountView(c);

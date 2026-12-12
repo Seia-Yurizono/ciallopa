@@ -1180,6 +1180,7 @@ async fn account_state(cfg: &Config) -> Vec<Check> {
         return skip("the running service has no accounts loaded".into());
     }
     let now_ms = unix_now() * 1000;
+    // Account status describes account-wide health. Individual model cooldowns do not block the pool.
     let count = |s: &str| list.iter().filter(|a| a["status"] == s).count();
     let (normal, cooling, invalid) = (count("normal"), count("cooling"), count("token_invalid"));
     let lines: Vec<String> = list

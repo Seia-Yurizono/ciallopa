@@ -10,6 +10,7 @@ const Shell = (() => {
     {view: "overview", path: "/ui", key: "o"},
     {view: "requests", path: "/ui/requests", key: "r"},
     {view: "accounts", path: "/ui/accounts", key: "a"},
+    {view: "keys", path: "/ui/keys", key: "k"},
     {view: "settings", path: "/ui/settings", key: "s"},
     {view: "system", path: "/ui/system", key: "y"},
   ];
@@ -20,13 +21,17 @@ const Shell = (() => {
   const pathOf = view => (ROUTES.find(r => r.view === view) || ROUTES[0]).path;
 
   // parseRoute(pathname, search, hash) → {view, path, query, hash, redirect?}. `redirect` is the
-  // canonical URL when the address is a legacy form (/ui#system, /ui?fproblem=…).
+  // canonical URL when the address is a legacy form (/ui#system, /ui?fproblem=…, /ui/settings#keys).
   function parseRoute(pathname, search, hash) {
     const p = pathname.replace(/\/+$/, "") || "/ui";
     const query = new URLSearchParams(search || "");
     hash = hash || "";
     if (p === "/ui" && hash === "#system") {
       return Object.assign(parseRoute("/ui/system", search, ""), {redirect: "/ui/system" + qsOf(query)});
+    }
+    // API Keys were a settings section before they got their own view.
+    if (p === "/ui/settings" && (hash === "#keys" || hash === "#keysec")) {
+      return Object.assign(parseRoute("/ui/keys", search, ""), {redirect: "/ui/keys" + qsOf(query)});
     }
     if (p === "/ui" && LEGACY_REQUEST_PARAMS.some(k => query.has(k))) {
       return Object.assign(parseRoute("/ui/requests", search, hash), {redirect: "/ui/requests" + qsOf(query) + hash});
@@ -616,16 +621,12 @@ const Shell = (() => {
     Core.byId("page-title").textContent = title;
     document.title = title ? title + " · ciallopa" : "ciallopa";
     const view = current && current.name;
-    const hash = routeNow ? routeNow.hash : "";
     for (const a of document.querySelectorAll("[data-nav]")) {
-      const target = a.dataset.nav;
-      const keys = view === "settings" && hash === "#keys";
-      const on = target === "keys" ? keys : target === view && !keys;
-      if (on) a.setAttribute("aria-current", "page");
+      if (a.dataset.nav === view) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     }
     const more = Core.byId("tab-more");
-    if (more) more.classList.toggle("on", view === "settings" || view === "system");
+    if (more) more.classList.toggle("on", view === "keys" || view === "settings" || view === "system");
     updateNavHrefs();
     renderScope();
     renderAuto();
@@ -635,10 +636,7 @@ const Shell = (() => {
   }
 
   function updateNavHrefs() {
-    for (const a of document.querySelectorAll("a[data-nav]")) {
-      const v = a.dataset.nav;
-      a.setAttribute("href", v === "keys" ? "/ui/settings#keys" : href(v));
-    }
+    for (const a of document.querySelectorAll("a[data-nav]")) a.setAttribute("href", href(a.dataset.nav));
   }
 
   // Scope bar: time (segmented + pin) and filter buttons on desktop; a time button, filter chips
@@ -1029,7 +1027,7 @@ const Shell = (() => {
     const body = h("div", "more-list",
       h("div", "more-group",
         item("settings", t("nav.settings"), null, {href: "/ui/settings"}),
-        item("key", t("nav.keys"), null, {href: "/ui/settings#keys"}),
+        item("key", t("nav.keys"), null, {href: href("keys")}),
         item("activity", t("nav.system"), null, {href: "/ui/system", badge: sysBadge}),
         eg ? item("globe", t("egress.label") + " · " + (eg.direct ? t("egress.direct") : t("egress.proxy")), null,
           {href: "/ui/settings#network"}) : null),
@@ -1107,6 +1105,7 @@ const Shell = (() => {
       [keys("g", "o"), t("nav.overview")],
       [keys("g", "r"), t("nav.requests")],
       [keys("g", "a"), t("nav.accounts")],
+      [keys("g", "k"), t("nav.keys")],
       [keys("g", "s"), t("nav.settings")],
       [keys("g", "y"), t("nav.system")],
       [keys("/"), t("keys.search")],
@@ -1182,7 +1181,10 @@ const Shell = (() => {
     Api.setKey(k);
     const at = Api.epoch();
     try {
-      await Api.get("/usage/v1/summary?range=1m", {timeout: 30000});
+      // Authentication runs before the summary handler, even when logging is disabled.
+      await Api.get("/usage/v1/summary?range=1m", {timeout: 30000}).catch(e => {
+        if (e.status !== 404 || e.body?.error?.message !== "usage log disabled") throw e;
+      });
       if (Api.epoch() !== at) return;
       input.value = "";
       enter();

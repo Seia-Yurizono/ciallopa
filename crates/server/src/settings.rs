@@ -9,7 +9,7 @@
 use crate::http::{csrf, err};
 use crate::reset_credits::ResetCredits;
 use axum::{
-    extract::{Path as AxPath, Query, State},
+    extract::{rejection::JsonRejection, Path as AxPath, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -339,7 +339,12 @@ impl Settings {
             for a in self.st.config.load().advisories() {
                 tracing::warn!(source, "{a}");
             }
-            self.audit(actor, "reload", source, &applied);
+            let action = if source == "admin:key-limit" {
+                source
+            } else {
+                "reload"
+            };
+            self.audit(actor, action, source, &applied);
         }
         self.rc.wake();
         Ok(rep)
@@ -772,34 +777,99 @@ fn remove_path(t: &mut toml_edit::Table, parts: &[&str]) {
     cur.remove(last);
 }
 
-/// Append `{ label, key }` to `api_keys` (array or array of tables).
-pub fn add_key(text: &str, label: &str, key: &str) -> Result<String, ApplyError> {
+const KEY_SHARE_FIELD: &str = "quota_share_percent";
+
+fn key_table(label: &str, key: &str) -> toml_edit::InlineTable {
+    let mut t = toml_edit::InlineTable::new();
+    t.insert("label", label.into());
+    t.insert("key", key.into());
+    t
+}
+
+/// Append a labeled key to `api_keys` (array or array of tables).
+fn add_key(text: &str, label: &str, key: &str, share: Option<u8>) -> Result<String, ApplyError> {
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ApplyError::invalid(format!("config file: {e}")))?;
+    let mut t = key_table(label, key);
+    set_key_share(&mut t, share);
+    match doc.get_mut("api_keys") {
+        Some(toml_edit::Item::ArrayOfTables(a)) => a.push(t.into_table()),
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(a))) => a.push(t),
+        Some(_) => return Err(ApplyError::invalid("api_keys has an unexpected type")),
+        None => {
+            let mut a = toml_edit::Array::new();
+            a.push(t);
+            doc.as_table_mut().insert("api_keys", toml_edit::value(a));
+        }
+    }
+    Ok(doc.to_string())
+}
+
+fn set_key_share(table: &mut dyn toml_edit::TableLike, share: Option<u8>) {
+    if let Some(share) = share {
+        table.insert(KEY_SHARE_FIELD, toml_edit::value(i64::from(share)));
+    } else {
+        table.remove(KEY_SHARE_FIELD);
+    }
+}
+
+fn key_label_matches(key: Option<&str>, entry_label: Option<&str>, label: &str) -> bool {
+    match (entry_label, key) {
+        (Some(l), _) => l.trim() == label,
+        (None, Some(k)) => ciallopa_core::config::default_key_label(k) == label,
+        _ => false,
+    }
+}
+
+fn table_has_key_label(table: &dyn toml_edit::TableLike, label: &str) -> bool {
+    key_label_matches(
+        table.get("key").and_then(|v| v.as_str()),
+        table.get("label").and_then(|v| v.as_str()),
+        label,
+    )
+}
+
+fn value_has_key_label(value: &toml_edit::Value, label: &str) -> bool {
+    match value {
+        toml_edit::Value::String(s) => key_label_matches(Some(s.value()), None, label),
+        toml_edit::Value::InlineTable(t) => table_has_key_label(t, label),
+        _ => false,
+    }
+}
+
+fn unknown_key_label() -> ApplyError {
+    ApplyError::new(StatusCode::NOT_FOUND, "unknown key label")
+}
+
+fn edit_key_limit(text: &str, label: &str, share: Option<u8>) -> Result<String, ApplyError> {
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e: toml_edit::TomlError| ApplyError::invalid(format!("config file: {e}")))?;
     match doc.get_mut("api_keys") {
         Some(toml_edit::Item::ArrayOfTables(a)) => {
-            let mut t = toml_edit::Table::new();
-            t.insert("label", toml_edit::value(label));
-            t.insert("key", toml_edit::value(key));
-            a.push(t);
+            let table = a
+                .iter_mut()
+                .find(|t| table_has_key_label(*t, label))
+                .ok_or_else(unknown_key_label)?;
+            set_key_share(table, share);
         }
         Some(toml_edit::Item::Value(toml_edit::Value::Array(a))) => {
-            let mut t = toml_edit::InlineTable::new();
-            t.insert("label", label.into());
-            t.insert("key", key.into());
-            a.push(t);
+            let i = a
+                .iter()
+                .position(|v| value_has_key_label(v, label))
+                .ok_or_else(unknown_key_label)?;
+            match a.get_mut(i) {
+                Some(toml_edit::Value::InlineTable(t)) => set_key_share(t, share),
+                Some(toml_edit::Value::String(key)) => {
+                    let mut t = key_table(label, key.value());
+                    set_key_share(&mut t, share);
+                    a.replace(i, t);
+                }
+                _ => return Err(unknown_key_label()),
+            }
         }
-        Some(_) => return Err(ApplyError::invalid("api_keys has an unexpected type")),
-        None => {
-            let mut a = toml_edit::Array::new();
-            let mut t = toml_edit::InlineTable::new();
-            t.insert("label", label.into());
-            t.insert("key", key.into());
-            a.push(t);
-            // Root key/values are always rendered before the first table.
-            doc.as_table_mut().insert("api_keys", toml_edit::value(a));
-        }
+        _ => return Err(unknown_key_label()),
     }
     Ok(doc.to_string())
 }
@@ -809,38 +879,19 @@ pub fn remove_key(text: &str, label: &str) -> Result<String, ApplyError> {
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e: toml_edit::TomlError| ApplyError::invalid(format!("config file: {e}")))?;
-    let matches = |key: Option<&str>, lab: Option<&str>| -> bool {
-        match (lab, key) {
-            (Some(l), _) => l.trim() == label,
-            (None, Some(k)) => ciallopa_core::config::default_key_label(k) == label,
-            _ => false,
-        }
-    };
     let found = match doc.get_mut("api_keys") {
         Some(toml_edit::Item::ArrayOfTables(a)) => {
-            let i = a.iter().position(|t| {
-                matches(
-                    t.get("key").and_then(|v| v.as_str()),
-                    t.get("label").and_then(|v| v.as_str()),
-                )
-            });
+            let i = a.iter().position(|t| table_has_key_label(t, label));
             i.map(|i| a.remove(i)).is_some()
         }
         Some(toml_edit::Item::Value(toml_edit::Value::Array(a))) => {
-            let i = a.iter().position(|v| match v {
-                toml_edit::Value::String(s) => matches(Some(s.value()), None),
-                toml_edit::Value::InlineTable(t) => matches(
-                    t.get("key").and_then(|v| v.as_str()),
-                    t.get("label").and_then(|v| v.as_str()),
-                ),
-                _ => false,
-            });
+            let i = a.iter().position(|v| value_has_key_label(v, label));
             i.map(|i| a.remove(i)).is_some()
         }
         _ => false,
     };
     if !found {
-        return Err(ApplyError::new(StatusCode::NOT_FOUND, "unknown key label"));
+        return Err(unknown_key_label());
     }
     Ok(doc.to_string())
 }
@@ -988,7 +1039,10 @@ pub fn routes(s: S) -> Router {
         .route("/admin/v1/config/validate", post(validate))
         .route("/admin/v1/config/reload", post(reload_api))
         .route("/admin/v1/config/keys", post(new_key))
-        .route("/admin/v1/config/keys/{label}", delete(delete_key))
+        .route(
+            "/admin/v1/config/keys/{label}",
+            delete(delete_key).put(put_key_limit),
+        )
         .route("/admin/v1/config/audit", get(audit))
         .route("/admin/v1/proxy/test", post(proxy_test))
         .route("/admin/v1/prices", get(prices_status))
@@ -1318,7 +1372,7 @@ async fn prices_model(
     .unwrap_or_else(IntoResponse::into_response)
 }
 
-async fn get_config(State(s): State<S>) -> Response {
+async fn get_config(State(s): State<S>, key: Option<axum::Extension<ClientKey>>) -> Response {
     let (text, version) = match s.file_version() {
         Ok(x) => x,
         Err(e) => return e.into_response(),
@@ -1335,6 +1389,7 @@ async fn get_config(State(s): State<S>) -> Response {
     };
     let body = json!({
         "version": version,
+        "current_key_label": actor(&key),
         "path": s.path().map(|p| p.display().to_string()),
         "write_enabled": running.ui.allow_config_write && s.path().is_some(),
         "values": file_cfg.as_ref().map(cs::masked_values),
@@ -1595,6 +1650,26 @@ async fn reload_api(
 #[derive(Deserialize)]
 struct NewKeyReq {
     label: String,
+    quota_share_percent: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyLimitReq {
+    // Explicit JSON null clears the limit. A missing field is an invalid patch.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    quota_share_percent: Option<u8>,
+}
+
+fn valid_share(share: Option<u8>) -> bool {
+    share.is_none_or(|p| (1..=100).contains(&p))
+}
+
+fn invalid_share() -> Response {
+    err(
+        StatusCode::BAD_REQUEST,
+        "quota_share_percent must be an integer from 1 to 100 or null",
+    )
 }
 
 pub(crate) fn gen_key() -> String {
@@ -1608,7 +1683,7 @@ async fn new_key(
     State(s): State<S>,
     key: Option<axum::Extension<ClientKey>>,
     headers: HeaderMap,
-    body: Option<Json<NewKeyReq>>,
+    body: Result<Json<NewKeyReq>, JsonRejection>,
 ) -> Response {
     if let Some(r) = s.write_guard(&headers) {
         return r;
@@ -1619,14 +1694,18 @@ async fn new_key(
             "If-Match: \"<version>\" is required",
         );
     };
-    let Some(Json(req)) = body else {
+    let Ok(Json(req)) = body else {
         return err(
             StatusCode::BAD_REQUEST,
-            "body must be JSON {\"label\": \"...\"}",
+            "body must be JSON with label and an optional quota_share_percent",
         );
     };
+    let share = req.quota_share_percent;
+    if !valid_share(share) {
+        return invalid_share();
+    }
     let label = req.label.trim().to_string();
-    let ok = !label.is_empty()
+    let ok = !matches!(label.as_str(), "" | "." | "..")
         && label.len() <= 64
         && label
             .chars()
@@ -1634,7 +1713,7 @@ async fn new_key(
     if !ok {
         return err(
             StatusCode::BAD_REQUEST,
-            "label: 1-64 letters, digits, - _ . @",
+            "label: 1-64 letters, digits, - _ . @ (except . and ..)",
         );
     }
     if s.st.config.keys().iter().any(|k| k.label == label) {
@@ -1645,18 +1724,58 @@ async fn new_key(
     let actor = actor(&key);
     match s
         .write_and_apply(&expected, actor.as_deref(), "admin:key-add", move |text| {
-            add_key(text, &write_label, &write_key)
+            add_key(text, &write_label, &write_key, share)
         })
         .await
     {
         Ok(r) => {
             let version = r.version;
             with_etag(
-                Json(json!({"ok": true, "label": label, "key": new, "version": version}))
+                Json(json!({"ok": true, "label": label, "key": new, "version": version, "quota_share_percent": share}))
                     .into_response(),
                 &version,
             )
         }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn put_key_limit(
+    State(s): State<S>,
+    key: Option<axum::Extension<ClientKey>>,
+    AxPath(label): AxPath<String>,
+    headers: HeaderMap,
+    body: Result<Json<KeyLimitReq>, JsonRejection>,
+) -> Response {
+    if let Some(r) = s.write_guard(&headers) {
+        return r;
+    }
+    let Some(expected) = if_match(&headers) else {
+        return err(
+            StatusCode::PRECONDITION_REQUIRED,
+            "If-Match: \"<version>\" is required",
+        );
+    };
+    let Ok(Json(req)) = body else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "body must contain only quota_share_percent",
+        );
+    };
+    let share = req.quota_share_percent;
+    if !valid_share(share) {
+        return invalid_share();
+    }
+    match s
+        .write_and_apply(
+            &expected,
+            actor(&key).as_deref(),
+            "admin:key-limit",
+            move |text| edit_key_limit(text, &label, share),
+        )
+        .await
+    {
+        Ok(r) => after_write(&s, r),
         Err(e) => e.into_response(),
     }
 }
@@ -1835,7 +1954,7 @@ mod tests {
             "[[api_keys]]\nlabel = \"a\"\nkey = \"sk-a-0123456789abcdef\"\n",
             "listen = \"127.0.0.1:1\"\n[routing]\nstrategy = \"fill-first\"\n",
         ] {
-            let t = add_key(src, "new", "sk-cpa-new-0123456789abcdef").unwrap();
+            let t = add_key(src, "new", "sk-cpa-new-0123456789abcdef", None).unwrap();
             let c = Config::parse(&t).unwrap();
             assert!(c.keys().iter().any(|k| k.label == "new"), "{t}");
             let t2 = remove_key(&t, "new").unwrap();

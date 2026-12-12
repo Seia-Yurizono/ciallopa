@@ -3,7 +3,7 @@ use crate::{write, Counters, Msg, QuotaSnapshot, Record};
 use rusqlite::{Connection, Transaction};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const PURGE_CHUNK: u64 = 20_000;
@@ -55,6 +55,7 @@ impl Batch {
 }
 
 pub(crate) struct Writer {
+    pub cycle_share: Arc<OnceLock<crate::cycle_share::Source>>,
     pub conn: Connection,
     pub rx: Receiver<Msg>,
     pub batch_size: usize,
@@ -69,12 +70,16 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub fn run(mut self) {
+        let mut saved_baselines = None;
         let mut purge = PurgeState::Idle(Instant::now());
         let mut next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
         loop {
             if Instant::now() >= next_refusals {
                 self.flush_refusals();
                 self.flush_occupancy(false);
+                if let Some(source) = self.cycle_share.get() {
+                    source.persist(&self.conn, &mut saved_baselines);
+                }
                 next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
             }
             // Invariant: the first purge chunk runs before receiving or acknowledging Flush.
@@ -118,6 +123,9 @@ impl Writer {
             if batch.stop || !batch.acks.is_empty() {
                 self.flush_refusals();
                 self.flush_occupancy(true);
+                if let Some(source) = self.cycle_share.get() {
+                    source.persist(&self.conn, &mut saved_baselines);
+                }
             }
             for ack in batch.acks {
                 let _ = ack.send(());

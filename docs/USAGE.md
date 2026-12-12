@@ -144,7 +144,7 @@ exhaustion is counted as a failure yet charted apart from real faults:
 
 | class | rule (first match) |
 |---|---|
-| `quota` | code `usage_limit`, `usage_limit_reached` (upstream 429 or in-stream), `all_quota_exhausted`, `first_quota_reset` (local) |
+| `quota` | Codes in `QUOTA_ERRORS` (`usage_limit`, `usage_limit_reached`, `all_quota_exhausted`, `first_quota_reset`, `key_account_cap`) |
 | `rate_limit` | any other 429 sent to the client, an upstream 429, or in-stream `rate_limit_exceeded` / `turn_rate_limit_exceeded` |
 | `request` | the upstream rejected the request content: `context_length_exceeded`, `invalid_request_error`, `invalid_prompt`, `invalid_value`, `unsupported_parameter`, `unsupported_value`, `string_above_max_length`, `upstream_ws_too_big`. Not counted in 上游出错 |
 | `upstream` / `network` / `stream` / `local` | by `err_source` |
@@ -152,6 +152,11 @@ exhaustion is counted as a failure yet charted apart from real faults:
 
 `group=error` and `group=err_source` give the codes and origin behind each class (a local
 `all_quota_exhausted` is `quota` with source `local`).
+
+Key share exhaustion is recorded as `local / key_account_cap`. The client sees 429
+`api_key_spend_limit_exceeded` without retry advice. The request detail links to
+`/ui/keys`, where admins can inspect or change the share. Query
+`/usage/v1/summary?group=key&error=key_account_cap` for per-key counts.
 
 Panel labels: `quota` 额度用尽, `rate_limit` 限流, `request` 请求内容, `upstream` 上游错误, `network` 网络,
 `stream` 流中断, `local` 本地, `other` 其他. `first_quota_reset` is shown as 额度用尽 like the
@@ -502,8 +507,9 @@ CREATE TABLE occupancy(minute INTEGER NOT NULL, instance INTEGER NOT NULL, sampl
   use separate non-migrating write connections; async KV reads can use the read pool.
 
 ## Refusals (local limits)
-Requests refused by ciallopa itself never reach an account, so they have no `requests` row.
-They are counted in memory and merged into `refusals`, one row per minute and group:
+Capacity refusals at admission are counted in memory and merged into `refusals`, one
+row per minute and group.
+
 - `reason`: `inflight` (`max_inflight_requests`, 503 `gateway_busy`; over `ws` a refused turn, not a handshake), `ws` (WebSocket connection
   cap), `body` (buffered request body budget), `ws_msg` (buffered WebSocket message budget).
 - Group: reason, transport (`http`/`ws`), client key, route (client path without query, ids
@@ -969,13 +975,22 @@ instance_id = "vps-1"               # default: hostname
 label = "laptop"                    # 1–64 chars, unique
 key = "sk-..."                      # ≥ 16 chars, unique
 admin = true                        # optional; required for /admin/v1/* and reset-credit consume
+# quota_share_percent = 50           # optional share of the included long-cycle quota
 ```
-Key matching is constant time across all keys; only the label reaches the forwarder / log.
+Key matching is constant time across all keys. The forwarder receives the label, admin flag
+and quota share. Usage records identify the key by label.
 Plain string keys and labeled keys without `admin = true` may only call the proxy and
 `/usage/v1/*` reads. Management (`/admin/v1/*` and `POST /usage/v1/reset-credits/refresh`,
 including config reload, settings writes, account management and reset-credit consume) needs
 at least one admin key; if none is configured those routes answer 403 for every key.
 When both `X-Api-Key` and `Authorization: Bearer` are sent, `X-Api-Key` wins — send only one.
+
+The usage writer checkpoints account cycle baselines and reset markers under
+`cycle_share_baselines_v1` in the existing `usage.db` `kv` table. No schema migration
+is required. At startup the router restores each live quota window and replays weights
+from completed requests sent since that account's `baseline_started_ms`. With
+`usage.enabled = false`, enforcement and the Accounts drawer still use live in-memory
+quota and weights. After restart, the first live quota observation anchors a new baseline.
 
 ## Config
 ```toml

@@ -55,7 +55,7 @@ pub(crate) async fn handler(
             return crate::admission::refused(r);
         }
     };
-    let mut route = session_route(&headers, None);
+    let mut route = session_route(&headers, None, &key);
     // Preparing a connection can be cancelled before any upstream response exists.
     // Keep the selected account and start time in the ordinary drop-safe tracker.
     let mut handshake = endpoint_of(&path).and_then(|ep| {

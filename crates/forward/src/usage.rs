@@ -1,6 +1,7 @@
 //! Per-request/turn usage: Drop submits without waiting for persistence.
 use crate::AppState;
-use ciallopa_core::AccountId;
+use ciallopa_core::{AccountId, RouteRequest, Router};
+use ciallopa_usage::{credits::credits_or_weighted, prices::Usage, Tier};
 use ciallopa_usage::{
     detail::keep_header, observation::clean_id, ErrorDetail, Observation, QuotaObs, Record,
     Recorder, Transport,
@@ -10,6 +11,92 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub(crate) fn request_tier(body: Option<&Value>) -> Tier {
+    Tier::from_service_tier(body.and_then(|v| v.get("service_tier")?.as_str()))
+}
+
+/// Attempt-local attribution also runs without a database recorder.
+pub(crate) struct Attribution<'a> {
+    pub router: &'a dyn Router,
+    pub account: &'a AccountId,
+    pub route: &'a RouteRequest,
+    pub tier: Tier,
+}
+
+impl Attribution<'_> {
+    pub fn quota(&self, headers: &HeaderMap) {
+        if let (Some(at), Some(quota)) = (
+            self.route.attempt_at,
+            ciallopa_routing::parse_quota(headers),
+        ) {
+            self.router.observe_quota(self.account, &quota, at);
+        }
+    }
+
+    pub fn response(&self, response: &Value) {
+        if let Some(u) = response
+            .get("usage")
+            .or_else(|| response.pointer("/tool_usage/image_gen"))
+        {
+            self.record(
+                u,
+                response.get("model").and_then(Value::as_str),
+                response.get("service_tier").and_then(Value::as_str),
+            );
+        }
+    }
+
+    fn record(&self, u: &Value, model: Option<&str>, tier: Option<&str>) {
+        let (Some(label), Some(at)) = (&self.route.client_key_label, self.route.attempt_at) else {
+            return;
+        };
+        let n = |v: Option<&Value>| v.and_then(Value::as_i64).unwrap_or_default();
+        let usage = Usage {
+            input: n(u.get("input_tokens")),
+            cached: n(u.pointer("/input_tokens_details/cached_tokens")),
+            cache_write: n(u.pointer("/input_tokens_details/cache_write_tokens")),
+            output: n(u.get("output_tokens")),
+        };
+        let model = model.filter(|m| !m.is_empty()).unwrap_or(&self.route.model);
+        let tier = tier
+            .filter(|s| !s.eq_ignore_ascii_case("auto"))
+            .map_or(self.tier, |s| Tier::from_service_tier(Some(s)));
+        self.router.record_key_usage(
+            self.account,
+            label,
+            credits_or_weighted(Some(model), tier, usage),
+            at,
+        );
+    }
+
+    /// Ignore large output/image fields when observing unwrapped JSON responses.
+    pub fn json(&self, bytes: &[u8], tracker: Option<&mut Tracker>) {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            usage: Value,
+            model: Option<String>,
+            service_tier: Option<String>,
+        }
+        if let Ok(r) = serde_json::from_slice::<Response>(bytes) {
+            self.record(&r.usage, r.model.as_deref(), r.service_tier.as_deref());
+            if let Some(t) = tracker {
+                t.tokens(&r.usage);
+                if let Some(model) = r.model.as_deref().and_then(short) {
+                    t.rec.resp_model = Some(model);
+                }
+                if let Some(tier) = r
+                    .service_tier
+                    .as_deref()
+                    .and_then(short)
+                    .filter(|s| !s.eq_ignore_ascii_case("auto"))
+                {
+                    t.rec.service_tier = Some(tier);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) struct Tracker {
     pub(crate) rec: Record,
@@ -665,21 +752,31 @@ impl Tracker {
         self.response_meta = ResponseMeta::Final;
     }
 
+    fn tokens(&mut self, u: &Value) {
+        let n = |v: Option<&Value>| v.and_then(|x| x.as_i64());
+        self.rec.input_tokens = n(u.get("input_tokens"));
+        self.rec.output_tokens = n(u.get("output_tokens"));
+        self.rec.cached_tokens = n(u.pointer("/input_tokens_details/cached_tokens"));
+        self.rec.reasoning_tokens = n(u.pointer("/output_tokens_details/reasoning_tokens"));
+        self.rec.cache_write_tokens = n(u.pointer("/input_tokens_details/cache_write_tokens"));
+    }
+
+    /// Keep the terminal usage and model together for startup cycle-share replay.
+    pub(crate) fn response_usage(&mut self, response: &Value) {
+        if let Some(u) = response
+            .get("usage")
+            .or_else(|| response.pointer("/tool_usage/image_gen"))
+        {
+            self.tokens(u);
+        }
+        self.obs_response_id(response);
+        self.response_meta(response, ResponseMeta::Final);
+    }
+
     fn terminal_outcome(&mut self, v: &Value) {
         let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        let resp = v.get("response");
-        if let Some(u) = resp.and_then(|r| r.get("usage")) {
-            let n = |v: Option<&Value>| v.and_then(|x| x.as_i64());
-            self.rec.input_tokens = n(u.get("input_tokens"));
-            self.rec.output_tokens = n(u.get("output_tokens"));
-            self.rec.cached_tokens = n(u.pointer("/input_tokens_details/cached_tokens"));
-            self.rec.reasoning_tokens = n(u.pointer("/output_tokens_details/reasoning_tokens"));
-            self.rec.cache_write_tokens = n(u.pointer("/input_tokens_details/cache_write_tokens"));
-        }
-        // The tier actually used (e.g. `priority` may be downgraded) wins over the request's.
-        if let Some(r) = resp {
-            self.obs_response_id(r);
-            self.response_meta(r, ResponseMeta::Final);
+        if let Some(response) = v.get("response") {
+            self.response_usage(response);
         }
         match ty {
             "response.completed" | "response.done" => {}
@@ -717,19 +814,34 @@ impl Tracker {
     }
 
     /// Only created/terminal events need a JSON tree; the forwarder owns the bounded event buffer.
-    pub(crate) fn sse_event(&mut self, text: &str, ty: Option<&str>) {
-        let Some(ty) = ty else { return };
-        self.obs_event(ty);
-        if self.outcome != Outcome::Open {
-            return;
+    pub(crate) fn sse_event(
+        trk: &mut Option<Self>,
+        text: &str,
+        ty: &str,
+        attribution: &Attribution<'_>,
+    ) {
+        if let Some(t) = trk.as_mut() {
+            t.obs_event(ty);
         }
         if is_terminal_type(ty) {
-            if let Ok(v) = serde_json::from_str(text) {
-                self.terminal_event(&v);
+            if let Ok(v) = serde_json::from_str::<Value>(text) {
+                if matches!(
+                    ty,
+                    "response.completed" | "response.done" | "response.incomplete"
+                ) {
+                    if let Some(response) = v.get("response") {
+                        attribution.response(response);
+                    }
+                }
+                if let Some(t) = trk.as_mut() {
+                    t.terminal_event(&v);
+                }
             }
-        } else if self.response_meta == ResponseMeta::None && ty == "response.created" {
-            if let Ok(v) = serde_json::from_str(text) {
-                self.created_event(&v);
+        } else if ty == "response.created" {
+            if let Some(t) = trk.as_mut() {
+                if let Ok(v) = serde_json::from_str(text) {
+                    t.created_event(&v);
+                }
             }
         }
     }
@@ -792,14 +904,10 @@ pub(crate) fn quota_obs(h: &HeaderMap) -> Option<QuotaObs> {
         })
     };
     let (p, s) = (real(&snap.primary), real(&snap.secondary));
-    if p.is_none() && s.is_none() {
+    if p.is_none() && s.is_none() && snap.plan.is_none() {
         return None;
     }
-    let plan = h
-        .get("x-codex-plan-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty());
+    let plan = snap.plan;
     let mut q = QuotaObs {
         plan,
         p_pct: p.as_ref().map(|w| w.used_percent),
@@ -1003,6 +1111,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("idle_timeout", "upstream stream idle timeout"),
     ("usage_limit", "upstream usage limit reached"),
+    (
+        "key_account_cap",
+        "API key cycle quota share reached. Review the key limit at /ui/keys.",
+    ),
     ("no_account", "no account configured"),
     (
         "no_usable_account",

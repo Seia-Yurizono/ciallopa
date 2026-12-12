@@ -1,6 +1,6 @@
 "use strict";
-// Settings panels that are not schema rows: model prices (/admin/v1/prices*), API Keys
-// (/admin/v1/config/keys) and the change log (/admin/v1/config/audit). Each panel is created per
+// Settings panels that are not schema rows: model prices (/admin/v1/prices*) and the change log
+// (/admin/v1/config/audit). API Keys have their own view (/ui/keys). Each panel is created per
 // mount with an env: {ctx, draft, fail(err), reload() (re-read the config), onChange() (summaries)}.
 const SettingsPanels = (() => {
   const {h, fmt} = Core;
@@ -236,106 +236,6 @@ const SettingsPanels = (() => {
     return {el, load, render, state: () => st};
   }
 
-  // ---------- API Keys ----------
-  function keys(env) {
-    const {ctx} = env;
-    let cfg = null;
-    const add = UI.button(t("settings.k.new"), {kind: "primary", icon: "plus", attrs: {"data-fk": "knew"}});
-    const count = h("span", "st-k-count");
-    const head = h("div", "st-k-head", count, h("span", "st-k-note muted small", t("settings.k.adminNote")), h("span", "grow"), add);
-    const tbl = UI.table({label: t("settings.p.keys"), keyOf: k => k.label, columns: [
-      {id: "label", label: t("settings.k.colLabel"), className: "st-k-label", render: k => h("span", "strong", k.label)},
-      {id: "hint", label: t("settings.k.colKey"), className: "st-k-hint", render: k => h("span", "mono", k.hint)},
-      {id: "role", label: t("settings.k.colRole"), className: "st-k-role", render: k => (k.admin ?
-        h("span", {class: "tag accent", title: t("settings.k.adminTip")}, t("settings.k.admin")) :
-        h("span", {class: "tag", title: t("settings.k.clientTip")}, t("settings.k.client")))},
-      {id: "act", label: "", className: "st-k-act", render: k => (cfg && cfg.write_enabled ? delButton(k) : null)}]});
-    const none = h("div", "st-k-none hide", UI.empty({icon: "key", title: t("settings.k.none")}));
-    const el = h("div", "st-keys", head, h("div", "card card-flush", tbl.el, none));
-    add.addEventListener("click", openCreate);
-
-    function render(c) {
-      cfg = c;
-      const list = c && c.running && c.running.api_keys || [];
-      count.textContent = t("settings.k.count", {n: list.length});
-      add.classList.toggle("hide", !(c && c.write_enabled));
-      // Rows are keyed by label; a write mode change re-creates them.
-      tbl.setRows([]);
-      tbl.setRows(list);
-      tbl.el.classList.toggle("hide", !list.length);
-      none.classList.toggle("hide", !!list.length);
-    }
-
-    function delButton(k) {
-      const b = UI.button("", {kind: "ghost", size: "sm", icon: "trash", title: t("settings.k.delLabel", {l: k.label}),
-        attrs: {"data-fk": "key|" + k.label, "aria-haspopup": "dialog"}});
-      b.classList.add("st-k-del");
-      b.addEventListener("click", async () => {
-        const ok = await UI.confirm({title: t("settings.k.delTitle", {l: k.label}), body: t("settings.k.delBody"),
-          ok: t("settings.k.del"), danger: true});
-        if (!ok || !ctx.alive()) return;
-        await Api.busyRun(b, t("settings.k.del"), async () => {
-          try {
-            await ctx.req("DELETE", "/admin/v1/config/keys/" + encodeURIComponent(k.label), {}, {"If-Match": env.draft.etag});
-          } catch (e) {
-            env.fail(e);
-            return;
-          }
-          await env.reload();
-          UI.toast(t("settings.k.deleted", {l: k.label}), {kind: "ok"});
-        });
-      });
-      return b;
-    }
-
-    // Create: label → server-generated key, shown once in the same dialog with copy.
-    function openCreate() {
-      const input = h("input", {class: "input", maxlength: "64", required: true, autocomplete: "off", spellcheck: "false",
-        placeholder: t("settings.k.labelPh")});
-      const form = h("form", {class: "stack", id: "st-k-form", novalidate: true},
-        UI.field({label: t("settings.k.label"), control: input}), h("p", "muted small", t("settings.k.labelHint")));
-      const cancel = UI.button(t("ui.cancel"), {onClick: () => layer.close()});
-      const go = UI.button(t("settings.k.create"), {kind: "primary", type: "submit", attrs: {form: "st-k-form"}});
-      const layer = UI.modal({title: t("settings.k.new"), body: form, foot: [cancel, go], focus: input,
-        onClose: () => Core.clear(layer.body)});
-      form.addEventListener("submit", e => {
-        e.preventDefault();
-        const label = input.value.trim();
-        if (!label) {
-          input.setAttribute("aria-invalid", "true");
-          input.focus();
-          return;
-        }
-        Api.busyRun(go, t("settings.k.create"), async () => {
-          let j;
-          try {
-            ({j} = await ctx.req("POST", "/admin/v1/config/keys", {label}, {"If-Match": env.draft.etag}));
-          } catch (err) {
-            if (!Api.isQuiet(err)) env.fail(err);
-            return;
-          }
-          // Re-read after the write; the secret appears only for the identity that asked for it.
-          await env.reload().catch(() => {});
-          if (!ctx.alive() || layer.closed) return;
-          showSecret(layer, j.key);
-        }, t("settings.k.creating"));
-      });
-    }
-
-    function showSecret(layer, secret) {
-      layer.setTitle(t("settings.k.createdTitle"));
-      const code = h("div", {class: "code-block st-k-secret", tabindex: "0"}, secret);
-      const copy = UI.button(t("ui.copy"), {icon: "copy", onClick: () => Core.copy(secret).then(
-        () => UI.toast(t("settings.k.copied"), {kind: "ok"}), () => UI.toast(t("settings.k.copyFail"), {kind: "err"}))});
-      const done = UI.button(t("settings.k.saved"), {kind: "primary", onClick: () => layer.close()});
-      Core.fill(layer.body, UI.banner({kind: "warn", title: t("settings.k.once")}), code, h("div", "row", copy));
-      Core.fill(layer.foot, done);
-      copy.focus();
-    }
-
-    return {el, render};
-  }
-
   // ---------- change log ----------
   function audit(env) {
     const {ctx} = env;
@@ -345,8 +245,10 @@ const SettingsPanels = (() => {
         fmt.time(e.ts_ms))},
       {id: "actor", label: t("settings.a.actor"), className: "st-a-actor", render: e => (e.actor ? h("span", null, e.actor) :
         h("span", "muted", t("settings.a.fileSignal")))},
-      {id: "act", label: t("settings.a.action"), className: "st-a-act", render: e => h("span", null, e.action,
-        h("span", "muted", " · " + e.source))},
+      {id: "act", label: t("settings.a.action"), className: "st-a-act", render: e => {
+        const k = SettingsModel.auditAction(e);
+        return k ? h("span", {title: k.raw}, k.label) : h("span", null, e.action, h("span", "muted", " · " + e.source));
+      }},
       {id: "c", label: t("settings.a.changes"), className: "st-a-changes", render: e => h("div", "st-a-list",
         (e.changes || []).map(c => h("div", "st-a-change", h("code", null, c.key), " ",
           h("span", "muted", SettingsModel.fmtValue(c.old)), " → ", h("span", null, SettingsModel.fmtValue(c.new)))))}]});
@@ -371,5 +273,5 @@ const SettingsPanels = (() => {
     return {el, load, render, last};
   }
 
-  return {prices, keys, audit};
+  return {prices, audit};
 })();

@@ -1,6 +1,6 @@
 use crate::attempt::{Accepted, Dialed, Loop, Phase, Policy, SendInfo, Transport};
 use crate::headers::upstream_headers;
-use crate::usage::Tracker;
+use crate::usage::{quota_obs, Tracker};
 use crate::{errors, AppState};
 use axum::response::Response;
 use ciallopa_core::{AccountId, Credentials, RouteRequest};
@@ -98,6 +98,12 @@ impl Transport for WsTransport<'_> {
             &crate::turn_state::scope(self.headers, id, self.origin.switched(id, route)),
             creds,
         );
+        let quota_id = self
+            .st
+            .usage
+            .as_ref()
+            .zip(route.attempt_at)
+            .map(|(rec, at)| rec.ids.next_at_time(at));
         let sent = std::time::Instant::now();
         if let Some(t) = tracker.as_deref_mut() {
             t.prep(sent);
@@ -106,6 +112,13 @@ impl Transport for WsTransport<'_> {
             Ok((ws, response)) => {
                 if let Some(t) = tracker {
                     t.received_headers(sent);
+                }
+                if let Some((rec, quota_id)) = self.st.usage.as_ref().zip(quota_id) {
+                    if let Some(quota) = quota_obs(response.headers()) {
+                        // A handshake can establish a cycle, but successful 101s are not request rows.
+                        let cfg = self.st.config.load();
+                        rec.observe_quota_with_id(quota_id, id, &cfg.instance_id, quota);
+                    }
                 }
                 if policy.note_successful_attempt {
                     self.st.router.note_attempt(id);

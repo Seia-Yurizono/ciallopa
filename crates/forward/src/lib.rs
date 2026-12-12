@@ -50,6 +50,7 @@ use std::sync::Arc;
 pub struct ClientKey {
     pub label: Arc<str>,
     pub admin: bool,
+    pub quota_share_percent: Option<u8>,
 }
 
 #[derive(Clone)]
@@ -109,7 +110,11 @@ fn pq(uri: &::http::Uri) -> &str {
     uri.path_and_query().map(|p| p.as_str()).unwrap_or("/")
 }
 
-pub(crate) fn session_route(headers: &HeaderMap, body: Option<&serde_json::Value>) -> RouteRequest {
+pub(crate) fn session_route(
+    headers: &HeaderMap,
+    body: Option<&serde_json::Value>,
+    key: &Key,
+) -> RouteRequest {
     RouteRequest {
         model: body
             .and_then(|b| b.get("model"))
@@ -117,8 +122,9 @@ pub(crate) fn session_route(headers: &HeaderMap, body: Option<&serde_json::Value
             .unwrap_or_default()
             .to_string(),
         session: ciallopa_routing::extract_session(headers, body),
-        exclude: vec![],
-        attempt_at: None,
+        client_key_label: key.as_ref().map(|k| k.label.clone()),
+        quota_share_percent: key.as_ref().and_then(|k| k.quota_share_percent),
+        ..Default::default()
     }
 }
 
@@ -167,7 +173,12 @@ async fn forward(
     } else {
         None
     };
-    let route = session_route(&headers, parsed.as_ref());
+    let mut route = session_route(&headers, parsed.as_ref(), &key);
+    if admission::exempt(&method, uri.path()) {
+        route.quota_share_percent = None;
+        route.client_key_label = None;
+    }
+    let tier = usage::request_tier(parsed.as_ref());
     let trk = if inspect {
         usage::endpoint_of(&path).and_then(|ep| {
             let mut t = usage::Tracker::start_at(
@@ -225,6 +236,7 @@ async fn forward(
         route,
         expect_sse,
         decode_response,
+        tier,
     };
     crate::http::exchange::send_streaming(&st, ob, trk).await
 }

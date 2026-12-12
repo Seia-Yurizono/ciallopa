@@ -4,19 +4,25 @@
 #![allow(clippy::unwrap_used)]
 use super::support::FixedStore as Store;
 use axum::{
-    extract::State,
+    extract::{
+        ws::{Message, WebSocketUpgrade},
+        State,
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use ciallopa_core::*;
+use ciallopa_core::{Router as _, *};
 use ciallopa_forward::AppState;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tokio::sync::oneshot;
 
 const KEY: &str = "sk-cpa-0123456789abcdef";
+const RIN_KEY: &str = "sk-rin-0123456789abcdef";
 
 // QUOTA_LAST is process-global; serialize quota-refresh tests and clear it first.
 
@@ -48,6 +54,7 @@ impl ciallopa_core::Router for NoRoute {
 
 type Hdrs = Vec<(String, String)>;
 type Shared<T> = Arc<Mutex<Vec<T>>>;
+type UsageGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Clone, Default)]
 struct Mock {
@@ -55,6 +62,7 @@ struct Mock {
     replies: Arc<Mutex<VecDeque<(u16, Value)>>>,
     /// Scripted `/wham/usage` bodies; default has `limit_reached: true` and no `allowed`.
     usage: Arc<Mutex<VecDeque<Value>>>,
+    usage_gate: Arc<Mutex<Option<UsageGate>>>,
     /// Bearer tokens seen by `/wham/usage` (order = call order).
     usage_hits: Arc<Mutex<Vec<String>>>,
     consumes: Shared<(Hdrs, Value)>,
@@ -93,7 +101,7 @@ async fn up_consume(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -
     (StatusCode::from_u16(s).unwrap(), Json(v)).into_response()
 }
 
-async fn up_usage(State(m): State<Mock>, h: HeaderMap) -> Json<Value> {
+async fn up_usage(State(m): State<Mock>, h: HeaderMap) -> Response {
     let auth = h
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -104,7 +112,80 @@ async fn up_usage(State(m): State<Mock>, h: HeaderMap) -> Json<Value> {
         json!({"rate_limit": {"limit_reached": true, "primary_window": {"used_percent": 0}},
             "rate_limit_reset_credits": {"available_count": 2}})
     });
-    Json(v)
+    let gate = m.usage_gate.lock().unwrap().take();
+    if let Some((started, release)) = gate {
+        started.send(()).unwrap();
+        release.await.unwrap();
+    }
+    if v.is_null() {
+        StatusCode::BAD_GATEWAY.into_response()
+    } else {
+        Json(v).into_response()
+    }
+}
+
+async fn up_ws_response(ws: WebSocketUpgrade) -> Response {
+    let mut response = ws.on_upgrade(|mut socket| async move {
+        while let Some(Ok(Message::Text(_))) = socket.recv().await {
+            let done =
+                json!({"type":"response.completed","response":{"usage":{"output_tokens":1}}});
+            if socket
+                .send(Message::Text(done.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let h = response.headers_mut();
+    h.insert("x-codex-primary-used-percent", "70".parse().unwrap());
+    h.insert("x-codex-primary-window-minutes", "10080".parse().unwrap());
+    h.insert(
+        "x-codex-primary-reset-after-seconds",
+        "604800".parse().unwrap(),
+    );
+    response
+}
+
+async fn up_response(Json(body): Json<Value>) -> Response {
+    if body.pointer("/tools/0/type").and_then(Value::as_str) == Some("image_generation") {
+        let q = json!({"type":"codex.rate_limits","rate_limits":{
+            "primary":{"used_percent":20,"window_minutes":10080,"reset_after_seconds":604800}
+        }});
+        let done = json!({"type":"response.completed","response":{
+            "model": "gpt-6.2-sol",
+            "tool_usage": {"image_gen": {"input_tokens":60000,"output_tokens":0}},
+            "output": [{"type":"image_generation_call","result":"YQ=="}]
+        }});
+        return (
+            [("content-type", "text/event-stream")],
+            format!("data: {q}\n\ndata: {done}\n\n"),
+        )
+            .into_response();
+    }
+    let model = body["model"].as_str().unwrap();
+    if model == "reset-probe" {
+        return Json(json!({"model": model})).into_response();
+    }
+    let (pct, input, tier) = if model == "gpt-6.2-sol" {
+        ("20", 30_000, "priority")
+    } else {
+        ("60", 20_000, "default")
+    };
+    (
+        [
+            ("x-codex-primary-used-percent", pct.to_string()),
+            ("x-codex-primary-window-minutes", "10080".to_string()),
+            (
+                "x-codex-primary-reset-at",
+                (ciallopa_usage::now_ms() / 1000 + 604800).to_string(),
+            ),
+        ],
+        Json(
+            json!({"model": model, "service_tier": tier, "usage": {"input_tokens": input, "output_tokens": 0}}),
+        ),
+    ).into_response()
 }
 
 struct Env {
@@ -129,6 +210,15 @@ async fn env(allow: bool) -> Env {
 }
 
 async fn env_cfg(allow: bool, write: bool) -> Env {
+    env_with_router(allow, write, true, None).await
+}
+
+async fn env_with_router(
+    allow: bool,
+    write: bool,
+    usage_enabled: bool,
+    routing: Option<Arc<dyn ciallopa_core::Router>>,
+) -> Env {
     let mock = Mock::default();
     let up = Router::new()
         .route("/backend-api/wham/rate-limit-reset-credits", get(up_list))
@@ -137,19 +227,25 @@ async fn env_cfg(allow: bool, write: bool) -> Env {
             post(up_consume),
         )
         .route("/backend-api/wham/usage", get(up_usage))
+        .route(
+            "/backend-api/codex/responses",
+            post(up_response).get(up_ws_response),
+        )
         .with_state(mock.clone());
     let up = serve(up).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::parse(&format!(
-        "instance_id = \"inst\"\napi_keys = [{{label = \"admin\", key = \"{KEY}\", admin = true}}]\nupstream = \"http://{up}/backend-api\"\n\
-         [usage]\npath = \"{}\"\n[ui]\nallow_reset_consume = {allow}\nreset_credits_refresh_mins = 0\nquota_refresh_mins = 0\nallow_config_write = {write}\n",
+        "instance_id = \"inst\"\napi_keys = [{{label = \"admin\", key = \"{KEY}\", admin = true}}, {{label = \"rin\", key = \"{RIN_KEY}\", quota_share_percent = 25}}]\nupstream = \"http://{up}/backend-api\"\n\
+         [upstream_opts]\ncompress_requests = false\n[usage]\nenabled = {usage_enabled}\npath = \"{}\"\n[ui]\nallow_reset_consume = {allow}\nreset_credits_refresh_mins = 0\nquota_refresh_mins = 0\nallow_config_write = {write}\n",
         dir.path().join("u.db").display()
     ))
     .unwrap();
-    let rec = ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap();
-    // Match the real server's write-time account aliases.
-    rec.load_or_create_aliaser().unwrap();
-    let usage = Some(rec);
+    let usage = usage_enabled.then(|| {
+        let rec = ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap();
+        // Match the real server's write-time account aliases.
+        rec.load_or_create_aliaser().unwrap();
+        rec
+    });
     let router = Arc::new(NoRoute::default());
     let state = AppState {
         accounts: Arc::new(Store::with_accounts(
@@ -166,7 +262,7 @@ async fn env_cfg(allow: bool, write: bool) -> Env {
                 })
                 .collect(),
         )),
-        router: router.clone(),
+        router: routing.unwrap_or_else(|| router.clone()),
         upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
         usage,
         config: Arc::new(cfg.into()),
@@ -1026,4 +1122,372 @@ async fn quota_shows_credits_and_estimate_reset_round_trip() {
     assert_eq!(status(post(undo, json!({})).await.unwrap()), 404);
     let h = e.get("/usage/v1/quota/history").await;
     assert_eq!(h["accounts"][0]["epochs"][0]["active"], false, "{h}");
+}
+
+fn week(pct: f64, reset: SystemTime) -> QuotaSnapshot {
+    QuotaSnapshot {
+        plan: Some("pro".into()),
+        primary: Some(QuotaWindow {
+            used_percent: pct,
+            window_minutes: Some(10080),
+            resets_at: Some(reset),
+        }),
+        secondary: None,
+    }
+}
+
+fn week_usage(pct: f64) -> Value {
+    json!({"plan_type": "pro", "rate_limit": {
+        "allowed": true, "limit_reached": false,
+        "primary_window": {"used_percent": pct, "limit_window_seconds": 604800, "reset_after_seconds": 604800},
+    }})
+}
+
+fn limited_route() -> RouteRequest {
+    RouteRequest {
+        model: "gpt-6.2-sol".into(),
+        client_key_label: Some(Arc::from("rin")),
+        quota_share_percent: Some(25),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn reset_card_invalidates_cycle_when_usage_refresh_fails() {
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let e = env_with_router(true, false, true, Some(router.clone())).await;
+    let id = "a".to_string();
+    let old = SystemTime::now() - Duration::from_secs(2);
+    let end = old + Duration::from_secs(604800);
+    router.observe_quota(&id, &week(0.0, end), old);
+    router.record_key_usage(&id, "rin", 1.0, old);
+    router.observe_quota(&id, &week(70.0, end), old);
+    assert!(router.key_share_exhausted(&limited_route(), &id));
+    let probe = || {
+        e.http
+            .post(format!("{}/v1/responses", e.base))
+            .bearer_auth(RIN_KEY)
+            .json(&json!({"model": "reset-probe"}))
+            .send()
+    };
+    assert_eq!(probe().await.unwrap().status(), 429);
+
+    let body = json!({"confirm": "a", "credit_id": "rc_1"});
+    for (http, payload, expected) in [
+        (400, json!({}), "failed"),
+        (200, json!({"code": "nothing_to_reset"}), "done"),
+        (200, json!({"code": "no_credit"}), "done"),
+        (502, json!({}), "pending"),
+    ] {
+        e.mock.replies.lock().unwrap().push_back((http, payload));
+        let (_, reply) = e.consume("a", body.clone()).await;
+        assert_eq!(reply["status"], expected, "{reply}");
+        assert!(router.key_share_exhausted(&limited_route(), &id));
+        assert_eq!(
+            router.cycle_share_snapshot(&id).unwrap().current_used_pct,
+            70.0
+        );
+    }
+    e.mock
+        .usage
+        .lock()
+        .unwrap()
+        .extend([week_usage(70.0), Value::Null]);
+    let (started, sent) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *e.mock.usage_gate.lock().unwrap() = Some((started, wait));
+    let refresh = || {
+        e.http
+            .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
+            .bearer_auth(KEY)
+            .json(&json!({}))
+            .send()
+    };
+    let delayed = tokio::spawn(refresh());
+    sent.await.unwrap();
+    let (status, reply) = e.consume("a", body).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["code"], "reset");
+    assert!(!router.key_share_exhausted(&limited_route(), &id));
+    assert!(router.cycle_share_snapshot(&id).is_none());
+    let rec = e.st.usage.as_ref().unwrap();
+    let saved: Value =
+        serde_json::from_str(&rec.kv_get("cycle_share_baselines_v1").unwrap().unwrap()).unwrap();
+    let alias = rec.alias_account(&id);
+    assert_eq!(saved[&alias]["fresh_reset"], true);
+    assert!(saved.get(&id).is_none());
+
+    // A pre-reset request finishes after the card is consumed.
+    router.observe_quota(&id, &week(70.0, end), old);
+    router.record_key_usage(&id, "rin", 5.0, old);
+    assert!(router.cycle_share_snapshot(&id).is_none());
+    let r = probe().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["model"], "reset-probe");
+
+    release.send(()).unwrap();
+    let old_reply: Value = delayed.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(old_reply["ok"], true, "{old_reply}");
+    assert!(
+        router.cycle_share_snapshot(&id).is_none(),
+        "stale refresh resurrected the reset window"
+    );
+
+    e.rc.forget(&id); // Allow a new query immediately instead of waiting for the poll throttle.
+    e.mock.usage.lock().unwrap().push_back(week_usage(2.0));
+    let reply: Value = refresh().await.unwrap().json().await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let snap = router.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(snap.baseline_used_pct, 0.0);
+    assert_eq!(snap.current_used_pct, 2.0);
+    assert!(snap.keys.is_empty());
+    let saved: Value =
+        serde_json::from_str(&rec.kv_get("cycle_share_baselines_v1").unwrap().unwrap()).unwrap();
+    assert_eq!(saved[&alias]["fresh_reset"], false);
+}
+
+#[tokio::test]
+async fn quota_refresh_and_account_cycle_share_work_without_usage_db() {
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let e = env_with_router(false, false, false, Some(router.clone())).await;
+    let id = "a".to_string();
+    e.mock.usage.lock().unwrap().push_back(week_usage(20.0));
+    let reply: Value = e
+        .http
+        .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
+        .bearer_auth(KEY)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let a = e.get("/admin/v1/accounts").await;
+    assert_eq!(a["usage_enabled"], false);
+    let live = &a["accounts"][0]["cycle_share"];
+    assert_eq!(live["window_minutes"], 10080);
+    assert_eq!(live["baseline_used_pct"], 20.0);
+    assert_eq!(live["current_used_pct"], 20.0);
+    assert_eq!(live["distributable_pct"], 80.0);
+    assert_eq!(live["keys"], json!([]));
+
+    // The auto sweep shares the same sync path, even with no store installed.
+    e.rc.forget(&id); // Reset only the management poll's 30s throttle.
+    assert!(e.rc.quota_auto().set(&id, true));
+    router.record_key_usage(&id, "rin", 1.0, SystemTime::now());
+    e.mock.usage.lock().unwrap().push_back(week_usage(50.0));
+    ciallopa::reset_credits::quota_refresh_opted_in(&e.st, &e.rc).await;
+    let live = e.get("/admin/v1/accounts").await;
+    assert_eq!(
+        live["accounts"][0]["cycle_share"]["keys"],
+        json!([{"label": "rin", "weight_share": 1.0, "used_pct": 30.0}])
+    );
+    assert!(router.key_share_exhausted(&limited_route(), &id));
+}
+
+#[tokio::test]
+async fn restart_reuses_windows_only_across_same_plan_observations() {
+    use ciallopa_usage::QuotaObs;
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let rec = e.st.usage.as_ref().unwrap();
+    let id = "a".to_string();
+    let plan = |name: &str| QuotaObs {
+        plan: Some(name.into()),
+        ..Default::default()
+    };
+    let week = QuotaObs {
+        p_pct: Some(25.0),
+        p_reset: Some(ciallopa_usage::now_ms() / 1000 + 604800),
+        p_window_min: Some(10080),
+        ..plan("plus")
+    };
+    router.observe_quota(&id, &week.routing_snapshot(), SystemTime::now());
+    assert!(rec.observe_quota(&id, "manual", week));
+    // Leave the checkpoint in place to exercise replay even after a plan change.
+    for (name, live) in [("plus", true), ("free", false), ("plus", false)] {
+        assert!(rec.observe_quota(&id, "manual", plan(name)));
+        rec.flush_blocking().unwrap();
+        let loaded = rec.load_cycle_shares([id.clone()]).await.unwrap();
+        assert_eq!(loaded[0].1.quota.is_some(), live, "{name}");
+    }
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn restart_restores_forwarded_cycle_share_including_first_request() {
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let request = |model: &str| {
+        e.http
+            .post(format!("{}/v1/responses", e.base))
+            .json(&json!({"model": model}))
+    };
+    for (req, want) in [
+        (request("gpt-6.2-sol").header("x-api-key", RIN_KEY), 200),
+        (request("unknown-model").bearer_auth(KEY), 200),
+        (request("gpt-6.2-sol").bearer_auth(RIN_KEY), 429),
+    ] {
+        let r = req.send().await.unwrap();
+        let status = r.status().as_u16();
+        if want == 429 {
+            assert!(r.headers().get("retry-after").is_none());
+        }
+        let body = r.text().await.unwrap();
+        assert_eq!(status, want, "{body}");
+        if want == 429 {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["code"], "api_key_spend_limit_exceeded");
+        }
+    }
+    let id = "a".to_string();
+    let before = router.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(before.baseline_used_pct, 20.0);
+    assert_eq!(before.distributable_pct * 0.25, 20.0);
+    assert_eq!(before.current_used_pct, 60.0);
+    assert_eq!(before.keys.len(), 2, "{before:?}");
+    assert_eq!(before.keys[1].label, "rin");
+    // 30k priority GPT-6.2 Sol input = 3 credits, 20k unknown input = 1 credit.
+    assert!((before.keys[1].used_pct - 30.0).abs() < 1e-9, "{before:?}");
+
+    let rec = e.st.usage.as_ref().unwrap();
+    rec.flush_blocking().unwrap();
+    let checkpoint = rec.kv_get("cycle_share_baselines_v1").unwrap().unwrap();
+    assert!(checkpoint.contains(&rec.alias_account(&id)));
+    let summary = e
+        .get("/usage/v1/summary?group=key&error=key_account_cap")
+        .await;
+    let groups = summary["summary"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{summary}");
+    assert_eq!(groups[0]["group"], json!({"key": "rin"}));
+    assert_eq!(groups[0]["count"], 1);
+    assert_eq!(groups[0]["failure_classes"], json!({"quota": 1}));
+
+    rec.shutdown();
+    let after = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let reopened = ciallopa_usage::Recorder::open_as(&e.st.config.load().usage, "inst").unwrap();
+    reopened.load_or_create_aliaser().unwrap();
+    let restarted = AppState {
+        router: after.clone(),
+        usage: Some(reopened.clone()),
+        ..e.st.clone()
+    };
+    ciallopa::hydrate_cycle_shares(&restarted).await;
+    let restored = after.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(restored, before);
+    assert!(after.key_share_exhausted(&limited_route(), &id));
+
+    reopened
+        .kv_set("cycle_share_baselines_v1", "corrupt json")
+        .unwrap();
+    let empty = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    ciallopa::hydrate_cycle_shares(&AppState {
+        router: empty.clone(),
+        ..restarted
+    })
+    .await;
+    assert!(empty.cycle_share_snapshot(&id).is_none());
+    assert!(!empty.key_share_exhausted(&limited_route(), &id));
+    reopened.shutdown();
+}
+
+#[tokio::test]
+async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let e = env_with_router(true, false, true, Some(router.clone())).await;
+    let mut req = format!("{}/v1/responses", e.base.replacen("http://", "ws://", 1))
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert("x-api-key", KEY.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let id = "a".to_string();
+    let (baseline, store) = (
+        router.cycle_share_snapshot(&id).unwrap(),
+        e.st.usage.as_ref().unwrap(),
+    );
+    assert_eq!(baseline.baseline_used_pct, 70.0);
+    store.flush_blocking().unwrap();
+    let restore = || async {
+        let r = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+        ciallopa::hydrate_cycle_shares(&AppState {
+            router: r.clone(),
+            ..e.st.clone()
+        })
+        .await;
+        r.cycle_share_snapshot(&id)
+    };
+    assert_eq!(restore().await.unwrap().current_used_pct, 70.0);
+
+    e.mock.usage.lock().unwrap().push_back(Value::Null);
+    let (status, reply) = e
+        .consume("a", json!({"confirm":"a", "credit_id":"rc_1"}))
+        .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["code"], "reset");
+    e.mock.usage.lock().unwrap().push_back(week_usage(2.0));
+    let quota: Value = e
+        .http
+        .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
+        .bearer_auth(KEY)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quota["ok"], true, "{quota}");
+    ws.send(Message::text(
+        r#"{"type":"response.create","model":"gpt-6.2-sol"}"#,
+    ))
+    .await
+    .unwrap();
+    let done = ws.next().await.unwrap().unwrap();
+    assert!(done.into_text().unwrap().contains("response.completed"));
+    ws.close(None).await.unwrap();
+    store.flush_blocking().unwrap();
+    let live = router.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(live.current_used_pct, 2.0);
+    assert_eq!(live.keys.len(), 1);
+    assert_eq!(live.keys[0].label, "admin");
+    assert_eq!(live.keys[0].used_pct, 2.0);
+    let restored = restore().await.unwrap();
+    assert_eq!(restored.current_used_pct, live.current_used_pct);
+    assert_eq!(restored.baseline_used_pct, 0.0);
+    assert_eq!(restored.keys, live.keys);
+}
+
+#[tokio::test]
+async fn restart_replays_wrapped_image_usage_and_quota_events() {
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let reply = e
+        .http
+        .post(format!("{}/v1/images/generations", e.base))
+        .bearer_auth(RIN_KEY)
+        .json(&json!({"prompt":"A circle"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200, "{}", reply.text().await.unwrap());
+    let _: Value = reply.json().await.unwrap();
+    let id = "a".to_string();
+    let before = router.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(before.baseline_used_pct, 20.0);
+    assert_eq!(before.keys[0].label, "rin");
+    let store = e.st.usage.as_ref().unwrap();
+    store.flush_blocking().unwrap();
+    let r = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    ciallopa::hydrate_cycle_shares(&AppState {
+        router: r.clone(),
+        ..e.st.clone()
+    })
+    .await;
+    let restored = r.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(restored.current_used_pct, 20.0);
+    assert_eq!(restored.keys, before.keys);
 }

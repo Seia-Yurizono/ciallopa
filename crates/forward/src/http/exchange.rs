@@ -50,7 +50,11 @@ struct Prelude {
 }
 
 impl Prelude {
-    async fn read(up: Up, idle: std::time::Duration) -> (Self, PreludeEnd) {
+    async fn read(
+        up: Up,
+        idle: std::time::Duration,
+        mut observe: impl FnMut(&ciallopa_core::QuotaSnapshot),
+    ) -> (Self, PreludeEnd) {
         let mut prelude = Self {
             buf: BytesMut::new(),
             up,
@@ -78,7 +82,12 @@ impl Prelude {
                         }
                         let advice = classified.frame_headers();
                         match classified.class {
-                            Class::Preamble | Class::RateLimits(_) | Class::Created => None,
+                            Class::RateLimits(Some(quota)) => {
+                                // A pre-output error may bypass the body pump entirely.
+                                observe(&quota);
+                                None
+                            }
+                            Class::Preamble | Class::RateLimits(None) | Class::Created => None,
                             Class::Terminal(Terminal::Quota(outcome, code)) => {
                                 Some(PreludeEnd::Quota(outcome, code))
                             }
@@ -168,7 +177,7 @@ fn prelude_verdict(end: &PreludeEnd, ctx: &ReplayCtx) -> PreludeVerdict {
     }
 }
 
-fn is_json(h: &HeaderMap) -> bool {
+pub(super) fn is_json(h: &HeaderMap) -> bool {
     h.get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("json"))
@@ -265,7 +274,12 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         let mut headers = downstream_headers(c.resp.headers());
         ensure_sse_content_type(&mut headers);
         let (route, account) = (c.route, c.account);
-        let (prelude, end) = Prelude::read(Up::Live(c.resp.bytes_stream().boxed()), idle).await;
+        let (prelude, end) = Prelude::read(Up::Live(c.resp.bytes_stream().boxed()), idle, |q| {
+            if let Some(at) = route.attempt_at {
+                st.router.observe_quota(&account, q, at);
+            }
+        })
+        .await;
         if matches!(end, PreludeEnd::Commit(Commit::Content)) {
             st.router.content_ok(&account);
             if !route.model.is_empty() {
@@ -280,7 +294,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         }
         let others = matches!(
             end,
-            PreludeEnd::Overloaded(..) | PreludeEnd::ModelUnsupported(..)
+            PreludeEnd::Overloaded(..) | PreludeEnd::ModelUnsupported(..) | PreludeEnd::Quota(..)
         ) && others_usable(st, &st.accounts.accounts(), &route, &account);
         // The event's own retry advice wins over the response's headers.
         let advice = match &end {
@@ -304,10 +318,14 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         let ctx = ReplayCtx {
             others,
             overload_wait: match overload {
-                OverloadPlan::WaitRetry(wait) => Some(wait),
+                OverloadPlan::WaitRetry(wait)
+                    if !st.router.key_share_exhausted(&route, &account) =>
+                {
+                    Some(wait)
+                }
                 _ => None,
             },
-            quota_switches_left: switches + 1 < max_switches,
+            quota_switches_left: others && switches + 1 < max_switches,
             model_unsupported_switches_left: others
                 && model_unsupported_switches < MAX_MODEL_UNSUPPORTED_SWITCHES,
         };
@@ -500,6 +518,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                     status,
                     headers,
                     route,
+                    c.tier,
                     account,
                     prelude.buf.freeze(),
                     prelude.up,
@@ -637,7 +656,7 @@ mod tests {
         let up = Up::Live(
             futures::stream::iter([Ok(bytes::Bytes::from_static(wire.as_bytes()))]).boxed(),
         );
-        let (_, end) = Prelude::read(up, Duration::from_secs(1)).await;
+        let (_, end) = Prelude::read(up, Duration::from_secs(1), |_| {}).await;
         let PreludeEnd::Overloaded(code, frame) = end else {
             panic!("{end:?}");
         };
@@ -661,7 +680,7 @@ mod tests {
             ("data: {\"type\":\"service_unavailable_error\"}\n\n", "overload"),
         ] {
             let up = Up::Live(futures::stream::iter(wire.bytes().map(|byte| Ok(bytes::Bytes::from(vec![byte]))).collect::<Vec<_>>()).boxed());
-            let (prelude, end) = Prelude::read(up, Duration::from_secs(1)).await;
+            let (prelude, end) = Prelude::read(up, Duration::from_secs(1), |_| {}).await;
             let actual = match end {
                 PreludeEnd::Commit(Commit::UpstreamEof) => "eof",
                 PreludeEnd::Commit(Commit::Content) => "content",
@@ -682,7 +701,7 @@ mod tests {
                 .chain(futures::stream::pending())
                 .boxed(),
         );
-        let (prelude, end) = Prelude::read(up, Duration::from_secs(1)).await;
+        let (prelude, end) = Prelude::read(up, Duration::from_secs(1), |_| {}).await;
         assert!(matches!(end, PreludeEnd::Commit(Commit::Oversize)));
         assert_eq!(prelude.buf, wire);
     }

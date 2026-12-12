@@ -1,6 +1,9 @@
 listen = "127.0.0.1:8317"
 # Plain strings may only forward requests; the management API (/admin/v1/*, /ui/settings,
-# /ui/accounts, reset-credit consume) needs a table entry with admin = true.
+# /ui/accounts, /ui/keys, reset-credit consume) needs a table entry with admin = true.
+# Optional quota_share_percent in each [[api_keys]] table (or inline table below) is an
+# integer from 1 to 100. Omit it for unlimited access. 100 caps the key at the included
+# long-cycle quota remaining at the cycle baseline, with zero use of purchased credits.
 api_keys = [{ label = "laptop", key = "sk-cpa-change-me-0123456789", admin = true }]
 upstream = "https://chatgpt.com/backend-api"
 auth_dir = "~/.ciallopa/auths"

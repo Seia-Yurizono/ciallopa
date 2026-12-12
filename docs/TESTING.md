@@ -390,7 +390,7 @@ headless Chromium through visible labels and roles (Chinese locale):
 | `account-filter-late-reply` | With the all-accounts reply held back, choosing bob lists only bob and the active scope control names bob; releasing the earlier reply afterwards leaves the list unchanged. |
 | `detail-focus` | At 1100 px, opening a request moves focus into its drawer; Esc closes it and focus returns to the same request row. Wider desktops use a nonmodal side pane. |
 | `more-filters-escape` | In requests' "more filters", a typed error code is applied by a click outside; a new code typed then dismissed with Esc leaves `fcode` unchanged. |
-| `names-as-text` | Overview grouped by API Key, paginated requests, accounts and settings' API keys render the demo's `<img … onerror>` key, email and model names as text: no element is built from them, nothing executes, no uncaught page error. |
+| `names-as-text` | Overview grouped by API Key, paginated requests, accounts and the API Keys page render the demo's `<img … onerror>` key, email and model names as text: no element is built from them, nothing executes, no uncaught page error. |
 | `phone-width` | At 390 px with touch, all five views fit the viewport, and nothing is cut off at the right edge outside a horizontal scroller. |
 
 Every check also fails on any uncaught page error or a 5xx reply from the demo. Waits are

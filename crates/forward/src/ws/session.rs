@@ -19,7 +19,7 @@ use ciallopa_upstream::{UpstreamWs, WsMessage};
 use ciallopa_usage::Transport;
 use futures::{SinkExt, StreamExt};
 use http::HeaderMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Codex retries 1012 by reconnecting and replaying full input after an unreplayable quota failure.
 const CLOSE_REPLAY: u16 = 1012;
@@ -49,7 +49,6 @@ struct UpLink {
     gen: u64,
     request_id: Option<String>,
     ext: Option<String>,
-    quota: HeaderMap,
 }
 
 impl UpLink {
@@ -63,13 +62,13 @@ impl UpLink {
             gen,
             request_id: crate::errors::request_id(&quota),
             ext: ext_answer(&quota),
-            quota,
         }
     }
 }
 
 enum Redial<'a> {
     ModelCooldown,
+    KeyShare,
     /// The pinned account's window is full (serving from purchased credits) while another
     /// account has quota: move at the start of a turn, before anything is sent.
     QuotaFull,
@@ -170,6 +169,7 @@ impl Conn {
 }
 
 struct Turn {
+    tier: ciallopa_usage::Tier,
     _slot: ciallopa_upstream::drain::Lease,
     tracker: Option<Tracker>,
     budget: PreparationBudget,
@@ -248,6 +248,14 @@ impl Turn {
 enum Flow {
     Continue,
     Close(Close),
+}
+
+fn refresh_share(config: &ciallopa_core::settings::SharedConfig, route: &mut RouteRequest) {
+    if let Some(label) = route.client_key_label.as_deref() {
+        if let Some(key) = config.keys().iter().find(|k| k.label == label) {
+            route.quota_share_percent = key.quota_share_percent;
+        }
+    }
 }
 
 struct Session {
@@ -462,7 +470,9 @@ impl Session {
             &mut self.route
         };
         let (hold, wait) = match why {
-            Redial::ModelCooldown | Redial::QuotaFull => (crate::attempt::WS_HOLD_MAX, None),
+            Redial::ModelCooldown | Redial::QuotaFull | Redial::KeyShare => {
+                (crate::attempt::WS_HOLD_MAX, None)
+            }
             Redial::Overload { wait, .. } => (Duration::MAX, wait),
             Redial::ModelUnsupported { .. } | Redial::Quota { .. } => (Duration::MAX, None),
         };
@@ -495,6 +505,7 @@ impl Session {
         let code = match why {
             Redial::ModelCooldown => "model_cooldown",
             Redial::QuotaFull => "quota_full",
+            Redial::KeyShare => "key_account_cap",
             Redial::Overload { code, .. } => code,
             Redial::ModelUnsupported { code } => code,
             Redial::Quota { code } => code,
@@ -517,7 +528,6 @@ impl Session {
             if replacement.account != self.up.account {
                 tracker.switch_to(&replacement.account);
             }
-            tracker.quota(&replacement.quota);
         }
         let old = std::mem::replace(&mut self.up, replacement);
         if !old.queue.torn {
@@ -542,6 +552,7 @@ impl Session {
         }
         let turn = self.state.turn_mut().expect("replay needs a running turn");
         turn.held();
+        self.route.attempt_at = Some(SystemTime::now());
         let result = write_replay(
             send_message(&mut self.up.tx, WsMessage::Text(request)),
             &mut self.down.rx,
@@ -588,6 +599,62 @@ impl Session {
                 Flow::Close(Close::Replay)
             }
         }
+    }
+
+    async fn admit_turn(&mut self, create: bool) -> Result<(), Flow> {
+        let replayable = self.state.turn().and_then(Turn::request).is_some();
+        let accounts = self.st.accounts.accounts();
+        let router = &self.st.router;
+        let id = &self.up.account;
+        let (why, code, reason) = if router.key_share_exhausted(&self.route, id) {
+            if !replayable && !router.usable_other(&self.route, id, &accounts) {
+                return Err(self.refuse_turn(crate::errors::key_account_cap()).await);
+            }
+            (
+                Redial::KeyShare,
+                "key_account_cap",
+                "key quota share reached",
+            )
+        } else if create
+            && !self.route.model.is_empty()
+            && router.model_cooling_until(id, &self.route.model).is_some()
+        {
+            (
+                Redial::ModelCooldown,
+                "model_cooldown",
+                "account cooling down for this model",
+            )
+        } else if create && router.prefer_other(&self.route, id, &accounts) {
+            (
+                Redial::QuotaFull,
+                "quota_full",
+                "account window full (purchased credits)",
+            )
+        } else {
+            return Ok(());
+        };
+        if !replayable {
+            self.fail(
+                code,
+                crate::errors::SRC_LOCAL,
+                format!("{reason}; closed for client replay"),
+            );
+            return Err(Flow::Close(Close::Replay));
+        }
+        // A failed redial leaves the old upstream connection intact for the next turn.
+        match self.redial(why).await {
+            Ok(()) => Ok(()),
+            Err(RedialFailed::Refused(response)) => Err(self.refuse_turn(response).await),
+            Err(failure) => Err(self.replay_failed(failure, code, reason)),
+        }
+    }
+
+    async fn refuse_turn(&mut self, response: axum::response::Response) -> Flow {
+        let tracker = self
+            .state
+            .take_turn()
+            .and_then(|mut turn| turn.tracker.take());
+        self.send(error_event(response, tracker).await).await
     }
 
     async fn on_client(&mut self, item: Option<Result<Message, tungstenite::Error>>) -> Flow {
@@ -671,6 +738,8 @@ impl Session {
                     }
                     _ => None,
                 };
+                let value = head.as_ref().map(Head::to_value);
+                refresh_share(&self.st.config, &mut self.route);
                 let tracker = if create {
                     if let Some(model) = head
                         .as_ref()
@@ -691,7 +760,6 @@ impl Session {
                             )
                         })
                         .map(|mut tr| {
-                            let value = head.as_ref().map(Head::to_value);
                             tr.headers(&self.ctx.headers);
                             tr.meta(value.as_ref());
                             if value
@@ -703,7 +771,6 @@ impl Session {
                                 tr.rec.endpoint = ciallopa_usage::PREWARM_ENDPOINT;
                             }
                             tr.accounts(&[], Some(&self.up.account));
-                            tr.quota(&self.up.quota);
                             tr.rec.status = 200;
                             tr.obs_upstream_request_id(self.up.request_id.as_deref());
                             tr.obs_ws_negotiation(
@@ -719,6 +786,7 @@ impl Session {
                 // history in `initial_account`).
                 self.route.exclude.clear();
                 self.state = Conn::Turn(Turn {
+                    tier: crate::usage::request_tier(value.as_ref()),
                     _slot: slot,
                     tracker,
                     budget: PreparationBudget::new(self.ctx.preparation_limit),
@@ -733,69 +801,16 @@ impl Session {
                     },
                 });
                 self.reset_idle();
+                if let Err(flow) = self.admit_turn(create).await {
+                    return flow;
+                }
                 if create {
-                    if !self.route.model.is_empty()
-                        && self
-                            .st
-                            .router
-                            .model_cooling_until(&self.up.account, &self.route.model)
-                            .is_some()
-                    {
-                        if self.state.turn().and_then(Turn::request).is_none() {
-                            self.fail(
-                                "model_cooldown",
-                                crate::errors::SRC_LOCAL,
-                                "account cooling down for this model; closed for client replay",
-                            );
-                            return Flow::Close(Close::Replay);
-                        }
-                        match self.redial(Redial::ModelCooldown).await {
-                            Ok(()) => {}
-                            Err(RedialFailed::Refused(response)) => {
-                                let tracker =
-                                    self.state.take_turn().and_then(|mut t| t.tracker.take());
-                                return self.send(error_event(response, tracker).await).await;
-                            }
-                            Err(failure) => {
-                                return self.replay_failed(
-                                    failure,
-                                    "model_cooldown",
-                                    "account cooling down for this model",
-                                )
-                            }
-                        }
-                    }
-                    if self.st.router.prefer_other(
-                        &self.route,
-                        &self.up.account,
-                        &self.st.accounts.accounts(),
-                    ) {
-                        if self.state.turn().and_then(Turn::request).is_none() {
-                            self.fail(
-                                "quota_full",
-                                crate::errors::SRC_LOCAL,
-                                "account window full (purchased credits); closed for client replay on an account with quota",
-                            );
-                            return Flow::Close(Close::Replay);
-                        }
-                        match self.redial(Redial::QuotaFull).await {
-                            Ok(()) => {}
-                            Err(RedialFailed::Refused(response)) => {
-                                let tracker =
-                                    self.state.take_turn().and_then(|mut t| t.tracker.take());
-                                return self.send(error_event(response, tracker).await).await;
-                            }
-                            Err(failure) => {
-                                return self.replay_failed(
-                                    failure,
-                                    "quota_full",
-                                    "account window full (purchased credits)",
-                                )
-                            }
-                        }
-                    }
                     self.st.router.note_attempt(&self.up.account);
                 }
+                // A handshake can predate a reset by many turns. From here onward
+                // all reports and token attribution belong to this send.
+                let turn_sent_at = SystemTime::now();
+                self.route.attempt_at = Some(turn_sent_at);
             }
         }
         if let Some(message) = to_up(message) {
@@ -936,19 +951,14 @@ impl Session {
             .unwrap_or(&Class::Preamble);
         let done = classified.as_ref().is_some_and(|c| c.ends_ws_turn());
         if let Class::RateLimits(Some(quota)) = class {
-            self.st.router.report(
-                &self.route,
-                &self.up.account,
-                &Outcome::Success {
-                    quota: Some(quota.clone()),
-                },
-            );
+            if let Some(at) = self.route.attempt_at {
+                self.st.router.observe_quota(&self.up.account, quota, at);
+            }
             if let Message::Text(text) = &message {
                 if let Some(headers) = parse_quota_event_headers(text.as_bytes()) {
                     if let Some(tracker) = self.tracker_mut() {
                         tracker.quota(&headers);
                     }
-                    self.up.quota = headers;
                 }
             }
         }
@@ -1181,11 +1191,28 @@ impl Session {
             return Flow::Close(reason);
         }
         if done {
-            if let (Some(tracker), Some(classified), Message::Text(text)) =
-                (self.tracker_mut(), classified.as_mut(), &message)
+            if let (Some(turn), Some(classified), Message::Text(text)) =
+                (self.state.turn_mut(), classified.as_mut(), &message)
             {
+                let completed = matches!(
+                    classified.class,
+                    Class::Terminal(Terminal::Completed | Terminal::Incomplete)
+                );
                 if let Some(value) = classified.value(text.as_str()) {
-                    tracker.terminal_event(value);
+                    if completed {
+                        if let Some(response) = value.get("response") {
+                            crate::usage::Attribution {
+                                router: self.st.router.as_ref(),
+                                account: &self.up.account,
+                                route: &self.route,
+                                tier: turn.tier,
+                            }
+                            .response(response);
+                        }
+                    }
+                    if let Some(tracker) = turn.tracker.as_mut() {
+                        tracker.terminal_event(value);
+                    }
                 }
             }
         }

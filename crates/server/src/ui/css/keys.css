@@ -1,0 +1,523 @@
+/* API Keys view (js/views/keys.js + js/views/keys/*). Owned by the keys view; mirrors the accounts
+   list (summary card, grid rows, right drawer) so the two read as one family. */
+
+.ky-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+  min-width: 0;
+}
+
+.ky-banners {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.ky-banners:empty {
+  display: none;
+}
+
+/* ---------- summary ---------- */
+.ky-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s3) var(--s6);
+  padding: var(--s4) var(--s5);
+  background: var(--accent-tint);
+}
+
+.ky-sum-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2) var(--s6);
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.ky-sum-num {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s1);
+  flex: none;
+}
+
+.ky-sum-big {
+  font-size: var(--fs-28);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+}
+
+.ky-sum-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: var(--s1);
+  color: var(--fg-2);
+}
+
+.ky-sum-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ky-sum-meta a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ky-toolbar {
+  display: flex;
+  gap: var(--s2);
+  margin-left: auto;
+}
+
+.ky-toolbar:empty {
+  display: none;
+}
+
+/* ---------- list ---------- */
+.ky-card {
+  overflow: hidden;
+}
+
+.ky-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.5fr) 96px minmax(130px, 1.1fr) 88px minmax(104px, 0.9fr) 80px 64px 64px;
+  align-items: center;
+  gap: var(--s4);
+  min-height: 60px;
+  padding: var(--s3) var(--s4) var(--s3) var(--s5);
+  border-bottom: 1px solid var(--line);
+  transition: background var(--t-fast) ease-out;
+}
+
+.ky-card.no-usage .ky-row {
+  grid-template-columns: minmax(170px, 1.5fr) 120px minmax(160px, 2fr);
+}
+
+.ky-card.no-usage :is(.c-req, .c-tok, .c-cost, .c-fail, .c-blk) {
+  display: none;
+}
+
+.ky-row > div {
+  min-width: 0;
+}
+
+.ky-list > .ky-row {
+  cursor: pointer;
+}
+
+.ky-list > .ky-row:last-child {
+  border-bottom: 0;
+}
+
+.ky-list > .ky-row:hover {
+  background: var(--surface-2);
+}
+
+.ky-list > .ky-row:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+.ky-row.is-selected,
+.ky-list > .ky-row.is-selected:hover {
+  background: var(--accent-bg);
+}
+
+.ky-head {
+  min-height: 36px;
+  padding-top: 0;
+  padding-bottom: 0;
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--fs-12);
+}
+
+.ky-row :is(.c-req, .c-tok, .c-cost, .c-fail, .c-blk) {
+  text-align: right;
+}
+
+.ky-row > .c-req,
+.ky-row > .c-pool {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ky-row > .c-pool .segbar {
+  max-width: 160px;
+}
+
+.ky-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ky-name {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--fs-14);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ky-name:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ky-name:focus-visible,
+.ky-share:focus-visible,
+.ky-acc-name:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.ky-who-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px var(--s2);
+  min-width: 0;
+}
+
+.ky-who-sub .tag,
+.ky-d-sub .tag {
+  height: 18px;
+  font-size: var(--fs-11);
+}
+
+/* share value: a quiet button that shows it can be edited (✎) */
+.ky-share {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--s1);
+  max-width: 100%;
+  padding: 2px var(--s2);
+  margin-left: calc(-1 * var(--s2));
+  border: 1px solid transparent;
+  border-radius: var(--r1);
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ky-share:hover,
+.ky-share[aria-expanded="true"] {
+  border-color: var(--line-2);
+  background: var(--surface);
+}
+
+.ky-share.big {
+  font-size: var(--fs-16);
+}
+
+.ky-pen {
+  color: var(--fg-3);
+  font-weight: 400;
+}
+
+.ky-share:hover .ky-pen {
+  color: var(--accent);
+}
+
+.ky-share-v {
+  font-weight: 600;
+}
+
+/* ---------- drawer ---------- */
+.layer.drawer.ky-drawer .layer-panel {
+  width: min(620px, 100%);
+}
+
+.ky-drawer .layer-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+}
+
+.ky-d-sub {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin-top: calc(-1 * var(--s2));
+  color: var(--fg-2);
+}
+
+.ky-sec {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  min-width: 0;
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+}
+
+.ky-sec p {
+  margin: 0;
+}
+
+.ky-sec-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.ky-sec-head > :last-child:not(.ky-sec-title) {
+  margin-left: auto;
+}
+
+.ky-sec-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+
+.ky-kv {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.ky-kv-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--s3);
+  min-height: 24px;
+}
+
+.ky-kv-k {
+  color: var(--fg-2);
+  font-size: var(--fs-12);
+}
+
+.ky-kv-v {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s1) var(--s2);
+  min-width: 0;
+}
+
+.ky-note {
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r1);
+  background: var(--accent-tint);
+  color: var(--fg);
+}
+
+.ky-accs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.ky-acc {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+}
+
+.ky-acc.is-out {
+  border-color: color-mix(in srgb, var(--warn-solid) 45%, var(--line));
+}
+
+.ky-acc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  min-width: 0;
+}
+
+.ky-acc-name {
+  min-width: 0;
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.ky-acc-name:hover {
+  color: var(--accent);
+}
+
+.ky-acc .meter-value {
+  min-width: 3.6em;
+}
+
+.ky-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+
+.ky-secret {
+  user-select: all;
+  font-size: var(--fs-13);
+}
+
+/* ---------- share edit popover / sheet ---------- */
+.ky-pop {
+  width: 320px;
+  padding: var(--s3);
+}
+
+.ky-edit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.ky-edit-title {
+  font-weight: 600;
+}
+
+.layer .ky-edit-title {
+  display: none; /* the phone sheet already carries it as its title */
+}
+
+.ky-edit-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.ky-share-in {
+  width: 88px;
+}
+
+.ky-pct {
+  color: var(--fg-2);
+}
+
+.ky-edit-row > .btn {
+  margin-left: auto;
+}
+
+.ky-prev {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r1);
+  background: var(--surface-2);
+}
+
+.ky-edit-note {
+  margin: 0;
+}
+
+.ky-edit-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s2);
+  padding-top: var(--s1);
+}
+
+/* ---------- medium widths: drop cost, then tokens and failure rate ---------- */
+@media (max-width: 1180px) {
+  .ky-row {
+    grid-template-columns: minmax(150px, 1.5fr) 88px minmax(120px, 1.1fr) 80px minmax(96px, 0.9fr) 64px 64px;
+  }
+
+  .ky-row > .c-cost {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .ky-row {
+    grid-template-columns: minmax(140px, 1.5fr) 80px minmax(110px, 1fr) 72px 56px;
+  }
+
+  .ky-row > :is(.c-tok, .c-fail) {
+    display: none;
+  }
+}
+
+/* ---------- phones: cards; line 1 = key + share, line 2 = pool, line 3 = requests + blocked ---------- */
+@media (max-width: 767px), (pointer: coarse) and (max-height: 500px) {
+  .ky-summary {
+    padding: var(--s4);
+  }
+
+  .ky-toolbar {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .ky-toolbar > .btn {
+    flex: 1 1 auto;
+    height: 44px;
+  }
+
+  .ky-head {
+    display: none;
+  }
+
+  .ky-row,
+  .ky-card.no-usage .ky-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "who share"
+      "pool pool"
+      "req blk";
+    align-items: start;
+    gap: var(--s2) var(--s4);
+    padding: var(--s3) var(--s3) var(--s3) var(--s4);
+  }
+
+  .ky-row > .c-who { grid-area: who; }
+  .ky-row > .c-share { grid-area: share; }
+  .ky-row > .c-pool { grid-area: pool; }
+  .ky-row > .c-req { grid-area: req; flex-direction: row; gap: var(--s2); text-align: left; }
+  .ky-row > .c-blk { grid-area: blk; }
+
+  .ky-row > .c-pool .segbar {
+    max-width: none;
+  }
+
+  .ky-row > :is(.c-tok, .c-cost, .c-fail) {
+    display: none;
+  }
+
+  .ky-share {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .ky-name {
+    font-size: var(--fs-16);
+  }
+
+  .ky-share-in {
+    flex: 1 1 auto;
+    width: auto;
+    font-size: 16px;
+  }
+
+  .ky-edit-foot .btn,
+  .ky-edit-row .btn {
+    min-height: 44px;
+  }
+}

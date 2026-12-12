@@ -642,6 +642,23 @@ test('history: rows sharing a start (pre-v0.5.4 limit-change prefixes, second cl
   assert.equal(read('ui/js/views/accounts/detail.js').includes('rs = AccHistory.rows(data.cycles, w)'), true);
 });
 
+test('model cooldowns keep a normal account green and explain which models are unavailable', () => {
+  const c = sandbox('en'), until = Date.now() + 3600e3;
+  const a = {status: 'normal', cooling_until_ms: null, cooling_reason: null, model_cooldowns: [
+    {model: 'gpt-6.3-astra', until_ms: until, reason: 'model_unsupported'},
+    {model: 'gpt-6.2-sol', until_ms: until, reason: 'rate_limited'},
+    {model: 'expired-model', until_ms: 1, reason: 'model_unsupported'},
+  ]};
+  assert.equal(c.AccModel.statusKind(a.status), 'ok');
+  assert.equal(c.AccDetail.modelCooldownNote(a), 'Temporarily unavailable models: gpt-6.3-astra, gpt-6.2-sol');
+  c.I18n.setLang('zh', {persist: false});
+  assert.equal(c.AccDetail.modelCooldownNote(a), '部分模型暂不可用：gpt-6.3-astra, gpt-6.2-sol');
+  assert.equal(c.AccDetail.modelCooldownNote({...a, model_cooldowns: []}), '');
+  assert.equal(c.AccDetail.modelCooldownNote({status: 'normal'}), '');
+  assert.match(read('ui/js/views/accounts.js'), /AccDetail\.modelCooldownNote\(a\)/);
+  assert.match(read('ui/js/views/accounts/detail.js'), /const partial = modelCooldownNote\(a\)/);
+});
+
 test('accounts strings: both languages, same keys, English plurals', () => {
   const c = sandbox('en');
   const d = c.I18n.dicts ? c.I18n.dicts() : null;

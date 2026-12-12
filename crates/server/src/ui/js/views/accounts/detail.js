@@ -1,7 +1,8 @@
 "use strict";
 // AccDetail: one account's details (desktop right drawer, phone full-screen page) and every action
-// on it: cooldown, quota refresh, scheduling (enable, weight, priority, auto switches), reset cards
-// (list, manual use behind a confirm, refresh), quota-estimate reset / undo, token refresh, delete.
+// on it: cooldown, quota refresh, the read-only per-key split of the long cycle, scheduling (enable,
+// weight, priority, auto switches), reset cards (list, manual use behind a confirm, refresh),
+// quota-estimate reset / undo, token refresh, delete.
 // `env` comes from the view: {ctx, store, W(), reload(), hist(force), renderAccount(id)}.
 const AccDetail = (() => {
   const {h} = Core;
@@ -277,6 +278,11 @@ const AccDetail = (() => {
     }
   }
 
+  function modelCooldownNote(a) {
+    const models = (a.model_cooldowns || []).filter(c => c.until_ms > Date.now()).map(c => c.model);
+    return models.length ? t("accounts.modelCooldowns", {models: models.join(", ")}) : "";
+  }
+
   // ---------- sections ----------
   function statusSection(a, env) {
     const s = env.store.state, q = s.quota[a.id], qq = q && q.quota, rc = s.credits[a.id];
@@ -286,14 +292,18 @@ const AccDetail = (() => {
     const main = [tag];
     if (a.status === "cooling" && a.cooling_reason) main.push(h("span", "c-warn small", reasonLabel(a.cooling_reason)));
     lines.appendChild(row(t("accounts.d.status"), ...main));
-    if (a.status === "cooling" && a.cooling_until_ms) {
-      const cd = h("span", {class: "num", "data-until": a.cooling_until_ms, "data-pre": t("accounts.d.leftPre"),
-        title: fmt.time(a.cooling_until_ms)}, t("accounts.d.leftPre") + fmt.dur((a.cooling_until_ms - Date.now()) / 1000));
+    const partial = modelCooldownNote(a);
+    const cd = a.status === "cooling" && a.cooling_until_ms ?
+      h("span", {class: "num", "data-until": a.cooling_until_ms, "data-pre": t("accounts.d.leftPre"),
+        title: fmt.time(a.cooling_until_ms)}, t("accounts.d.leftPre") + fmt.dur((a.cooling_until_ms - Date.now()) / 1000)) : null;
+    if (a.status !== "normal" && !cd) lines.appendChild(row("", h("span", "small muted", t("accounts.stDesc." + a.status))));
+    if (partial) lines.appendChild(row("", h("span", "small muted", partial)));
+    if (cd || partial) {
       const b = UI.button(t("accounts.act.clearCooldown"), {size: "sm", attrs: {"data-fk": a.id + "|cc", "data-act": "cooldown"}});
       b.addEventListener("click", () => Api.busyRun(b, t("accounts.act.clearCooldown"), () => clearCooldown(a, env), t("accounts.busy")));
       lines.appendChild(row(t("term.cooldown"), cd, b, UI.info(t("accounts.d.cooldownInfo"))));
       if (a.cooling_reason === "workspace_deactivated") lines.appendChild(row("", h("span", "small muted", t("accounts.cool.ws"))));
-    } else if (a.status !== "normal") lines.appendChild(row("", h("span", "small muted", t("accounts.stDesc." + a.status))));
+    }
     if (M.limitHit(rc, qq)) lines.appendChild(row("", h("span", "small c-err", t("accounts.d.limitHit"))));
     if (s.qerr[a.id]) lines.appendChild(row("", h("span", "small c-err", t("accounts.d.quotaErr", {why: M.qerr(s.qerr[a.id])}))));
     const u = a.usage_24h;
@@ -360,6 +370,33 @@ const AccDetail = (() => {
       if (kv.children.length) kids.push(kv);
     }
     return sec(t("term.quota"), {id: "quota", tools: rb, info: t("accounts.q.info")}, ...kids);
+  }
+
+  // Current long cycle split by API Key (read-only; shares are set on /ui/keys). weight_share: the key's
+  // part of what the account used since the baseline; used_pct: points of the account's whole quota.
+  function keyShareSection(a) {
+    const cs = a.cycle_share;
+    if (!cs) return null;
+    const keys = (cs.keys || []).slice().sort((x, y) => (Number(y.weight_share) || 0) - (Number(x.weight_share) || 0));
+    const kids = [];
+    if (!keys.length) kids.push(h("p", "small muted", t("accounts.ks.none")));
+    else {
+      kids.push(Charts.segments(keys.map((k, i) => ({label: k.label, value: Number(k.weight_share) || 0, color: i < 4 ? "s" + (i + 1) :
+        "other"})), {format: v => fmt.pct(v, 0), label: t("accounts.ks.title")}));
+      kids.push(h("div", "acc-kv", keys.map(k => row(k.label, h("span", "num", t("accounts.ks.used", {u: fmt.pct100(k.used_pct)})),
+        h("a", {class: "small", href: "/ui/keys#key=" + encodeURIComponent(k.label)}, t("accounts.ks.open"))))));
+    }
+    const base = Number(cs.baseline_used_pct) || 0;
+    const lines = h("div", "acc-kv", row(t("accounts.ks.cycle"), h("span", "num", base > 0 ? t("accounts.ks.cycleBase",
+      {c: fmt.pct100(cs.current_used_pct), b: fmt.pct100(base), d: fmt.pct100(cs.distributable_pct, 0)}) :
+      t("accounts.ks.cycleFresh", {c: fmt.pct100(cs.current_used_pct)}))));
+    if (cs.resets_at_ms) {
+      lines.appendChild(row(t("accounts.ks.reset"), h("span", {class: "num", title: fmt.time(cs.resets_at_ms)},
+        fmt.time(cs.resets_at_ms, true) + " · " + t("accounts.ks.in", {d: fmt.dur((cs.resets_at_ms - Date.now()) / 1000)}))));
+    }
+    kids.push(lines);
+    const link = h("a", {class: "btn btn-sm", href: "/ui/keys"}, t("accounts.ks.manage"));
+    return sec(t("accounts.ks.title"), {id: "keyshare", tools: link, info: t("accounts.ks.info")}, ...kids);
   }
 
   function historySection(a, env) {
@@ -541,12 +578,13 @@ const AccDetail = (() => {
     const build = {
       status: () => statusSection(a, env),
       quota: () => quotaSection(a, env),
+      keyshare: () => keyShareSection(a),
       history: () => historySection(a, env),
       sched: () => scheduleSection(a, env),
       cards: () => cardsSection(a, env),
       maint: () => maintSection(a, env),
     };
-    const order = ["status", "quota", "history", "cards", "sched", "maint"];
+    const order = ["status", "quota", "keyshare", "history", "cards", "sched", "maint"];
     const head = h("div", "acc-d-sub", h("span", "mono small", a.id), a.plan ? UI.tag(a.plan, "outline") : null);
     const active = document.activeElement;
     const keep = {};
@@ -576,7 +614,8 @@ const AccDetail = (() => {
     setTimeout(() => el.classList.remove("acc-flash"), 2400);
   }
 
-  return {render, highlight, refreshQuota, clearCooldown, setEnabled, deleteAccount, statusLabel, reasonLabel, dialog, openConsume,
+  return {render, highlight, refreshQuota, clearCooldown, setEnabled, deleteAccount,
+    statusLabel, reasonLabel, modelCooldownNote, keyShareSection, dialog, openConsume,
     submitConsume, current: () => consumeCur, resetConsume: () => {
       consumeCur = null;
     }};

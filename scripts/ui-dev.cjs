@@ -8,7 +8,7 @@ const {assemble, cspFor} = require('./lib/page.cjs');
 
 const port = Number(process.argv[2] || 8398);
 const backend = new URL(process.argv[3] || 'http://127.0.0.1:8399');
-const PAGES = new Set(['/ui', '/ui/requests', '/ui/accounts', '/ui/settings', '/ui/system']);
+const PAGES = new Set(['/ui', '/ui/requests', '/ui/accounts', '/ui/keys', '/ui/settings', '/ui/system']);
 const PROXIED = /^\/(usage|admin)\/|^\/(favicon\.ico|healthz)$/;
 
 function servePage(res) {

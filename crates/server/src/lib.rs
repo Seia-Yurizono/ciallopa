@@ -100,6 +100,7 @@ async fn require_key(State(keys): State<Keys>, mut req: Request<Body>, next: Nex
             req.extensions_mut().insert(ciallopa_forward::ClientKey {
                 label,
                 admin: keys[i].admin,
+                quota_share_percent: keys[i].quota_share_percent,
             });
             next.run(req).await
         }
@@ -167,9 +168,35 @@ pub fn build_app_with(s: Arc<settings::Settings>) -> Router {
     build_router(s)
 }
 
+/// Rebuild the live cycle-share state before serving traffic.
+pub async fn hydrate_cycle_shares(state: &AppState) {
+    let Some(rec) = &state.usage else {
+        return;
+    };
+    let accounts = state
+        .accounts
+        .accounts()
+        .iter()
+        .map(|a| a.id.clone())
+        .collect::<Vec<_>>();
+    match rec.load_cycle_shares(accounts).await {
+        Ok(shares) => {
+            for (id, hydration) in shares {
+                state.router.hydrate_cycle_share(&id, hydration);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cycle share checkpoint unavailable; awaiting live quota")
+        }
+    }
+}
+
 /// Construct routes without starting timers, writers or detached tasks.
 pub fn build_router(s: Arc<settings::Settings>) -> Router {
     let state = s.st.clone();
+    if let Some(rec) = &state.usage {
+        rec.track_cycle_share_baselines(state.router.clone());
+    }
     let cfg = state.config.load();
     let keys = Keys(state.config.clone());
     let usage = usage_api::routes(

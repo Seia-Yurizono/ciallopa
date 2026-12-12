@@ -53,7 +53,7 @@ effective proxy does not change (an address edited while the proxy is off moves 
 
 | Keys | Effect |
 |---|---|
-| `api_keys` | New keys work and removed keys get 401 from the next request. Open WebSockets stay open. |
+| `api_keys` | New keys work and removed keys get 401 from the next request. Open WebSockets stay open and pick up quota-share changes on the next turn. |
 | `max_inflight_requests` | Default 64. HTTP holds one slot from before reading the body through response EOF/drop. A WS turn holds one slot from the client request to its terminal event, cancel or close; an idle WS holds none (connections are bounded by `ws_max_connections`), and the handshake itself is outside this limit. A WS turn at capacity is not forwarded: the client gets an error frame with status 503 `gateway_busy` and `retry-after: 3`, the connection stays open, and the refusal is recorded as `inflight` over `ws`. At capacity, new forwarding requests receive 503 `gateway_busy` with `Retry-After: 3`, without a queue or reading their bodies. Lowering the limit never interrupts existing work. `0` disables rejection but continues counting; re-enabling the limit includes that existing work. Health, admin and usage routes, and GET `/v1/models`, `/backend-api/codex/models`, `/backend-api/wham/usage`, `/api/codex/usage`, are outside the limit. Refusals are stored per minute (see USAGE.md *Refusals*). |
 | `max_buffered_body_mb` | Default 256 MiB; `0` = unlimited, otherwise at least `max_body_mb` (max 65536). Total request bytes buffered at once across all forwarding routes: HTTP request bodies and client WebSocket messages. A body reserves its declared `Content-Length` before any byte is read (chunked bodies reserve as they arrive) and keeps it until every copy is freed (retries, in-stream replay, the zstd-compressed copy). Without room a request waits at most 1 s, then gets the same 503 `gateway_busy` with `Retry-After: 3`; the rest of its body is read and discarded first (at most 10 s) so the client sees the response, not a reset; the part already read and its reservation are released before that. The next body reads the new value. A client WebSocket message reserves its size (at most the whole budget) when it arrives and, as for HTTP, keeps it only while its replay copy exists: it is released when output is committed to the client (the first output frame, or held preamble frames past 1 MiB), when the turn ends or when the next client message arrives, while the turn keeps its `max_inflight_requests` slot until it ends. Without room it waits at most 1 s, then the client gets an error frame with status 503 `gateway_busy` and `retry-after: 3`, and the connection stays open. Process memory is about 1.4–2× this budget for HTTP (the parsed JSON and the compressed copy exist at the same time). For WebSocket the budget does not bound peak memory: per-connection receive and inflate buffers exist before a message can be counted, so `ws_max_connections` × `ws_max_message_mb` is the bound. Responses are not counted. `runtime.buffered_body_bytes` reports the current reservation. |
 | `ws_max_connections` | Default 24; `0` = unlimited. Client WebSockets open at once, idle ones included. Over the cap the handshake gets 503 `gateway_busy` with `Retry-After: 3` / `retry-after-ms: 3000` and Codex falls back to HTTP for that turn. Lowering it never closes open connections; the next handshake reads the new value. |
@@ -136,22 +136,37 @@ it does not prove the gzip trailer was subsequently read or verified.
 The upstream decides whether it compresses and how promptly it flushes. Local mock checks
 establish gateway behavior, not a real provider's support, compression ratio or latency.
 
+## API key quota shares
+
+Set `quota_share_percent` on a `[[api_keys]]` entry or edit it in `/ui/keys`. Accepts
+integers from 1 to 100. Omitting it gives the key unlimited access to quota. The cap is
+per account and applies to live quota windows longer than 24 hours. It is the configured
+share of the included quota remaining at the cycle baseline. For example, a 50% share
+with 20% already used at the baseline allows 40 percentage points for that cycle.
+A share of 100 can use all the included quota remaining at the baseline and zero
+purchased credits.
+
+If the key has exhausted its share on every eligible account, the gateway responds
+with 429 `api_key_spend_limit_exceeded` without retry advice. An existing WebSocket
+receives the same code in a 429 error frame and stays open for the next turn.
+
 ## Admin API
 
 All routes sit behind the client-key middleware.
 
 | Route | |
 |---|---|
-| `GET /admin/v1/config` | `version` (also the `ETag`), `path`, `write_enabled`, `values` (file, masked), `running` (masked), `schema` (key, kind, `effect` = `hot`/`new_connection`/`ws_after_turn`/`restart`, `editable`, options, description), `pending_restart`, `last_reload`, `file_error`, `overrides`, `egress` (effective proxy, masked, and `direct`), `runtime` (current `inflight`, `limit`, process-lifetime capacity `rejected` and per-reason `rejected_by` (`inflight`, `ws`, `body`, `ws_msg`), `ws_connections`, `draining`). Runtime values are a response-time snapshot; the version is still the configuration write token. |
+| `GET /admin/v1/config` | `version` (also the `ETag`), `current_key_label` (authenticated key label), `path`, `write_enabled`, `values` (file, masked), `running` (masked), `schema` (key, kind, `effect` = `hot`/`new_connection`/`ws_after_turn`/`restart`, `editable`, options, description), `pending_restart`, `last_reload`, `file_error`, `overrides`, `egress` (effective proxy, masked, and `direct`), `runtime` (current `inflight`, `limit`, process-lifetime capacity `rejected` and per-reason `rejected_by` (`inflight`, `ws`, `body`, `ws_msg`), `ws_connections`, `draining`). Runtime values are a response-time snapshot; the version is still the configuration write token. |
 | `GET /admin/v1/runtime` | Lightweight live `{egress, runtime, proxy_errors_1h}` snapshot for page headers. The first two fields match the config response; the count sums `proxy_connect` and `proxy_timeout` records from the last hour (0 when usage logging is disabled). Does not read or parse the config file. |
 | `POST /admin/v1/config/validate` | `{"changes": {"routing.strategy": "fill-first", …}}` → `{ok, errors, diff}`. Dry run; never writes. |
 | `PUT /admin/v1/config` | Same body plus `If-Match: "<version>"`. Missing → 428, stale → 412. Returns `applied`, `pending_restart`, new `version`. `null` removes the key (built-in default). |
 | `POST /admin/v1/config/reload` | Re-read the file and re-scan accounts. |
-| `POST /admin/v1/config/keys` | `{"label": "phone"}` + `If-Match` → a server-generated key, returned **once**. |
+| `POST /admin/v1/config/keys` | `{"label": "phone", "quota_share_percent": 50}` + `If-Match` → a server-generated key, returned **once**. The share is optional. Labels `.` and `..` are invalid. |
+| `PUT /admin/v1/config/keys/{label}` | `{"quota_share_percent": 50}` + `If-Match` updates the share. Use `null` to clear the cap. Editing a plain key converts it to a table entry with the same derived label. |
 | `DELETE /admin/v1/config/keys/{label}` | `If-Match`; the key used by the current session cannot delete itself. |
 | `GET /admin/v1/config/audit?limit=50` | Recent audit entries. |
 | `POST /admin/v1/proxy/test` | `{"proxy_url"?: "…"}` (absent or the masked saved value = the saved address, `""` = direct; unsaved candidates allowed) → `GET <upstream origin>/cdn-cgi/trace` with a fresh client: no account, no credentials, no cookies, not the account pools. Returns `ok`, `direct`, `proxy` (masked), `target`, `latency_ms`, and `ip` / `loc` / `colo` / `status` on a response, or `stage` (`connect` / `timeout` / `transport`) and `error` on failure. Never writes; needs the admin key and the JSON/CSRF rule, not `allow_config_write`. |
-| `GET /admin/v1/accounts` | id, email, plan, status (`normal` / `cooling` / `disabled` / `token_invalid`), cooldown end and reason (`usage_limit`, `rate_limited`, `auth`, `workspace_deactivated`, `payment_required`, `transient`, `model_unsupported`, `not_found`), weight, priority, last-24h requests and tokens. No tokens. |
+| `GET /admin/v1/accounts` | id, email, plan, status (`normal` / `cooling` / `disabled` / `token_invalid`), account-wide cooldown end and reason (`usage_limit`, `rate_limited`, `auth`, `workspace_deactivated`, `payment_required`, `transient`, `not_found`), `model_cooldowns`, live `cycle_share`, weight, priority, last-24h requests and token counts. An account with only model cooldowns keeps status `normal`. |
 | `PATCH /admin/v1/accounts/{id}` | `{"disabled"?, "weight"?, "priority"?}`; takes effect on the next selection. |
 | `DELETE /admin/v1/accounts/{id}` | `{"confirm": "<id>"}`; deletes the auth file and the runtime state above. |
 | `POST /admin/v1/accounts/import` | `{"auth_json": {…}}` — a Codex CLI `auth.json` or CPA codex file. When the account already has a file, its tokens are **replaced**. `"dry_run": true` writes nothing and returns `{account, exists}`; the page uses it to ask before replacing. |
@@ -196,7 +211,7 @@ All routes sit behind the client-key middleware.
 Every applied change is appended to `<config file>.audit.jsonl` (mode 0600) and logged under the
 `ciallopa::audit` target: time, actor (client key label; empty for file / signal), action,
 source and the changed keys with masked old and new values. Account actions record the account
-id and the changed fields, never tokens.
+id and the changed fields, never tokens. Editing or clearing a key share records `admin:key-limit`.
 
 ## `Retry-After` and `retry-after-ms`
 

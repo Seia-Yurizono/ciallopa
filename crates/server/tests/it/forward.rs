@@ -27,6 +27,7 @@ mod scaffold;
 
 mod admission;
 mod cookies;
+mod cycle_share;
 mod gzip;
 mod images;
 mod models;

@@ -116,6 +116,18 @@ pub fn credits(model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
     Some(r.at(x, u))
 }
 
+/// Cycle-share attribution, shared by live forwarding and startup request replay.
+pub fn credits_or_weighted(model: Option<&str>, tier: Tier, u: Usage) -> f64 {
+    credits(model, tier, u).unwrap_or_else(|| {
+        let w = ciallopa_core::config::QuotaWeights::default();
+        let weighted = (u.input - u.cached).max(0) as f64 * w.input
+            + u.cached.max(0) as f64 * w.cached
+            + u.output.max(0) as f64 * w.output;
+        // Use the GPT-6.2 Sol Standard input scale for the default token ratios.
+        weighted * 50.0 / 1e6
+    })
+}
+
 /// Purchased credits (点数) for one request served after the window was full.
 pub fn purchased(model: Option<&str>, tier: Tier, at_ms: i64, u: Usage) -> Option<f64> {
     let r = rates(model?)?;
@@ -139,6 +151,29 @@ mod tests {
             cached,
             cache_write: 0,
             output,
+        }
+    }
+
+    #[test]
+    fn cycle_weight_uses_included_rates_then_default_token_weights() {
+        assert_eq!(
+            credits_or_weighted(Some("gpt-6.2-sol"), Tier::PriorityFast, u(1_000_000, 0, 0)),
+            100.
+        );
+        assert_eq!(
+            credits_or_weighted(Some("unknown"), Tier::Standard, u(50, 20, 2)),
+            0.002
+        );
+    }
+
+    #[test]
+    fn cycle_weight_fallback_matches_sol_input_credit_scale() {
+        for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+            assert_eq!(
+                credits_or_weighted(Some(model), Tier::Standard, u(1_000_000, 0, 0)),
+                50.0,
+                "{model}"
+            );
         }
     }
 

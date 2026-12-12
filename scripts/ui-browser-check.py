@@ -37,7 +37,7 @@ except ImportError:
 
 DEMO_KEY = "sk-demo-0123456789abcdef"  # crates/server/examples/ui_demo.rs
 EVIL = '<img src=x onerror="window.__xss=1">'  # the demo's account email, key label and model name
-NAME_PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/settings#keys"]
+NAME_PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/keys"]
 PAGES = NAME_PAGES + ["/ui/system"]
 WAIT_MS = 15_000  # watchdog for one user-visible result, not a speed requirement
 

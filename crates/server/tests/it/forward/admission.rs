@@ -199,6 +199,7 @@ async fn admission_holds_http_body_and_hot_limit_keeps_existing_occupancy() {
         label: "admin".into(),
         key: KEY.into(),
         admin: true,
+        quota_share_percent: None,
     }];
     e.config.store(cfg.clone());
     let first = held_response(&e).await;

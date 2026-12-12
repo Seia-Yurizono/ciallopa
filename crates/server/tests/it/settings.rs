@@ -676,8 +676,11 @@ async fn account_management_and_removal_cleanup() {
         }
     };
     cool_a();
-    assert!(e.router.cooling_until(&"a".to_string()).is_some());
-    // Manual clear: CSRF (JSON) required; the list shows the reason while cooling.
+    assert!(e
+        .router
+        .model_cooling_until(&"a".to_string(), "m")
+        .is_some());
+    // Manual clear still works for a model-only cooldown and requires CSRF.
     let l: serde_json::Value = e
         .req(reqwest::Method::GET, "/admin/v1/accounts")
         .send()
@@ -693,7 +696,8 @@ async fn account_management_and_removal_cleanup() {
         .find(|x| x["id"] == "a")
         .unwrap()
         .clone();
-    assert_eq!(ra["cooling_reason"], "transient", "{ra}");
+    assert_eq!(ra["status"], "normal", "{ra}");
+    assert_eq!(ra["model_cooldowns"][0]["reason"], "transient", "{ra}");
     let r = e
         .req(reqwest::Method::POST, "/admin/v1/accounts/a/clear-cooldown")
         .send()
@@ -710,9 +714,15 @@ async fn account_management_and_removal_cleanup() {
         .await
         .unwrap();
     assert_eq!(r["cleared"], true);
-    assert!(e.router.cooling_until(&"a".to_string()).is_none());
+    assert!(e
+        .router
+        .model_cooling_until(&"a".to_string(), "m")
+        .is_none());
     cool_a();
-    assert!(e.router.cooling_until(&"a".to_string()).is_some());
+    assert!(e
+        .router
+        .model_cooling_until(&"a".to_string(), "m")
+        .is_some());
     let r = e
         .req(reqwest::Method::DELETE, "/admin/v1/accounts/a")
         .json(&json!({"confirm": "b"}))
@@ -1184,4 +1194,217 @@ async fn audit_tail_seeks_past_large_older_entries() {
         e.settings.audit_tail(2),
         vec![json!({"event": 2}), json!({"event": 1})]
     );
+}
+
+#[tokio::test]
+async fn disabled_usage_still_authenticates_and_config_identifies_current_key() {
+    let e = env("").await;
+    let url = e.url("/usage/v1/summary?range=1m");
+    let invalid = e
+        .http
+        .get(&url)
+        .bearer_auth("invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 401);
+    let valid = e.http.get(&url).bearer_auth(KEY).send().await.unwrap();
+    assert_eq!(valid.status(), 404);
+    assert_eq!(
+        valid.json::<Value>().await.unwrap()["error"]["message"],
+        "usage log disabled"
+    );
+    assert_eq!(e.config().await.0["current_key_label"], "admin");
+}
+
+#[tokio::test]
+async fn key_limits_hot_reload_with_masking_etag_and_plain_key_conversion() {
+    use reqwest::Method;
+    let e = env("\n[ui]\nallow_config_write = true\n").await;
+    let plain = "sk-plain-0123456789abcdef";
+    let label = ciallopa_core::config::default_key_label(plain);
+    let raw = std::fs::read_to_string(&e.path).unwrap().replace(
+        "}]   # client keys",
+        &format!("}}, \"{plain}\"]   # client keys"),
+    );
+    std::fs::write(&e.path, raw).unwrap();
+    assert_eq!(e.reload().await.status(), 200);
+    let (_, etag) = e.config().await;
+    let keys = "/admin/v1/config/keys";
+    for dot in [".", ".."] {
+        let r = e
+            .req(Method::POST, keys)
+            .header("If-Match", &etag)
+            .json(&json!({"label": dot}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{dot}");
+    }
+    let put = |tag: &str, body: Value| {
+        e.req(Method::PUT, &format!("{keys}/{label}"))
+            .header("If-Match", tag)
+            .json(&body)
+            .send()
+    };
+    for bad in [
+        json!({}),
+        json!({"quota_share_percent": 0}),
+        json!({"quota_share_percent": 101}),
+        json!({"quota_share_percent": 50.0}),
+        json!({"quota_share_percent": "50"}),
+        json!({"quota_share_percent": null, "admin": true}),
+    ] {
+        assert_eq!(
+            put(&etag, bad.clone()).await.unwrap().status(),
+            400,
+            "{bad}"
+        );
+    }
+    for bad in [json!(0), json!(101), json!(50.5), json!("50")] {
+        let r = e
+            .req(Method::POST, keys)
+            .header("If-Match", &etag)
+            .json(&json!({"label": "new", "quota_share_percent": bad}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+    let created = e
+        .req(Method::POST, keys)
+        .header("If-Match", &etag)
+        .json(&json!({"label": "new", "quota_share_percent": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    let current = created.headers()["etag"].to_str().unwrap().to_string();
+    let created: Value = created.json().await.unwrap();
+    assert_eq!(created["label"], "new");
+    assert_eq!(created["quota_share_percent"], 1);
+    assert_eq!(
+        put(&etag, json!({"quota_share_percent": 50}))
+            .await
+            .unwrap()
+            .status(),
+        412
+    );
+
+    let edited = put(&current, json!({"quota_share_percent": 50}))
+        .await
+        .unwrap();
+    assert_eq!(edited.status(), 200);
+    let tag = edited.headers()["etag"].to_str().unwrap().to_string();
+    let edited: Value = edited.json().await.unwrap();
+    assert_eq!(edited["applied"][0]["key"], "api_keys");
+    let raw = std::fs::read_to_string(&e.path).unwrap();
+    assert!(raw.contains("# client keys"));
+    let stored = Config::parse(&raw)
+        .unwrap()
+        .keys()
+        .into_iter()
+        .find(|k| k.label == label)
+        .unwrap();
+    assert_eq!(stored.key, plain);
+    assert_eq!(stored.quota_share_percent, Some(50));
+    let (cfg, _) = e.config().await;
+    assert!(!cfg.to_string().contains(plain));
+    assert!(!cfg.to_string().contains(created["key"].as_str().unwrap()));
+    for view in ["running", "values"] {
+        let values = cfg[view]["api_keys"].as_array().unwrap();
+        let k = values.iter().find(|k| k["label"] == label).unwrap();
+        assert_eq!(k["quota_share_percent"], 50);
+        assert_eq!(k["admin"], false);
+        assert!(k["hint"].is_string());
+    }
+    assert_eq!(
+        put(&tag, json!({"quota_share_percent": null}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let (cfg, _) = e.config().await;
+    let keys = cfg["running"]["api_keys"].as_array().unwrap();
+    assert!(keys
+        .iter()
+        .any(|k| k["label"] == label && k["quota_share_percent"].is_null()));
+    assert!(!std::fs::read_to_string(&e.path)
+        .unwrap()
+        .contains("quota_share_percent = 50"));
+    let audit: Value = e
+        .req(Method::GET, "/admin/v1/config/audit")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit["entries"][0]["action"], "admin:key-limit");
+    assert!(!audit.to_string().contains(plain));
+}
+
+#[tokio::test]
+async fn accounts_and_doctor_keep_model_only_cooldowns_healthy() {
+    use reqwest::Method;
+    let e = env("").await;
+    let id = "a".to_string();
+    e.router.observe_plan(&id, "free");
+    for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
+        e.router.report(
+            &RouteRequest {
+                model: model.into(),
+                ..Default::default()
+            },
+            &id,
+            &Outcome::ModelUnsupported { retry_after: None },
+        );
+    }
+    let get = || async {
+        let reply: Value = e
+            .req(Method::GET, "/admin/v1/accounts")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        reply["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "a")
+            .unwrap()
+            .clone()
+    };
+    let a = get().await;
+    assert_eq!(a["status"], "normal");
+    assert!(a["cooling_until_ms"].is_null());
+    assert!(a["cooling_reason"].is_null());
+    let models = a["model_cooldowns"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["model"], "gpt-6.2-sol");
+    assert_eq!(models[1]["model"], "gpt-6.3-astra");
+    assert_eq!(models[1]["reason"], "model_unsupported");
+    let until = models[1]["until_ms"].as_i64().unwrap();
+    assert!(until > ciallopa_usage::now_ms() + 43_000_000);
+
+    let cfg = std::fs::read_to_string(&e.path).unwrap();
+    std::fs::write(&e.path, format!("listen = \"{}\"\n{cfg}", e.proxy)).unwrap();
+    let (checks, _) = ciallopa::doctor::collect(&e.path, false).await;
+    let check = checks.iter().find(|c| c.id == "accounts.state").unwrap();
+    assert_eq!(check.status, ciallopa::doctor::Status::Pass, "{check:?}");
+    assert_eq!(check.detail, "2 of 2 accounts serving");
+    let clear: Value = e
+        .req(Method::POST, "/admin/v1/accounts/a/clear-cooldown")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear["cleared"], true);
+    assert_eq!(get().await["model_cooldowns"], json!([]));
 }

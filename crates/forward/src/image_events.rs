@@ -1,13 +1,13 @@
-//! Bounded, passive observation of explicit Images SSE errors. No terminal/replay policy.
+//! Bounded, passive observation of Images SSE usage and explicit errors. No terminal/replay policy.
 use ciallopa_usage::detail::CAPTURE_CAP;
 use serde_json::Value;
 
-pub(crate) struct ImageErrors {
+pub(crate) struct ImageEvents {
     framer: crate::sse::Framer,
     done: bool,
 }
 
-impl Default for ImageErrors {
+impl Default for ImageEvents {
     fn default() -> Self {
         Self {
             framer: crate::sse::Framer::image_errors(CAPTURE_CAP),
@@ -21,10 +21,22 @@ pub(crate) struct ImageError {
     pub event: Vec<u8>,
 }
 
-impl ImageErrors {
+impl ImageEvents {
     /// Inspect without retaining or delaying the original chunk. Oversized events are
     /// skipped through their real empty-line delimiter, including across chunk boundaries.
-    pub fn feed(&mut self, chunk: &[u8]) -> Option<ImageError> {
+    #[cfg(test)]
+    fn feed(&mut self, chunk: &[u8]) -> Option<ImageError> {
+        self.observe(chunk, |_| {})
+    }
+
+    pub fn with_usage() -> Self {
+        Self {
+            framer: crate::sse::Framer::image_errors(crate::http::pump::JSON_MAX),
+            done: false,
+        }
+    }
+
+    pub fn observe(&mut self, chunk: &[u8], mut usage: impl FnMut(&[u8])) -> Option<ImageError> {
         if self.done {
             return None;
         }
@@ -34,7 +46,20 @@ impl ImageErrors {
                 let crate::sse::Frame::Event(event) = frame else {
                     continue;
                 };
-                if let Some(message) = error_message(&event) {
+                if let Some(data) = crate::sse::data(&event) {
+                    if matches!(
+                        crate::usage::event_type(&data).as_deref(),
+                        Some("image_generation.completed" | "image_edit.completed")
+                    ) {
+                        usage(data.as_bytes());
+                        self.done = true;
+                        return None;
+                    }
+                }
+                if let Some(message) = (event.len() <= CAPTURE_CAP)
+                    .then(|| error_message(&event))
+                    .flatten()
+                {
                     self.done = true;
                     return Some(ImageError {
                         message,
@@ -92,7 +117,7 @@ mod tests {
                 format!("data: {{\"type\":\"error\",{end}data: \"message\":\"failed\"}}{end}{end}"),
             ] {
                 for split in 0..=event.len() {
-                    let mut observer = ImageErrors::default();
+                    let mut observer = ImageEvents::default();
                     let error = observer
                         .feed(&event.as_bytes()[..split])
                         .or_else(|| observer.feed(&event.as_bytes()[split..]));
@@ -104,7 +129,7 @@ mod tests {
 
     #[test]
     fn oversize_skips_the_whole_event_and_resumes_at_its_boundary() {
-        let mut observer = ImageErrors::default();
+        let mut observer = ImageEvents::default();
         let big = format!(
             "data: {}\nevent: error\ndata: {{\"type\":\"error\"}}\n",
             "A".repeat(CAPTURE_CAP)

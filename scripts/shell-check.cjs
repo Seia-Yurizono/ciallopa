@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {manifest, read, assemble, inlineBlocks, cspFor, loadScripts, SRC} = require('./lib/page.cjs');
+const {makeDom, makeNav, MutationObserverStub} = require('./lib/dom.cjs');
 
 const tests = [];
 const test = (name, fn) => tests.push({name, fn});
@@ -352,7 +353,19 @@ test('routes and legacy links', () => {
   assert.equal(r('/ui', '', '').view, 'overview');
   assert.equal(r('/ui/', '', '').view, 'overview');
   assert.equal(r('/ui/requests', '?fproblem=error', '').view, 'requests');
-  assert.equal(r('/ui/settings', '', '#keys').hash, '#keys');
+  assert.equal(r('/ui/keys', '', '').view, 'keys');
+  assert.equal(r('/ui/keys/', '?range=7d', '#key=rin').hash, '#key=rin');
+  // API Keys left settings: the old anchors land on the view, other settings anchors stay
+  for (const hash of ['#keys', '#keysec']) {
+    const k = r('/ui/settings', '?range=7d', hash);
+    assert.equal(k.view, 'keys', hash);
+    assert.equal(k.redirect, '/ui/keys?range=7d', hash);
+  }
+  assert.equal(r('/ui/settings', '', '#keys').redirect, '/ui/keys');
+  assert.equal(r('/ui/settings', '', '#audit').view, 'settings');
+  assert.equal(r('/ui/settings', '', '#audit').redirect, undefined);
+  assert.equal(Shell.ROUTES.find(x => x.view === 'keys').key, 'k', 'g k opens API Keys');
+  assert.equal(new Set(Shell.ROUTES.map(x => x.key)).size, Shell.ROUTES.length, 'one shortcut per view');
   assert.equal(r('/ui/unknown', '', '').view, 'overview');
   let x = r('/ui', '', '#system');
   assert.equal(x.view, 'system');
@@ -439,7 +452,7 @@ test('Charts.keepIndex: the chart cursor stays on its time when a rolling window
 
 test('every view honours the contract', () => {
   const {Views} = sandbox();
-  for (const name of ['overview', 'requests', 'accounts', 'settings', 'system']) {
+  for (const name of ['overview', 'requests', 'accounts', 'keys', 'settings', 'system']) {
     const v = Views[name];
     assert.ok(v, name);
     assert.equal(typeof v.title, 'function', name + '.title');
@@ -448,6 +461,102 @@ test('every view honours the contract', () => {
     assert.equal(typeof v.title(), 'string');
     if (v.scope) for (const f of v.scope) assert.ok(['time', 'account', 'model', 'key', 'instance'].includes(f), name + ' scope ' + f);
   }
+});
+
+test('every view honours the contract: keys shares the time scope only', () => {
+  const {Views, Shell} = sandbox();
+  assert.deepEqual(Array.from(Views.keys.scope), ['time']);
+  // drill-downs carry the window and the key filter
+  const href = Shell.href('requests', {fkey: 'rin', fcode: 'key_account_cap'});
+  assert.equal(href, '/ui/requests?fkey=rin&fcode=key_account_cap');
+});
+
+// ---------- navigation chrome on the DOM stubs (real index.html nav links) ----------
+function started(url, key = 'k') {
+  const document = makeDom({visible: true});
+  const nav = makeNav('http://local' + url);
+  const env = {document, localStorage: storage(), sessionStorage: storage(), navigator: {language: 'zh-CN'}, Intl,
+    CSS: {escape: x => String(x)}, innerWidth: 1440, innerHeight: 900, scrollY: 0, location: nav.location, history: nav.history,
+    addEventListener: nav.addEventListener, removeEventListener: nav.removeEventListener,
+    matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
+    getComputedStyle: () => ({overflowY: 'visible', position: 'static'}), MutationObserver: MutationObserverStub,
+    setInterval: () => 0, clearInterval() {}, scrollBy() {}, scrollTo() {}, requestAnimationFrame: f => f(),
+    fetch: async () => json(200, {})};
+  const c = loadScripts(env);
+  c.I18n.setLang('zh', {persist: false});
+  const mk = (tag, id) => {
+    const el = document.createElement(tag);
+    if (id) el.setAttribute('id', id);
+    document.body.appendChild(el);
+    return el;
+  };
+  for (const id of ['app', 'login', 'login-err', 'login-key', 'login-form', 'login-submit', 'view', 'page-title', 'progress',
+    'banners', 'scope', 'scope-chips', 'topbar', 'layers', 'toasts', 'egress']) mk(id === 'login-form' ? 'form' : 'div', id);
+  for (const id of ['scope-time-phone', 'auto-btn', 'refresh-btn', 'tab-more']) {
+    const b = mk('button', id);
+    for (const cls of ['v', 'dot']) b.appendChild(document.createElement('span')).setAttribute('class', cls);
+  }
+  c.links = [];
+  for (const m of read('ui/index.html').matchAll(/<a class="(side-link|tab-link)" href="([^"]+)" data-nav="([a-z]+)"/g)) {
+    const a = mk('a');
+    a.setAttribute('href', m[2]);
+    a.setAttribute('data-nav', m[3]);
+    c.links.push(a);
+  }
+  c.mounts = [];
+  for (const r of c.Shell.ROUTES) {
+    c.Views[r.view] = {title: () => r.view, scope: r.view === 'keys' ? ['time'] : [], mount: () => c.mounts.push(r.view), unmount() {}};
+  }
+  c.nav = nav;
+  c.doc = document;
+  if (key) c.Api.setKey(key);
+  c.Shell.start();
+  return c;
+}
+const where = c => c.nav.location.pathname + c.nav.location.search + c.nav.location.hash;
+const current = c => Array.from(new Set(c.links.filter(a => a.getAttribute('aria-current') === 'page').map(a => a.dataset.nav)));
+const press = (c, key) => {
+  const ev = {type: 'keydown', key, target: c.doc.body, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {}};
+  for (const f of (c.doc.listeners.keydown || []).slice()) f(ev);
+};
+
+test('login accepts the authenticated usage-disabled response only, including deep links', async () => {
+  for (const [status, message, view] of [[401, 'invalid api key'], [403, 'forbidden'], [404, 'missing'],
+    [404, 'usage log disabled', 'keys'], [404, 'usage log disabled', 'accounts'], [200, '', 'keys']]) {
+    const c = started('/ui/' + (view || 'keys'), '');
+    c.fetch = async path => path === '/usage/v1/summary?range=1m' ? json(status, {error: {message}}) : json(200, {});
+    c.doc.getElementById('login-key').value = 'test-key';
+    c.doc.getElementById('login-form').dispatch('submit');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(c.mounts, view ? [view] : [], status + ' ' + message);
+    assert.equal(c.doc.getElementById('login').classList.contains('hide'), !!view);
+  }
+});
+
+test('API Keys is a first-class view: sidebar link, g k, active state, old settings anchor redirects', () => {
+  const html = read('ui/index.html');
+  assert.match(html, /<a class="side-link" href="\/ui\/keys" data-nav="keys"/);
+  assert.doesNotMatch(html, /settings#keys/, 'no nav link points at the old settings anchor');
+  assert.doesNotMatch(read('ui/js/shell.js'), /settings#keys"/, 'shell links (more panel) use /ui/keys');
+  let c = started('/ui/accounts');
+  assert.deepEqual(current(c), ['accounts']);
+  press(c, 'g');
+  press(c, 'k');
+  assert.equal(where(c), '/ui/keys');
+  assert.deepEqual(c.mounts, ['accounts', 'keys']);
+  assert.deepEqual(current(c), ['keys'], 'data-nav="keys" is the current page, nothing else');
+  c.Shell.go('/ui/settings');
+  assert.deepEqual(current(c), ['settings']);
+  assert.equal(c.links.find(a => a.dataset.nav === 'keys').getAttribute('href'), '/ui/keys');
+  // the old anchor, opened directly or followed in-app, lands on /ui/keys
+  c = started('/ui/settings#keys');
+  assert.equal(where(c), '/ui/keys');
+  assert.deepEqual(c.mounts, ['keys']);
+  assert.deepEqual(current(c), ['keys']);
+  c.Shell.go('/ui/settings?x=1#keysec');
+  c.Shell.go('/ui/settings#keys');
+  assert.equal(where(c), '/ui/keys');
+  assert.deepEqual(c.mounts, ['keys'], 'settings never mounts for #keys; the keys view stays mounted');
 });
 
 (async () => {

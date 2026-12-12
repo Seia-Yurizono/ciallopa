@@ -43,13 +43,12 @@ const SettingsModel = (() => {
       {t: "runtime", note: "runtimeNote", rows: [{fn: "file"}, "listen", "ui.enabled", "ui.allow_config_write", "usage.path"]},
       {t: "tz", rows: [{fn: "tz"}, {fn: "fp"}]}],
     adv: []},
-    {g: "system", id: "keys", secs: [{box: "keys"}]},
     {g: "system", id: "audit", secs: [{box: "audit"}]},
   ];
   const GROUPS = ["forward", "data", "system"];
   // Old anchors (single-page settings, v0.2) land on the section that now holds that group.
   const ALIAS = {"g-base": "general", "g-routing": "routing", "g-upstream_opts": "network", "g-images": "images", "g-log": "general",
-    "g-usage": "usage", "g-ui": "accounts", "keysec": "keys"};
+    "g-usage": "usage", "g-ui": "accounts"};
   const DOCS = "https://github.com/Seia-Yurizono/ciallopa#how-an-account-is-chosen";
   // Cooldown table: one row per upstream error; the trigger is fixed text or a threshold key.
   const COOL = [
@@ -384,6 +383,14 @@ const SettingsModel = (() => {
       ws: groups.some(g => g.effect === "ws_after_turn" || g.effect === "new_connection")};
   }
 
+  // Change-log action as the page names it: API Key writes (whose action or source is admin:key-*)
+  // get a label; anything else shows the server's action and source as given.
+  const AUDIT_KEY_ACTS = ["admin:key-add", "admin:key-limit", "admin:key-delete"];
+  function auditAction(e) {
+    const k = AUDIT_KEY_ACTS.find(a => e.action === a || e.source === a);
+    return k ? {label: t("settings.a.act." + k.slice("admin:".length)), raw: e.action + " · " + e.source} : null;
+  }
+
   // A failed write as the page reports it: a 412 is a version conflict that keeps the draft.
   function failure(e, edits) {
     if (e && e.status === 412) {
@@ -393,5 +400,6 @@ const SettingsModel = (() => {
   }
 
   return {failure, SECTIONS, GROUPS, ALIAS, DOCS, COOL, ZO, RZ, RZ_ON, IMM, MOD_Q, zoOff, rzRange, rzText, fmtValue, same, choiceOf,
-    display, defaultText, parseErrors, createDraft, createController, createPoller, matches, unplaced, sectionOf, groupByEffect};
+    display, defaultText, parseErrors, createDraft, createController, createPoller, matches, unplaced, sectionOf, groupByEffect,
+    auditAction};
 })();

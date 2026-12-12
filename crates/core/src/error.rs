@@ -20,6 +20,8 @@ pub enum AuthError {
 pub enum RouteError {
     #[error("no accounts configured")]
     NoAccounts,
+    #[error("API key quota share exhausted")]
+    KeyQuotaShareExhausted,
     /// Every candidate is cooling down. `retry_after` = until the first one recovers;
     /// `quota` = every one is out of usage quota; `earliest_quota` = the first one to recover
     /// is out of usage quota (its reset is `retry_after`). Only these may be answered with a

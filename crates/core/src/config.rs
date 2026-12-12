@@ -277,6 +277,8 @@ pub enum ApiKeyEntry {
         key: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         admin: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota_share_percent: Option<u8>,
     },
 }
 
@@ -286,6 +288,7 @@ pub struct ApiKey {
     pub key: String,
     /// May call the management API (`/admin/v1/*`).
     pub admin: bool,
+    pub quota_share_percent: Option<u8>,
 }
 impl std::fmt::Debug for ApiKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -293,6 +296,7 @@ impl std::fmt::Debug for ApiKey {
             .field("label", &self.label)
             .field("key", &"<redacted>")
             .field("admin", &self.admin)
+            .field("quota_share_percent", &self.quota_share_percent)
             .finish()
     }
 }
@@ -312,11 +316,18 @@ impl ApiKeyEntry {
                 label: default_key_label(k),
                 key: k.clone(),
                 admin: false,
+                quota_share_percent: None,
             },
-            ApiKeyEntry::Labeled { label, key, admin } => ApiKey {
+            ApiKeyEntry::Labeled {
+                label,
+                key,
+                admin,
+                quota_share_percent,
+            } => ApiKey {
                 label: label.trim().to_string(),
                 key: key.clone(),
                 admin: *admin,
+                quota_share_percent: *quota_share_percent,
             },
         }
     }
@@ -597,6 +608,11 @@ impl Config {
         }
         let mut seen = std::collections::HashSet::new();
         for k in &keys {
+            if matches!(k.quota_share_percent, Some(0 | 101..)) {
+                return Err(ConfigError::Invalid(
+                    "api_keys quota_share_percent must be 1..=100".into(),
+                ));
+            }
             if k.label.is_empty() || k.label.len() > 64 {
                 return Err(ConfigError::Invalid(
                     "api_keys label must be 1..=64 chars".into(),
@@ -951,6 +967,31 @@ quota_avoid_threshold = 0.9
     }
 
     #[test]
+    fn quota_share_config_and_mask() {
+        let key = "sk-test-quota-0123456789";
+        let labeled = format!("[[api_keys]]\nlabel='rin'\nkey='{key}'");
+        for share in [1, 50, 100] {
+            for text in [
+                format!("{labeled}\nquota_share_percent={share}"),
+                format!("api_keys=[{{label='rin',key='{key}',quota_share_percent={share}}}]"),
+            ] {
+                let config = Config::parse(&text).unwrap();
+                assert_eq!(config.keys()[0].quota_share_percent, Some(share));
+                let masked = crate::settings::masked_values(&config);
+                assert_eq!(masked["api_keys"][0]["quota_share_percent"], share);
+                assert!(!serde_json::to_string(&masked).unwrap().contains(key));
+            }
+        }
+        for value in ["0", "101", "-1", "50.5"] {
+            let err =
+                Config::parse(&format!("{labeled}\nquota_share_percent={value}")).unwrap_err();
+            if matches!(value, "0" | "101") {
+                assert!(err.to_string().contains("quota_share_percent"));
+            }
+        }
+    }
+
+    #[test]
     fn labeled_and_plain_keys() {
         let c = Config::parse(
             r#"instance_id = "nas"
@@ -959,6 +1000,7 @@ api_keys = ["sk-plain-0123456789abcdef", { label = "laptop", key = "sk-laptop-01
         )
         .unwrap();
         let k = c.keys();
+        assert!(k.iter().all(|k| k.quota_share_percent.is_none()));
         assert_eq!(k[0].label, default_key_label("sk-plain-0123456789abcdef"));
         assert!(k[0].label.starts_with("key-") && k[0].label.len() == 12);
         assert!(!k[0].label.contains("sk-"));

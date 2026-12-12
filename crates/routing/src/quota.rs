@@ -3,7 +3,8 @@
 //! `codex_executor_terminal.go` (`parseCodexRetryAfter`, `isCodexUsageLimitError`).
 use ciallopa_core::{
     retry_after::{parse, Format},
-    QuotaSnapshot, QuotaWindow,
+    CycleShareBaseline, CycleShareKeyUsage, CycleShareSnapshot, QuotaSnapshot, QuotaWindow,
+    RouteRequest,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
@@ -62,6 +63,137 @@ pub fn parse_quota_at(headers: &HeaderMap, now: SystemTime) -> Option<QuotaSnaps
         plan: parse_plan(headers),
     };
     (s.primary.is_some() || s.secondary.is_some() || s.plan.is_some()).then_some(s)
+}
+
+/// Only the live long cycle covers included quota for key shares.
+pub fn long_window(q: &QuotaSnapshot, now: SystemTime) -> Option<&QuotaWindow> {
+    q.primary.iter().chain(&q.secondary).find(|w| {
+        w.window_minutes.is_some_and(|m| m > 1440) && w.resets_at.is_some_and(|t| t > now)
+    })
+}
+
+pub(super) fn ms(t: SystemTime) -> i64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[derive(Default)]
+pub(super) struct CycleShareState {
+    pub baseline: CycleShareBaseline,
+    pub current_used_pct: f64,
+    key_weights: std::collections::BTreeMap<String, f64>,
+    total_weight: f64,
+}
+
+impl CycleShareState {
+    pub fn reset(at: SystemTime) -> Self {
+        Self {
+            baseline: CycleShareBaseline {
+                baseline_started_ms: ms(at),
+                fresh_reset: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn observe(
+        state: &mut Option<Self>,
+        window: &QuotaWindow,
+        at: SystemTime,
+        now: SystemTime,
+    ) {
+        let resets_at_ms = ms(window.resets_at.expect("live window"));
+        let window_minutes = window.window_minutes.expect("long window") as u32;
+        let pct = window.used_percent;
+        let cycle = state.get_or_insert_with(|| Self {
+            baseline: CycleShareBaseline {
+                baseline_started_ms: ms(at),
+                baseline_used_pct: pct,
+                resets_at_ms,
+                window_minutes,
+                fresh_reset: false,
+            },
+            current_used_pct: pct,
+            ..Default::default()
+        });
+        // Match the usage classifier's five-point threshold. A small correction
+        // within the same cycle is not a reset unless usage goes all the way to zero.
+        let old = &cycle.baseline;
+        if !old.fresh_reset
+            && (old.resets_at_ms <= ms(now)
+                || resets_at_ms > old.resets_at_ms + 120_000
+                || cycle.current_used_pct - pct >= 5.0
+                || (cycle.current_used_pct > 0.0 && pct == 0.0))
+        {
+            *cycle = Self::reset(at);
+        }
+        cycle.baseline.window_minutes = window_minutes;
+        cycle.baseline.resets_at_ms = resets_at_ms;
+        cycle.baseline.fresh_reset = false;
+        cycle.current_used_pct = pct;
+    }
+
+    pub fn record(&mut self, label: &str, weight: f64) {
+        if weight > 0.0 && weight.is_finite() {
+            *self.key_weights.entry(label.to_owned()).or_default() += weight;
+            self.total_weight += weight;
+        }
+    }
+
+    fn distributable(&self) -> f64 {
+        (100.0 - self.baseline.baseline_used_pct).max(0.0)
+    }
+
+    fn usage(&self, weight: f64) -> (f64, f64) {
+        let share = if self.total_weight > 0.0 {
+            weight / self.total_weight
+        } else {
+            0.0
+        };
+        let delta = (self.current_used_pct - self.baseline.baseline_used_pct).max(0.0);
+        (share, delta * share)
+    }
+
+    pub fn exhausted(&self, req: &RouteRequest) -> bool {
+        let Some(share) = req.quota_share_percent else {
+            return false;
+        };
+        let available = self.distributable();
+        let weight = req
+            .client_key_label
+            .as_deref()
+            .and_then(|label| self.key_weights.get(label))
+            .copied()
+            .unwrap_or_default();
+        self.current_used_pct >= 100.0
+            || available <= 0.0
+            || self.usage(weight).1 >= available * (f64::from(share) / 100.0)
+    }
+
+    pub fn snapshot(&self) -> CycleShareSnapshot {
+        CycleShareSnapshot {
+            window_minutes: self.baseline.window_minutes,
+            resets_at_ms: self.baseline.resets_at_ms,
+            baseline_started_ms: self.baseline.baseline_started_ms,
+            baseline_used_pct: self.baseline.baseline_used_pct,
+            current_used_pct: self.current_used_pct,
+            distributable_pct: self.distributable(),
+            keys: self
+                .key_weights
+                .iter()
+                .map(|(label, &weight)| {
+                    let (weight_share, used_pct) = self.usage(weight);
+                    CycleShareKeyUsage {
+                        label: label.clone(),
+                        weight_share,
+                        used_pct,
+                    }
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Purchased credits (点数) from `x-codex-credits-*`, parsed like Codex

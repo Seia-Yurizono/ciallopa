@@ -49,7 +49,7 @@ pub(crate) async fn admit(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let exempt = exempt(&req);
+    let exempt = exempt(req.method(), req.uri().path());
     if !exempt {
         if let Some(start) = crate::usage::Started::capture(&st) {
             req.extensions_mut().insert(start);
@@ -94,10 +94,10 @@ pub(crate) async fn admit(
 
 /// Model lists and quota polls are small, frequent and needed to show the user what is
 /// going on, so they never take or wait for an inflight slot.
-fn exempt(req: &Request<Body>) -> bool {
-    req.method() == http::Method::GET
+pub(crate) fn exempt(method: &http::Method, path: &str) -> bool {
+    method == http::Method::GET
         && matches!(
-            req.uri().path(),
+            path,
             "/v1/models"
                 | "/backend-api/codex/models"
                 | "/backend-api/wham/usage"

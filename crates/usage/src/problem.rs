@@ -11,6 +11,7 @@ pub(crate) const QUOTA_ERRORS: &[&str] = &[
     "usage_limit_reached",
     "all_quota_exhausted",
     "first_quota_reset",
+    "key_account_cap",
 ];
 
 /// Rate-limit codes reported in-stream (no HTTP 429 on the row): cool the model only.
@@ -234,7 +235,7 @@ pub struct Class {
     pub rescued: bool,
     /// Suggested next steps, most useful first: `refresh_quota`, `account`, `cooldown`,
     /// `attempts`, `egress`, `accounts`, `new_session`, `detail`. The UI only navigates to or
-    /// opens existing views for them.
+    /// opens existing views for them. A key-share refusal points to `/ui/keys`.
     pub next: Vec<&'static str>,
 }
 
@@ -304,6 +305,7 @@ pub fn classify(f: &Facts) -> Class {
         vec!["attempts"]
     } else {
         match cause {
+            Some("quota") if code == "key_account_cap" => vec!["/ui/keys"],
             Some("quota") => vec!["refresh_quota", "account"],
             Some("rate_limit") => vec!["cooldown"],
             Some("upstream") if code == "invalid_encrypted_content" => vec!["new_session"],
@@ -610,4 +612,22 @@ pub(crate) fn counts_from(r: &rusqlite::Row) -> rusqlite::Result<ProblemCounts> 
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_account_cap_is_quota_with_a_key_settings_hint() {
+        let class = classify(&Facts {
+            status: 429,
+            error: Some("key_account_cap"),
+            source: Some("local"),
+            ..Default::default()
+        });
+        assert_eq!(class.cause, Some("quota"));
+        assert_eq!(class.next, ["/ui/keys"]);
+        assert!(!class.upstream_fault);
+    }
 }

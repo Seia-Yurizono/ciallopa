@@ -1,9 +1,10 @@
 "use strict";
 // Settings view (/ui/settings): the schema-driven configuration form with a section directory,
 // search, "modified only", drafts that survive background refreshes, validation and save with a
-// version check, plus prices, API Keys and the change log. Text: settings/text.js; draft and save
-// logic: settings/model.js; controls: settings/controls.js; prices / keys / audit: settings/panels.js.
-// Section anchors are hashes (#routing, #network, #prices, #keys, #audit …; old #g-* aliases work).
+// version check, plus prices and the change log. Text: settings/text.js; draft and save logic:
+// settings/model.js; controls: settings/controls.js; prices / audit: settings/panels.js. API Keys live
+// in their own view (/ui/keys; the old #keys anchor redirects there).
+// Section anchors are hashes (#routing, #network, #prices, #audit …; old #g-* aliases work).
 Views.settings = (() => {
   const {h, fmt} = Core;
   const t = (k, v) => I18n.t(k, v);
@@ -171,7 +172,6 @@ Views.settings = (() => {
     S.view = h("div", "st-view", S.head, S.bannersEl, S.layout);
     S.panels = {
       prices: SettingsPanels.prices(panelEnv()),
-      keys: SettingsPanels.keys(panelEnv()),
       audit: SettingsPanels.audit(panelEnv()),
     };
     S.prices = S.panels.prices;
@@ -286,7 +286,6 @@ Views.settings = (() => {
           s.note ? h("span", "st-sub-note", s.note === "immediate" ? t("settings.immediate") : t("settings.s." + s.note)) : null));
       }
       if (s.box === "prices") sub.appendChild(S.prices.el);
-      else if (s.box === "keys") sub.appendChild(S.panels.keys.el);
       else if (s.box === "audit") sub.appendChild(S.audit.el);
       else if (s.cool) sub.appendChild(h("div", "card st-card", M.COOL.map(coolRow)));
       else sub.appendChild(h("div", "card st-card", s.rows.map(rowFor).filter(Boolean)));
@@ -678,8 +677,6 @@ Views.settings = (() => {
       }
       case "general":
         return (d.cur("instance_id") || t("settings.sum.unnamed")) + " · " + t("settings.sum.log", {v: d.cur("log.level") || ""});
-      case "keys":
-        return t("settings.k.count", {n: ((d.latest || d.base).running.api_keys || []).length});
       case "audit": {
         const last = S.audit.last();
         return last ? t("settings.a.last", {t: fmt.time(last)}) : t("settings.a.none");
@@ -689,12 +686,11 @@ Views.settings = (() => {
     }
   }
 
-  // ---------- chrome: status strip, banners, keys ----------
+  // ---------- chrome: status strip, banners ----------
   function renderChrome(c) {
     S.latestPending = new Set((c.pending_restart || []).map(p => p.key));
     renderHead(c);
     renderBanners();
-    S.panels.keys.render(c);
     sync();
   }
 

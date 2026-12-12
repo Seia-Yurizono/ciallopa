@@ -109,6 +109,14 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConsumeAttempt> {
 const COLS: &str = "id, account, credit_id, redeem_request_id, key, instance, started_ms, \
                     finished_ms, status, http_status, code, windows_reset, error, credit_expires_ms";
 
+pub(crate) fn write_kv(c: &rusqlite::Connection, k: &str, v: &str) -> Result<(), UsageError> {
+    c.prepare_cached(
+        "INSERT INTO kv(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+    )?
+    .execute(params![k, v])?;
+    Ok(())
+}
+
 impl Recorder {
     /// Startup/shutdown reuse one non-migrating KV connection.
     pub fn kv_get(&self, k: &str) -> Result<Option<String>, UsageError> {
@@ -119,13 +127,7 @@ impl Recorder {
         })
     }
     pub fn kv_set(&self, k: &str, v: &str) -> Result<(), UsageError> {
-        self.with_kv(|c| {
-            c.prepare_cached(
-                "INSERT INTO kv(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-            )?
-            .execute(params![k, v])?;
-            Ok(())
-        })
+        self.with_kv(|c| write_kv(c, k, v))
     }
     fn with_kv<T>(
         &self,

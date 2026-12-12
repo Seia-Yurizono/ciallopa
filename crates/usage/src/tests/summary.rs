@@ -761,3 +761,59 @@ async fn outcome_matrix_agrees_across_records_filters_groups_and_buckets() {
     assert_eq!(empty.buckets, Some(vec![]));
     r.shutdown();
 }
+
+#[tokio::test]
+async fn key_account_cap_filter_counts_only_exact_block_codes_per_key() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(d.path())).unwrap();
+    let t = now_ms() - 1000;
+    for (key, code, status) in [
+        ("rin", Some("key_account_cap"), 429),
+        ("rin", Some("key_account_cap"), 429),
+        ("rin", Some("rate_limit_exceeded"), 429),
+        ("rin", Some("usage_limit"), 429),
+        ("bot", Some("key_account_cap"), 429),
+        ("bot", None, 200),
+        ("other", Some("rate_limit_exceeded"), 429),
+    ] {
+        let mut row = Record::new(r.ids.next_at(t), Transport::Http, "responses");
+        row.status = status;
+        row.key = Some(key.to_string());
+        row.error = code.map(str::to_string);
+        row.err_source = code.map(|e| {
+            if e == "key_account_cap" {
+                "local"
+            } else {
+                "upstream"
+            }
+        });
+        assert!(r.record(row));
+    }
+    r.flush_blocking().unwrap();
+    let s = r
+        .summary(SummaryQuery {
+            from_ms: t - 1,
+            to_ms: t + 1,
+            group_by: vec![Dim::Key],
+            error: Some("key_account_cap".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(s.total.count, 3);
+    assert_eq!(
+        s.total.failure_classes,
+        std::collections::BTreeMap::from([("quota", 3)])
+    );
+    assert_eq!(s.total.upstream_failures, 0);
+    let counts: std::collections::BTreeMap<_, _> = s
+        .groups
+        .iter()
+        .map(|g| (g.group["key"].as_deref().unwrap(), g.count))
+        .collect();
+    assert_eq!(
+        counts,
+        std::collections::BTreeMap::from([("bot", 1), ("rin", 2)])
+    );
+    r.shutdown();
+}

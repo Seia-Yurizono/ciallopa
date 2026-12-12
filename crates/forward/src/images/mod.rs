@@ -64,7 +64,7 @@ async fn tracked(
         t.headers(&h);
         t.meta(serde_json::from_slice::<Value>(&b).ok().as_ref());
     }
-    let mut r = run(st, h, b, kind, &mut trk).await;
+    let mut r = run(st, h, b, kind, &key, &mut trk).await;
     let Some(mut t) = trk else { return r };
     errors::stamp_request_id(&mut r, &t.record_id());
     t.rec.status = r.status().as_u16();

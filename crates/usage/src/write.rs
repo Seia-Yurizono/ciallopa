@@ -118,6 +118,8 @@ fn quota_changed(old: Option<&(i64, QuotaObs)>, id: i64, new: &QuotaObs) -> bool
     o.plan != new.plan
         || o.p_pct != new.p_pct
         || o.s_pct != new.s_pct
+        || o.p_window_min != new.p_window_min
+        || o.s_window_min != new.s_window_min
         || !same_reset(o.p_reset, new.p_reset)
         || !same_reset(o.s_reset, new.s_reset)
         || o.cr_flags != new.cr_flags

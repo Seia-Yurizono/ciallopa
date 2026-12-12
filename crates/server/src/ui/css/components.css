@@ -1088,6 +1088,18 @@ a.tag:hover {
   color: var(--fg-2);
 }
 
+/* A limit marker inside a meter track (a share cap): the caller sets `left` (0–100%) on the
+   element it appends to .meter-track. */
+.meter-cap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--fg);
+  opacity: 0.75;
+}
+
 /* ---------- skeleton ----------
    Static blocks in the shape of the coming content; they fade in after 300 ms so fast loads
    never flash. */

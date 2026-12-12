@@ -1,5 +1,6 @@
 pub(crate) mod classify;
-pub(crate) mod credits;
+pub mod credits;
+mod cycle_share;
 pub mod detail;
 mod epoch;
 pub(crate) mod estimate;
@@ -255,6 +256,11 @@ impl RequestIds {
             .expect("request id update always succeeds");
         (last + 1).max(base)
     }
+
+    pub fn next_at_time(&self, t: SystemTime) -> i64 {
+        let ms = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        self.next_at(ms)
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -305,6 +311,8 @@ pub enum UsageError {
     Sql(#[from] rusqlite::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("cycle share checkpoint: {0}")]
+    CycleShare(#[from] serde_json::Error),
     #[error("usage read cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -325,6 +333,7 @@ pub struct Recorder {
     path: PathBuf,
     reads: Arc<pool::ReadPool>,
     quota_read: Mutex<Option<WeakShared<QuotaRead>>>,
+    cycle_share: Arc<OnceLock<cycle_share::Source>>,
     kv: Mutex<Option<rusqlite::Connection>>,
     weights: arc_swap::ArcSwap<QuotaWeights>,
     retention_days: Arc<std::sync::atomic::AtomicU32>,
@@ -356,7 +365,9 @@ impl Recorder {
         let refusals = Arc::new(refusals::Aggregator::default());
         let occupancy = Arc::new(occupancy::Aggregator::default());
         let prices = Arc::new(arc_swap::ArcSwap::from_pointee(PriceTable::default()));
+        let cycle_share = Arc::new(OnceLock::new());
         let w = writer::Writer {
+            cycle_share: cycle_share.clone(),
             refusals: refusals.clone(),
             occupancy: occupancy.clone(),
             conn,
@@ -376,6 +387,7 @@ impl Recorder {
             path: cfg.path.clone(),
             reads: pool::ReadPool::new(cfg.path.clone()),
             quota_read: Mutex::new(None),
+            cycle_share,
             kv: Mutex::new(None),
             weights: arc_swap::ArcSwap::from_pointee(cfg.quota_weights.clone()),
             retention_days,
@@ -439,7 +451,12 @@ impl Recorder {
 
     /// Persist management quota observations even when unchanged so freshness stays visible.
     pub fn observe_quota(&self, account: &str, by: &str, q: QuotaObs) -> bool {
-        let id = self.ids.next();
+        self.observe_quota_with_id(self.ids.next(), account, by, q)
+    }
+
+    /// As with request records, reserve the id before sending a query when its start
+    /// must order the snapshot against responses arriving out of order.
+    pub fn observe_quota_with_id(&self, id: i64, account: &str, by: &str, q: QuotaObs) -> bool {
         self.fast
             .try_send(Msg::Quota(Box::new(QuotaSnapshot {
                 id,
@@ -650,7 +667,10 @@ impl Recorder {
             let period = |q: &SummaryQuery| -> Result<SummaryPeriod, UsageError> {
                 let mut summary = summary::summary(c, q, &prices)?;
                 summary.price_models = prices.models.len();
-                let refusals = if q.filters.account.is_none() && q.filters.model.is_none() {
+                let refusals = if q.error.is_none()
+                    && q.filters.account.is_none()
+                    && q.filters.model.is_none()
+                {
                     Some(refusals::refusal_totals(
                         c,
                         &RefusalQuery {

@@ -1,6 +1,6 @@
 # Management UI (`crates/server/src/ui`)
 
-One static single-page document, served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts`,
+One static single-page document, served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts`, `/ui/keys`,
 `/ui/settings` and `/ui/system`. Plain HTML/CSS/JS: no framework, bundler, npm or external resource.
 
 ## Layout and load order
@@ -20,7 +20,7 @@ js/api.js                  Api
 js/components.js           UI
 js/charts.js               Charts
 js/shell.js                Shell
-js/views/<view>.js         Views.overview / requests / accounts / settings / system
+js/views/<view>.js         Views.overview / requests / accounts / keys / settings / system
 js/main.js                 Shell.start()
 ```
 
@@ -148,11 +148,12 @@ pure helpers `parseRoute`, `scopeFromQuery`, `scopeToQuery`, `scopeWindow`, `att
 URL: scope params keep the old names `range`, `from`, `to`, `facct`, `fmodel`, `fkey`, `finstance`. Old `/ui?…`
 links carrying request parameters (`fproblem`, `fcause`, `foutcome`, `fclass`, `ftier`, `fsrc`, `fcode`, `fthread`,
 `ferr`, `fretry`, `rfrom`, `rto`, `record`, `rid`) redirect to `/ui/requests` with the same query; `/ui#system`
-→ `/ui/system`. Settings anchors stay hashes (`/ui/settings#keys`, `#network`, `#prices`).
+→ `/ui/system`; `/ui/settings#keys` (API Keys used to be a settings section) → `/ui/keys`. Settings anchors stay
+hashes (`/ui/settings#network`, `#prices`, `#audit`). Deep links: `/ui/accounts#acc=<id>`, `/ui/keys#key=<label>`.
 Stored preferences: `ciallopa_theme`, `ciallopa_lang`, `ciallopa_side`, `ciallopa_auto`, `ciallopa_auto_secs`,
 `ciallopa_f_range`, `ciallopa_prewarm` (localStorage); the key in `sessionStorage`.
 
-Shortcuts: `g o / r / a / s / y`, `/` (focuses `[data-search]` in the view, else the scope filter), `?`, `Esc`,
+Shortcuts: `g o / r / a / k / s / y`, `/` (focuses `[data-search]` in the view, else the scope filter), `?`, `Esc`,
 `[` or Ctrl/⌘+B (sidebar). Views add `j`/`k`/`Enter` themselves.
 
 ## Component conventions

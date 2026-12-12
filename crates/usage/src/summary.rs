@@ -73,6 +73,8 @@ pub struct SummaryQuery {
     /// Default: account, model.
     pub group_by: Vec<Dim>,
     pub filters: Filters,
+    /// Exact stored error code.
+    pub error: Option<String>,
     /// `Some(tz_offset_minutes)` ⇒ also return per-day buckets (local day = UTC + offset).
     pub bucket_day: Option<i32>,
     /// With `bucket_day`: hourly instead of daily buckets (`day` = `YYYY-MM-DD HH`).
@@ -93,6 +95,7 @@ impl Default for SummaryQuery {
             to_ms: i64::MAX >> SEQ_BITS,
             group_by: vec![Dim::Account, Dim::Model],
             filters: Filters::default(),
+            error: None,
             bucket_day: None,
             bucket_hour: false,
             exclude_prewarm: false,
@@ -534,6 +537,10 @@ pub(crate) fn summary(
         out.buckets = q.bucket_day.map(|_| vec![]);
         return Ok(out);
     };
+    if let Some(error) = &q.error {
+        fsql.push_str(" AND error = ?");
+        fparams.push(label_id(c, error)?.unwrap_or(-1).into());
+    }
     if q.exclude_prewarm {
         fsql.push_str(" AND (endpoint IS NULL OR endpoint != ?)");
         fparams.push(label_id(c, PREWARM_ENDPOINT)?.unwrap_or(-1).into());
@@ -707,6 +714,7 @@ pub(crate) fn summary(
     out.unknown_price_models = unknown_models.into_iter().collect();
     if q.bucket_day.is_some()
         && q.bucket_refusals
+        && q.error.is_none()
         && q.filters.account.is_none()
         && q.filters.model.is_none()
     {

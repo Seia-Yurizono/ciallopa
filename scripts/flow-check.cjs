@@ -212,7 +212,7 @@ test('B3 same-page #hash and ?query moves inside settings never ask', async () =
   const g = guarded(c);
   c.Shell.start();
   c.Shell.go('/ui/settings#network');
-  c.Shell.go('/ui/settings?x=1#keys');
+  c.Shell.go('/ui/settings?x=1#audit');
   c.Shell.go('/ui/settings/#prices');
   assert.deepEqual(g.asked, []);
   assert.equal(path_(c), '/ui/settings/#prices');
@@ -235,14 +235,14 @@ test('B3 link click and g + key go through the same guard', async () => {
   g.pending[1].resolve(true);
   await tick();
   assert.equal(path_(c), '/ui/accounts');
-  // a hash link of the same page (nav "keys") is free
+  // a hash link of the same page (a settings section) is free
   const c2 = started({url: '/ui/settings'});
   const g2 = guarded(c2);
   c2.Shell.start();
-  c2.links.settings.setAttribute('href', '/ui/settings#keys');
+  c2.links.settings.setAttribute('href', '/ui/settings#audit');
   clickLink(c2, c2.links.settings);
   assert.deepEqual(g2.asked, []);
-  assert.equal(path_(c2), '/ui/settings#keys');
+  assert.equal(path_(c2), '/ui/settings#audit');
   // a modified click is the browser's (new tab), not ours
   const c3 = started({url: '/ui/settings'});
   const g3 = guarded(c3);

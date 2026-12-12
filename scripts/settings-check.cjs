@@ -654,13 +654,40 @@ test('audit polling exists only while its section is shown', () => {
 });
 
 test('section anchors: current names and the old single-page aliases', () => {
-  assert.equal(M.sectionOf('#keys'), 'keys');
   assert.equal(M.sectionOf('#network'), 'network');
   assert.equal(M.sectionOf('#prices'), 'prices');
-  assert.equal(M.sectionOf('#keysec'), 'keys');
+  assert.equal(M.sectionOf('#audit'), 'audit');
+  // API Keys moved to /ui/keys (the shell redirects /ui/settings#keys and #keysec there).
+  assert.equal(M.sectionOf('#keys'), null);
+  assert.equal(M.sectionOf('#keysec'), null);
   assert.equal(M.sectionOf('#g-upstream_opts'), 'network');
   assert.equal(M.sectionOf('#nope'), null);
   assert.equal(M.sectionOf(''), null);
+});
+
+test('Settings no longer renders an API Keys panel; the change log stays and names key writes', () => {
+  assert.equal(M.SECTIONS.filter(x => x.id === 'keys' || x.secs.some(sec => sec.box === 'keys')).length, 0);
+  assert.ok(M.SECTIONS.some(x => x.id === 'audit' && x.secs.some(sec => sec.box === 'audit')), 'audit section kept');
+  const P = require('node:vm').runInContext('SettingsPanels', ctx);
+  assert.deepEqual(Object.keys(P).sort(), ['audit', 'prices']);
+  const view = read('ui/js/views/settings.js');
+  assert.doesNotMatch(view, /panels\.keys|SettingsPanels\.keys|"settings\.k\./, 'settings view still builds the keys panel');
+  const d = I18n.dicts();
+  for (const lang of ['zh', 'en']) {
+    assert.deepEqual(Array.from(Object.keys(d[lang]).filter(k => /^settings\.(k\.|p\.keys)/.test(k))), [], lang + ': stale strings');
+  }
+  const label = e => {
+    const a = M.auditAction(e);
+    return a && a.label;
+  };
+  assert.equal(label({action: 'admin:key-limit', source: 'admin:key-limit'}), '修改 API Key 份额');
+  assert.equal(label({action: 'reload', source: 'admin:key-add'}), '新建 API Key');
+  assert.equal(label({action: 'reload', source: 'admin:key-delete'}), '删除 API Key');
+  assert.equal(M.auditAction({action: 'reload', source: 'api'}), null, 'other actions show as given');
+  I18n.setLang('en', {persist: false});
+  assert.equal(label({action: 'admin:key-limit', source: 'admin:key-limit'}), 'API Key share changed');
+  assert.equal(M.auditAction({action: 'admin:key-limit', source: 'admin:key-limit'}).raw, 'admin:key-limit · admin:key-limit');
+  I18n.setLang('zh', {persist: false});
 });
 
 (async () => {

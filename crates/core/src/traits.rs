@@ -2,8 +2,13 @@ use crate::{
     Account, AccountId, AccountPatch, AuthError, Credentials, ImportOutcome, Outcome, RouteError,
     RouteRequest, Selection, SkippedAuthFile,
 };
+use crate::{
+    CycleShareBaseline, CycleShareHydration, CycleShareSnapshot, ModelCooldown, QuotaSnapshot,
+};
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 #[async_trait]
 pub trait AccountStore: Send + Sync + 'static {
@@ -71,15 +76,49 @@ pub trait Router: Send + Sync + 'static {
     fn select(&self, req: &RouteRequest, accounts: &[Account]) -> Result<Selection, RouteError>;
     /// Feed back the result of an attempt (cooldown, quota, rebind-on).
     fn report(&self, req: &RouteRequest, account: &AccountId, outcome: &Outcome);
+    /// Observe quota without implying success or changing session bindings.
+    fn observe_quota(&self, _id: &AccountId, _quota: &QuotaSnapshot, _at: SystemTime) {}
+    /// Successful reset only. Discard old quota and UsageLimit, retaining other cooldowns.
+    /// Returns whether a live UsageLimit cooldown was cleared.
+    fn reset_account_quota(&self, id: &AccountId, _at: SystemTime) -> bool {
+        self.clear_quota_cooldown(id)
+    }
+    /// All keys contribute to the denominator. Pass the actual attempt or turn send time.
+    fn record_key_usage(
+        &self,
+        _id: &AccountId,
+        _key_label: &str,
+        _weight: f64,
+        _sent_at: SystemTime,
+    ) {
+    }
+    /// Restore once per account before accepting requests.
+    fn hydrate_cycle_share(&self, _id: &AccountId, _data: CycleShareHydration) {}
+    /// None until there is a live long window, including while a reset awaits refresh.
+    fn cycle_share_snapshot(&self, _id: &AccountId) -> Option<CycleShareSnapshot> {
+        None
+    }
+    /// Includes resets awaiting refresh. Persist this map in usage.db kv.
+    fn cycle_share_baselines(&self) -> BTreeMap<AccountId, CycleShareBaseline> {
+        BTreeMap::new()
+    }
+    /// Check a pinned connection without rotating the pool or changing affinity.
+    fn key_share_exhausted(&self, _req: &RouteRequest, _id: &AccountId) -> bool {
+        false
+    }
     /// Hot-reload of `[routing]`; runtime state (cooldowns, bindings) is kept.
     fn update_config(&self, _cfg: &crate::config::RoutingConfig) {}
     /// Forget everything about a removed account (bindings, cooldowns, quota).
     fn forget_account(&self, _id: &AccountId) {}
-    /// When the account is usable again for any model (None = not cooling down).
+    /// End of the active account-wide cooldown, if any.
     fn cooling_until(&self, id: &AccountId) -> Option<std::time::SystemTime>;
     /// When the account is usable again for `model` (account- or model-level cooldown;
     /// None = usable now). Lets a connection pinned to an account re-check each request's model.
     fn model_cooling_until(&self, id: &AccountId, model: &str) -> Option<std::time::SystemTime>;
+    /// Active per-model cooldowns, ordered by model name.
+    fn model_cooldowns(&self, _id: &AccountId) -> Vec<ModelCooldown> {
+        vec![]
+    }
     /// Another of `accounts` than `current` could serve `req` now (enabled, not in
     /// `req.exclude`, not cooling for `req.model`): failing over to it can succeed.
     /// Implementations with more eligibility rules (weights) must apply them here too.
@@ -88,6 +127,7 @@ pub trait Router: Send + Sync + 'static {
             a.id != *current
                 && !a.disabled
                 && !req.exclude.contains(&a.id)
+                && !self.key_share_exhausted(req, &a.id)
                 && self.model_cooling_until(&a.id, &req.model).is_none()
         })
     }

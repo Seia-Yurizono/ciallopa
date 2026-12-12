@@ -91,8 +91,7 @@ fn cool_model(r: &ciallopa_routing::CpaRouter, id: &str, d: Duration) {
     let req = RouteRequest {
         model: MODEL.into(),
         session: Default::default(),
-        exclude: vec![],
-        attempt_at: None,
+        ..Default::default()
     };
     r.report(
         &req,

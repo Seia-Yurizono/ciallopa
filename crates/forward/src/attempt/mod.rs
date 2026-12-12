@@ -30,9 +30,11 @@ pub(crate) struct Outbound {
     pub expect_sse: bool,
     /// Direct Responses always decode; other routes keep passthrough encoding.
     pub decode_response: bool,
+    pub tier: ciallopa_usage::Tier,
 }
 
 pub(crate) struct Chosen {
+    pub tier: ciallopa_usage::Tier,
     pub resp: reqwest::Response,
     pub account: AccountId,
     pub route: RouteRequest,
@@ -242,6 +244,7 @@ pub(crate) async fn send_info(
         account,
         route,
         idle: budget.idle,
+        tier: ob.tier,
     })
 }
 
@@ -254,16 +257,16 @@ pub(crate) fn others_usable(
     st.router.usable_other(route, id, accounts)
 }
 
-/// Report an outcome and name a newly applied account cooldown.
+/// Report an outcome and name a newly applied cooldown for this model.
 pub(crate) fn report_cooling(
     st: &AppState,
     route: &RouteRequest,
     id: &AccountId,
     outcome: &Outcome,
 ) -> Option<Cooled> {
-    let before = st.router.cooling_until(id).is_some();
+    let before = st.router.model_cooling_until(id, &route.model).is_some();
     st.router.report(route, id, outcome);
-    (!before && st.router.cooling_until(id).is_some()).then_some(Cooled::Plain)
+    (!before && st.router.model_cooling_until(id, &route.model).is_some()).then_some(Cooled::Plain)
 }
 
 pub(crate) fn rebuild(status: u16, h: &HeaderMap, b: Bytes) -> reqwest::Response {
