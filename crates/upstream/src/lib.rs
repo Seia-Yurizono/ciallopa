@@ -21,8 +21,8 @@ pub enum UpstreamError {
     #[error("egress proxy: {0}")]
     Proxy(String),
     /// Connecting through the egress proxy did not finish within the connect timeout.
-    #[error("egress proxy: connect timeout")]
-    ProxyTimeout,
+    #[error("egress proxy: connect timeout during {0}")]
+    ProxyTimeout(&'static str),
     /// The direct WebSocket dial (DNS + TCP + TLS + upgrade) did not finish within the
     /// connect timeout.
     #[error("websocket connect timeout")]

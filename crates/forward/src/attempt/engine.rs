@@ -383,7 +383,7 @@ impl<T: Transport> Loop<'_, T> {
                             a.body = Some(cause.chars().take(300).collect());
                             a.action = verdict.next(&seen).into();
                         });
-                        Failed::Network(code)
+                        Failed::Network(code, cause)
                     }
                     Dialed::BodyIncomplete {
                         status,
@@ -661,7 +661,7 @@ impl Best {
 // Keeps a real final response available: no synthetic "unreachable" 502 fallback.
 enum Failed {
     Response(Candidate),
-    Network(&'static str),
+    Network(&'static str, String),
 }
 
 impl Failed {
@@ -677,10 +677,19 @@ impl Failed {
                 best.finish(candidate, preference)
             }
             Self::Response(candidate) => candidate.response,
-            Self::Network(code) if preference == FinalError::Ranked => {
+            Self::Network(code, _) if preference == FinalError::Ranked => {
                 best.or(|| errors::network(code))
             }
-            Self::Network(code) => errors::network(code),
+            Self::Network(code, cause) => {
+                let mut response = errors::network(code);
+                // WS has no attempt chain. Keep the proxy timeout stage internal.
+                if code == "proxy_timeout" {
+                    if let Some(meta) = response.extensions_mut().get_mut::<errors::ErrMeta>() {
+                        meta.message = Some(cause);
+                    }
+                }
+                response
+            }
         }
     }
 }
@@ -751,8 +760,11 @@ mod tests {
         for preference in [FinalError::Ranked, FinalError::Latest] {
             let mut best = Best::default();
             best.offer(candidate(429, "usage_limit_reached"), preference);
-            let response =
-                Failed::Network("transport").respond(Final::Network("transport"), best, preference);
+            let response = Failed::Network("transport", String::new()).respond(
+                Final::Network("transport"),
+                best,
+                preference,
+            );
             assert_eq!(
                 response.status(),
                 if preference == FinalError::Ranked {

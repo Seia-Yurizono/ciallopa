@@ -1387,7 +1387,9 @@ async fn quota_refresh_account(st: &AppState, rc: &ResetCredits, account: &str) 
                 "allowed": allowed, "limit_reached": reached});
             if allowed == Some(true) && reached == Some(false) {
                 let cleared = st.router.clear_quota_cooldown(&account.to_string());
-                tracing::info!(%account, cleared, "quota refresh: usage-limit cooldown cleared");
+                if cleared {
+                    tracing::info!(%account, "quota refresh: usage-limit cooldown cleared");
+                }
                 out["cooldown_cleared"] = json!(cleared);
             }
             out

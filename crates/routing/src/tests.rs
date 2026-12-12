@@ -2838,6 +2838,38 @@ fn card_reset_keeps_post_reset_weights_and_rejects_stale_reports() {
 }
 
 #[test]
+fn later_old_window_does_not_charge_or_restart_cycle_share() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let at = |n| t0() + Duration::from_secs(n);
+    let r2 = at(3600);
+    let mut old = cycle(61.);
+    old.primary.as_mut().unwrap().resets_at = Some(at(1800));
+    r.observe_quota(id, &cycle(0.), at(0));
+    r.record_key_usage(id, "k1", 1., at(0));
+    r.observe_quota(id, &cycle(2.), at(1));
+    assert_eq!(r.cycle_share_baselines()[id].settled_pct["k1"], 2.);
+    r.record_key_usage(id, "k1", 1., at(1));
+    r.observe_quota(id, &old, at(2));
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!(
+        (b.resets_at_ms, b.high_water_pct, b.settled_pct["k1"]),
+        (ms(r2), 2., 2.)
+    );
+    assert!(!r.key_share_exhausted(&limited("k1", 50), id));
+    r.observe_quota(id, &cycle(3.), at(3));
+    assert_eq!(r.cycle_share_baselines()[id].settled_pct["k1"], 3.);
+
+    let window = old.primary.as_mut().unwrap();
+    window.window_minutes = Some(43200);
+    window.used_percent = 0.;
+    r.observe_quota(id, &old, at(4));
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!(b.window_minutes, 43200);
+    assert!(b.settled_pct.is_empty());
+}
+
+#[test]
 fn cycle_rollover_early_reset_and_plan_change() {
     let id = &"a".to_owned();
     for (pct, shift) in [(72., 121), (0., 0), (4., 0)] {

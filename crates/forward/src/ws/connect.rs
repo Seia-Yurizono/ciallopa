@@ -150,7 +150,7 @@ impl Transport for WsTransport<'_> {
                 } else {
                     let code = match &e {
                         ciallopa_upstream::UpstreamError::Proxy(_) => "proxy_connect",
-                        ciallopa_upstream::UpstreamError::ProxyTimeout => "proxy_timeout",
+                        ciallopa_upstream::UpstreamError::ProxyTimeout(_) => "proxy_timeout",
                         _ => errors::ws_connect_code(&e),
                     };
                     Dialed::Transport {

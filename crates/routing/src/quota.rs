@@ -124,9 +124,15 @@ impl CycleShareState {
             },
             current_used_pct: pct,
         });
+        let old = &cycle.baseline;
+        if !old.fresh_reset
+            && window_minutes == old.window_minutes
+            && resets_at_ms.saturating_add(120_000) < old.resets_at_ms
+        {
+            return;
+        }
         // Match the usage classifier's five-point threshold. A small correction
         // within the same cycle is not a reset unless usage goes all the way to zero.
-        let old = &cycle.baseline;
         if !old.fresh_reset
             && (old.resets_at_ms <= ms(now)
                 || resets_at_ms > old.resets_at_ms + 120_000

@@ -86,6 +86,7 @@ pub(crate) async fn connect(
         } else {
             80
         });
+    let mut stage = "proxy connect";
     let fut = async {
         let tcp = if opts.proxy_url.is_empty() {
             crate::net::dial(&host, port, opts.ipv6).await?
@@ -104,11 +105,13 @@ pub(crate) async fn connect(
                 .await
                 .map_err(|e| UpstreamError::Proxy(format!("connect to proxy: {e}")))?;
             tcp.set_nodelay(true)?;
+            stage = "proxy handshake";
             tokio_tungstenite::proxy::connect_via_proxy(tcp, &proxy, &host, port)
                 .await
                 .map_err(|e| UpstreamError::Proxy(format!("proxy handshake: {e}")))?
         };
         tcp.set_nodelay(true)?;
+        stage = "upstream tls/ws handshake";
         client_async_tls_with_config(request, tcp, Some(websocket_config()), None)
             .await
             .map_err(err)
@@ -118,7 +121,7 @@ pub(crate) async fn connect(
             if opts.proxy_url.is_empty() {
                 UpstreamError::ConnectTimeout
             } else {
-                UpstreamError::ProxyTimeout
+                UpstreamError::ProxyTimeout(stage)
             }
         })?,
         None => fut.await,
@@ -158,6 +161,50 @@ mod tests {
     use tungstenite::protocol::frame::coding::{Data, OpCode};
 
     const MIB: usize = 1024 * 1024;
+
+    async fn stalled_proxy(establish: bool) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let opts = ClientOptions {
+            proxy_url: format!("http://{}", listener.local_addr().unwrap()),
+            connect_timeout: Some(std::time::Duration::from_millis(300)),
+            ..Default::default()
+        };
+        let proxy = async {
+            let mut tcp = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(tcp.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(headers.starts_with("CONNECT "));
+            if establish {
+                tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(tcp.read_u8().await.unwrap(), b'G'); // WebSocket GET
+            }
+            tcp
+        };
+        let (_held, result) = tokio::join!(
+            proxy,
+            connect("ws://127.0.0.1/", http::HeaderMap::new(), &opts)
+        );
+        let e = result.unwrap_err();
+        assert!(matches!(e, UpstreamError::ProxyTimeout { .. }), "{e}");
+        e.to_string()
+    }
+
+    #[tokio::test]
+    async fn proxy_timeout_waiting_for_connect_reply() {
+        let message = stalled_proxy(false).await;
+        assert!(message.contains("proxy handshake"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn proxy_timeout_after_tunnel_established() {
+        let message = stalled_proxy(true).await;
+        assert!(message.contains("upstream tls/ws handshake"), "{message}");
+    }
 
     /// Same cases as codex-rs 0.169.0 `large_turn_is_one_text_message_in_bounded_frames`.
     #[tokio::test]

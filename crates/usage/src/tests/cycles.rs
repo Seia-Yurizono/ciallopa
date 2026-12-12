@@ -114,6 +114,80 @@ async fn one_card_makes_one_cycle_boundary() {
     r.shutdown();
 }
 
+#[tokio::test]
+async fn alternating_windows_with_increasing_ids_close_once_across_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let t = now_ms() - 12_000;
+    let r2 = t / 1000 + WEEK_S;
+    let r1 = r2 - 96_101;
+    for i in 0..4 {
+        req(&r, t + i * 3000, 61., r1);
+        req(&r, t + i * 3000 + 1000, 0., r2);
+    }
+    // The last refresh before restart also carries the old window.
+    assert!(r.observe_quota("pro", "manual", pro(61., r1)));
+    r.flush_blocking().unwrap();
+    let before = events(d.path());
+    r.shutdown();
+    drop(r);
+
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let restored = r.quota().await.unwrap()[0].primary.resets_at;
+    req(&r, now_ms() + 1000, 2., r2);
+    r.flush_blocking().unwrap();
+    let h = r.quota_history(Some("pro"), 0, i64::MAX).await.unwrap();
+    let closed = h[0].cycles.iter().filter(|c| !c.open).count();
+    assert_eq!((before.len(), h[0].events.len(), closed), (1, 1, 1));
+    assert_eq!(before[0].1, "early_reset");
+    assert_eq!(restored, Some(r2));
+    assert_eq!(r.quota().await.unwrap()[0].primary.resets_at, Some(r2));
+
+    let r3 = r2 + WEEK_S;
+    req(&r, now_ms() + 2000, 0., r3);
+    r.flush_blocking().unwrap();
+    assert_eq!(events(d.path()).len(), 2);
+    let free = QuotaObs {
+        plan: Some("free".into()),
+        p_window_min: Some(43200),
+        ..pro(50., r3 + WEEK_S)
+    };
+    assert!(r.observe_quota("pro", "manual", free));
+    assert!(r.observe_quota("pro", "manual", pro(0., r3)));
+    r.flush_blocking().unwrap();
+    assert_eq!(events(d.path()).len(), 3);
+    assert_eq!(r.quota().await.unwrap()[0].primary.resets_at, Some(r3));
+    r.shutdown();
+}
+
+#[tokio::test]
+async fn refresh_keeps_the_live_side_of_each_window() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let end = now_ms() / 1000 + WEEK_S;
+    let both = |p, pr, s, sr| QuotaObs {
+        s_pct: Some(s),
+        s_reset: Some(sr),
+        s_window_min: Some(300),
+        ..pro(p, pr)
+    };
+    for q in [
+        both(2., end, 10., end),
+        both(61., end - 96101, 11., end),
+        both(3., end, 80., end - 3600),
+    ] {
+        assert!(r.observe_quota("pro", "manual", q));
+    }
+    r.flush_blocking().unwrap();
+    let q = &r.quota().await.unwrap()[0];
+    assert_eq!(
+        (q.primary.used_pct, q.secondary.used_pct),
+        (Some(3.), Some(11.))
+    );
+    assert!(events(d.path()).is_empty());
+    r.shutdown();
+}
+
 /// A real limit change (percent drops by a lot, resets_at unchanged) is still recorded as an event,
 /// but the window goes on: no separate cycle row (it would be a prefix of the open one).
 #[tokio::test]

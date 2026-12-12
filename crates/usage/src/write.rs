@@ -92,7 +92,7 @@ impl WriterState {
     }
 }
 
-use crate::classify::same_reset;
+use crate::classify::{same_reset, RESET_TOLERANCE_S};
 
 const INSERT_QUOTA_OBS: &str =
     "INSERT OR IGNORE INTO quota_obs(id,account,instance,plan,p_pct,p_reset,p_win,s_pct,s_reset,s_win,cards,cr_flags,cr_balance,attempt_at_ms)
@@ -104,19 +104,40 @@ const CREDIT_WRITE_MS: i64 = 60_000;
 const CREDIT_MIN_DELTA: f64 = 1.0;
 const CREDIT_MIN_SHARE: f64 = 0.01;
 
-/// Responses that carry no credit fields keep the last known credit state.
-fn with_credits(old: Option<&(i64, QuotaObs)>, new: &QuotaObs) -> QuotaObs {
+/// Both the live cache and readers after restart use the latest quota_obs row.
+/// Keep late, lower-id observations intact for replay of their historical cycle.
+fn snapshot(old: Option<&(i64, QuotaObs)>, id: i64, new: &QuotaObs) -> Option<QuotaObs> {
     let mut q = new.clone();
+    let Some((old_id, o)) = old else {
+        return Some(q);
+    };
     if q.cr_flags.is_none() && q.cr_balance.is_none() {
-        if let Some((_, o)) = old {
-            q.cr_flags = o.cr_flags;
-            q.cr_balance = o.cr_balance;
-        }
+        q.cr_flags = o.cr_flags;
+        q.cr_balance = o.cr_balance;
     }
-    q
+    if id < *old_id || q.plan != o.plan {
+        return Some(q);
+    }
+    let regressed = |new: Option<i64>, old: Option<i64>| {
+        new.zip(old)
+            .is_some_and(|(n, o)| n.saturating_add(RESET_TOLERANCE_S) < o)
+    };
+    let primary = q.p_window_min == o.p_window_min && regressed(q.p_reset, o.p_reset);
+    let secondary = q.s_window_min == o.s_window_min && regressed(q.s_reset, o.s_reset);
+    if !primary && !secondary {
+        return Some(q);
+    }
+    if primary {
+        (q.p_pct, q.p_reset) = (o.p_pct, o.p_reset);
+    }
+    if secondary {
+        (q.s_pct, q.s_reset) = (o.s_pct, o.s_reset);
+    }
+    // A stale-only refresh must not advance freshness or trigger classification.
+    (q != *o).then_some(q)
 }
 
-/// `new` already carries the inherited credit state (see [`with_credits`]).
+/// `new` already carries the inherited credit state (see [`snapshot`]).
 fn quota_changed(old: Option<&(i64, QuotaObs)>, id: i64, new: &QuotaObs) -> bool {
     let Some((old_id, o)) = old else { return true };
     o.plan != new.plan
@@ -250,11 +271,13 @@ pub(crate) fn insert_batch(
                     .expect("quota cache loaded")
                     .get(&a)
                     .cloned();
-                let q = &with_credits(old.as_ref(), q);
+                let Some(q) = snapshot(old.as_ref(), r.id, q) else {
+                    continue;
+                };
                 // A request is written when it finishes but its id (and snapshot) is from its start:
                 // one that started before the newest snapshot is history, not the current state.
                 let stale = old.as_ref().is_some_and(|(oid, _)| r.id < *oid);
-                if quota_changed(old.as_ref(), r.id, q) {
+                if quota_changed(old.as_ref(), r.id, &q) {
                     let old = old.map(|(_, o)| o);
                     qst.execute(params![
                         r.id,
@@ -281,7 +304,7 @@ pub(crate) fn insert_batch(
                     ws.last_quota
                         .as_mut()
                         .expect("quota cache loaded")
-                        .insert(a, (r.id, q.clone()));
+                        .insert(a, (r.id, q));
                 }
             }
         }
@@ -293,7 +316,7 @@ pub(crate) fn insert_batch(
     Ok(())
 }
 
-/// Quota snapshots read on request: always stored (their time is the freshness shown).
+/// Store even unchanged live refreshes (their time is the freshness shown).
 pub(crate) fn insert_quota(
     tx: &Transaction<'_>,
     ws: &mut WriterState,
@@ -324,7 +347,9 @@ pub(crate) fn insert_quota(
                 .expect("quota cache loaded")
                 .get(&a)
                 .cloned();
-            let q = &with_credits(old.as_ref(), q);
+            let Some(q) = snapshot(old.as_ref(), *id, q) else {
+                continue;
+            };
             let stale = old.as_ref().is_some_and(|(oid, _)| *id < *oid);
             let old = old.map(|(_, o)| o);
             let inserted = qst.execute(params![
@@ -353,7 +378,7 @@ pub(crate) fn insert_quota(
             ws.last_quota
                 .as_mut()
                 .expect("quota cache loaded")
-                .insert(a, (*id, q.clone()));
+                .insert(a, (*id, q));
         }
     }
     crate::history::replay_cycles(tx, prices, affected)?;

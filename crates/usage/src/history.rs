@@ -856,22 +856,27 @@ fn apply_trend(cycles: &mut [CycleRow]) {
     // Per window, in time order: compare each point estimate to the median of earlier closed ones.
     for window in ["primary", "secondary"] {
         let mut hist: Vec<f64> = Vec::new();
-        let idxs: Vec<usize> = cycles
+        // Match history.js dedupe for closed rows: first reset or longest limit-change prefix.
+        // Scan newest first so each reset replaces later closes for the same start.
+        let mut representative = std::collections::HashMap::new();
+        for c in cycles
             .iter()
-            .enumerate()
-            .filter(|(_, c)| c.window == window)
-            .map(|(i, _)| i)
-            .collect();
-        for i in idxs {
-            if cycles[i].archived {
-                continue;
+            .rev()
+            .filter(|c| c.window == window && !c.open && !c.archived)
+        {
+            if c.close_kind == "limit_change" {
+                representative.entry(c.started_ms).or_insert(c.id);
+            } else {
+                representative.insert(c.started_ms, c.id);
             }
-            if let Some(cap) = cycles[i].capacity_credits {
-                if !hist.is_empty() {
-                    cycles[i].trend =
-                        estimate::median(&hist).and_then(|m| estimate::trend_flag(cap, m));
-                }
-                if !cycles[i].open {
+        }
+        for c in cycles
+            .iter_mut()
+            .filter(|c| c.window == window && !c.archived)
+        {
+            if let Some(cap) = c.capacity_credits {
+                c.trend = estimate::median(&hist).and_then(|m| estimate::trend_flag(cap, m));
+                if !c.open && representative.get(&c.started_ms) == Some(&c.id) {
                     hist.push(cap);
                 }
             }
@@ -885,6 +890,33 @@ mod tests {
 
     use crate::tests::cfg;
     use crate::{Record, Recorder, Transport};
+
+    #[test]
+    fn trend_counts_first_reset_or_longest_limit_change_prefix() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::schema::open_and_migrate(&cfg(d.path()).path).unwrap();
+        c.execute("INSERT INTO labels(name) VALUES ('a')", [])
+            .unwrap();
+        let account = c.last_insert_rowid();
+        for (start, end, kind, cap) in [
+            (1, 2, "limit_change", 400),
+            (1, 3, "limit_change", 100),
+            (3, 4, "limit_change", 400),
+            (3, 5, "early_reset", 200),
+            (3, 6, "early_reset", 400),
+            (3, 7, "early_reset", 400),
+            (7, 8, "early_reset", 150),
+        ] {
+            c.execute(
+                "INSERT INTO quota_cycle_estimates(account,window,started_ms,ended_ms,ended_obs_id,
+                 close_kind,capacity_credits,confidence) VALUES (?1,'primary',?2,?3,?3,?4,?5,'high')",
+                params![account, start, end, kind, cap],
+            ).unwrap();
+        }
+        let h = history(&c, &PriceTable::default(), Some("a"), 0, 8).unwrap();
+        // The longest prefix (100) and the first reset (200) give a median of 150.
+        assert_eq!(h[0].cycles.last().unwrap().trend, Some("ok"));
+    }
 
     fn card_receipt(c: &Connection, ms: i64, key: &str) {
         c.execute(

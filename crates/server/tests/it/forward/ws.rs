@@ -469,6 +469,54 @@ async fn ws_preparation_budget_resets_each_turn_and_excludes_generation() {
 }
 
 #[tokio::test]
+async fn ws_proxy_timeout_stage_is_internal_only() {
+    let d = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(d.path());
+    let e = env_usage(300, Some(rec.clone())).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pools = &e.state.upstream.pools;
+    pools
+        .reconfigure(ciallopa_upstream::ClientOptions {
+            proxy_url: format!("http://{}", listener.local_addr().unwrap()),
+            connect_timeout: Some(Duration::from_millis(100)),
+            ..pools.options()
+        })
+        .unwrap();
+    let response = e
+        .http
+        .get(format!("http://{}/v1/responses", e.proxy))
+        .headers(ws_req(&e).headers().clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 504);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({
+            "error": {"type":"server_error","code":null,"param":null,
+                "message":"Gateway timeout. Please retry your request."}
+        })
+    );
+    let rows = usage_rows(&e).await;
+    assert_eq!(rows[0]["error"], "proxy_timeout");
+    let detail: serde_json::Value = detail_of(&e, rows[0]["request_id"].as_str().unwrap(), true)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(detail["attempts"].is_null());
+    assert!(
+        detail["message"]
+            .as_str()
+            .unwrap()
+            .contains("proxy handshake"),
+        "{}",
+        detail["message"]
+    );
+    rec.shutdown();
+}
+
+#[tokio::test]
 async fn ws_failed_handshake_records_the_wait_before_failure() {
     for (mode, attempts) in [("ws_delay_fail", 1), ("ws_retry_delay_fail", 2)] {
         tokio::time::timeout(Duration::from_secs(5), async {
