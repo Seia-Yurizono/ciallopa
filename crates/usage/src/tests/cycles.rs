@@ -114,6 +114,40 @@ async fn one_card_makes_one_cycle_boundary() {
     r.shutdown();
 }
 
+/// A new-cycle request whose response still carries the old full window (bounced header after
+/// a card) is included usage of the new cycle, not credit-funded overage.
+#[tokio::test]
+async fn bounced_full_header_after_card_stays_included() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let min = 60_000;
+    let base = now_ms() - 60 * min;
+    let r1 = base / 1000 + 3 * 86_400;
+    req(&r, base, 50.0, r1);
+    r.flush_blocking().unwrap();
+    let card_ms = base + 10 * min;
+    let r2 = card_ms / 1000 + WEEK_S;
+    {
+        let c = crate::schema::open_write(&d.path().join("u.db")).unwrap();
+        c.execute(
+            "INSERT INTO reset_consume(account,redeem_request_id,key,started_ms,finished_ms,status,code) \
+             VALUES('pro','rid-1','k1',?1,?2,'done','reset')",
+            params![card_ms - 2_000, card_ms],
+        )
+        .unwrap();
+    }
+    req(&r, card_ms + min, 0.0, r2);
+    req(&r, card_ms + 2 * min, 100.0, r1);
+    req(&r, card_ms + 3 * min, 1.0, r2);
+    r.flush_blocking().unwrap();
+    let h = r.quota_history(Some("pro"), 0, now_ms()).await.unwrap();
+    let open = h[0].cycles.iter().find(|c| c.open).unwrap();
+    assert_eq!(open.requests, Some(3), "{open:?}");
+    assert!((open.credits_used.unwrap() - 4.95).abs() < 1e-9, "{open:?}");
+    assert!(open.over_credits.unwrap_or(0.0).abs() < 1e-9, "{open:?}");
+    r.shutdown();
+}
+
 #[tokio::test]
 async fn alternating_windows_with_increasing_ids_close_once_across_reopen() {
     let d = tempfile::tempdir().unwrap();
@@ -229,7 +263,49 @@ async fn late_finished_request_counts_in_its_already_closed_cycle() {
     let closed = h[0].cycles.iter().find(|c| !c.open).unwrap();
     // 20k fresh, 60k cached and 2k output = 1.65 included credits per request.
     assert_eq!(closed.requests, Some(3));
+    assert_eq!(
+        closed.snapshots,
+        Some(3),
+        "late snapshot stays in the old cycle"
+    );
     assert!((closed.credits_used.unwrap() - 4.95).abs() < 1e-9);
     assert_eq!(h[0].events.len(), 1);
+    r.shutdown();
+}
+
+#[tokio::test]
+async fn prewarm_excluded_from_billing_but_counted_for_replay() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    r.set_prices(
+        PriceTable::parse("[[model]]\nmodel=\"gpt-6.1-sol\"\nin=5.0\ncache=0.5\nout=25.0\n")
+            .unwrap(),
+    );
+    let t = now_ms() - 10_000;
+    let reset = t / 1000 + 3600;
+    req(&r, t, 0.0, reset);
+    let late = r.ids.next_at(t + 1000);
+    for model in ["gpt-6.1-sol", "codex-auto-review"] {
+        let mut x = Record::new(r.ids.next_at(t + 2000), Transport::Ws, PREWARM_ENDPOINT);
+        x.account = Some("pro".into());
+        x.model = Some(model.into());
+        x.output_tokens = Some(1_000_000);
+        x.status = 200;
+        assert!(r.record_blocking(x));
+    }
+    req(&r, t + 3000, 50.0, reset);
+    req(&r, t + 4000, 0.0, reset + WEEK_S);
+    for (requests, credits, usd) in [(4, 3.30, 0.36), (5, 4.95, 0.54)] {
+        if requests == 5 {
+            finish(&r, late, 30.0, reset);
+        }
+        r.flush_blocking().unwrap();
+        let h = r.quota_history(Some("pro"), 0, now_ms()).await.unwrap();
+        let c = h[0].cycles.iter().find(|c| !c.open).unwrap();
+        assert_eq!(c.requests, Some(requests));
+        assert!((c.credits_used.unwrap() - credits).abs() < 1e-9, "{c:?}");
+        assert!((c.api_cost_usd.unwrap() - usd).abs() < 1e-9, "{c:?}");
+        assert_ne!(c.confidence, "unpriced");
+    }
     r.shutdown();
 }

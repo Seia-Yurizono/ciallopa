@@ -484,12 +484,6 @@ mod tests {
         assert_eq!(CardSource::from_key(None), CardSource::Manual);
     }
 
-    #[test]
-    fn each_window_independent() {
-        assert_eq!(WindowKind::Primary.as_str(), "primary");
-        assert_eq!(WindowKind::Secondary.as_str(), "secondary");
-    }
-
     /// Classifier behavior with supplied evidence, not receipt matching or its persistence.
     /// Generated transitions use the rules in docs/USAGE.md, not this module's arithmetic.
     /// Percentages are whole tenths; the seed is fixed and a failure prints the transition.

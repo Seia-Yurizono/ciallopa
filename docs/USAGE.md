@@ -749,25 +749,40 @@ requests this DB recorded, so it is accurate only when this instance is (nearly)
 user. When several instances share one DB path / account it under-counts their share unless
 they write to the same file.
 
-Per account and window (primary / secondary), for the current (open) cycle:
-1. Take `quota_obs` rows in the current window (same `resets_at` ± 120 s) and this
-   account's requests `first_id ≤ id < last_id` (the snapshot on a response precedes that
-   request's own tokens). Each request uses its model's published Standard rates and speed
-   multipliers. Fast and Ultrafast are ×2.5 and ×8 for legacy models, and ×2 and ×6 for
-   GPT-6.2 Astra and Sol. GPT-6.2 Astra Law has only Standard rates. Unknown models are skipped.
-2. Δ%-weighted Theil–Sen: slopes of all observation pairs whose percent differs by at
-   least 5 points, weighted by that Δ%. Capacity = slope × 100.
-3. A range is the intersection of integer-quantization bounds (Codex rounds `used_percent`;
-   each observed p means a true value in `[p−0.5, p+0.5]`). Capacity is at least the total
-   included credits, including requests after the last percentage change. When the bounds
-   disagree, extrapolate from credits over the observed percent span. Flag a possible
-   coverage gap only if a step of at least 5 points has too few credits for that span's
-   average even allowing for rounding. Omit those steps from extrapolation. If too little
-   span remains, report only the included credits as a lower bound. No upper bound is
-   reported on fallback.
-4. The older weighted-token fields (`capacity_tokens`, …) are still computed from
-   `[usage.quota_weights]` for compatibility; the UI prefers `capacity_credits`.
-5. Reset time already passed → `window_reset`; window not reported → `no_window`.
+Each account has a separate estimate for each window (primary / secondary).
+
+1. Match snapshots by `resets_at` (±120 seconds). A response snapshot precedes its
+   request's tokens. At each snapshot, sum included credits from the first snapshot's
+   request up to, but excluding, the current request. The cycle total `U` also includes
+   later requests in the same cycle. Count prewarms for replay completeness only.
+   Exclude them from billing and keep purchased-credit usage separate.
+2. Use the model and tier's published included-credit rates. For positive-token
+   requests without a rate, use the cycle-share token weights only to measure how much
+   usage lacks a price. If that weight is at least 10% of the combined weight of priced
+   and unpriced included usage, report `unpriced` and withhold capacity and remaining
+   credits. A positive `U` remains a lower bound. Missing prices alone do not indicate
+   use by other clients.
+3. Keep the first snapshot of each consecutive equal-percent run. Exclude readings
+   at or above 99.5% from the fit. The slope `s` in credits per percentage point is the
+   median of all positive-cost pair slopes spanning at least 5 points, weighted by
+   their percentage differences (Theil–Sen). With no qualifying pair, the estimate
+   is unavailable.
+4. For first and last fitted percentages `p0` and `p1`, subtract credits spent since
+   the last fitted snapshot from `(100 − p1) × s` to get remaining credits `R`, floored
+   at zero. A full latest snapshot forces `R = 0`. Capacity is `U + p0 × s + R`.
+   Rounding to integer percentages allows a one-point error in the total span `Δp`.
+   For aligned cost `Δc`, report the range from `max(U, 100 × Δc / (Δp + 1))` to
+   `100 × Δc / (Δp − 1)` only if it contains the estimate. Otherwise keep the estimate
+   with `fallback` confidence and only the positive usage floor.
+5. A consecutive step of at least 5 points whose rounding-adjusted upper bound falls
+   below the span's raw lower bound suggests missing usage (`coverage_gap`). Exclude
+   such steps from the slope and use the remaining cost divided by the remaining
+   span. Report capacity as the larger of `100 × slope` and `U`, with no upper bound.
+   If fewer than 5 points or no positive cost remain, show only a positive usage floor
+   when available.
+6. The older weighted-token fields (`capacity_tokens`, …) still use
+   `[usage.quota_weights]` for compatibility. A past reset gives `window_reset`
+   and an absent window gives `no_window`.
 
 When a window resets, the event and the just-closed cycle's estimate are written in the
 same SQLite transaction as the triggering `quota_obs` row (no extra writes on the hot
@@ -805,10 +820,14 @@ interval can be matched once per window after upgrade. The classifier's generate
 characterize precedence for supplied evidence; database history tests verify matching and
 single attribution. Cycle segmentation by `resets_at` is unchanged.
 
-Snapshots are classified in id order. A request's id is taken when it starts and its record is
-written when it finishes, so a request that started before the newest snapshot (a long turn on
-another session, or one that started just before a reset card) is stored for the estimate but
-never compared as the current state: it cannot close a cycle or count as a drop. Before v0.5.4
+Snapshots are classified in id order. If a newer snapshot moves a reset backward by
+more than 120 seconds, keep the prior percentage, reset time and duration for that
+window unless the known plan or duration changed. Updates to the other window still
+apply. This prevents an old reset bouncing back and closing the same cycle twice.
+
+A request gets its id when it starts and writes its record when it finishes. If it
+started before the newest snapshot, its observation still counts toward the historical
+estimate. It cannot close a cycle or count as a drop. Before v0.5.4
 both cases could write spurious rows: a limit change wrote a row that was only a prefix of the
 cycle that went on, and an old-window response finishing after a reset closed the old cycle a
 second time (with the new window's first requests counted in its used credits). The UI shows
@@ -824,10 +843,12 @@ already closed cycle updates its stored totals and estimate in the writer transa
 Schema v23 replays the credits and estimates of closed cycles with retained source data.
 It checks the recorded start, closing observation/event and request/snapshot counts;
 incomplete cycles keep their stored figures. Historical API dollar amounts keep the prices
-recorded at close. Across closed cycles
-there is no smoothing: a cycle whose point estimate is outside 0.7–1.4× of the historical
-median of earlier cycles is flagged `trend: "up"` / `"down"`. Rows older than the usage
-retention (default 90 days) are purged with the rest of the log.
+recorded at close. Trends compare capacity with the median of earlier closed cycles
+for the same window, plan and duration. Below 0.7× is `down` and above 1.4× is `up`.
+Skip archived rows and old `limit_change` prefixes. Only the earliest close for each
+window and start contributes. A cycle with no retained duration has no trend.
+Rows older than the usage retention period (default 90 days) are purged with the
+rest of the log.
 
 `GET /usage/v1/quota/history?days=30` (optional `account=<id>`, or `from`/`to` ms; `days`
 default 30, max 90) returns `{from_ms, to_ms, accounts:[{account, events, cycles}]}`. Account

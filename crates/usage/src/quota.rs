@@ -240,9 +240,7 @@ fn estimate(
     e.api_cost_usd = data.api_cost();
     e.over_credits = data.over_credits;
     e.over_api_usd = data.over_api_cost;
-    if let Some(cap_c) = cap.capacity {
-        e.remaining_credits = Some((100.0 - used).max(0.0) / 100.0 * cap_c);
-    }
+    e.remaining_credits = cap.remaining;
     if delta < w.min_delta_pct || weighted <= 0.0 {
         return Ok(e);
     }

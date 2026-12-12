@@ -268,7 +268,8 @@ const AccHistory = (() => {
   }
   function conf(c) {
     if (c.coverage_gap) return t("accounts.qh.conf.gap");
-    return ["ok", "fallback", "lower_only", "insufficient"].includes(c.confidence) ? t("accounts.qh.conf." + c.confidence) : fmt.NONE;
+    return ["ok", "fallback", "lower_only", "insufficient", "unpriced"].includes(c.confidence)
+      ? t("accounts.qh.conf." + c.confidence) : fmt.NONE;
   }
   // "3 limit changes (window not reset) · 1 duplicate close; one row per cycle, written by an older version"
   const mergedText = m => [m.lc ? t("accounts.qh.merged.lc", {n: m.lc}) : null, m.dup ? t("accounts.qh.merged.dup", {n: m.dup}) : null]

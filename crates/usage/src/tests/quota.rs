@@ -113,8 +113,8 @@ const OUT_TOKENS: i64 = 40_000;
 const PRICES: &str = "[[model]]\nmodel=\"gpt-6.1-sol\"\nin=5.0\ncache=0.5\nout=25.0\n\
      [[model]]\nmodel=\"no-credits\"\nin=1000.0\ncache=1000.0\nout=1000.0\n";
 
-/// Ten 10-credit requests on a 100-credit window, preceded by one request per `extra` model.
-async fn weekly_estimate(prices: Option<&str>, extra: &[&str]) -> Estimate {
+/// Ten 10-credit requests on a 100-credit window, preceded by one request per extra (model, output tokens).
+async fn weekly_estimate(prices: Option<&str>, extra: &[(&str, i64)]) -> Estimate {
     let d = tempfile::tempdir().unwrap();
     let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
     if let Some(p) = prices {
@@ -122,12 +122,12 @@ async fn weekly_estimate(prices: Option<&str>, extra: &[&str]) -> Estimate {
     }
     let reset = now_ms() / 1000 + 3600;
     let t0 = now_ms() - 3_600_000;
-    let send = |i: i64, model: &str, pct: f64| {
+    let send = |i: i64, model: &str, pct: f64, output: i64| {
         let mut x = Record::new(r.ids.next_at(t0 + i * 1000), Transport::Ws, "responses");
         x.account = Some("a".into());
         x.model = Some(model.into());
         x.status = 200;
-        x.output_tokens = Some(OUT_TOKENS);
+        x.output_tokens = Some(output);
         x.quota = Some(QuotaObs {
             plan: Some("pro".into()),
             p_pct: Some(pct),
@@ -138,16 +138,71 @@ async fn weekly_estimate(prices: Option<&str>, extra: &[&str]) -> Estimate {
         assert!(r.record_blocking(x));
     };
     // The extras come first at 0%, so they sit inside the cycle without adding an observation.
-    for (i, model) in extra.iter().enumerate() {
-        send(i as i64 - 100, model, 0.0);
+    for (i, &(model, output)) in extra.iter().enumerate() {
+        send(i as i64 - 100, model, 0.0, output);
     }
     for i in 0..10 {
-        send(i, "gpt-6.1-sol", i as f64 * 10.0);
+        send(i, "gpt-6.1-sol", i as f64 * 10.0, OUT_TOKENS);
     }
     r.flush_blocking().unwrap();
     let q = r.quota().await.unwrap();
     r.shutdown();
     q[0].primary.estimate.clone()
+}
+
+#[tokio::test]
+async fn unpriced_included_usage_withholds_capacity() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    r.set_prices(PriceTable::parse(PRICES).unwrap());
+    let now = now_ms();
+    let send = |account: &str, model: &str, pct, output| {
+        let mut x = Record::new(r.ids.next_at(now - 1000), Transport::Ws, "responses");
+        x.account = Some(account.into());
+        x.model = Some(model.into());
+        x.status = 200;
+        x.output_tokens = Some(output);
+        x.quota = Some(QuotaObs {
+            p_pct: Some(pct),
+            p_reset: Some(now / 1000 + 3600),
+            p_window_min: Some(10080),
+            ..Default::default()
+        });
+        assert!(r.record_blocking(x));
+    };
+    // 36,000 output tokens cost 9 credits. 5,000 unrated tokens
+    // weigh 1 credit, exactly 10% of the combined weight.
+    for (account, tokens) in [("threshold", 5000), ("dominant", 500_000), ("minor", 4999)] {
+        send(account, "gpt-6.1-sol", 0.0, 36_000);
+        send(account, "codex-auto-review", 10.0, tokens);
+        send(account, "codex-auto-review", 10.0, 0);
+    }
+    send("only", "codex-auto-review", 0.0, 5000);
+    send("only", "codex-auto-review", 10.0, 5000);
+    r.flush_blocking().unwrap();
+    let rows = r.quota().await.unwrap();
+    let estimate = |name| {
+        &rows
+            .iter()
+            .find(|q| q.account == name)
+            .unwrap()
+            .primary
+            .estimate
+    };
+    for name in ["dominant", "threshold", "only"] {
+        let e = estimate(name);
+        let lo = (name != "only").then_some(9.0);
+        assert_eq!(e.confidence, Some("unpriced"), "{name}: {e:?}");
+        assert_eq!((e.capacity_credits, e.remaining_credits), (None, None));
+        assert_eq!((e.capacity_lo, e.capacity_hi), (lo, None));
+        assert!(!e.coverage_gap);
+        assert_eq!(e.capacity_api_usd, None);
+        assert_eq!(e.capacity_api_lo, lo.map(|u| u * RATE));
+    }
+    let e = estimate("minor");
+    assert_eq!(e.confidence, Some("ok"));
+    assert_eq!(e.capacity_credits, Some(90.0));
+    r.shutdown();
 }
 
 #[tokio::test]
@@ -163,7 +218,11 @@ async fn capacity_is_priced_at_the_cycle_average_rate() {
 #[tokio::test]
 async fn requests_missing_credits_or_usd_do_not_skew_the_rate() {
     // `no-credits` is priced (1000 USD/1M) without credits; gpt-5.6-luna has credits but no price.
-    let e = weekly_estimate(Some(PRICES), &["no-credits", "gpt-5.6-luna"]).await;
+    let e = weekly_estimate(
+        Some(PRICES),
+        &[("no-credits", 1000), ("gpt-5.6-luna", OUT_TOKENS)],
+    )
+    .await;
     let (cap, usd) = (e.capacity_credits.unwrap(), e.capacity_api_usd.unwrap());
     assert!((usd - cap * RATE).abs() < 1e-9, "{e:?}");
 }
@@ -173,7 +232,7 @@ async fn capacity_has_no_api_price_without_a_paired_request() {
     // No price table at all, and a table that prices only a model without credits.
     let only_no_credits = "[[model]]\nmodel=\"no-credits\"\nin=1.0\nout=1.0\n";
     for prices in [None, Some(only_no_credits)] {
-        let e = weekly_estimate(prices, &["no-credits"]).await;
+        let e = weekly_estimate(prices, &[("no-credits", 1000)]).await;
         assert!(e.capacity_credits.is_some(), "{e:?}");
         assert_eq!(
             (e.capacity_api_usd, e.capacity_api_lo),

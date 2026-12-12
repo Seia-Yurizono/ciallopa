@@ -461,20 +461,83 @@ async fn estimate_reset_starts_over_and_undo_restores() {
 async fn estimate_reset_all_windows_shares_one_id() {
     let d = tempfile::tempdir().unwrap();
     let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
-    send(
-        &r,
-        now_ms(),
-        "plus",
-        (1000, 0, 10),
-        pro(5.0, now_ms() / 1000 + 600),
-    );
+    let now = now_ms();
+    let reset = now / 1000 - 60;
+    for (i, pct) in [0.0, 50.0, 0.0].into_iter().enumerate() {
+        let next = i == 2;
+        let q = QuotaObs {
+            plan: Some("plus".into()),
+            p_pct: Some(pct),
+            s_pct: Some(pct),
+            p_reset: Some(if next { reset + 18000 } else { reset }),
+            s_reset: Some(if next { reset + 604800 } else { reset }),
+            p_window_min: Some(300),
+            s_window_min: Some(10080),
+            ..Default::default()
+        };
+        send(
+            &r,
+            now - 180_000 + i as i64 * 60_000,
+            "plus",
+            (1000, 0, 10),
+            q,
+        );
+    }
     r.flush_blocking().unwrap();
     let done = r.reset_estimate("plus", None, None).await.unwrap();
     assert_eq!(done.windows, vec!["primary", "secondary"]);
-    assert_eq!(
-        r.undo_estimate_reset("plus", done.epoch_id).await.unwrap(),
-        2
-    );
+    assert_eq!(done.archived_cycles, 2);
+    for archived in [true, false] {
+        if !archived {
+            assert_eq!(
+                r.undo_estimate_reset("plus", done.epoch_id).await.unwrap(),
+                2
+            );
+        }
+        let h = r
+            .quota_history(Some("plus"), 0, now_ms() + 1)
+            .await
+            .unwrap();
+        for window in ["primary", "secondary"] {
+            let c = h[0]
+                .cycles
+                .iter()
+                .find(|c| !c.open && c.window == window)
+                .unwrap();
+            assert_eq!(c.archived, archived, "{window}");
+            assert_eq!(c.trend, None);
+        }
+    }
+    r.shutdown();
+}
+
+#[tokio::test]
+async fn full_window_observation_zeros_remaining_credits() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let now = now_ms();
+    let reset = now / 1000 + 3600;
+    // The snapshot precedes each request. At 99% we have seen 890 credits,
+    // with another two already spent after that snapshot.
+    send(&r, now - 2000, "pro", (0, 0, 3_560_000), pro(10.0, reset));
+    send(&r, now - 1000, "pro", (0, 0, 8_000), pro(99.0, reset));
+    r.flush_blocking().unwrap();
+    let e = &r.quota().await.unwrap()[0].primary.estimate;
+    assert_eq!(e.capacity_credits, Some(1000.0));
+    assert_eq!(e.remaining_credits, Some(8.0));
+
+    assert!(r.observe_quota("pro", "manual", pro(100.0, reset)));
+    for over in [None, Some(10.0)] {
+        if over.is_some() {
+            send(&r, now_ms(), "pro", (0, 0, 40_000), pro(100.0, reset));
+        }
+        r.flush_blocking().unwrap();
+        let e = &r.quota().await.unwrap()[0].primary.estimate;
+        assert_eq!(e.credits_used, Some(892.0));
+        assert_eq!(e.capacity_credits, Some(992.0));
+        assert_eq!(e.remaining_credits, Some(0.0));
+        assert_eq!(e.over_credits, over);
+    }
     r.shutdown();
 }
 
@@ -509,7 +572,8 @@ async fn continuous_full_window_with_drifting_credit_rate() {
         cap >= e.credits_used.unwrap() && cap >= e.capacity_lo.unwrap(),
         "{e:?}"
     );
-    assert!(near(Some(cap), used, 0.02), "{e:?}");
+    assert!((cap - used).abs() < 1e-6, "{e:?}");
+    assert_eq!(e.remaining_credits, Some(0.0));
     assert!(e.capacity_api_usd.unwrap() + 1e-8 >= e.api_cost_usd.unwrap());
     assert_eq!(e.over_credits, Some(100.0));
     let h = r.quota_history(Some("a"), 0, now + 1).await.unwrap();
@@ -550,6 +614,7 @@ async fn included_tail_after_last_percentage_step_is_a_capacity_floor() {
     };
     let q = r.quota().await.unwrap();
     let e = &q[0].primary.estimate;
+    assert_eq!(e.remaining_credits, Some(0.0));
     assert_estimate(
         e.credits_used,
         e.capacity_credits,

@@ -4,13 +4,15 @@
 //! as the triggering `quota_obs` row. In-progress cycles are computed at read time.
 use crate::classify::{self, CardSource, Class, Side, Transition, WindowKind};
 use crate::credits;
-use crate::estimate::{self, Capacity};
+use crate::estimate::{self, Capacity, Confidence};
 use crate::prices::{PriceTable, QueryPrices, Usage};
 use crate::{QuotaObs, UsageError, SEQ_BITS};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const CARD_LOOKBACK_MS: i64 = 5 * 60_000;
+const UNPRICED_SHARE_LIMIT: f64 = 0.10;
 
 pub(crate) fn purge(c: &Connection, cutoff_ms: i64) -> rusqlite::Result<()> {
     c.execute(
@@ -301,6 +303,7 @@ pub(crate) struct CycleData {
     req_credits: Vec<(i64, f64)>,
     /// Included usage (额度) only; requests served after the window was full are excluded.
     credits_used: f64,
+    unpriced_weight: f64,
     /// USD and credits of the included requests that have both; their ratio is the cycle's
     /// average $/credit, so requests missing either side never skew it.
     paired_usd: f64,
@@ -319,6 +322,8 @@ pub(crate) struct CycleData {
 /// One request of a cycle, before the included / credit-funded split.
 struct CycleReq {
     id: i64,
+    is_prewarm: bool,
+    unpriced_weight: f64,
     credits: Option<f64>,
     bought: Option<f64>,
     usd: Option<f64>,
@@ -431,7 +436,7 @@ fn load_cycle_since(
     let mut rst = c.prepare(
         "SELECT r.id, coalesce(r.in_tok,0), coalesce(r.cached_tok,0), coalesce(r.cw_tok,0), \
          coalesce(r.out_tok,0), r.tier, coalesce(r.resp_model, r.model), \
-         r.p_pct, r.p_reset, r.s_pct, r.s_reset \
+         r.p_pct, r.p_reset, r.s_pct, r.s_reset, r.endpoint \
          FROM requests r \
          WHERE r.account=?1 AND r.id>=?2 AND r.id<?3 ORDER BY r.id",
     )?;
@@ -442,6 +447,7 @@ fn load_cycle_since(
         Option<i64>,
         [Option<f64>; 2],
         [Option<i64>; 2],
+        Option<i64>,
     );
     let rows = rst.query_map(params![account_id, first, end_exclusive], |r| {
         Ok::<Row, _>((
@@ -451,48 +457,65 @@ fn load_cycle_since(
             r.get(6)?,
             [r.get(7)?, r.get(9)?],
             [r.get(8)?, r.get(10)?],
+            r.get(11)?,
         ))
     })?;
     let (own, other) = (which.index(), 1 - which.index());
     let mut reqs = Vec::new();
     for row in rows {
-        let (id, [inp, cached, cw, out], tier, model, pct, rst) = row?;
+        let (id, [inp, cached, cw, out], tier, model, pct, rst, endpoint) = row?;
         let u = Usage {
             input: inp,
             cached,
             cache_write: cw,
             output: out,
         };
-        names.load([model, tier])?;
+        names.load([model, tier, endpoint])?;
+        let endpoint_name = endpoint.and_then(|id| names.get(&id)).map(String::as_str);
         let model_name = model.and_then(|id| names.get(&id)).map(String::as_str);
         let tier_name = tier.and_then(|id| names.get(&id)).map(String::as_str);
         let at_ms = id >> SEQ_BITS;
         let price = pricing.resolve((model, tier), at_ms, model_name, tier_name);
         let tier = pricing.tier(tier, tier_name);
         let at_s = at_ms.div_euclid(1000);
+        let credits = credits::credits(model_name, tier, u);
+        let unpriced_weight = if credits.is_none() && (inp > 0 || out > 0) {
+            credits::credits_or_weighted(model_name, tier, u)
+        } else {
+            0.0
+        };
         reqs.push(CycleReq {
             id,
-            credits: credits::credits(model_name, tier, u),
+            is_prewarm: endpoint_name == Some(crate::PREWARM_ENDPOINT),
+            credits,
+            unpriced_weight,
             bought: credits::purchased(model_name, tier, at_ms, u),
             usd: price.cost(u),
             tokens: [(inp - cached).max(0) as f64, cached as f64, out as f64],
             own_pct: pct[own],
-            own_full: full(pct[own], rst[own], at_s),
+            // A bounced header from the previous reset says nothing about this cycle.
+            own_full: full(pct[own], rst[own], at_s)
+                && (reset.is_none() || rst[own].is_none() || classify::same_reset(rst[own], reset)),
             other_full: full(pct[other], rst[other], at_s),
         });
     }
+    // Replay checks the physical row count. Exclude prewarms from both
+    // the funding runs and the totals only after recording that count.
+    let requests = reqs.len() as i64;
+    reqs.retain(|r| !r.is_prewarm);
     let over = credit_funded(&reqs);
     let mut d = CycleData {
         obs,
         req_credits: Vec::new(),
         credits_used: 0.0,
+        unpriced_weight: 0.0,
         paired_usd: 0.0,
         paired_credits: 0.0,
         api_cost: None,
         over_credits: None,
         over_api_cost: None,
         over_requests: 0,
-        requests: reqs.len() as i64,
+        requests,
         token_requests: 0,
         tokens: [0.0; 3],
     };
@@ -521,6 +544,8 @@ fn load_cycle_since(
         if let Some(c) = r.credits {
             d.req_credits.push((r.id, c));
             d.credits_used += c;
+        } else {
+            d.unpriced_weight += r.unpriced_weight;
         }
         if let (Some(usd), Some(c)) = (r.usd, r.credits) {
             d.paired_usd += usd;
@@ -532,6 +557,25 @@ fn load_cycle_since(
 
 impl CycleData {
     pub fn capacity(&self) -> Capacity {
+        if self.unpriced_weight > 0.0
+            && (self.credits_used <= 0.0
+                || self.unpriced_weight / (self.credits_used + self.unpriced_weight)
+                    >= UNPRICED_SHARE_LIMIT)
+        {
+            return Capacity {
+                capacity: None,
+                remaining: None,
+                lo: (self.credits_used > 0.0).then_some(self.credits_used),
+                hi: None,
+                credits_used: self.credits_used,
+                coverage_gap: false,
+                confidence: Confidence::Unpriced,
+            };
+        }
+        let full = self
+            .obs
+            .last()
+            .is_some_and(|(_, p)| *p >= estimate::FULL_PCT);
         // Censored snapshots (window full) carry no percent information for the slope.
         let obs: Vec<(i64, f64)> = self
             .obs
@@ -542,6 +586,7 @@ impl CycleData {
         estimate::estimate(
             &estimate::points_from(&obs, &self.req_credits),
             self.credits_used,
+            full,
         )
     }
 
@@ -667,11 +712,11 @@ pub(crate) fn history(
     let mut cy_st = c.prepare(
         "SELECT id,account,window,started_ms,ended_ms,cycle_reset_at,close_kind,\
          capacity_credits,capacity_lo,capacity_hi,delta_pct,credits_used,api_cost_usd,\
-         requests,snapshots,coverage_gap,confidence,card_source,over_credits,over_api_usd \
+         requests,snapshots,coverage_gap,confidence,card_source,over_credits,over_api_usd,ended_obs_id \
          FROM quota_cycle_estimates WHERE ended_ms>=?1 AND ended_ms<=?2 \
          AND (?3 IS NULL OR account=?3) ORDER BY ended_ms, id",
     )?;
-    let cy_rows: Vec<(i64, CycleRow)> = cy_st
+    let cy_rows: Vec<(i64, CycleRow, i64)> = cy_st
         .query_map(params![from_ms, to_ms, acct_id], |r| {
             Ok((
                 r.get::<_, i64>(1)?,
@@ -699,6 +744,7 @@ pub(crate) fn history(
                     over_api_usd: r.get(19)?,
                     archived: false,
                 },
+                r.get(20)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -707,7 +753,7 @@ pub(crate) fn history(
         ev_rows
             .iter()
             .map(|(id, _)| Some(*id))
-            .chain(cy_rows.iter().map(|(id, _)| Some(*id))),
+            .chain(cy_rows.iter().map(|(id, ..)| Some(*id))),
     )?;
     let mut accounts = c.prepare_cached(
         "SELECT DISTINCT account FROM quota_obs WHERE (?1 IS NULL OR account=?1)",
@@ -716,7 +762,7 @@ pub(crate) fn history(
         .query_map([acct_id], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     names.load(targets.iter().copied().map(Some))?;
-    let mut by: std::collections::BTreeMap<i64, AccountHistory> = std::collections::BTreeMap::new();
+    let mut by = BTreeMap::new();
     let blank = |id: i64| AccountHistory {
         account: names.get(&id).cloned().unwrap_or_default(),
         from_ms,
@@ -728,8 +774,10 @@ pub(crate) fn history(
     for (id, e) in ev_rows {
         by.entry(id).or_insert_with(|| blank(id)).events.push(e);
     }
-    for (id, e) in cy_rows {
-        by.entry(id).or_insert_with(|| blank(id)).cycles.push(e);
+    let mut cycles = BTreeMap::<i64, Vec<(CycleRow, Regime)>>::new();
+    for (id, row, end) in cy_rows {
+        let regime = closed_regime(c, id, &row, end)?;
+        cycles.entry(id).or_default().push((row, regime));
     }
     let now = crate::now_ms();
     // In-progress cycle for each (requested) account that has a latest snapshot.
@@ -739,26 +787,77 @@ pub(crate) fn history(
             by.entry(id).or_insert_with(|| blank(id));
         }
         for which in WindowKind::ALL {
-            if let Some(open) = open_cycle(c, prices, id, which)? {
+            if let Some((open, regime)) = open_cycle(c, prices, id, which)? {
                 if open.ended_ms >= from_ms && open.started_ms <= to_ms {
-                    by.entry(id).or_insert_with(|| blank(id)).cycles.push(open);
+                    cycles.entry(id).or_default().push((open, regime));
                 }
             }
         }
     }
-    for (id, h) in by.iter_mut() {
+    for (id, mut rows) in cycles {
         for which in WindowKind::ALL {
-            if let Some(from) = crate::epoch::since(c, *id, which)? {
+            if let Some(from) = crate::epoch::since(c, id, which)? {
                 let from_ms = from >> SEQ_BITS;
-                for cy in h.cycles.iter_mut() {
-                    cy.archived = !cy.open && cy.window == which.as_str() && cy.ended_ms < from_ms;
+                for (cy, _) in &mut rows {
+                    if cy.window == which.as_str() {
+                        cy.archived = !cy.open && cy.ended_ms < from_ms;
+                    }
                 }
             }
         }
+        apply_trend(&mut rows);
+        by.entry(id).or_insert_with(|| blank(id)).cycles =
+            rows.into_iter().map(|(c, _)| c).collect();
+    }
+    for (id, h) in &mut by {
         h.epochs = crate::epoch::rows(c, *id, now)?;
-        apply_trend(&mut h.cycles);
     }
     Ok(by.into_values().collect())
+}
+
+// Plan and duration are private comparison keys, not part of CycleRow.
+type Regime = (Option<String>, Option<i64>);
+
+fn win_col(which: WindowKind) -> &'static str {
+    match which {
+        WindowKind::Primary => "p_win",
+        WindowKind::Secondary => "s_win",
+    }
+}
+
+fn closed_regime(
+    c: &Connection,
+    account: i64,
+    row: &CycleRow,
+    end: i64,
+) -> rusqlite::Result<Regime> {
+    // The closing observation already belongs to the next plan/window.
+    let Some(which) = WindowKind::ALL
+        .into_iter()
+        .find(|w| w.as_str() == row.window)
+    else {
+        return Ok(Regime::default());
+    };
+    let (pc, rc) = which.cols();
+    let win = win_col(which);
+    let mut st = c.prepare_cached(&format!(
+        "SELECT (SELECT name FROM labels WHERE id=q.plan), {win} FROM quota_obs q
+         WHERE account=?1 AND id>=?2 AND id<?3 AND {pc} IS NOT NULL
+         AND (?4 IS NULL OR {rc} BETWEEN ?4-?5 AND ?4+?5) ORDER BY id DESC LIMIT 1"
+    ))?;
+    Ok(st
+        .query_row(
+            params![
+                account,
+                row.started_ms << SEQ_BITS,
+                end,
+                row.cycle_reset_at,
+                classify::RESET_TOLERANCE_S
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default())
 }
 
 fn open_cycle(
@@ -766,19 +865,20 @@ fn open_cycle(
     prices: &PriceTable,
     account_id: i64,
     which: WindowKind,
-) -> Result<Option<CycleRow>, UsageError> {
+) -> Result<Option<(CycleRow, Regime)>, UsageError> {
     let (pc, rc) = which.cols();
-    let latest: Option<(i64, f64, Option<i64>)> = c
+    let win = win_col(which);
+    let latest: Option<(i64, Option<i64>, Regime)> = c
         .query_row(
             &format!(
-                "SELECT id, {pc}, {rc} FROM quota_obs WHERE account=?1 AND {pc} IS NOT NULL \
-                 ORDER BY id DESC LIMIT 1"
+                "SELECT id, {rc}, (SELECT name FROM labels WHERE id=q.plan), {win}
+                 FROM quota_obs q WHERE account=?1 AND {pc} IS NOT NULL ORDER BY id DESC LIMIT 1"
             ),
             [account_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?))),
         )
         .optional()?;
-    let Some((last_id, _, reset)) = latest else {
+    let Some((last_id, reset, regime)) = latest else {
         return Ok(None);
     };
     // Already closed at this snapshot.
@@ -797,28 +897,7 @@ fn open_cycle(
     let data = load_cycle(c, prices, account_id, which, reset, None)?;
     let cap = data.capacity();
     let since = crate::epoch::since(c, account_id, which)?.unwrap_or(i64::MIN);
-    let data_start: Option<i64> = c
-        .query_row(
-            &format!(
-                "SELECT min(id) FROM quota_obs WHERE account=?1 AND {pc} IS NOT NULL AND id >= ?5 \
-                 AND ({rc} BETWEEN ?2 AND ?3 OR (?4 AND {rc} IS NULL))"
-            ),
-            params![
-                account_id,
-                reset
-                    .map(|r| r - classify::RESET_TOLERANCE_S)
-                    .unwrap_or(i64::MIN / 4),
-                reset
-                    .map(|r| r + classify::RESET_TOLERANCE_S)
-                    .unwrap_or(i64::MAX / 4),
-                reset.is_none(),
-                since
-            ],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(start_id) = data_start else {
+    let Some(&(start_id, _)) = data.obs.first() else {
         return Ok(None);
     };
     // Right after an estimate reset the cycle has one snapshot and no usage yet; still list it
@@ -826,7 +905,7 @@ fn open_cycle(
     if start_id == last_id && cap.credits_used <= 0.0 && since == i64::MIN {
         return Ok(None);
     }
-    Ok(Some(CycleRow {
+    let row = CycleRow {
         id: None,
         window: window.to_string(),
         started_ms: start_id >> SEQ_BITS,
@@ -849,37 +928,32 @@ fn open_cycle(
         over_credits: data.over_credits,
         over_api_usd: data.over_api_cost,
         archived: false,
-    }))
+    };
+    Ok(Some((row, regime)))
 }
 
-fn apply_trend(cycles: &mut [CycleRow]) {
-    // Per window, in time order: compare each point estimate to the median of earlier closed ones.
-    for window in ["primary", "secondary"] {
-        let mut hist: Vec<f64> = Vec::new();
-        // Match history.js dedupe for closed rows: first reset or longest limit-change prefix.
-        // Scan newest first so each reset replaces later closes for the same start.
-        let mut representative = std::collections::HashMap::new();
-        for c in cycles
-            .iter()
-            .rev()
-            .filter(|c| c.window == window && !c.open && !c.archived)
-        {
-            if c.close_kind == "limit_change" {
-                representative.entry(c.started_ms).or_insert(c.id);
-            } else {
-                representative.insert(c.started_ms, c.id);
-            }
+fn apply_trend(cycles: &mut [(CycleRow, Regime)]) {
+    let mut seen = HashSet::new();
+    let mut hist = HashMap::new();
+    for (row, (plan, minutes)) in cycles {
+        if row.archived || row.close_kind == "limit_change" {
+            continue;
         }
-        for c in cycles
-            .iter_mut()
-            .filter(|c| c.window == window && !c.archived)
-        {
-            if let Some(cap) = c.capacity_credits {
-                c.trend = estimate::median(&hist).and_then(|m| estimate::trend_flag(cap, m));
-                if !c.open && representative.get(&c.started_ms) == Some(&c.id) {
-                    hist.push(cap);
-                }
-            }
+        // Closed rows arrive in end order. Later closes for the same start
+        // may already include requests from the next cycle.
+        let window = row.window.as_str();
+        if !row.open && !seen.insert((window, row.started_ms)) {
+            continue;
+        }
+        let (Some(cap), Some(minutes)) = (row.capacity_credits, *minutes) else {
+            continue;
+        };
+        let previous = hist
+            .entry((window, plan.as_deref(), minutes))
+            .or_insert_with(Vec::new);
+        row.trend = estimate::median(previous).and_then(|m| estimate::trend_flag(cap, m));
+        if !row.open {
+            previous.push(cap);
         }
     }
 }
@@ -890,33 +964,6 @@ mod tests {
 
     use crate::tests::cfg;
     use crate::{Record, Recorder, Transport};
-
-    #[test]
-    fn trend_counts_first_reset_or_longest_limit_change_prefix() {
-        let d = tempfile::tempdir().unwrap();
-        let c = crate::schema::open_and_migrate(&cfg(d.path()).path).unwrap();
-        c.execute("INSERT INTO labels(name) VALUES ('a')", [])
-            .unwrap();
-        let account = c.last_insert_rowid();
-        for (start, end, kind, cap) in [
-            (1, 2, "limit_change", 400),
-            (1, 3, "limit_change", 100),
-            (3, 4, "limit_change", 400),
-            (3, 5, "early_reset", 200),
-            (3, 6, "early_reset", 400),
-            (3, 7, "early_reset", 400),
-            (7, 8, "early_reset", 150),
-        ] {
-            c.execute(
-                "INSERT INTO quota_cycle_estimates(account,window,started_ms,ended_ms,ended_obs_id,
-                 close_kind,capacity_credits,confidence) VALUES (?1,'primary',?2,?3,?3,?4,?5,'high')",
-                params![account, start, end, kind, cap],
-            ).unwrap();
-        }
-        let h = history(&c, &PriceTable::default(), Some("a"), 0, 8).unwrap();
-        // The longest prefix (100) and the first reset (200) give a median of 150.
-        assert_eq!(h[0].cycles.last().unwrap().trend, Some("ok"));
-    }
 
     fn card_receipt(c: &Connection, ms: i64, key: &str) {
         c.execute(
@@ -1168,6 +1215,177 @@ mod tests {
         assert!(r.record(x));
     }
 
+    #[test]
+    fn reset_bounce_does_not_reopen_a_closed_cycle() {
+        use crate::write::{insert_batch, insert_quota, WriterState};
+        let base = 1_800_000_000_000_i64;
+        let prices = PriceTable::default();
+        for old in [base / 1000 - 600, base / 1000 + 600] {
+            let new = base / 1000 + 18_000;
+            for mode in ["batch", "separate", "management"] {
+                let d = tempfile::tempdir().unwrap();
+                let path = d.path().join("history.db");
+                let mut c = crate::schema::open_rw(&path).unwrap();
+                let mut ws = WriterState::new("test".into());
+                let row = |i: i64, pct, reset, secondary| {
+                    let mut r =
+                        Record::new((base + i * 1000) << SEQ_BITS, Transport::Ws, "responses");
+                    r.account = Some("a".into());
+                    r.model = Some("gpt-6.1-sol".into());
+                    r.output_tokens = Some(40_000);
+                    r.status = 200;
+                    r.quota = Some(QuotaObs {
+                        plan: Some("plus".into()),
+                        p_pct: Some(pct),
+                        p_reset: Some(reset),
+                        p_window_min: Some(300),
+                        s_pct: Some(secondary),
+                        s_reset: Some(new + 604800),
+                        s_window_min: Some(10080),
+                        ..Default::default()
+                    });
+                    r
+                };
+                let rows = [
+                    row(0, 61.0, old, 10.0),
+                    row(1, 0.0, new, 10.0),
+                    row(2, 61.0, old, 12.0),
+                    row(3, 1.0, new, 12.0),
+                ];
+                for chunk in rows.chunks(if mode == "batch" { 4 } else { 1 }) {
+                    let tx = c.transaction().unwrap();
+                    let r = &chunk[0];
+                    if mode == "management" && r.id != rows[0].id {
+                        let snap = crate::QuotaSnapshot {
+                            id: r.id,
+                            account: "a".into(),
+                            observer: "manual".into(),
+                            attempt_at_ms: None,
+                            obs: r.quota.clone().unwrap(),
+                        };
+                        insert_quota(&tx, &mut ws, &[snap], &prices).unwrap();
+                    } else {
+                        insert_batch(&tx, &mut ws, chunk, &prices).unwrap();
+                    }
+                    tx.commit().unwrap();
+                }
+                drop(c);
+                let mut c = crate::schema::open_rw(&path).unwrap();
+                let h = history(&c, &prices, Some("a"), 0, i64::MAX).unwrap();
+                assert_eq!(h[0].events.len(), 1, "{mode} old={old}: {:?}", h[0].events);
+                let closed: Vec<_> = h[0].cycles.iter().filter(|c| !c.open).collect();
+                assert_eq!(closed.len(), 1);
+                assert_eq!(closed[0].credits_used, Some(10.0));
+                let q = crate::quota::quota(&c, &Default::default(), &prices, base + 4000).unwrap();
+                assert_eq!(q[0].primary.resets_at, Some(new));
+                assert_eq!(q[0].primary.used_pct, Some(1.0));
+                let bounced: (i64, f64, f64) = c
+                    .query_row(
+                        "SELECT p_reset,p_pct,s_pct FROM quota_obs WHERE id=?1",
+                        [rows[2].id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(bounced, (new, 0.0, 12.0));
+
+                let tx = c.transaction().unwrap();
+                insert_batch(
+                    &tx,
+                    &mut WriterState::new("test".into()),
+                    &[row(4, 0.0, new + 18000, 12.0)],
+                    &prices,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                let h = history(&c, &prices, Some("a"), 0, i64::MAX).unwrap();
+                assert_eq!(h[0].cycles.iter().filter(|c| !c.open).count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_trend_dedupes_earliest_close_and_isolates_regimes() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::schema::open_rw(&d.path().join("history.db")).unwrap();
+        c.execute(
+            "INSERT INTO labels(id,name) VALUES
+             (1,'a'),(2,'plus'),(3,'free'),(4,'pro'),(5,'gpt-6.1-sol')",
+            [],
+        )
+        .unwrap();
+        // A boundary snapshot belongs to the next cycle. Both cycles
+        // starting at 80 and 85 lack observations. The cycle at 90 is open.
+        for (start, plan, minutes) in [
+            (10, 2, 10080),
+            (20, 2, 10080),
+            (30, 2, 10080),
+            (40, 3, 43200),
+            (50, 2, 10080),
+            (60, 4, 10080),
+            (70, 4, 43200),
+            (90, 3, 43200),
+        ] {
+            c.execute(
+                "INSERT INTO quota_obs(id,account,plan,p_pct,p_reset,p_win)
+                       VALUES (?1,1,?2,0,?3,?4)",
+                params![(start as i64) << SEQ_BITS, plan, start * 1000, minutes],
+            )
+            .unwrap();
+        }
+        for (start, end, cap, kind) in [
+            (10, 20, 100, "natural"),
+            (20, 22, 900, "limit_change"),
+            (20, 30, 300, "natural"),
+            (20, 31, 500, "natural"),
+            (20, 32, 600, "natural"),
+            (30, 40, 160, "natural"),
+            (40, 50, 10, "natural"),
+            (50, 60, 160, "natural"),
+            (60, 70, 20, "natural"),
+            (70, 80, 50, "natural"),
+            (80, 85, 900, "natural"),
+            (85, 90, 900, "natural"),
+        ] {
+            c.execute(
+                "INSERT INTO quota_cycle_estimates(account,window,started_ms,ended_ms,
+                       ended_obs_id,cycle_reset_at,close_kind,capacity_credits,confidence)
+                       VALUES (1,'primary',?1,?2,?3,?4,?5,?6,'ok')",
+                params![
+                    start,
+                    end,
+                    (end as i64) << SEQ_BITS,
+                    start * 1000,
+                    kind,
+                    cap
+                ],
+            )
+            .unwrap();
+        }
+        // Open Free cycle with 1 credit over 10% matches the earlier Free cycle.
+        c.execute(
+            "INSERT INTO requests(id,account,model,transport,status,retries,switches,duration_ms,out_tok)
+             VALUES (?1,1,5,2,200,0,0,1,4000)",
+            [90_i64 << SEQ_BITS],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO quota_obs(id,account,plan,p_pct,p_reset,p_win)
+                   VALUES (?1,1,3,10,90000,43200)",
+            [91_i64 << SEQ_BITS],
+        )
+        .unwrap();
+        let h = history(&c, &PriceTable::default(), Some("a"), 0, 100).unwrap();
+        let cycles = &h[0].cycles;
+        let trend = |end| cycles.iter().find(|c| c.ended_ms == end).unwrap().trend;
+        assert_eq!(trend(40), Some("ok"), "160 vs median(100, 300)");
+        assert_eq!(trend(30), Some("up"));
+        for end in [22, 31, 32, 50, 70, 80, 85, 90] {
+            assert_eq!(trend(end), None, "end {end}");
+        }
+        assert_eq!(trend(60), Some("ok"));
+        assert_eq!(trend(91), Some("ok"));
+    }
+
     #[tokio::test]
     async fn one_write_per_cycle_close() {
         let d = tempfile::tempdir().unwrap();
@@ -1199,7 +1417,7 @@ mod tests {
         assert_eq!(kind, "natural");
 
         // Unchanged refresh must not write another close.
-        r.observe_quota(
+        assert!(r.observe_quota(
             "a",
             "manual",
             QuotaObs {
@@ -1209,7 +1427,7 @@ mod tests {
                 p_window_min: Some(300),
                 ..Default::default()
             },
-        );
+        ));
         r.flush_blocking().unwrap();
         let events2: i64 = c
             .query_row("SELECT count(*) FROM quota_reset_events", [], |x| x.get(0))

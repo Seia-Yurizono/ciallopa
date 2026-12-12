@@ -522,7 +522,9 @@ test('M1 + T exact: one budgeted subscription, or equal ratios everywhere (capac
 test('M1 + T unknown: capacity missing and ratios differ → only the certain [min, max] range', () => {
   const {KeysModel: M} = sandbox();
   const accs = [sub('a', 0, 40, 20), sub('b', 0, 90, 10)];
-  for (const caps of [{}, {a: 1000}, {a: 1000, b: 0}, {a: 1000, b: -5}, {a: 1000, b: snap(Infinity)}]) {
+  const unpriced = snap(null, {estimate: {capacity_credits: null, capacity_lo: 2.3, confidence: 'unpriced'}});
+  assert.equal(M.capacityOf(unpriced, accs[1].cycle_share, NOW), null);
+  for (const caps of [{a: 1000, b: unpriced}, {}, {a: 1000}, {a: 1000, b: 0}, {a: 1000, b: -5}, {a: 1000, b: snap(Infinity)}]) {
     const g = agg(M, accs, 50, caps);
     assert.equal(g.kind, 'unknown', JSON.stringify(caps));
     assert.equal(g.ratio, null, 'no unweighted fallback');

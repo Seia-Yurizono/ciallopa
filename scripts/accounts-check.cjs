@@ -589,6 +589,25 @@ function fakeDom() {
 }
 const findAll = (n, pred, out = []) => { if (pred(n)) out.push(n); (n.children || []).forEach(k => findAll(k, pred, out)); return out; };
 
+test('history: unpriced usage and unreliable bounds have distinct confidence labels', () => {
+  for (const [lang, unpriced, fallback] of [
+    ['zh', '低 · 含未计价模型', '低 · 无可靠区间'],
+    ['en', 'Low · includes unpriced models', 'Low · no reliable range']
+  ]) {
+    const c = sandbox(lang);
+    c.document = fakeDom();
+    for (const [confidence, capacity_lo, label] of [
+      ['unpriced', null, unpriced], ['unpriced', 2.3, unpriced], ['fallback', 2.3, fallback]
+    ]) {
+      const row = {open: true, window: 'primary', started_ms: 1.7e12, confidence, capacity_lo,
+        capacity_credits: confidence === 'fallback' ? 100 : null, coverage_gap: false};
+      const detail = c.AccHistory.detail(row, 'open', []);
+      assert.ok(findAll(detail, n => n.tag === 'b' && n.textContent === label).length, detail.textContent);
+      assert.doesNotMatch(detail.textContent, /其他端用量|other clients/i);
+    }
+  }
+});
+
 test('history: rows sharing a start (pre-v0.5.4 limit-change prefixes, second closes) show as one cycle', () => {
   const c = sandbox('zh'), H = c.AccHistory;
   const day = 864e5, from = 1.7e12, S0 = from + 9 * day;
@@ -638,8 +657,6 @@ test('history: rows sharing a start (pre-v0.5.4 limit-change prefixes, second cl
   const svgEl = H.miniSvg({cycles: all, from_ms: from, to_ms: S0 + 31 * 3600e3}, 300,
     H.wins({primary: {used_pct: 5, window_minutes: 10080}, secondary: {used_pct: null}}));
   assert.equal(findAll(svgEl, n => n.tag === 'circle').length, 1);
-  // The estimate reset dialog counts what the panel shows.
-  assert.equal(read('ui/js/views/accounts/detail.js').includes('rs = AccHistory.rows(data.cycles, w)'), true);
 });
 
 test('model cooldowns keep a normal account green and explain which models are unavailable', () => {

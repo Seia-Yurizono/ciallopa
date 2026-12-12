@@ -92,7 +92,7 @@ impl WriterState {
     }
 }
 
-use crate::classify::{same_reset, RESET_TOLERANCE_S};
+use crate::classify::{same_reset, WindowKind, RESET_TOLERANCE_S};
 
 const INSERT_QUOTA_OBS: &str =
     "INSERT OR IGNORE INTO quota_obs(id,account,instance,plan,p_pct,p_reset,p_win,s_pct,s_reset,s_win,cards,cr_flags,cr_balance,attempt_at_ms)
@@ -104,37 +104,52 @@ const CREDIT_WRITE_MS: i64 = 60_000;
 const CREDIT_MIN_DELTA: f64 = 1.0;
 const CREDIT_MIN_SHARE: f64 = 0.01;
 
-/// Both the live cache and readers after restart use the latest quota_obs row.
-/// Keep late, lower-id observations intact for replay of their historical cycle.
-fn snapshot(old: Option<&(i64, QuotaObs)>, id: i64, new: &QuotaObs) -> Option<QuotaObs> {
+/// A late report of the previous reset must not roll back the current
+/// window. The other window and account-wide fields can still be fresh.
+/// Returns whether any window was held back.
+fn normalize_bounce(old: Option<&QuotaObs>, new: &QuotaObs) -> (QuotaObs, bool) {
     let mut q = new.clone();
-    let Some((old_id, o)) = old else {
-        return Some(q);
-    };
+    let mut bounced = false;
+    let Some(old) = old else { return (q, bounced) };
+    if matches!((&old.plan, &q.plan), (Some(a), Some(b)) if a != b) {
+        return (q, bounced);
+    }
+    for which in WindowKind::ALL {
+        let prev = which.side(Some(old));
+        let next = which.side(Some(new));
+        if matches!((prev.window_min, next.window_min), (Some(a), Some(b)) if a != b) {
+            continue;
+        }
+        if matches!((prev.reset, next.reset), (Some(pr), Some(nr)) if nr < pr - RESET_TOLERANCE_S) {
+            bounced = true;
+            let fields = (prev.pct, prev.reset, prev.window_min);
+            match which {
+                WindowKind::Primary => (q.p_pct, q.p_reset, q.p_window_min) = fields,
+                WindowKind::Secondary => (q.s_pct, q.s_reset, q.s_window_min) = fields,
+            }
+        }
+    }
+    (q, bounced)
+}
+
+/// Both the live cache and readers after restart use the latest quota_obs row.
+/// Responses that carry no credit fields keep the last known credit state.
+/// `None` means a bounced refresh that only repeats the latest row.
+fn snapshot(old: Option<&(i64, QuotaObs)>, stale: bool, new: &QuotaObs) -> Option<QuotaObs> {
+    // Older request ids really belong to history and must keep their original reset.
+    let previous = old.filter(|_| !stale).map(|(_, o)| o);
+    let (mut q, bounced) = normalize_bounce(previous, new);
     if q.cr_flags.is_none() && q.cr_balance.is_none() {
-        q.cr_flags = o.cr_flags;
-        q.cr_balance = o.cr_balance;
-    }
-    if id < *old_id || q.plan != o.plan {
-        return Some(q);
-    }
-    let regressed = |new: Option<i64>, old: Option<i64>| {
-        new.zip(old)
-            .is_some_and(|(n, o)| n.saturating_add(RESET_TOLERANCE_S) < o)
-    };
-    let primary = q.p_window_min == o.p_window_min && regressed(q.p_reset, o.p_reset);
-    let secondary = q.s_window_min == o.s_window_min && regressed(q.s_reset, o.s_reset);
-    if !primary && !secondary {
-        return Some(q);
-    }
-    if primary {
-        (q.p_pct, q.p_reset) = (o.p_pct, o.p_reset);
-    }
-    if secondary {
-        (q.s_pct, q.s_reset) = (o.s_pct, o.s_reset);
+        if let Some((_, o)) = old {
+            q.cr_flags = o.cr_flags;
+            q.cr_balance = o.cr_balance;
+        }
     }
     // A stale-only refresh must not advance freshness or trigger classification.
-    (q != *o).then_some(q)
+    match previous {
+        Some(o) if bounced && q == *o => None,
+        _ => Some(q),
+    }
 }
 
 /// `new` already carries the inherited credit state (see [`snapshot`]).
@@ -271,12 +286,12 @@ pub(crate) fn insert_batch(
                     .expect("quota cache loaded")
                     .get(&a)
                     .cloned();
-                let Some(q) = snapshot(old.as_ref(), r.id, q) else {
-                    continue;
-                };
                 // A request is written when it finishes but its id (and snapshot) is from its start:
                 // one that started before the newest snapshot is history, not the current state.
                 let stale = old.as_ref().is_some_and(|(oid, _)| r.id < *oid);
+                let Some(q) = snapshot(old.as_ref(), stale, q) else {
+                    continue;
+                };
                 if quota_changed(old.as_ref(), r.id, &q) {
                     let old = old.map(|(_, o)| o);
                     qst.execute(params![
@@ -347,10 +362,10 @@ pub(crate) fn insert_quota(
                 .expect("quota cache loaded")
                 .get(&a)
                 .cloned();
-            let Some(q) = snapshot(old.as_ref(), *id, q) else {
+            let stale = old.as_ref().is_some_and(|(oid, _)| *id < *oid);
+            let Some(q) = snapshot(old.as_ref(), stale, q) else {
                 continue;
             };
-            let stale = old.as_ref().is_some_and(|(oid, _)| *id < *oid);
             let old = old.map(|(_, o)| o);
             let inserted = qst.execute(params![
                 id,
@@ -470,4 +485,64 @@ fn thread_id(c: &Connection, name: Option<&str>) -> rusqlite::Result<Option<i64>
         c.prepare_cached("SELECT id FROM threads WHERE name=?1")?
             .query_row([name], |r| r.get(0))?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_bounce_preserves_independent_window_and_regime_changes() {
+        let now = crate::now_ms() / 1000;
+        for reset in [now - 600, now + 600] {
+            let old = QuotaObs {
+                plan: Some("plus".into()),
+                p_pct: Some(1.0),
+                p_reset: Some(reset),
+                p_window_min: Some(300),
+                s_pct: Some(2.0),
+                s_reset: Some(reset),
+                s_window_min: Some(10080),
+                ..Default::default()
+            };
+            let mut new = QuotaObs {
+                p_pct: Some(61.0),
+                p_reset: Some(reset - 121),
+                s_pct: Some(3.0),
+                cards: Some(2),
+                cr_flags: Some(crate::CR_HAS),
+                cr_balance: Some(50.0),
+                ..old.clone()
+            };
+            let normalize = |q: &QuotaObs| normalize_bounce(Some(&old), q).0;
+            assert_eq!(
+                normalize(&new),
+                QuotaObs {
+                    p_pct: old.p_pct,
+                    p_reset: old.p_reset,
+                    ..new.clone()
+                }
+            );
+            for offset in [-120, 120] {
+                new.p_reset = Some(reset + offset);
+                assert_eq!(normalize(&new), new);
+            }
+            new.s_reset = Some(reset - 600);
+            new.s_window_min = None;
+            assert_eq!(
+                normalize(&new),
+                QuotaObs {
+                    s_pct: old.s_pct,
+                    s_reset: old.s_reset,
+                    s_window_min: old.s_window_min,
+                    ..new.clone()
+                }
+            );
+            new.s_window_min = Some(43200);
+            assert_eq!(normalize(&new), new);
+            new.s_window_min = old.s_window_min;
+            new.plan = Some("free".into());
+            assert_eq!(normalize(&new), new);
+        }
+    }
 }
