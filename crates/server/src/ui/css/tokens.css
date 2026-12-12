@@ -59,6 +59,7 @@
   --chart-axis: #d9d9e0;
   --chart-cursor: #b9bbc6;
   --hatch: rgba(13, 116, 206, 0.28);
+  --hatch-neutral: rgba(96, 100, 108, 0.22);
 
   /* type */
   --font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
@@ -158,6 +159,7 @@
     --chart-axis: #363a3f;
     --chart-cursor: #5a6169;
     --hatch: rgba(112, 184, 255, 0.3);
+    --hatch-neutral: rgba(176, 180, 186, 0.22);
   }
 }
 
@@ -207,6 +209,7 @@
   --chart-axis: #363a3f;
   --chart-cursor: #5a6169;
   --hatch: rgba(112, 184, 255, 0.3);
+  --hatch-neutral: rgba(176, 180, 186, 0.22);
 }
 
 /* Phone layout (also short landscape phones with a coarse pointer): touch-sized controls. */

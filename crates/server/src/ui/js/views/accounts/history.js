@@ -377,7 +377,7 @@ const AccHistory = (() => {
   }
 
   // panel(data, ws, {key, account, onReset(win, list), onUndo(epoch, button)})
-  // Title row: "Quota cycles · 30 days", the 周 | 5h toggle (both windows only), "Reset estimate…"
+  // Title row: "Quota cycles · 30 days", the 周 | 5h toggle (both windows only), "Recalibrate estimates…"
   // (usage log only: also with the config read-only), undo banner, rows, legend.
   function panel(data, ws, o) {
     o = o || {};

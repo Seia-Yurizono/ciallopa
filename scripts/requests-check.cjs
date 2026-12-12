@@ -266,11 +266,11 @@ test('labels: unknown codes stay verbatim, attempt actions read in both language
   const x = X(c);
   assert.equal(x.errLabel('some_new_code'), '', 'no invented label for an unknown code');
   assert.equal(x.errLabel('proxy_connect'), '出口代理连接失败');
-  assert.equal(x.actionText('retry(1500ms)'), '退避 1.5 秒后重试同一账号');
-  assert.equal(x.actionText('cooldown(30s)+switch'), '冷却 30s，换账号');
+  assert.equal(x.actionText('retry(1500ms)'), '退避 1.5 秒后重试同一订阅');
+  assert.equal(x.actionText('cooldown(30s)+switch'), '冷却 30s，换订阅');
   assert.equal(x.actionText('weird'), 'weird');
   c.I18n.setLang('en', {persist: false});
-  assert.equal(x.actionText('cooldown(30s)+switch'), 'Cool down 30s, Switch account');
+  assert.equal(x.actionText('cooldown(30s)+switch'), 'Cool down 30s, Switch subscription');
   assert.equal(x.causeLabel('unfinished', 'reconnect'), 'Needs reconnect');
   const d = c.I18n.dicts();
   const zh = Object.keys(d.zh).filter(k => k.startsWith('requests.')), en = Object.keys(d.en).filter(k => k.startsWith('requests.'));
@@ -361,7 +361,7 @@ test('refusals: account / model scope fetches nothing; the refused group is disa
   await tick();
   assert.equal(ctx.openAll('/usage/v1/refusals').length, 0, 'no refusal fetch under an account scope');
   assert.equal(ctx.openAll('/usage/v1/records?').length, 0);
-  assert.match(c.document.body.querySelector('.rq-list-body').textContent, /按账号或模型筛选时不显示拒绝记录/);
+  assert.match(c.document.body.querySelector('.rq-list-body').textContent, /按订阅或模型筛选时不显示拒绝记录/);
   ctx.open('/usage/v1/records/counts').ok({all: 3, error: 1, upstream: 0, unfinished: 0, refused: null, causes: {}});
   await tick();
   const btn = c.document.body.querySelector('[data-problem="refused"]');
@@ -432,7 +432,7 @@ test('detail: a key_account_cap hint opens the API Keys page', async () => {
   await tick();
   const button = c.document.body.querySelector('.rq-concl [data-next="keys"]');
   assert.ok(button);
-  assert.match(button.textContent, /API Key/);
+  assert.match(button.textContent, /查看用户/);
   button.click();
   assert.equal(c.visits.at(-1), '/ui/keys');
 });

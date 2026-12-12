@@ -405,7 +405,7 @@ Views.accounts = (() => {
     if (!j.accounts.length) {
       const W = j.write_enabled;
       const add = W ? UI.button(t("accounts.tb.add"), {icon: "plus", onClick: () => AccAdd.open(env)}) : null;
-      Core.fill(env.els.body, h("div", "card", UI.empty({icon: "accounts", title: t("accounts.empty.title"), body: W ?
+      Core.fill(env.els.body, h("div", "card", UI.empty({icon: "layers", title: t("accounts.empty.title"), body: W ?
           t("accounts.empty.body") :
         t("accounts.empty.bodyRo"), actions: add ? [add] : null})));
       return;

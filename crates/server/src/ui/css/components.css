@@ -1676,6 +1676,7 @@ a.tag:hover {
   color: var(--primary-fg);
   font-size: var(--fs-12);
   line-height: 1.45;
+  white-space: pre-line; /* multi-line tips use \n */
   pointer-events: none;
   animation: fade-in var(--t-fast) ease-out;
 }

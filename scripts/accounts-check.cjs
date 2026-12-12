@@ -111,9 +111,9 @@ test('remaining percent: unknown stays null, a passed reset reads as full', () =
 test('purchased credits label (Codex /status style) and estimated capacity', () => {
   const M = sandbox('zh').AccModel;
   assert.deepEqual(JSON.parse(JSON.stringify(M.crText({has_credits: true, unlimited: false, balance: 812.5}))),
-    {text: '点数 812.5', none: false});
-  assert.equal(M.crText({has_credits: true, unlimited: true, balance: null}).text, '点数 不限');
-  assert.deepEqual(JSON.parse(JSON.stringify(M.crText({has_credits: false, unlimited: false, balance: 0}))), {text: '无点数', none: true});
+    {text: '加购点数 812.5', none: false});
+  assert.equal(M.crText({has_credits: true, unlimited: true, balance: null}).text, '加购点数 不限');
+  assert.deepEqual(JSON.parse(JSON.stringify(M.crText({has_credits: false, unlimited: false, balance: 0}))), {text: '无加购点数', none: true});
   assert.equal(M.crText(null), null, 'never reported: nothing shown');
   assert.equal(M.crBal(1204.456), '1204.46');
   assert.equal(M.crBal(null), '?');
@@ -153,10 +153,10 @@ test('quota refresh results: skipped is neutral, summaries count what happened',
   assert.equal(M.qerr({kind: 'http', status: 502, message: 'bad'}), '上游 HTTP 502 · bad');
   assert.equal(M.qerr({kind: 'network', message: 'send: refused'}), '无法连接上游（refused）');
   assert.equal(M.qsummary({ok: 2, results: [{ok: true, cooldown_cleared: true}, {ok: true}, {ok: false, error: {kind: 'rate_limited'}}]}),
-    '已刷新 2 个账号的额度，1 个已解除额度冷却，1 个 30 秒内刚查询过，已跳过');
-  assert.equal(M.qsummary({ok: 0, results: []}), '没有可刷新的账号');
+    '已刷新 2 个订阅的额度，1 个已解除额度冷却，1 个 30 秒内刚查询过，已跳过');
+  assert.equal(M.qsummary({ok: 0, results: []}), '没有可刷新的订阅');
   c.I18n.setLang('en', {persist: false});
-  assert.equal(M.qsummary({ok: 1, skipped: 2, results: []}), 'Refreshed quota of 1 account, 2 skipped (queried within 30 s)');
+  assert.equal(M.qsummary({ok: 1, skipped: 2, results: []}), 'Refreshed quota of 1 subscription, 2 skipped (queried within 30 s)');
 });
 
 test('last usable account: disabling or deleting it is called out', () => {
@@ -668,10 +668,10 @@ test('accounts strings: both languages, same keys, English plurals', () => {
     assert.deepEqual(zk, ek);
     assert.ok(zk.length > 300);
   }
-  assert.equal(c.I18n.t('accounts.cool.title', {n: 1}), '1 account cooling down');
-  assert.equal(c.I18n.t('accounts.cool.title', {n: 3}), '3 accounts cooling down');
+  assert.equal(c.I18n.t('accounts.cool.title', {n: 1}), '1 subscription cooling down');
+  assert.equal(c.I18n.t('accounts.cool.title', {n: 3}), '3 subscriptions cooling down');
   c.I18n.setLang('zh', {persist: false});
-  assert.equal(c.I18n.t('accounts.cool.title', {n: 3}), '3 个账号冷却中');
+  assert.equal(c.I18n.t('accounts.cool.title', {n: 3}), '3 个订阅冷却中');
 });
 
 test('view sources: no style attributes, data as text, every file in the manifest', () => {

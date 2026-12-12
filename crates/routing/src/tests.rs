@@ -2685,6 +2685,7 @@ fn cycle_share_exact_boundary_fresh_and_partial_then_expired() {
         assert_eq!(snap.baseline_used_pct, base);
         assert_eq!(snap.distributable_pct, 100. - base);
         assert_eq!(snap.keys[0].used_pct, cap - base);
+        assert_eq!(snap.keys[0].credits, 11.);
         assert_eq!(
             r.select(&req, &accounts),
             Err(RouteError::KeyQuotaShareExhausted)
@@ -2699,6 +2700,8 @@ fn cycle_share_exact_boundary_fresh_and_partial_then_expired() {
         let snap = r.cycle_share_snapshot(id).unwrap();
         assert_eq!(snap.baseline_used_pct, 0.);
         assert!(snap.keys.is_empty());
+        r.record_key_usage(id, "rin", 3., (r.clock)());
+        assert_eq!(r.cycle_share_snapshot(id).unwrap().keys[0].credits, 3.);
     }
 }
 
@@ -2728,17 +2731,23 @@ fn weighted_keys_are_independent_and_survive_hydration() {
     let (r, _) = router(RoutingConfig::default());
     let id = &"a".to_owned();
     r.observe_quota(id, &cycle(20.), t0());
-    r.record_key_usage(id, "rin", 3000., t0());
+    r.record_key_usage(id, "rin", 2000., t0());
+    r.record_key_usage(id, "rin", 1000., t0());
     r.record_key_usage(id, "illya", 1000., t0());
     for invalid in [-1., 0., f64::NAN, f64::INFINITY] {
         r.record_key_usage(id, "bad", invalid, t0());
     }
+    let live = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(live.keys.len(), 2);
+    assert_eq!((live.keys[0].used_pct, live.keys[0].credits), (0., 1000.));
+    assert_eq!((live.keys[1].used_pct, live.keys[1].credits), (0., 3000.));
     r.observe_quota(id, &cycle(60.), t0());
     let snap = r.cycle_share_snapshot(id).unwrap();
     assert_eq!(snap.keys.len(), 2);
     assert_eq!(snap.keys[0].used_pct, 10.);
     assert_eq!(snap.keys[1].weight_share, 0.75);
     assert_eq!(snap.keys[1].used_pct, 30.);
+    assert_eq!((snap.keys[0].credits, snap.keys[1].credits), (1000., 3000.));
     let (restored, _) = router(RoutingConfig::default());
     restored.hydrate_cycle_share(
         id,
@@ -3268,6 +3277,47 @@ fn checkpoint_between_headers_and_completion_accepts_same_attempt_once() {
     assert_eq!(snap.keys[0].used_pct, 2. / 7.);
     assert_eq!(snap.keys[1].used_pct, 2. / 7.);
     assert_eq!(snap.keys[2].used_pct, 60. + 10. / 7.);
+    assert_eq!(snap.keys[0].credits, 10.);
+    assert_eq!(snap.keys[1].credits, 10.);
+    assert_eq!(snap.keys[2].credits, 50.);
+}
+
+#[test]
+fn checkpoint_without_key_credits_keeps_settled_usage_and_starts_credits_at_zero() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let baseline: CycleShareBaseline = serde_json::from_value(json!({
+        "window_minutes": 10080,
+        "resets_at_ms": ms(t0()) + 3_600_000,
+        "baseline_used_pct": 0.,
+        "baseline_started_ms": ms(t0()),
+        "fresh_reset": false,
+        "high_water_pct": 20.,
+        "settled_pct": {"rin": 20.},
+        "interval_weights": {"rin": 50.},
+        "checkpoint_at_ms": ms(t0()),
+        "checkpoint_usage_count": 1,
+    }))
+    .unwrap();
+    assert!(baseline.key_credits.is_empty());
+    r.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline,
+            quota: Some((cycle(20.), t0())),
+            ..Default::default()
+        },
+    );
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!((snap.keys[0].used_pct, snap.keys[0].credits), (20., 0.));
+    r.record_key_usage(id, "rin", 5., t0());
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().keys[0].credits, 5.);
+
+    let usage: ciallopa_core::CycleShareKeyUsage = serde_json::from_value(json!({
+        "label": "rin", "weight_share": 1., "used_pct": 20.,
+    }))
+    .unwrap();
+    assert_eq!(usage, snap.keys[0]);
 }
 
 #[test]

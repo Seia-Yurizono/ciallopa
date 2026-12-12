@@ -1,14 +1,16 @@
 "use strict";
-// API Keys (/ui/keys): one row per configured key — its share of every account's long reset cycle
-// (quota_share_percent), how many accounts that share still allows, and its traffic in the scope
-// window; details in a right drawer (phone: full-screen page), share edit popover with a live
-// preview, create (key shown once) and delete. Logic: keys/model.js; text: keys/text.js.
-// Deep link: /ui/keys#key=<label>.
+// Users (/ui/keys; one user = one configured API Key): one compact row per user — share, the share used on
+// one bar over every subscription's long reset cycle (KeysModel.aggregateShare: own use, reachable tick,
+// hatched rest, one status icon), spend (Credits ⇄ est. cost), requests, failures and capped requests in
+// the scope range; details in a right drawer (phone: full-screen page), share edit popover previewing the
+// same bar, create (API Key shown once) and delete. Logic: keys/model.js; text: keys/text.js.
+// Deep link: /ui/keys#key=<label>. Spend unit: localStorage ciallopa_key_spend.
 Views.keys = (() => {
   const {h} = Core;
   const t = (k, v) => I18n.t(k, v);
   const fmt = Core.fmt;
   const M = KeysModel;
+  const SPEND = "ciallopa_key_spend";
 
   let env = null; // per mount: {ctx, root, store, els, drawer, cur}
 
@@ -28,6 +30,12 @@ Views.keys = (() => {
   const rowOf = label => rowsNow().find(r => r.label === label) || null;
   const nameOf = a => a.email || a.id;
   const accHref = a => "/ui/accounts#acc=" + encodeURIComponent(a.id);
+  const pctCss = r => (Core.clamp(Number(r) || 0, 0, 1) * 100).toFixed(2).replace(/\.?0+$/, "") + "%";
+  const listOf = names => names.slice(0, 3).join(t("apikeys.listSep")) + (names.length > 3 ? "…" : "");
+  // Credits: 1.25 · 12.5 · 950 · 1.2k (— when not reported).
+  const cr = v => (!Core.isNum(v) ? fmt.NONE : Number(v) >= 1000 ? fmt.n(v) : String(+Number(v).toFixed(Number(v) < 10 ? 2 : 1)));
+  const spendUnit = () => (Core.local.get(SPEND) === "cost" ? "cost" : "credits");
+  const unitName = u => t(u === "cost" ? "apikeys.col.cost" : "apikeys.col.credits");
 
   // ---------- layout ----------
   function build(root) {
@@ -35,11 +43,12 @@ Views.keys = (() => {
       banners: h("div", "ky-banners"),
       summary: h("div", "ky-sum-main"),
       toolbar: h("div", "ky-toolbar"),
-      head: h("div", {class: "ky-row ky-head", "aria-hidden": "true"}),
+      note: h("div", "ky-note-bar small muted"),
+      head: h("div", "ky-row ky-head"),
       list: h("div", {class: "ky-list", role: "list", "aria-label": t("nav.keys")}),
       body: h("div", "ky-body"),
     };
-    els.card = h("div", "card card-flush ky-card", els.head, els.list);
+    els.card = h("div", "card card-flush ky-card", els.note, els.head, els.list);
     els.list.addEventListener("keydown", onListKey);
     Core.fill(root, h("div", "ky-page", els.banners, h("div", "card ky-summary", els.summary, els.toolbar), els.body));
     return els;
@@ -61,7 +70,7 @@ Views.keys = (() => {
     const s = env.store.state, limited = rows.filter(r => r.share !== null).length;
     const blocked = s.blocked?.total?.count ?? rows.reduce((n, r) => n + (r.blocked || 0), 0);
     const meta = [t("apikeys.sum.limited", {n: limited}), t("apikeys.sum.open", {n: rows.length - limited})];
-    const blk = s.usageOff ? null : blocked ? h("a", {class: "c-err", href: Shell.href("requests", M.drill("", M.CAP))},
+    const blk = s.usageOff ? null : blocked ? h("a", {class: "c-warn", href: Shell.href("requests", M.drill("", M.CAP))},
       t("apikeys.sum.blocked", {n: fmt.exact(blocked)})) : h("span", null, t("apikeys.sum.blocked", {n: 0}));
     Core.fill(env.els.summary,
       h("div", "ky-sum-num", h("span", "ky-sum-big num", String(rows.length)),
@@ -79,24 +88,107 @@ Views.keys = (() => {
     Core.fill(env.els.toolbar, kids);
   }
 
-  // ---------- rows ----------
-  function headRow() {
-    Core.fill(env.els.head,
-      h("div", "c-who", t("term.key")), h("div", "c-share", t("apikeys.col.share")), h("div", "c-pool", t("apikeys.col.pool")),
-      h("div", "c-req", t("term.requests")), h("div", "c-tok", t("term.tokens")), h("div", "c-cost", t("term.cost")),
-      h("div", "c-fail", t("term.errorRate")), h("div", "c-blk", t("apikeys.col.blocked")));
+  // ---------- the share bar ----------
+  const ICON_TEXT = {lock: "apikeys.bar.lock", alert: "apikeys.bar.alert", clock: "apikeys.bar.clock"};
+  // Explanation lines of a bar (tooltip, drawer): what the value, the tick and the icon mean.
+  function barLines(a, p) {
+    const out = [];
+    if (a.kind === "unlimited") {
+      out.push(t("apikeys.bar.unlimited"));
+      const used = (p.rows || []).filter(x => x.s.used !== null && x.s.used !== undefined && x.a.cycle_share)
+        .map(x => nameOf(x.a) + " " + fmt.pct100(x.s.used));
+      if (used.length) out.push(t("apikeys.bar.attr", {list: listOf(used)}));
+      return out;
+    }
+    if (a.kind === "none") return [t("apikeys.bar.none")];
+    if (a.kind === "open") out.push(t("apikeys.bar.open", {n: a.open}));
+    else if (a.kind === "zero_budget") out.push(t("apikeys.bar.zero"));
+    else if (a.kind === "unknown") {
+      out.push(t("apikeys.bar.ownRange", {lo: M.sharePct(a.range[0]), hi: M.sharePct(a.range[1])}));
+    } else {
+      out.push(t("apikeys.bar.own", {v: (a.exact ? "" : "≈") + M.sharePct(a.ratio)}));
+      if (a.credits) out.push(t("apikeys.bar.weighted", {a: cr(a.credits.used), d: cr(a.credits.budget)}));
+      if (a.selfExhausted) out.push(t("apikeys.bar.spent"));
+      else if (a.reachable !== null && a.reachable < 1 - M.EPS) out.push(t("apikeys.bar.reach", {v: M.sharePct(a.reachable)}));
+    }
+    if (a.reach && a.reach[0] < 1 - M.EPS) out.push(t("apikeys.bar.reachRange", {lo: M.sharePct(a.reach[0]), hi: M.sharePct(a.reach[1])}));
+    if (a.icon) out.push(t(ICON_TEXT[a.icon]));
+    return out;
   }
 
+  // One bar: 6px track, blue own fill (A / D), tick at the reachable limit T (outside the clipped track),
+  // faint hatch right of T, red end cap when the own share is used up; value; 16px icon slot.
+  // Dashed empty track + — when no whole-pool figure exists; unlimited / none: — only.
+  function shareBar(a, p, big) {
+    const val = h("span", "ky-bar-v num");
+    const ico = h("span", "ky-ico" + (a.icon ? " is-" + a.icon : ""), a.icon ? UI.icon(a.icon) : null);
+    let meter;
+    if (a.kind === "ok") {
+      const fill = h("span", "ky-fill");
+      fill.style.setProperty("width", pctCss(a.selfExhausted ? 1 : Math.min(a.ratio, 0.9999)));
+      const track = h("span", "ky-track" + (a.selfExhausted ? " is-spent" : ""), fill);
+      meter = h("span", "ky-meter", track);
+      if (a.reachable !== null && a.reachable < 1 - M.EPS) {
+        const hatch = h("span", "ky-hatch"), tick = h("span", "ky-tick" + (a.icon === "lock" ? " is-err" : ""));
+        hatch.style.setProperty("left", pctCss(a.reachable));
+        tick.style.setProperty("left", pctCss(a.reachable));
+        track.appendChild(hatch);
+        meter.appendChild(tick);
+      }
+      val.textContent = (a.exact ? "" : "≈") + M.sharePct(a.ratio);
+    } else {
+      meter = h("span", "ky-meter" + (a.kind === "unlimited" || a.kind === "none" ? " is-none" : ""),
+        a.kind === "unlimited" || a.kind === "none" ? null : h("span", "ky-track is-empty"));
+      val.textContent = fmt.NONE;
+    }
+    const lines = barLines(a, p);
+    return h("div", {class: "ky-bar" + (big ? " big" : ""), "data-kind": a.kind, role: "img",
+      "aria-label": t("apikeys.bar.aria", {v: val.textContent}) + " · " + lines.join(" · "), "data-tip": lines.join("\n")},
+    meter, val, ico);
+  }
+
+  // ---------- rows ----------
+  function headRow() {
+    const unit = spendUnit(), other = unit === "cost" ? "credits" : "cost";
+    const tip = t("apikeys.col.spendTip", {now: unitName(unit), next: unitName(other)});
+    const tog = h("button", {type: "button", class: "ky-unit", "data-fk": "ky|unit", "aria-label": tip, title: tip},
+      h("span", null, unitName(unit)), h("span", {class: "ky-unit-swap", "aria-hidden": "true"}, "⇄"));
+    tog.addEventListener("click", () => {
+      Core.local.set(SPEND, other);
+      render();
+    });
+    Core.fill(env.els.head,
+      h("div", "c-who", t("apikeys.col.user")), h("div", "c-share", t("apikeys.col.share")),
+      h("div", "c-used", t("apikeys.col.use"), UI.info(t("apikeys.col.useInfo"))),
+      h("div", "c-spend", tog), h("div", "c-req", t("term.requests")),
+      h("div", {class: "c-fail", title: t("apikeys.col.failTip")}, t("apikeys.col.fail")),
+      h("div", {class: "c-blk", title: t("apikeys.blockedTip")}, t("apikeys.col.blocked")));
+    Core.fill(env.els.note, h("span", "ky-note-text", t("apikeys.note")), h("span", {class: "ky-legend", "aria-hidden": "true"},
+      h("span", "ky-lg", h("i", "ky-sw-own"), t("apikeys.lg.own")), h("span", "ky-lg", h("i", "ky-sw-tick"), t("apikeys.lg.tick")),
+      h("span", "ky-lg", h("i", "ky-sw-hatch"), t("apikeys.lg.hatch"))));
+  }
+
+  // Full tags (drawer) and compact marks (row: a dot each, text for screen readers and the tooltip).
   function tags(r) {
     return [r.key.admin ? h("span", {class: "tag accent", title: t("apikeys.adminTip")}, t("apikeys.admin")) : null,
       r.current ? h("span", {class: "tag ok", title: t("apikeys.currentTip")}, t("apikeys.current")) : null];
   }
+  function marks(r) {
+    const m = (kind, label, tip) => h("span", {class: "ky-mark is-" + kind, "data-mark": kind, "data-tip": tip}, h("span", "vh", label));
+    return [r.key.admin ? m("admin", t("apikeys.admin"), t("apikeys.adminTip")) : null,
+      r.current ? m("current", t("apikeys.current"), t("apikeys.currentTip")) : null];
+  }
+
+  function shareValue(v) {
+    return v === null ? [h("span", {class: "ky-inf", "aria-hidden": "true"}, "∞"), h("span", "vh", t("apikeys.unlimited"))] :
+      h("span", "num", v + "%");
+  }
 
   function shareControl(r, cls) {
-    if (!W()) return h("span", "ky-share-v" + (r.share === null ? " muted" : ""), shareText(r.share));
+    if (!W()) return h("span", "ky-share-v" + (r.share === null ? " muted" : ""), shareValue(r.share));
     const b = h("button", {type: "button", class: "ky-share" + (cls ? " " + cls : ""), "aria-haspopup": "dialog", "aria-expanded": "false",
       "data-fk": r.label + "|share", title: t("apikeys.edit.tip", {l: r.label})},
-    h("span", r.share === null ? "muted" : "num", shareText(r.share)), h("span", {class: "ky-pen", "aria-hidden": "true"}, "✎"));
+    shareValue(r.share), h("span", {class: "ky-pen", "aria-hidden": "true"}, "✎"));
     b.addEventListener("click", e => {
       e.stopPropagation();
       openEdit(r.label, b);
@@ -104,33 +196,35 @@ Views.keys = (() => {
     return b;
   }
 
-  function poolSegments(p) {
-    return Charts.segments([{label: t("apikeys.pool.ok"), value: p.ok, color: "ok"},
-      {label: t("apikeys.pool.out"), value: p.out, color: "warn"},
-      {label: t("apikeys.st.cooling"), value: p.cooling, color: "neutral"}], {legend: false, label: t("apikeys.col.pool")});
-  }
-
-  function poolBar(p) {
-    if (!p.n) return h("span", "muted small", fmt.NONE);
-    return [poolSegments(p), h("span", "c-sub num" + (p.out ? " c-warn" : ""), t("apikeys.pool.of", {x: p.ok, y: p.n}))];
+  function spendTip(u, unit) {
+    const lines = [unit === "cost" ? unitName("credits") + " " + cr(u.credits) :
+      unitName("cost") + " " + fmt.usd(u.cost)];
+    if (u.unknownCredits) lines.push(t("apikeys.sp.unknownCredits", {n: fmt.exact(u.unknownCredits)}));
+    if (u.unknownPrice) lines.push(t("apikeys.sp.unknownPrice", {n: fmt.exact(u.unknownPrice)}));
+    lines.push(t("apikeys.sp.tokens", {t: fmt.n((Number(u.input) || 0) + (Number(u.output) || 0)), i: fmt.n(u.input), c: fmt.n(u.cached),
+      o: fmt.n(u.output)}));
+    return lines.join("\n");
   }
 
   function fillRow(row, r) {
-    const u = r.usage;
-    const name = h("button", {type: "button", class: "ky-name trunc", "data-fk": r.label + "|open", "aria-haspopup": "dialog"}, r.label);
+    const u = r.usage, unit = spendUnit();
+    const name = h("button", {type: "button", class: "ky-name trunc", "data-fk": r.label + "|open", "aria-haspopup": "dialog",
+      "data-tip": r.key.hint || null}, r.label);
     name.addEventListener("click", () => openDetail(r.label, name));
-    const blk = r.blocked ? h("a", {class: "num c-err", href: Shell.href("requests", M.drill(r.label, M.CAP)),
-      title: t("apikeys.blockedTip")}, fmt.exact(r.blocked)) : h("span", "num muted", r.blocked === null ? fmt.NONE : "0");
+    const blk = r.blocked ? h("a", {class: "num c-warn", href: Shell.href("requests", M.drill(r.label, M.CAP)),
+      title: t("apikeys.blockedTip")}, fmt.exact(r.blocked)) : null;
+    const spend = u ? unit === "cost" ? fmt.usd(u.cost) : cr(u.credits) : null;
     Core.fill(row,
-      h("div", "c-who", h("div", "ky-who", name, h("div", "c-sub ky-who-sub", h("span", "mono", r.key.hint), tags(r)))),
+      h("div", "c-who", h("div", "ky-who", name, marks(r))),
       h("div", "c-share", shareControl(r)),
-      h("div", "c-pool", poolBar(r.pool)),
-      h("div", "c-req", u ? [h("span", "num", fmt.n(u.count)), h("span", "c-sub num", u.siteShare === null ? fmt.NONE :
-        t("apikeys.siteShare", {p: fmt.pct(u.siteShare)}))] : null),
-      h("div", "c-tok num", u ? fmt.io(u.input, u.output) : null),
-      h("div", "c-cost num", u ? fmt.usd(u.cost) : null),
-      h("div", "c-fail num" + (u && u.failRate > 0.05 ? " c-err" : ""), u ? fmt.pct(u.failRate) : null),
-      h("div", "c-blk", blk));
+      h("div", "c-used", shareBar(r.agg, r.pool)),
+      h("div", {class: "c-spend", "data-label": unitName(unit)}, u ? h("span", {class: "num" + (u.count ? "" : " muted"),
+        "data-tip": spendTip(u, unit)}, spend) : null),
+      h("div", {class: "c-req", "data-label": t("term.requests")}, u ? h("span", {class: "num" + (u.count ? "" : " muted"),
+        "data-tip": u.siteShare === null ? null : t("apikeys.siteShare", {p: fmt.pct(u.siteShare)})}, fmt.n(u.count)) : null),
+      h("div", "c-fail", u && u.failures ? h("span", {class: "num c-err", "data-tip": t("apikeys.failRate", {p: fmt.pct(u.failRate)})},
+        fmt.exact(u.failures)) : null),
+      h("div", {class: "c-blk", "data-label": t("apikeys.col.blocked")}, blk));
     row.classList.toggle("is-selected", !!(env.drawer && env.drawer.label === r.label));
     markCurrent(row, env.cur === r.label);
   }
@@ -185,12 +279,12 @@ Views.keys = (() => {
     }
     if (!env.els || !env.els.banners.isConnected) env.els = build(env.root);
     const rows = rowsNow();
-    Core.steady([env.els.banners, env.els.summary, env.els.list], () => {
+    Core.steady([env.els.banners, env.els.summary, env.els.head, env.els.list], () => {
       banners();
       summary(rows);
       env.els.card.classList.toggle("no-usage", s.usageOff);
       if (!rows.length) {
-        Core.fill(env.els.body, h("div", "card", UI.empty({icon: "key", title: t("apikeys.none"), body: t("apikeys.noneBody")})));
+        Core.fill(env.els.body, h("div", "card", UI.empty({icon: "users", title: t("apikeys.none"), body: t("apikeys.noneBody")})));
         return;
       }
       if (!env.els.card.isConnected) Core.fill(env.els.body, env.els.card);
@@ -237,7 +331,7 @@ Views.keys = (() => {
     }
     d.layer.setTitle(r.label);
     const body = d.layer.body, y = body.scrollTop;
-    Core.steady([body], () => Core.fill(body, h("div", "ky-d-sub", h("span", "mono small", r.key.hint), tags(r)),
+    Core.steady([body], () => Core.fill(body, h("div", "ky-d-sub", UI.icon("key"), h("span", "mono small", r.key.hint), tags(r)),
       policySection(r), accountsSection(r), usageSection(r), maintSection(r)));
     body.scrollTop = y;
   }
@@ -255,7 +349,7 @@ Views.keys = (() => {
       h("div", "ky-kv", kvRow(t("apikeys.col.share"), shareControl(r, "big"))), ...notes);
   }
 
-  // A meter of the key's use of one account (0..100% of the account's quota) with its budget marked.
+  // A meter of the user's use of one subscription (0..100% of its quota) with its budget marked.
   function useMeter(s) {
     const m = Charts.meter({value: s.used / 100, tone: s.state === "out" ? "warn" : "accent", text: fmt.pct100(s.used),
       ariaLabel: t("apikeys.acc.aria")});
@@ -283,7 +377,8 @@ Views.keys = (() => {
     const reset = s.resetsAt ? h("span", {class: "num", title: fmt.time(s.resetsAt)},
       t("apikeys.acc.reset", {time: fmt.time(s.resetsAt, true), d: fmt.dur((s.resetsAt - Date.now()) / 1000)})) : null;
     return h("div", "ky-acc" + (s.state === "out" ? " is-out" : ""), head, useMeter(s),
-      h("div", "ky-acc-line small muted", h("span", "num", text), reset ? [" · ", reset] : null), full);
+      h("div", "ky-acc-line small muted", h("span", "num", text), " · ", h("span", "num", t("apikeys.acc.credits", {n: cr(s.credits)})),
+        reset ? [" · ", reset] : null), full);
   }
 
   function accountsSection(r) {
@@ -291,7 +386,10 @@ Views.keys = (() => {
     let body;
     if (!st.accounts) body = h("p", "small muted", t("apikeys.acc.noRead"));
     else if (!p.n) body = h("p", "small muted", t("apikeys.acc.none"));
-    else body = h("div", "ky-accs", p.rows.map(x => accountLine(r, x)));
+    else {
+      body = [h("div", "ky-agg", shareBar(r.agg, p, true), barLines(r.agg, p).map(l => h("p", "small muted", l))),
+        h("div", "ky-accs", p.rows.map(x => accountLine(r, x)))];
+    }
     return sec(t("apikeys.acc.title"), {id: "accounts", info: t("apikeys.acc.info"), tools: p.n ? h("span", "small muted num",
       t("apikeys.pool.of", {x: p.ok, y: p.n})) : null}, body);
   }
@@ -303,15 +401,17 @@ Views.keys = (() => {
     const links = h("div", "ky-links",
       h("a", {class: "btn btn-sm", href: Shell.href("requests", M.drill(r.label))}, t("apikeys.use.all")),
       h("a", {class: "btn btn-sm", href: Shell.href("requests", M.drill(r.label, M.CAP))}, t("apikeys.use.blocked")));
+    const note = (n, key) => (n ? h("span", "small muted", t(key, {n: fmt.exact(n)})) : null);
     return sec(t("apikeys.use.title"), {id: "usage", info: t("apikeys.use.info")}, h("div", "ky-kv",
+      kvRow(t("apikeys.col.credits"), h("span", "num", cr(u.credits)), note(u.unknownCredits, "apikeys.use.unknownCredits")),
+      kvRow(t("term.cost"), h("span", "num", fmt.usd(u.cost)), note(u.unknownPrice, "apikeys.use.unknownPrice")),
       kvRow(t("term.requests"), h("span", "num", fmt.exact(u.count)), u.siteShare === null ? null :
         h("span", "small muted", t("apikeys.siteShare", {p: fmt.pct(u.siteShare)}))),
-      kvRow(t("term.tokens"), h("span", "num", fmt.io(u.input, u.output)), u.cached ? h("span", "small muted num",
-        t("apikeys.use.cached", {n: fmt.n(u.cached)})) : null),
-      kvRow(t("term.cost"), h("span", "num", fmt.usd(u.cost))),
-      kvRow(t("term.errorRate"), h("span", "num" + (u.failRate > 0.05 ? " c-err" : ""), fmt.pct(u.failRate)),
-        u.failures ? h("span", "small muted num", t("apikeys.use.failures", {n: fmt.exact(u.failures)})) : null),
-      kvRow(t("apikeys.col.blocked"), h("span", "num" + (r.blocked ? " c-err" : ""), fmt.exact(r.blocked || 0)),
+      kvRow(t("term.tokens"), h("span", "num", fmt.n((Number(u.input) || 0) + (Number(u.output) || 0))), h("span", "small muted num",
+        t("apikeys.use.tokens", {i: fmt.n(u.input), c: fmt.n(u.cached), o: fmt.n(u.output)}))),
+      kvRow(t("apikeys.col.fail"), h("span", "num" + (u.failures ? " c-err" : ""), fmt.exact(u.failures || 0)),
+        h("span", "small muted num", t("apikeys.failRate", {p: fmt.pct(u.failRate)}))),
+      kvRow(t("apikeys.col.blocked"), h("span", "num" + (r.blocked ? " c-warn" : ""), fmt.exact(r.blocked || 0)),
         UI.info(t("apikeys.blockedTip")))), links);
   }
 
@@ -351,12 +451,13 @@ Views.keys = (() => {
       save.disabled = !p.ok || p.value === prev;
       unl.setAttribute("aria-pressed", String(p.ok && p.value === null));
       if (!p.ok) return;
-      const pool = M.pool(env.store.state.accounts, label, p.value, env.store.state.strategy);
+      const st = env.store.state, pool = M.pool(st.accounts, label, p.value, st.strategy);
+      const agg = M.aggregateShare(pool, M.quotaMap(st.quota), p.value);
       const out = pool.rows.filter(x => !x.cooling && x.s.state === "out").map(x => nameOf(x.a));
-      Core.fill(preview, pool.n ? [poolSegments(pool),
+      Core.fill(preview, pool.n ? [shareBar(agg, pool, true), barLines(agg, pool).map(l => h("div", "small muted", l)),
         h("div", "small", h("b", "num", t("apikeys.pool.of", {x: pool.ok, y: pool.n})),
           pool.cooling ? " · " + t("apikeys.edit.cooling", {n: pool.cooling}) : null, out.length ? h("span", "c-warn",
-          " · " + t("apikeys.edit.outList", {names: out.slice(0, 3).join(t("apikeys.listSep")) + (out.length > 3 ? "…" : "")})) : null)] :
+          " · " + t("apikeys.edit.outList", {names: listOf(out)})) : null)] :
         h("div", "small muted", t("apikeys.acc.none")));
       note.textContent = p.value === null ? t("apikeys.pol.unlimited") : p.value === 100 ? t("apikeys.pol.full") :
         t("apikeys.pol.limited", {v: p.value});

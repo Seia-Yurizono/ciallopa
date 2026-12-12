@@ -195,6 +195,9 @@ pub struct CycleShareCheckpoint {
     pub pending_pct: f64,
     #[serde(default)]
     pub interval_weights: BTreeMap<String, f64>,
+    /// Cumulative attribution weights per key for the current cycle.
+    #[serde(default)]
+    pub key_credits: BTreeMap<String, f64>,
     /// Attempt time of the last distribution to one or more keys.
     #[serde(default)]
     pub settled_at_ms: Option<i64>,
@@ -255,13 +258,16 @@ pub struct CycleShareSnapshot {
     pub keys: Vec<CycleShareKeyUsage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CycleShareKeyUsage {
     pub label: String,
     /// Fraction of settled points, zero before the first distribution.
     pub weight_share: f64,
     /// Settled percentage points of the account window.
     pub used_pct: f64,
+    /// Cumulative attribution weight in credits, including token-based estimates.
+    #[serde(default)]
+    pub credits: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

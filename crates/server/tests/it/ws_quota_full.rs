@@ -328,7 +328,7 @@ reset_credits_refresh_mins = 0
     assert_eq!(share["current_used_pct"], 60.0);
     assert_eq!(
         share["keys"],
-        json!([{"label": "rin", "weight_share": 1.0, "used_pct": 60.0}])
+        json!([{"label": "rin", "weight_share": 1.0, "used_pct": 60.0, "credits": 0.005}])
     );
     assert_eq!(
         log.lock()

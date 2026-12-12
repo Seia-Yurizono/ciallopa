@@ -251,6 +251,89 @@ async fn cost_tier_cache_write_unknown_and_grouping() {
 }
 
 #[tokio::test]
+async fn credits_use_served_model_and_tier_and_merge_token_samples() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(d.path())).unwrap();
+    r.set_prices(
+        PriceTable::parse("[[model]]\nmodel = 'requested'\nin = 2.0\nout = 1.0\n").unwrap(),
+    );
+    let now = now_ms();
+    let record = |key: &str, model: &str, endpoint| {
+        let mut row = Record::new(r.ids.next_at(now), Transport::Sse, endpoint);
+        row.status = 200;
+        row.key = Some(key.into());
+        row.model = Some(model.into());
+        row
+    };
+    let mut known = record("known", "requested", "responses");
+    known.resp_model = Some("gpt-6.2-sol-2026-11-30".into());
+    known.service_tier = Some("priority".into());
+    known.input_tokens = Some(1_000_000);
+    known.cached_tokens = Some(200_000);
+    known.output_tokens = Some(100_000);
+    assert!(r.record(known));
+
+    let mut unsupported_tier = record("unknown", "gpt-6.2-astra-law", "responses");
+    unsupported_tier.service_tier = Some("priority".into());
+    unsupported_tier.input_tokens = Some(1_000_000);
+    assert!(r.record(unsupported_tier));
+    let mut unsupported_model = record("unknown", "gpt-6.2-sol", "responses");
+    unsupported_model.resp_model = Some("unlisted".into());
+    unsupported_model.output_tokens = Some(100);
+    assert!(r.record(unsupported_model));
+
+    let mut no_usage = record("empty", "gpt-6.2-sol", "responses");
+    no_usage.cached_tokens = Some(10_000);
+    assert!(r.record(no_usage));
+    assert!(r.record(record("empty", "unlisted", "responses")));
+    let mut explicit_zero = record("zero", "gpt-6.2-sol", "responses");
+    explicit_zero.input_tokens = Some(0);
+    assert!(r.record(explicit_zero));
+
+    let mut prewarm = record("warm", "gpt-6.2-sol", "prewarm");
+    prewarm.output_tokens = Some(100_000);
+    assert!(r.record(prewarm));
+    r.flush_blocking().unwrap();
+
+    let q = SummaryQuery {
+        group_by: vec![Dim::Key],
+        ..Default::default()
+    };
+    let s = r.summary(q.clone()).await.unwrap();
+    let group = |key: &str| {
+        s.groups
+            .iter()
+            .find(|g| g.group["key"].as_deref() == Some(key))
+            .unwrap()
+    };
+    // GPT-6.2 Sol priority: 800k fresh, 200k cached and 100k output cost 131 credits.
+    let known = group("known");
+    assert_eq!((known.credits, known.unknown_credits), (Some(131.0), 0));
+    assert!((known.cost_usd.unwrap() - 4.2).abs() < 1e-12);
+    for (key, credits, unknown) in [
+        ("unknown", None, 2),
+        ("empty", None, 0),
+        ("zero", Some(0.0), 0),
+        ("warm", Some(25.0), 0),
+    ] {
+        let g = group(key);
+        assert_eq!((g.credits, g.unknown_credits), (credits, unknown), "{key}");
+    }
+    assert_eq!((group("warm").count, group("warm").prewarm_count), (0, 1));
+    assert_eq!((s.total.credits, s.total.unknown_credits), (Some(156.0), 2));
+    let s = r
+        .summary(SummaryQuery {
+            exclude_prewarm: true,
+            total_only: true,
+            ..q
+        })
+        .await
+        .unwrap();
+    assert_eq!((s.total.credits, s.total.unknown_credits), (Some(131.0), 2));
+    r.shutdown();
+}
+
+#[tokio::test]
 async fn day_buckets_with_tz() {
     let d = tempfile::tempdir().unwrap();
     let r = Recorder::open_as(

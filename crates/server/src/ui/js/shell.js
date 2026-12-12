@@ -1027,7 +1027,7 @@ const Shell = (() => {
     const body = h("div", "more-list",
       h("div", "more-group",
         item("settings", t("nav.settings"), null, {href: "/ui/settings"}),
-        item("key", t("nav.keys"), null, {href: href("keys")}),
+        item("users", t("nav.keys"), null, {href: href("keys")}),
         item("activity", t("nav.system"), null, {href: "/ui/system", badge: sysBadge}),
         eg ? item("globe", t("egress.label") + " · " + (eg.direct ? t("egress.direct") : t("egress.proxy")), null,
           {href: "/ui/settings#network"}) : null),

@@ -533,9 +533,16 @@ test('login accepts the authenticated usage-disabled response only, including de
   }
 });
 
-test('API Keys is a first-class view: sidebar link, g k, active state, old settings anchor redirects', () => {
+test('Users (/ui/keys) is a first-class view: sidebar link, g k, active state, old settings anchor redirects', () => {
   const html = read('ui/index.html');
   assert.match(html, /<a class="side-link" href="\/ui\/keys" data-nav="keys"/);
+  // icons: Users = two people, Subscriptions = stacked layers (sidebar, tab bar and the phone "more" panel)
+  const icon = nav => [...html.matchAll(new RegExp('data-nav="' + nav + '"[^>]*>\\s*<svg[^>]*><use href="#i-([\\w-]+)"', 'g'))].map(m => m[1]);
+  assert.deepEqual(icon('keys'), ['users']);
+  assert.deepEqual(icon('accounts'), ['layers', 'layers']);
+  for (const id of ['users', 'layers', 'key']) assert.match(html, new RegExp('<symbol id="i-' + id + '"'));
+  assert.doesNotMatch(html, /i-accounts/);
+  assert.match(read('ui/js/shell.js'), /item\("users", t\("nav\.keys"\)/);
   assert.doesNotMatch(html, /settings#keys/, 'no nav link points at the old settings anchor');
   assert.doesNotMatch(read('ui/js/shell.js'), /settings#keys"/, 'shell links (more panel) use /ui/keys');
   let c = started('/ui/accounts');

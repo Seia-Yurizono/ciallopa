@@ -1,5 +1,5 @@
-/* API Keys view (js/views/keys.js + js/views/keys/*). Owned by the keys view; mirrors the accounts
-   list (summary card, grid rows, right drawer) so the two read as one family. */
+/* Users view (/ui/keys: js/views/keys.js + js/views/keys/*). Owned by the keys view; mirrors the
+   subscriptions list (summary card, grid rows, right drawer) so the two read as one family. */
 
 .ky-page {
   display: flex;
@@ -79,27 +79,81 @@
   display: none;
 }
 
-/* ---------- list ---------- */
+/* ---------- list: one compact line per user ---------- */
 .ky-card {
   overflow: hidden;
 }
 
+.ky-note-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s1) var(--s4);
+  padding: var(--s2) var(--s4) var(--s2) var(--s5);
+  border-bottom: 1px solid var(--line);
+}
+
+.ky-note-text {
+  min-width: 0;
+}
+
+.ky-legend {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s1) var(--s3);
+  margin-left: auto;
+}
+
+.ky-lg {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  white-space: nowrap;
+}
+
+.ky-lg > i {
+  display: inline-block;
+  flex: none;
+}
+
+.ky-sw-own {
+  width: 10px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--accent-solid);
+}
+
+.ky-sw-tick {
+  width: 2px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--warn);
+}
+
+.ky-sw-hatch {
+  width: 12px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--surface-4) repeating-linear-gradient(135deg, var(--hatch-neutral) 0 2px, transparent 2px 4px);
+}
+
 .ky-row {
   display: grid;
-  grid-template-columns: minmax(170px, 1.5fr) 96px minmax(130px, 1.1fr) 88px minmax(104px, 0.9fr) 80px 64px 64px;
+  grid-template-columns: minmax(150px, 1.4fr) 76px minmax(200px, 2.2fr) 104px 72px 56px 72px;
   align-items: center;
   gap: var(--s4);
-  min-height: 60px;
-  padding: var(--s3) var(--s4) var(--s3) var(--s5);
+  min-height: 44px;
+  padding: 0 var(--s4) 0 var(--s5);
   border-bottom: 1px solid var(--line);
   transition: background var(--t-fast) ease-out;
 }
 
 .ky-card.no-usage .ky-row {
-  grid-template-columns: minmax(170px, 1.5fr) 120px minmax(160px, 2fr);
+  grid-template-columns: minmax(150px, 1.4fr) 88px minmax(220px, 3fr);
 }
 
-.ky-card.no-usage :is(.c-req, .c-tok, .c-cost, .c-fail, .c-blk) {
+.ky-card.no-usage :is(.c-spend, .c-req, .c-fail, .c-blk) {
   display: none;
 }
 
@@ -130,36 +184,61 @@
 }
 
 .ky-head {
-  min-height: 36px;
-  padding-top: 0;
-  padding-bottom: 0;
+  min-height: 34px;
   background: var(--surface-2);
   color: var(--fg-2);
   font-size: var(--fs-12);
 }
 
-.ky-row :is(.c-req, .c-tok, .c-cost, .c-fail, .c-blk) {
-  text-align: right;
-}
-
-.ky-row > .c-req,
-.ky-row > .c-pool {
-  display: flex;
-  flex-direction: column;
+.ky-head > .c-used {
+  display: inline-flex;
+  align-items: center;
   gap: 2px;
 }
 
-.ky-row > .c-pool .segbar {
-  max-width: 160px;
+.ky-row :is(.c-spend, .c-req, .c-fail, .c-blk) {
+  text-align: right;
+}
+
+.ky-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 2px var(--s1);
+  margin-right: calc(-1 * var(--s1));
+  border: 1px solid transparent;
+  border-radius: var(--r1);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ky-unit:hover {
+  border-color: var(--line-2);
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.ky-unit:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.ky-unit-swap {
+  color: var(--fg-3);
 }
 
 .ky-who {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: var(--s2);
   min-width: 0;
 }
 
 .ky-name {
+  min-width: 0;
   max-width: 100%;
   padding: 0;
   border: 0;
@@ -185,18 +264,142 @@
   border-radius: 2px;
 }
 
-.ky-who-sub {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px var(--s2);
-  min-width: 0;
+/* admin / this-session marks: a dot each (labels in the tooltip, for screen readers and in the drawer) */
+.ky-mark {
+  position: relative;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 
-.ky-who-sub .tag,
+.ky-mark.is-admin {
+  background: var(--accent-solid);
+}
+
+.ky-mark.is-current {
+  background: var(--ok-solid);
+}
+
 .ky-d-sub .tag {
   height: 18px;
   font-size: var(--fs-11);
+}
+
+/* ---------- the share bar ---------- */
+.ky-bar {
+  display: grid;
+  grid-template-columns: minmax(48px, 1fr) 3.6em 16px;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+}
+
+.ky-meter {
+  position: relative; /* the tick sits here, outside the clipped track */
+  display: block;
+  min-width: 0;
+}
+
+.ky-track {
+  position: relative;
+  display: block;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-4);
+}
+
+.ky-track.is-empty {
+  border: 1px dashed var(--line-3);
+  background: none;
+}
+
+.ky-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--accent-solid);
+}
+
+.ky-hatch {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  background: repeating-linear-gradient(135deg, var(--hatch-neutral) 0 2px, transparent 2px 4px);
+}
+
+/* own share used up: a red cap at the right end */
+.ky-track.is-spent::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2.5px;
+  background: var(--err-solid);
+}
+
+.ky-tick {
+  position: absolute;
+  top: -3px;
+  width: 2px;
+  height: 12px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--warn);
+}
+
+.ky-tick.is-err {
+  background: var(--err-solid);
+}
+
+.ky-bar-v {
+  color: var(--fg);
+  text-align: right;
+}
+
+.ky-ico {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+}
+
+.ky-ico .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.ky-ico.is-lock { color: var(--err); }
+.ky-ico.is-alert { color: var(--warn); }
+.ky-ico.is-clock { color: var(--fg-2); }
+
+.ky-bar.big {
+  grid-template-columns: minmax(80px, 1fr) 4em 16px;
+}
+
+.ky-bar.big .ky-track {
+  height: 8px;
+  border-radius: 4px;
+}
+
+.ky-bar.big .ky-tick {
+  height: 14px;
+}
+
+.ky-bar.big .ky-bar-v {
+  font-weight: 600;
+}
+
+.ky-agg {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s3);
+  border-radius: var(--r2);
+  background: var(--surface-2);
 }
 
 /* share value: a quiet button that shows it can be edited (✎) */
@@ -229,6 +432,20 @@
 .ky-pen {
   color: var(--fg-3);
   font-weight: 400;
+  opacity: 0;
+  transition: opacity var(--t-fast) ease-out;
+}
+
+.ky-row:hover .ky-pen,
+.ky-share:focus-visible .ky-pen,
+.ky-share[aria-expanded="true"] .ky-pen,
+.ky-share.big .ky-pen {
+  opacity: 1;
+}
+
+.ky-inf {
+  font-size: var(--fs-16);
+  line-height: 1;
 }
 
 .ky-share:hover .ky-pen {
@@ -434,28 +651,39 @@
   padding-top: var(--s1);
 }
 
-/* ---------- medium widths: drop cost, then tokens and failure rate ---------- */
+/* ---------- medium widths: spend stays; failures, then requests fold into the drawer ---------- */
 @media (max-width: 1180px) {
   .ky-row {
-    grid-template-columns: minmax(150px, 1.5fr) 88px minmax(120px, 1.1fr) 80px minmax(96px, 0.9fr) 64px 64px;
-  }
-
-  .ky-row > .c-cost {
-    display: none;
+    grid-template-columns: minmax(130px, 1.3fr) 68px minmax(170px, 1.8fr) 96px 64px 52px 64px;
+    gap: var(--s3);
   }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   .ky-row {
-    grid-template-columns: minmax(140px, 1.5fr) 80px minmax(110px, 1fr) 72px 56px;
+    grid-template-columns: minmax(120px, 1.3fr) 64px minmax(150px, 1.8fr) 92px 60px 64px;
   }
 
-  .ky-row > :is(.c-tok, .c-fail) {
+  .ky-row > .c-fail {
+    display: none;
+  }
+
+  .ky-legend {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 860px) {
+  .ky-row {
+    grid-template-columns: minmax(110px, 1.2fr) 60px minmax(140px, 1.8fr) 92px 60px;
+  }
+
+  .ky-row > .c-req {
     display: none;
   }
 }
 
-/* ---------- phones: cards; line 1 = key + share, line 2 = pool, line 3 = requests + blocked ---------- */
+/* ---------- phones: cards; line 1 = user + share, line 2 = the bar, line 3 = spend · requests · capped ---------- */
 @media (max-width: 767px), (pointer: coarse) and (max-height: 500px) {
   .ky-summary {
     padding: var(--s4);
@@ -471,33 +699,40 @@
     height: 44px;
   }
 
+  .ky-note-bar {
+    padding: var(--s2) var(--s4);
+  }
+
   .ky-head {
     display: none;
   }
 
   .ky-row,
   .ky-card.no-usage .ky-row {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     grid-template-areas:
-      "who share"
-      "pool pool"
-      "req blk";
-    align-items: start;
-    gap: var(--s2) var(--s4);
-    padding: var(--s3) var(--s3) var(--s3) var(--s4);
+      "who who share"
+      "use use use"
+      "spend req blk";
+    gap: var(--s1) var(--s4);
+    padding: var(--s2) var(--s3) var(--s3) var(--s4);
   }
 
   .ky-row > .c-who { grid-area: who; }
   .ky-row > .c-share { grid-area: share; }
-  .ky-row > .c-pool { grid-area: pool; }
-  .ky-row > .c-req { grid-area: req; flex-direction: row; gap: var(--s2); text-align: left; }
+  .ky-row > .c-used { grid-area: use; }
+  .ky-row > .c-spend { grid-area: spend; text-align: left; }
+  .ky-row > .c-req { grid-area: req; display: block; }
   .ky-row > .c-blk { grid-area: blk; }
 
-  .ky-row > .c-pool .segbar {
-    max-width: none;
+  .ky-row > :is(.c-spend, .c-req, .c-blk)::before {
+    content: attr(data-label) " ";
+    color: var(--fg-2);
+    font-size: var(--fs-12);
   }
 
-  .ky-row > :is(.c-tok, .c-cost, .c-fail) {
+  .ky-row > .c-blk:empty::before,
+  .ky-row > .c-fail {
     display: none;
   }
 
@@ -506,7 +741,12 @@
     align-items: center;
   }
 
+  .ky-pen {
+    opacity: 1;
+  }
+
   .ky-name {
+    min-height: 44px;
     font-size: var(--fs-16);
   }
 
@@ -518,6 +758,16 @@
 
   .ky-edit-foot .btn,
   .ky-edit-row .btn {
+    min-height: 44px;
+  }
+}
+
+@media (pointer: coarse) {
+  .ky-pen {
+    opacity: 1;
+  }
+
+  .ky-unit {
     min-height: 44px;
   }
 }

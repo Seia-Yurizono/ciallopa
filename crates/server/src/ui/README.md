@@ -1,6 +1,6 @@
 # Management UI (`crates/server/src/ui`)
 
-One static single-page document, served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts`, `/ui/keys`,
+One static single-page document, served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts` (Subscriptions), `/ui/keys` (Users),
 `/ui/settings` and `/ui/system`. Plain HTML/CSS/JS: no framework, bundler, npm or external resource.
 
 ## Layout and load order
@@ -148,10 +148,11 @@ pure helpers `parseRoute`, `scopeFromQuery`, `scopeToQuery`, `scopeWindow`, `att
 URL: scope params keep the old names `range`, `from`, `to`, `facct`, `fmodel`, `fkey`, `finstance`. Old `/ui?…`
 links carrying request parameters (`fproblem`, `fcause`, `foutcome`, `fclass`, `ftier`, `fsrc`, `fcode`, `fthread`,
 `ferr`, `fretry`, `rfrom`, `rto`, `record`, `rid`) redirect to `/ui/requests` with the same query; `/ui#system`
-→ `/ui/system`; `/ui/settings#keys` (API Keys used to be a settings section) → `/ui/keys`. Settings anchors stay
+→ `/ui/system`; `/ui/settings#keys` (Users / API Keys used to be a settings section) → `/ui/keys`. Settings anchors stay
 hashes (`/ui/settings#network`, `#prices`, `#audit`). Deep links: `/ui/accounts#acc=<id>`, `/ui/keys#key=<label>`.
 Stored preferences: `ciallopa_theme`, `ciallopa_lang`, `ciallopa_side`, `ciallopa_auto`, `ciallopa_auto_secs`,
-`ciallopa_f_range`, `ciallopa_prewarm` (localStorage); the key in `sessionStorage`.
+`ciallopa_f_range`, `ciallopa_prewarm`, `ciallopa_key_spend` (Users spend column: `credits` | `cost`) (localStorage); the
+API Key in `sessionStorage`.
 
 Shortcuts: `g o / r / a / k / s / y`, `/` (focuses `[data-search]` in the view, else the scope filter), `?`, `Esc`,
 `[` or Ctrl/⌘+B (sidebar). Views add `j`/`k`/`Enter` themselves.
@@ -179,10 +180,31 @@ and Latin text / numbers and uses full-width punctuation; English uses sentence 
 `desc`/`help`, error messages) is shown as given; settings may provide English per key with the server text as
 fallback.
 
-Glossary (both languages): Token · API Key · TTFT · TPS (tok/s) · SSE · WebSocket (WS) · HTTP · RPM · p50/p90 ·
-Codex · Cloudflare · auth.json · OAuth · Proxy (中文「出口代理」) · Session (「会话」) · strategy names such as
-Round-robin stay English · Plan names as given · credits = 额度 / Quota · 点数 = Purchased credits ·
-Reset card (「重置卡」) · Cooldown (「冷却」) · Prewarm (「预热」) · Est. cost (「参考费用」) · Recovered (「已救回」).
+Glossary (both languages): Token (model tokens only) · API Key (the credential string) · TTFT · TPS (tok/s) · SSE ·
+WebSocket (WS) · HTTP · RPM · p50/p90 · Codex · Cloudflare · auth.json · OAuth · Proxy (中文「出口代理」) · Session
+(「会话」) · strategy names such as Round-robin stay English · Plan names as given. Roles and money:
+
+| 中文 | English | meaning |
+| --- | --- | --- |
+| 订阅 | Subscription(s) | an upstream account (`/ui/accounts`, `facct`, `#acc=`) |
+| 用户 | User(s) | a downstream configured `[[api_keys]]` entry (`/ui/keys`, `fkey`, `#key=`); its secret is the API Key |
+| 时段 | Range / period | the top bar's 1h / 24h / 7 天 / 30 天 (对比上一时段, 所选时段) |
+| 重置窗口 / 配额周期 | Reset window / Quota cycle | upstream 5h / weekly / monthly windows |
+| Credits | Credits | the consumption unit |
+| 订阅额度（额度） | Included quota (Quota) | what a subscription includes per cycle |
+| 加购点数 | Purchased credits | extra balance bought on top |
+| 份额 / 份额上限 | Share | a user's per-cycle cap (`quota_share_percent`) |
+| 重置卡 | Reset card | |
+| 登录失效 / 更新凭据 | Auth expired / Refresh auth | upstream OAuth state (never "token") |
+| 负载与额度 | Load & quota | the overview card |
+| 30 天周期容量 / 额度容量 | 30-day cycle capacity / Quota capacity | estimated credits of a cycle |
+| 参考费用 | Est. cost | list-price estimate, never a bill |
+| CF 拦截 | Cloudflare blocked | upstream Cloudflare refusing this egress |
+| 本地拒绝 | Refused locally | local 503 limits |
+| 超额拦截（其中拦截） | Capped | a user's share 429 (`key_account_cap`) |
+| 重新校准估算… | Recalibrate estimates… | local estimate reset (never upstream quota) |
+
+Also: Cooldown (「冷却」) · Prewarm (「预热」) · Recovered (「已救回」).
 
 ## Develop and test
 

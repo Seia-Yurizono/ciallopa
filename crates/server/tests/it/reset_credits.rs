@@ -1345,7 +1345,7 @@ async fn quota_refresh_and_account_cycle_share_work_without_usage_db() {
     let live = e.get("/admin/v1/accounts").await;
     assert_eq!(
         live["accounts"][0]["cycle_share"]["keys"],
-        json!([{"label": "rin", "weight_share": 1.0, "used_pct": 30.0}])
+        json!([{"label": "rin", "weight_share": 1.0, "used_pct": 30.0, "credits": 1.0}])
     );
     assert!(router.key_share_exhausted(&limited_route(), &id));
 }

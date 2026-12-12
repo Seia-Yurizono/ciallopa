@@ -48,7 +48,7 @@ Views.system = (() => {
     "system.warnWs": "WS 连接已达上限",
     "system.alertTitle": "需要注意",
     "system.recorder": "用量记录",
-    "system.recorderInfo": "进程启动以来的记录器计数，不受时间范围影响；用量记录是尽力写入，丢弃或写入失败的请求不会出现在统计里。",
+    "system.recorderInfo": "进程启动以来的记录器计数，不受时段影响；用量记录是尽力写入，丢弃或写入失败的请求不会出现在统计里。",
     "system.recorderOff": "未启用用量日志",
     "system.recorderOffBody": "用量日志没有开启，所以没有记录器计数；这不是故障。",
     "system.recorderFailed": "用量记录读取失败",
@@ -59,8 +59,8 @@ Views.system = (() => {
     "system.r.purged": "已清理",
     "system.gapTitle": "用量记录有缺口",
     "system.gapBody": "丢弃 {d} · 写入失败 {w}",
-    "system.noAdmin": "当前密钥不能读取进程状态",
-    "system.noAdminBody": "内存、缓冲和并发需要管理密钥（admin = true）。用量记录计数仍可查看。",
+    "system.noAdmin": "当前 API Key 不能读取进程状态",
+    "system.noAdminBody": "内存、缓冲和并发需要管理员 API Key（admin = true）。用量记录计数仍可查看。",
     "system.memFailed": "读取进程状态失败",
   });
   I18n.add("en", {
@@ -120,8 +120,8 @@ Views.system = (() => {
     "system.r.purged": "Purged",
     "system.gapTitle": "Usage records have gaps",
     "system.gapBody": "Dropped {d} · write errors {w}",
-    "system.noAdmin": "This key can't read the process state",
-    "system.noAdminBody": "Memory, buffers and concurrency need an admin key (admin = true). Recorder counters are still shown.",
+    "system.noAdmin": "This API Key can't read the process state",
+    "system.noAdminBody": "Memory, buffers and concurrency need an admin API Key (admin = true). Recorder counters are still shown.",
     "system.memFailed": "Couldn't read the process state",
   });
 

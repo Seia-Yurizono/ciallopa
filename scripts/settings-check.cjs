@@ -680,12 +680,12 @@ test('Settings no longer renders an API Keys panel; the change log stays and nam
     const a = M.auditAction(e);
     return a && a.label;
   };
-  assert.equal(label({action: 'admin:key-limit', source: 'admin:key-limit'}), '修改 API Key 份额');
-  assert.equal(label({action: 'reload', source: 'admin:key-add'}), '新建 API Key');
-  assert.equal(label({action: 'reload', source: 'admin:key-delete'}), '删除 API Key');
+  assert.equal(label({action: 'admin:key-limit', source: 'admin:key-limit'}), '修改用户份额');
+  assert.equal(label({action: 'reload', source: 'admin:key-add'}), '新建用户');
+  assert.equal(label({action: 'reload', source: 'admin:key-delete'}), '删除用户');
   assert.equal(M.auditAction({action: 'reload', source: 'api'}), null, 'other actions show as given');
   I18n.setLang('en', {persist: false});
-  assert.equal(label({action: 'admin:key-limit', source: 'admin:key-limit'}), 'API Key share changed');
+  assert.equal(label({action: 'admin:key-limit', source: 'admin:key-limit'}), 'User share changed');
   assert.equal(M.auditAction({action: 'admin:key-limit', source: 'admin:key-limit'}).raw, 'admin:key-limit · admin:key-limit');
   I18n.setLang('zh', {persist: false});
 });

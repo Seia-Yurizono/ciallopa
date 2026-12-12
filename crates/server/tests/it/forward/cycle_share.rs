@@ -833,9 +833,11 @@ async fn mixed_two_key_traffic_preserves_attribution_and_429s_after_full_restart
             .contains("response.completed"));
     }
     check_enforcement(&e, &fixture.calls).await;
+    // The final unlimited request records credits without advancing the quota.
+    let before = ["a", "b"].map(|id| (id, e.router.cycle_share_snapshot(&id.into()).unwrap()));
     e.shutdown().await;
     let restarted = fixture.start(true).await;
-    for (id, expected) in [("a", a), ("b", b)] {
+    for (id, expected) in before {
         assert_eq!(
             restarted.router.cycle_share_snapshot(&id.into()).unwrap(),
             expected

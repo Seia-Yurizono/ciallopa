@@ -2,10 +2,11 @@
 //! no upstream traffic. `cargo run --example ui_demo -- 127.0.0.1:8399`
 //! Uses a unique temporary directory by default; an optional data directory must not exist.
 #![allow(clippy::unwrap_used)]
-use ciallopa_core::Config;
+use ciallopa_core::{Config, Router};
 use ciallopa_forward::AppState;
 use ciallopa_usage::{now_ms, Observation, QuotaObs, Record, Recorder, Transport};
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 pub const DEMO_KEY: &str = "sk-demo-0123456789abcdef";
 const EVIL: &str = "<img src=x onerror=\"window.__xss=1\">";
@@ -68,6 +69,7 @@ async fn main() {
     let cfg_text = format!(
         "listen = \"{listen}\"\nupstream = \"http://{fake_up}/backend-api\"\ninstance_id = \"demo-vps\"\nauth_dir = \"{}\"\n\
          [[api_keys]]\nlabel = \"laptop\"\nkey = \"{DEMO_KEY}\"\nadmin = true\n\
+         [[api_keys]]\nlabel = \"ci\"\nkey = \"sk-demo-ci-0123456789\"\nquota_share_percent = 25\n\
          [[api_keys]]\nlabel = \"{}\"\nkey = \"sk-demo-evil-0123456789\"\n\
          [usage]\npath = \"{}\"\nprices = \"{}\"\nretention_days = 0\n\
          [ui]\nallow_reset_consume = true\nreset_credits_refresh_mins = 0\n",
@@ -201,7 +203,8 @@ async fn main() {
             models[(next() % models.len() as u64) as usize].into()
         });
         r.effort = Some(["low", "medium", "high"][(next() % 3) as usize].into());
-        r.key = Some(if i == n - 22 {
+        let xss_key = i == n - 22;
+        r.key = Some(if xss_key {
             EVIL.into()
         } else if next() % 5 == 0 {
             "ci".into()
@@ -209,7 +212,7 @@ async fn main() {
             "laptop".into()
         });
         r.status = 200;
-        let fail = next() % 14 == 0 || i == n - 10 || i == n - 11;
+        let fail = (next() % 14 == 0 || i == n - 10 || i == n - 11) && !xss_key;
         // Retries and account switches on some requests (the 重试 column in 分布).
         if next() % 9 == 0 {
             r.retries = 1;
@@ -272,6 +275,9 @@ async fn main() {
         }
         r.duration_ms = r.ttft_ms.unwrap_or(500) + (next() % 20_000) as u32;
         // Model / effort / tier variants (the newest rows cover every case).
+        if r.key.as_deref() == Some("ci") && r.model.as_deref() == Some("gpt-5.5") {
+            r.model = Some("gpt-5.6-sol".into());
+        }
         let m = r.model.clone();
         r.resp_model = m.clone();
         r.resp_effort = r.effort.clone();
@@ -313,6 +319,11 @@ async fn main() {
                 r.resp_effort = Some("medium".into());
             }
             _ => {}
+        }
+        if xss_key {
+            // This key has reference API pricing and no published credit rate.
+            r.model = Some("gpt-5.5".into());
+            r.resp_model = r.model.clone();
         }
         // Fake Codex sessions: about a dozen consecutive requests share one UUIDv7-like
         // thread id (same-minute ids share their head); some clients send none.
@@ -368,6 +379,13 @@ async fn main() {
     if jitter {
         demo_card_jitter(&rec, now);
     }
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
+    // Anchor each current weekly cycle so startup replays its demo traffic by key.
+    for (id, days_ago) in [("alice", 6), ("bob", 5)] {
+        let start = UNIX_EPOCH + Duration::from_millis((now - days_ago * 86_400_000) as u64);
+        router.reset_account_quota(&id.into(), start);
+    }
+    rec.track_cycle_share_baselines(router.clone());
     rec.flush_blocking().unwrap();
     rec2.flush_blocking().unwrap();
     drop(rec2);
@@ -378,18 +396,19 @@ async fn main() {
                 .await
                 .unwrap(),
         ),
-        router: Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone())),
+        router,
         upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
         config: Arc::new(cfg.into()),
         egress: Default::default(),
     };
+    ciallopa::hydrate_cycle_shares(&state).await;
     // bob is cooling (usage limit, 25 min) so the accounts page shows the cooldown row
     {
         state.router.report(
             &Default::default(),
             &"bob".to_string(),
             &ciallopa_core::types::Outcome::RateLimited {
-                retry_after: Some(std::time::Duration::from_secs(25 * 60)),
+                retry_after: Some(Duration::from_secs(25 * 60)),
                 usage_limit: true,
                 quota: None,
             },
@@ -402,7 +421,7 @@ async fn main() {
     tokio::spawn(async move {
         // the account list loads asynchronously: refresh twice
         for ms in [300, 1500] {
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
             let _ = reqwest::Client::new()
                 .post(format!("http://{warm}/usage/v1/reset-credits/refresh"))
                 .bearer_auth(DEMO_KEY)
@@ -1195,7 +1214,7 @@ fn demo_quota_history(rec: &Recorder, now: i64) {
             p_pct += 4.0;
         }
         if days == 8 {
-            let t = now - 7 * day;
+            let t = now - 6 * day;
             demo_hist_snap(
                 rec,
                 &mut seq,
@@ -1255,7 +1274,7 @@ fn demo_pro_history(rec: &Recorder, now: i64) {
     rec.flush_blocking().unwrap();
     let (hour, week) = (3_600_000i64, 7 * 86_400_000i64);
     let mut seq = 0x8000i64;
-    let mut reset = now - 30 * 86_400_000 + 2 * 86_400_000;
+    let mut reset = now - 26 * 86_400_000;
     let mut t = reset - week + hour;
     // capacity per week (scale of tokens per snapshot): one heavy week, the rest steady
     let scales = [1.0, 1.15, 0.9, 1.05, 1.0, 1.1];

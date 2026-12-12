@@ -170,6 +170,10 @@ pub struct SummaryGroup {
     /// Rows with tokens but no price (model/tier/date missing from the table). > 0 ⇒
     /// `cost_usd` is a lower bound.
     pub unknown_price: u64,
+    /// Included-usage credits for rows with known rates; null when none have a rate.
+    pub credits: Option<f64>,
+    /// Rows reporting input or output usage whose served model or tier has no credit rate.
+    pub unknown_credits: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
@@ -315,6 +319,8 @@ struct Acc {
     cache_read: i64,
     cost: Option<f64>,
     unknown: u64,
+    credits: Option<f64>,
+    unknown_credits: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -336,6 +342,7 @@ struct RowFacts {
     dur: u32,
     tok: [Option<i64>; 4],
     cost: (Option<f64>, &'static str),
+    credits: Option<f64>,
 }
 
 impl Acc {
@@ -357,11 +364,18 @@ impl Acc {
             dur,
             tok,
             cost,
+            credits,
         } = o;
         for (a, t) in self.tok.iter_mut().zip(tok) {
             *a += t.unwrap_or(0);
         }
-        self.usage_samples += u64::from(tok[0].is_some() || tok[1].is_some());
+        let has_usage = tok[0].is_some() || tok[1].is_some();
+        self.usage_samples += u64::from(has_usage);
+        if let Some(c) = credits {
+            *self.credits.get_or_insert(0.0) += c;
+        } else if has_usage {
+            self.unknown_credits += 1;
+        }
         if let (Some(input), Some(cached)) = (tok[0], tok[2]) {
             if input >= 0 && cached >= 0 && cached <= input {
                 self.cache_samples += 1;
@@ -448,6 +462,10 @@ impl Acc {
             *self.cost.get_or_insert(0.0) += c;
         }
         self.unknown += o.unknown;
+        if let Some(c) = o.credits {
+            *self.credits.get_or_insert(0.0) += c;
+        }
+        self.unknown_credits += o.unknown_credits;
     }
     fn finish(
         mut self,
@@ -503,6 +521,8 @@ impl Acc {
             cache_input_tokens: self.cache_input,
             cost_usd: self.cost,
             unknown_price: self.unknown,
+            credits: self.credits,
+            unknown_credits: self.unknown_credits,
         }
     }
 }
@@ -550,10 +570,10 @@ pub(crate) fn summary(
         fparams.push(label_id(c, PREWARM_ENDPOINT)?.unwrap_or(-1).into());
     }
     let dim_cols: String = dims.iter().map(|d| format!(",{}", d.col())).collect();
-    const DIM0: usize = 20;
+    const DIM0: usize = 21;
     let sql = format!(
         "SELECT status,error,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,model,id,tier,cw_tok,endpoint,err_source,incomplete,transport,up_status,\
-         retries,switches,req_tier{dim_cols} FROM requests WHERE id BETWEEN ? AND ?{fsql}"
+         retries,switches,req_tier,coalesce(resp_model,model){dim_cols} FROM requests WHERE id BETWEEN ? AND ?{fsql}"
     );
     let prio = label_id(c, "priority")?;
     let flex = label_id(c, "flex")?;
@@ -606,7 +626,8 @@ pub(crate) fn summary(
         let tok: [Option<i64>; 4] = [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?];
         let m: Option<i64> = r.get(8)?;
         let t: Option<i64> = r.get(10)?;
-        names.load([err, m, t, r.get(12)?, r.get(13)?])?;
+        let served_model: Option<i64> = r.get(20)?;
+        names.load([err, m, t, r.get(12)?, r.get(13)?, served_model])?;
         names.load(
             dims.iter()
                 .zip(&key)
@@ -614,17 +635,18 @@ pub(crate) fn summary(
         )?;
         let lbl = |x: Option<i64>| x.and_then(|x| names.get(&x)).map(String::as_str);
         let price = pricing.resolve((m, t), r.get::<_, i64>(9)? >> SEQ_BITS, lbl(m), lbl(t));
-        let cost = if tok[0].is_none() && tok[1].is_none() {
-            (None, "no_tokens")
+        let (cost, credits) = if tok[0].is_none() && tok[1].is_none() {
+            ((None, "no_tokens"), None)
         } else {
+            let usage = Usage {
+                input: tok[0].unwrap_or(0),
+                output: tok[1].unwrap_or(0),
+                cached: tok[2].unwrap_or(0),
+                cache_write: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+            };
             (
-                price.cost(Usage {
-                    input: tok[0].unwrap_or(0),
-                    output: tok[1].unwrap_or(0),
-                    cached: tok[2].unwrap_or(0),
-                    cache_write: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
-                }),
-                price.status(),
+                (price.cost(usage), price.status()),
+                crate::credits::credits(lbl(served_model), pricing.tier(t, lbl(t)), usage),
             )
         };
         let prewarm = lbl(r.get(12)?) == Some(PREWARM_ENDPOINT);
@@ -683,6 +705,7 @@ pub(crate) fn summary(
             dur,
             tok,
             cost,
+            credits,
         };
         if q.bucket_day.is_some() {
             let id: i64 = r.get(9)?;

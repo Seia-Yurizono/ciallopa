@@ -183,6 +183,7 @@ impl CycleShareState {
         }
         // The next observation can still include this completion's own work.
         *ledger.interval_weights.entry(label.to_owned()).or_default() += weight;
+        *ledger.key_credits.entry(label.to_owned()).or_default() += weight;
     }
 
     fn distributable(&self) -> f64 {
@@ -215,6 +216,7 @@ impl CycleShareState {
                     label: label.clone(),
                     weight_share: if total > 0.0 { used_pct / total } else { 0.0 },
                     used_pct,
+                    credits: ledger.key_credits.get(label).copied().unwrap_or(0.0),
                 })
                 .collect(),
         }

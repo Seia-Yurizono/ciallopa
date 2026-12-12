@@ -657,6 +657,7 @@ mod tests {
             settled_pct: BTreeMap::from([("old".into(), 60.0), ("already-included".into(), 0.0)]),
             pending_pct: 0.0,
             interval_weights: BTreeMap::from([("already-included".into(), 50.0)]),
+            key_credits: BTreeMap::from([("old".into(), 100.0), ("already-included".into(), 50.0)]),
             settled_at_ms: Some(start + 1),
             checkpoint_at_ms: Some(cursor),
             checkpoint_usage_count: 1,

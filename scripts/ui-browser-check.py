@@ -102,7 +102,7 @@ class Run:
 async def login(run, path="/ui/requests", key=DEMO_KEY):
     page = run.page
     await page.goto(run.base + path)
-    await page.get_by_label("访问密钥").fill(key)
+    await page.get_by_label("API Key", exact=True).fill(key)
     await page.get_by_role("button", name="登录", exact=True).click()
 
 
@@ -129,7 +129,7 @@ async def ready(run, path):
         await shown(run.page, "读取于").wait_for()
     else:
         if path == "/ui":
-            await run.page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="API Key", exact=True).click()
+            await run.page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
         await shown(run.page, EVIL).wait_for()
 
 
@@ -150,18 +150,18 @@ async def check_login(run, fault=None):
         await page.route("**/usage/v1/**", lambda r: r.fulfill(status=401, json={"error": {"message": "x"}}))
     run.step("wrong key")
     await login(run, key="sk-wrong-0000000000000000")
-    alert = page.get_by_role("alert").filter(has_text="密钥")
+    alert = page.get_by_role("alert").filter(has_text="API Key 无效或已过期")
     await alert.first.wait_for()
-    run.check(await page.get_by_label("访问密钥").is_visible(), "login form hidden after a wrong key")
+    run.check(await page.get_by_label("API Key", exact=True).is_visible(), "login form hidden after a wrong key")
     run.step("demo key")
-    await page.get_by_label("访问密钥").fill(DEMO_KEY)
+    await page.get_by_label("API Key", exact=True).fill(DEMO_KEY)
     await page.get_by_role("button", name="登录", exact=True).click()
     try:
         rows = await wait_rows(run)
     except PlaywrightTimeout:
         raise CheckFailed("demo key: request list never showed a row")
     run.check(await rows.count() > 0, "no request rows")
-    run.check(not await page.get_by_label("访问密钥").is_visible(), "login form still visible")
+    run.check(not await page.get_by_label("API Key", exact=True).is_visible(), "login form still visible")
     run.assert_clean()
 
 
@@ -170,7 +170,7 @@ async def check_account_filter_with_late_reply(run, fault=None):
     page = await run.open(init_script=PARSED_MARKER)
     await login(run)
     await wait_rows(run)
-    col = await column(run, "账号")
+    col = await column(run, "订阅")
     held = []
 
     async def records(route):
@@ -191,7 +191,7 @@ async def check_account_filter_with_late_reply(run, fault=None):
         async with page.expect_request(lambda r: "/usage/v1/records?" in r.url):
             await page.get_by_role("button", name="立即刷新", exact=True).click()
         run.step("choose bob while that reply is held")
-        await page.get_by_role("button", name="账号 全部", exact=True).click()
+        await page.get_by_role("button", name="订阅 全部", exact=True).click()
         await page.get_by_role("option", name="bob", exact=True).click()
         only_bob = """([col]) => {
           const t = [...document.querySelectorAll('main table')].find(t => t.offsetParent);
@@ -212,7 +212,7 @@ async def check_account_filter_with_late_reply(run, fault=None):
             await page.wait_for_function("(u) => (window.__parsed || []).includes(u)", arg=url)
         await page.evaluate("() => new Promise(r => setTimeout(r, 0))")
         run.check(await page.evaluate(only_bob, [col]), "the late reply replaced the bob-only list")
-        run.check(await page.get_by_role("button", name="账号 bob", exact=True).is_visible(),
+        run.check(await page.get_by_role("button", name="订阅 bob", exact=True).is_visible(),
                   "the active account filter does not name bob")
     finally:  # a failed run must not leave the page's replies held
         for route in held:
@@ -294,7 +294,7 @@ async def check_pages_render_names_as_text(run, fault=None):
         run.step(path)
         await page.goto(run.base + path)
         if path == "/ui":
-            await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="API Key", exact=True).click()
+            await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
         elif path == "/ui/requests":
             # The synthetic name can be beyond the first page; exercise real pagination.
             rows = await wait_rows(run)

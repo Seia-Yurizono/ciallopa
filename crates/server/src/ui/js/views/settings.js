@@ -514,7 +514,7 @@ Views.settings = (() => {
       S.info.acct = h("span", "st-info-val");
       return mk(t("settings.info.acct"), t("settings.info.acctHelp"),
         h("div", "st-ro", S.info.acct, h("a", {class: "st-go", href: "/ui/accounts"}, t("settings.info.acctGo"), UI.icon("chevron-right"))),
-        "accounts 账号 权重 优先级 weight priority proxy 代理 重置卡");
+        "accounts 订阅 账号 subscription 权重 优先级 weight priority proxy 代理 重置卡");
     }
     if (id === "file") {
       return mk(t("settings.info.file"), c.write_enabled ? t("settings.info.fileRw") : t("settings.info.fileRo"),
