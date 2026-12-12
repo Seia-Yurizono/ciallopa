@@ -1,6 +1,6 @@
 //! OpenAI Images API on top of Codex, mirroring CPA `executor/codex_openai_images.go`:
-//! (a) gpt-image-* models → direct `/codex/images/{generations,edits}` (multipart edits → JSON);
-//! (b) anything else → `/codex/responses` with the `image_generation` tool, results reassembled.
+//! Native models use `/codex/images/{generations,edits}` (multipart edits become JSON).
+//! Custom models use `/codex/responses` with the `image_generation` tool.
 mod request;
 mod wrapper;
 
@@ -17,7 +17,6 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use serde_json::Value;
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -59,12 +58,11 @@ async fn tracked(
             start,
         )
     });
-    let b = b.bytes;
     if let Some(t) = trk.as_mut() {
         t.headers(&h);
-        t.meta(serde_json::from_slice::<Value>(&b).ok().as_ref());
     }
-    let mut r = run(st, h, b, kind, &key, &mut trk).await;
+    // The rest of ReqBody holds the budget reservation through forwarding.
+    let mut r = run(st, h, b.bytes, kind, &key, &mut trk).await;
     let Some(mut t) = trk else { return r };
     errors::stamp_request_id(&mut r, &t.record_id());
     t.rec.status = r.status().as_u16();

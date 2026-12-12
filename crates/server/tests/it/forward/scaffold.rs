@@ -773,7 +773,12 @@ pub(super) async fn up_compact(State(m): State<Mock>, h: HeaderMap, b: Bytes) ->
 /// Upstream catalog shape (service_tiers is an array; `[]` when a model has none).
 pub(super) const MODELS_BODY: &str = r#"{"models":[{"slug":"gpt-5.5","service_tiers":[{"id":"priority","name":"Fast"}]},{"slug":"gpt-6-luna","service_tiers":[]}]}"#;
 
-pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> Response {
+pub(super) async fn up_images(
+    State(m): State<Mock>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    h: HeaderMap,
+    b: Bytes,
+) -> Response {
     m.record(&h, &b);
     match h
         .get("x-test-mode")
@@ -781,6 +786,13 @@ pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> 
         .unwrap_or("")
     {
         mode @ ("empty_200" | "empty_204") => return empty_response(mode),
+        "image_edit_400" if uri.path() == "/backend-api/codex/images/edits" => {
+            return Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(Body::from(REQID_BODY))
+                .unwrap();
+        }
         "image_header_stall" => {
             m.ready.notify_one();
             m.release.notified().await;

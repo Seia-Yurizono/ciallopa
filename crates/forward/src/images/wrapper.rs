@@ -1,7 +1,7 @@
 use super::fail;
 use super::request::{
-    bad, build_tool, multipart_edit_to_json, out_headers, parse_multipart, responses_request, Kind,
-    DEFAULT_TOOL_MODEL, DIRECT_MODELS,
+    build_tool, out_headers, parse, requested_model, responses_request, text, InvalidRequest, Kind,
+    DIRECT_MODELS,
 };
 use crate::attempt::Outbound;
 use crate::downstream::observed;
@@ -44,103 +44,64 @@ pub(super) async fn run(
     if !st.config.load().images.enabled {
         return json_error(StatusCode::NOT_FOUND, "not_found", "images API disabled");
     }
-    let ct = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let multipart = ct.to_ascii_lowercase().starts_with("multipart/");
-    let (json_body, form) = if multipart {
-        match parse_multipart(&ct, &body) {
-            Ok(f) => (None, Some(f)),
-            Err(e) => return bad(&format!("parse multipart form failed: {e}")),
-        }
-    } else {
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(v) if v.is_object() => (Some(v), None),
-            _ => return bad("invalid OpenAI image request JSON"),
-        }
+    let parsed = parse(&headers, &body);
+    drop(body);
+    let mut payload = match parsed {
+        Ok(payload) => payload,
+        Err(e) => return e.into_response(),
     };
-    let get_s = |k: &str| -> Option<String> {
-        match (&json_body, &form) {
-            (Some(j), _) => j
-                .get(k)
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            (_, Some(f)) => f.get(k).map(str::to_string),
-            _ => None,
-        }
-    };
-    let get_n = |k: &str| -> Option<i64> {
-        match (&json_body, &form) {
-            (Some(j), _) => j.get(k).and_then(|v| v.as_i64()),
-            (_, Some(f)) => f.get(k).and_then(|s| s.parse().ok()),
-            _ => None,
-        }
-    };
-    let get_b = |k: &str| -> bool {
-        match (&json_body, &form) {
-            (Some(j), _) => j.get(k).and_then(|v| v.as_bool()).unwrap_or(false),
-            (_, Some(f)) => f.get(k).is_some_and(|s| s.eq_ignore_ascii_case("true")),
-            _ => false,
-        }
-    };
-    let req_model = get_s("model").unwrap_or_default();
-    // Multipart metadata was not JSON at the entry point. Keep the requested image model,
-    // never substitute the text model used internally by the Responses wrapper.
     if let Some(t) = trk.as_mut() {
-        t.meta(Some(
-            &json!({"model": if req_model.is_empty() { DEFAULT_TOOL_MODEL } else { &req_model }}),
-        ));
+        t.meta(Some(&payload));
     }
-    let base_model = req_model
+    let tool_model = match requested_model(&payload) {
+        Ok(model) => model.to_owned(),
+        Err(e) => return e.into_response(),
+    };
+    if let Some(t) = trk.as_mut() {
+        t.rec.model = Some(tool_model.clone());
+    }
+    if payload.get("mask").is_some() && payload.get("markup").is_some() {
+        return InvalidRequest::param("markup", "mask and markup are mutually exclusive")
+            .into_response();
+    }
+    if kind == Kind::Edit
+        && payload
+            .get("images")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        return InvalidRequest::param("images", "an image edit requires at least one image")
+            .into_response();
+    }
+
+    let tier = crate::usage::request_tier(Some(&payload));
+    let base_model = tool_model
         .rsplit('/')
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let stream = get_b("stream");
-    let response_format = if get_s("response_format").is_some_and(|f| f.eq_ignore_ascii_case("url"))
-    {
-        "url"
-    } else {
-        "b64_json"
-    };
-
+    let stream = payload.get("stream").and_then(Value::as_bool) == Some(true);
     if DIRECT_MODELS.contains(&base_model.as_str()) {
-        // (b) direct passthrough to /codex/images/*.
-        let payload = match (&json_body, &form) {
-            (Some(j), _) => {
-                let mut j = j.clone();
-                if let Some(o) = j.as_object_mut() {
-                    o.insert("model".into(), json!(base_model));
-                    if stream {
-                        o.insert("stream".into(), json!(true));
-                    } else {
-                        o.remove("stream");
-                    }
-                }
-                j
-            }
-            (_, Some(f)) => multipart_edit_to_json(f, &base_model, stream),
-            _ => return bad("empty request"),
-        };
+        // Keep native fields intact so the Images endpoint can accept new inputs.
+        payload["model"] = Value::String(base_model.clone());
+        let body = Bytes::from(payload.to_string());
+        drop(payload);
         let path = if kind == Kind::Edit {
             "/codex/images/edits"
         } else {
             "/codex/images/generations"
         };
         let mut route = session_route(&headers, None, key);
-        route.model = base_model.clone();
+        route.model = base_model;
         let ob = Outbound {
             method: Method::POST,
             path: path.into(),
             headers: out_headers(&st.config.load().images, &headers, stream),
-            body: Bytes::from(payload.to_string()),
+            body,
             route,
             expect_sse: false,
             decode_response: false,
-            tier: crate::usage::request_tier(json_body.as_ref()),
+            tier,
         };
         return match crate::attempt::send_tracked(&st, ob, trk).await {
             Ok(c) => crate::http::pump::stream_back_tracked(&st, c, trk.take(), false, true),
@@ -148,52 +109,18 @@ pub(super) async fn run(
         };
     }
 
-    // (a) wrap in /codex/responses with the image_generation tool.
-    let tool_model = if req_model.trim().is_empty() {
-        DEFAULT_TOOL_MODEL.to_string()
-    } else {
-        req_model.trim().to_string()
-    };
-    let mut tool = build_tool(kind, &tool_model, &get_s, &get_n);
-    let prompt = get_s("prompt").unwrap_or_default();
-    let mut images = vec![];
-    if kind == Kind::Edit {
-        match (&json_body, &form) {
-            (Some(j), _) => {
-                if let Some(a) = j.get("images").and_then(|v| v.as_array()) {
-                    images.extend(
-                        a.iter()
-                            .filter_map(|i| i.get("image_url").and_then(|u| u.as_str()))
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty()),
-                    );
-                }
-                if let Some(m) = j
-                    .pointer("/mask/image_url")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    tool.insert("input_image_mask".into(), json!({"image_url": m.trim()}));
-                }
-            }
-            (_, Some(f)) => {
-                images = f.images();
-                if let Some(m) = f.mask() {
-                    tool.insert("input_image_mask".into(), json!({"image_url": m}));
-                }
-            }
-            _ => {}
-        }
-    }
     let main_model = st.config.load().images.main_model.clone();
-    let req = responses_request(&main_model, &prompt, &images, tool);
+    let (body, response_format) = match wrap_request(payload, kind, &main_model, &tool_model) {
+        Ok(request) => request,
+        Err(e) => return e.into_response(),
+    };
     let mut route = session_route(&headers, None, key);
     route.model = main_model;
     let ob = Outbound {
         method: Method::POST,
         path: "/codex/responses".into(),
         headers: out_headers(&st.config.load().images, &headers, true),
-        body: Bytes::from(req.to_string()),
+        body,
         route,
         expect_sse: false,
         decode_response: false,
@@ -214,7 +141,7 @@ pub(super) async fn run(
             router: st.router.clone(),
             account: c.account,
             route,
-            tier: crate::usage::request_tier(json_body.as_ref()),
+            tier,
         }),
         ..Default::default()
     };
@@ -223,6 +150,105 @@ pub(super) async fn run(
     } else {
         buffered_images(events, reducer, response_format, trk).await
     }
+}
+
+fn wrap_request(
+    mut payload: Value,
+    kind: Kind,
+    main_model: &str,
+    tool_model: &str,
+) -> Result<(Bytes, &'static str), InvalidRequest> {
+    let response_format = validate_wrapper(&payload)?;
+    let mut tool = build_tool(kind, tool_model, &payload);
+    let mut images = Vec::new();
+    if kind == Kind::Edit {
+        if let Some(items) = payload.get_mut("images").and_then(Value::as_array_mut) {
+            images = std::mem::take(items);
+            for image in &mut images {
+                validate_reference(image, "images")?;
+                image["type"] = json!("input_image");
+            }
+        }
+        if let Some(mask) = payload.get_mut("mask") {
+            validate_reference(mask, "mask")?;
+            tool.insert("input_image_mask".into(), mask.take());
+        }
+    }
+    let prompt = text(&payload, "prompt").unwrap_or_default();
+    let request = responses_request(main_model, prompt, images, tool);
+    Ok((Bytes::from(request.to_string()), response_format))
+}
+
+fn validate_wrapper(payload: &Value) -> Result<&'static str, InvalidRequest> {
+    for param in [
+        "markup",
+        "svg",
+        "frame_count",
+        "frame_duration_ms",
+        "complexity",
+    ] {
+        if payload.get(param).is_some() {
+            return Err(InvalidRequest::param(
+                param,
+                "this parameter is unsupported for custom image models",
+            ));
+        }
+    }
+    if payload.get("n").is_some_and(|v| v.as_i64() != Some(1)) {
+        return Err(InvalidRequest::param(
+            "n",
+            "custom image models require n to be 1",
+        ));
+    }
+    if text(payload, "output_format")
+        .is_some_and(|fmt| fmt.eq_ignore_ascii_case("gif") || fmt.eq_ignore_ascii_case("svg"))
+    {
+        return Err(InvalidRequest::param(
+            "output_format",
+            "GIF and SVG are unsupported for custom image models",
+        ));
+    }
+    for (param, max) in [("partial_images", 3), ("output_compression", 100)] {
+        if let Some(value) = payload.get(param) {
+            if !value.as_i64().is_some_and(|n| (0..=max).contains(&n)) {
+                return Err(InvalidRequest::param(
+                    param,
+                    format!("expected an integer between 0 and {max}"),
+                ));
+            }
+        }
+    }
+    match payload.get("response_format") {
+        None => Ok("b64_json"),
+        Some(v) => match v.as_str().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("b64_json") => Ok("b64_json"),
+            Some(s) if s.eq_ignore_ascii_case("url") => Ok("url"),
+            _ => Err(InvalidRequest::param(
+                "response_format",
+                "expected b64_json or url",
+            )),
+        },
+    }
+}
+
+fn validate_reference(value: &mut Value, param: &str) -> Result<(), InvalidRequest> {
+    let invalid =
+        || InvalidRequest::param(param, "expected a single nonempty image_url or file_id");
+    let Some((key, Value::String(reference))) = value
+        .as_object_mut()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.iter_mut().next())
+    else {
+        return Err(invalid());
+    };
+    let trimmed = reference.trim();
+    if !matches!(key.as_str(), "file_id" | "image_url") || trimmed.is_empty() {
+        return Err(invalid());
+    }
+    if trimmed.len() != reference.len() {
+        *reference = trimmed.into();
+    }
+    Ok(())
 }
 
 struct ImageAttempt {
@@ -684,6 +710,8 @@ fn mime_of(fmt: &str) -> &'static str {
     match fmt.trim().to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
         _ => "image/png",
     }
 }
@@ -1016,6 +1044,23 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_GATEWAY);
             assert_eq!(out["error"]["type"], TOO_LARGE);
             assert!(out["error"]["message"].as_str().unwrap().contains(limit));
+        }
+    }
+
+    #[tokio::test]
+    async fn url_responses_use_the_result_mime_type() {
+        for (fmt, mime) in [
+            ("png", "image/png"),
+            ("jpg", "image/jpeg"),
+            ("jpeg", "image/jpeg"),
+            ("webp", "image/webp"),
+            ("GIF", "image/gif"),
+            ("svg", "image/svg+xml"),
+        ] {
+            let item = json!({"type":"image_generation_call","result":"AA==","output_format":fmt});
+            let (status, out) = buffered(terminal(&item.to_string()), "url").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(out["data"][0]["url"], format!("data:{mime};base64,AA=="));
         }
     }
 

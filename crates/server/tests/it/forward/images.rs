@@ -1,5 +1,6 @@
 use super::scaffold::*;
 use super::*;
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn images_wrap_and_direct() {
@@ -7,7 +8,7 @@ async fn images_wrap_and_direct() {
     let r = e
         .post("/v1/images/generations")
         .header("x-test-mode", "image")
-        .json(&serde_json::json!({"prompt":"cat","size":"1024x1024"}))
+        .json(&json!({"model":"gpt-image-1","prompt":"cat","size":"1024x1024"}))
         .send()
         .await
         .unwrap();
@@ -19,7 +20,7 @@ async fn images_wrap_and_direct() {
     let sent: serde_json::Value =
         serde_json::from_slice(&e.mock.seen.lock().unwrap()[0].1).unwrap();
     assert_eq!(sent["tools"][0]["type"], "image_generation");
-    assert_eq!(sent["tools"][0]["model"], "gpt-image-2");
+    assert_eq!(sent["tools"][0]["model"], "gpt-image-1");
     assert_eq!(sent["model"], "gpt-6.1-sol");
     assert!(
         !e.mock.seen.lock().unwrap()[0]
@@ -45,8 +46,11 @@ async fn images_wrap_and_direct() {
     );
 
     // direct (gpt-image-2) multipart edit → JSON
-    let mp = "--XB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2\r\n--XB\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit it\r\n--XB\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\n\r\n\x7fPNGxx\r\n--XB--\r\n";
-    let mp = mp.replace('\x7f', "\u{89}");
+    let mp = multipart(&[
+        ("model", None, "gpt-image-2"),
+        ("prompt", None, "edit it"),
+        ("image[]", Some("a.png"), "image"),
+    ]);
     let r = e
         .post("/v1/images/edits")
         .header("content-type", "multipart/form-data; boundary=XB")
@@ -72,6 +76,365 @@ async fn images_wrap_and_direct() {
 }
 
 #[tokio::test]
+async fn native_models_use_the_images_endpoint_and_preserve_json() {
+    let e = env(300).await;
+    for (model, native) in [
+        (None, "gpt-image-2"),
+        (Some(" \t"), "gpt-image-2"),
+        (Some("gpt-image-2"), "gpt-image-2"),
+        (Some("gpt-image-1.5"), "gpt-image-1.5"),
+        (Some("gpt-image-2-2026-04-21"), "gpt-image-2-2026-04-21"),
+        (Some("gpt-image-2.5"), "gpt-image-2.5"),
+        (Some("gpt-image-2.5-flare"), "gpt-image-2.5-flare"),
+        (Some("gpt-image-2.5-sunburst"), "gpt-image-2.5-sunburst"),
+        (
+            Some("gpt-image-2.5-flare-2026-09-08"),
+            "gpt-image-2.5-flare-2026-09-08",
+        ),
+        (
+            Some("gpt-image-2.5-sunburst-2026-09-08"),
+            "gpt-image-2.5-sunburst-2026-09-08",
+        ),
+        (Some("gpt-image-2.6"), "gpt-image-2.6"),
+        (Some("gpt-image-2.6-flare"), "gpt-image-2.6-flare"),
+        (
+            Some(" Provider/GPT-IMAGE-2.6-SUNBURST "),
+            "gpt-image-2.6-sunburst",
+        ),
+    ] {
+        let mut input = json!({"prompt":"cat","stream":false,"future_option":{"enabled":true}});
+        if let Some(model) = model {
+            input["model"] = json!(model);
+        }
+        let r = e
+            .post("/v1/images/generations")
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{model:?}");
+        assert_eq!(r.json::<Value>().await.unwrap()["data"][0]["b64_json"], "X");
+        let sent: Value =
+            serde_json::from_slice(&e.mock.seen.lock().unwrap().last().unwrap().1).unwrap();
+        input["model"] = json!(native);
+        assert_eq!(sent, input);
+    }
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 13);
+}
+
+#[tokio::test]
+async fn image_edit_file_ids_and_native_extensions_survive_forwarding() {
+    let e = env(300).await;
+    let inputs = json!({"prompt":"replace the background", "images":[
+        {"file_id":"file-image"}, {"image_url":"https://example.com/image.png"}
+    ], "mask":{"file_id":"file-mask"}});
+    let mut native = inputs.clone();
+    native["model"] = json!("gpt-image-2");
+    native["images"][0]["future_option"] = json!(true);
+    native["images"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"future_reference":"asset-1"}));
+    native["output_format"] = json!("gif");
+    let r = e
+        .post("/v1/images/edits")
+        .json(&native)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["data"][0]["b64_json"], "X");
+
+    let mut wrapped = inputs;
+    wrapped["model"] = json!("gpt-image-custom");
+    wrapped["n"] = json!(1);
+    wrapped["output_compression"] = json!(100);
+    wrapped["partial_images"] = json!(3);
+    wrapped["response_format"] = json!("url");
+    let r = e
+        .post("/v1/images/edits")
+        .header("x-test-mode", "image")
+        .json(&wrapped)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["data"][0]["url"],
+        "data:image/png;base64,SU1H"
+    );
+
+    let seen = e.mock.seen.lock().unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&seen[0].1).unwrap(), native);
+    let sent: Value = serde_json::from_slice(&seen[1].1).unwrap();
+    assert_eq!(sent["model"], "gpt-6.1-sol");
+    assert_eq!(sent["tools"][0]["model"], "gpt-image-custom");
+    assert_eq!(sent["tools"][0]["output_compression"], 100);
+    assert_eq!(sent["tools"][0]["partial_images"], 3);
+    assert_eq!(
+        sent["tools"][0]["input_image_mask"],
+        json!({"file_id":"file-mask"})
+    );
+    assert_eq!(
+        sent["input"][0]["content"],
+        json!([
+            {"type":"input_text", "text":"replace the background"},
+            {"type":"input_image", "file_id":"file-image"},
+            {"type":"input_image", "image_url":"https://example.com/image.png"}
+        ])
+    );
+}
+
+fn multipart(parts: &[(&str, Option<&str>, &str)]) -> String {
+    let mut body = String::new();
+    for (name, filename, data) in parts {
+        body.push_str(&format!(
+            "--XB\r\nContent-Disposition: form-data; name=\"{name}\""
+        ));
+        if let Some(filename) = filename {
+            body.push_str(&format!(
+                "; filename=\"{filename}\"\r\nContent-Type: image/png"
+            ));
+        }
+        body.push_str("\r\n\r\n");
+        body.push_str(data);
+        body.push_str("\r\n");
+    }
+    body.push_str("--XB--\r\n");
+    body
+}
+
+#[tokio::test]
+async fn native_image_edit_rejection_does_not_fall_back() {
+    let e = env(300).await;
+    let r = e
+        .post("/v1/images/edits")
+        .header("x-test-mode", "image_edit_400")
+        .json(&json!({
+            "model":"gpt-image-2.6", "images":[{"file_id":"file-image"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.text().await.unwrap(), REQID_BODY);
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn multipart_image_edits_preserve_file_order_and_typed_fields() {
+    let e = env(300).await;
+    let body = multipart(&[
+        ("image[]", Some("a.png"), "first"),
+        ("image", Some("b.png"), "second"),
+        ("image[]", Some("c.png"), "third"),
+        ("markup", Some("markup.png"), "annotation"),
+        ("output_format", None, "gif"),
+        ("n", None, "2"),
+        ("output_compression", None, "80"),
+        ("partial_images", None, "3"),
+        ("frame_count", None, "4"),
+        ("frame_duration_ms", None, "150"),
+        ("stream", None, "false"),
+        (
+            "svg",
+            None,
+            r#"{"extra":true,"reasoning":{"summary":"auto"}}"#,
+        ),
+        ("svg[model]", None, "custom-svg"),
+        ("svg[reasoning][effort]", None, "high"),
+        ("future_option", None, "kept"),
+    ]);
+    let r = e
+        .post("/v1/images/edits")
+        .header("content-type", "multipart/form-data; boundary=XB")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sent: Value = serde_json::from_slice(&e.mock.seen.lock().unwrap()[0].1).unwrap();
+    assert_eq!(
+        sent,
+        json!({
+            "model":"gpt-image-2",
+            "images":[
+                {"image_url":"data:image/png;base64,Zmlyc3Q="},
+                {"image_url":"data:image/png;base64,c2Vjb25k"},
+                {"image_url":"data:image/png;base64,dGhpcmQ="}
+            ],
+            "markup":{"image_url":"data:image/png;base64,YW5ub3RhdGlvbg=="},
+            "output_format":"gif", "n":2, "output_compression":80, "partial_images":3,
+            "frame_count":4, "frame_duration_ms":150, "stream":false,
+            "svg":{"model":"custom-svg", "reasoning":{"summary":"auto", "effort":"high"}, "extra":true},
+            "future_option":"kept"
+        })
+    );
+}
+
+#[tokio::test]
+async fn image_validation_reports_the_param_before_any_upstream_call() {
+    let e = env(300).await;
+    for (param, v) in [
+        ("n", json!(2)),
+        ("n", json!("1")),
+        ("markup", json!({"file_id":"file-markup"})),
+        ("svg", json!({"model":"svg-model"})),
+        ("frame_count", json!(2)),
+        ("frame_duration_ms", json!(100)),
+        ("output_format", json!("GIF")),
+        ("output_format", json!("svg")),
+        ("complexity", Value::Null),
+        ("partial_images", json!(-1)),
+        ("partial_images", json!(4)),
+        ("output_compression", json!(-1)),
+        ("output_compression", json!(101)),
+        ("response_format", json!("url_or_base64")),
+        ("response_format", json!(false)),
+        ("images", json!([])),
+        (
+            "images",
+            json!([{"file_id":"file-image", "image_url":"https://example.com/img"}]),
+        ),
+        ("images", json!([{"file_id":42}])),
+        ("images", json!([{"unknown":"value"}])),
+        ("mask", json!({"image_url":" "})),
+    ] {
+        let mut input =
+            json!({"model":"gpt-image-custom","prompt":"cat","images":[{"file_id":"file-image"}]});
+        input[param] = v;
+        let r = e
+            .post("/v1/images/edits")
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{input}");
+        let error = r.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{input}");
+        assert_eq!(error["error"]["param"], param, "{input}");
+    }
+    for model in [json!(42), json!(true), json!([]), json!({}), Value::Null] {
+        let r = e
+            .post("/v1/images/generations")
+            .json(&json!({"model":model,"prompt":"cat"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{model}");
+        let error = r.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert_eq!(error["error"]["param"], "model");
+    }
+    for model in ["gpt-image-2", "gpt-image-custom"] {
+        for (param, mut input) in [
+            ("images", json!({"prompt":"cat"})),
+            (
+                "markup",
+                json!({"images":[{"file_id":"file-image"}],"mask":{"file_id":"file-mask"},"markup":{"file_id":"file-markup"}}),
+            ),
+        ] {
+            input["model"] = json!(model);
+            let r = e
+                .post("/v1/images/edits")
+                .json(&input)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400, "{input}");
+            let error = r.json::<Value>().await.unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert_eq!(error["error"]["param"], param);
+        }
+    }
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn multipart_edits_accept_single_references_and_reject_duplicates() {
+    let e = env(300).await;
+    for (part, key, field, value) in [
+        ("mask[file_id]", "mask", "file_id", "file-mask"),
+        (
+            "mask[image_url]",
+            "mask",
+            "image_url",
+            "https://example.com/mask.png",
+        ),
+        ("markup[file_id]", "markup", "file_id", "file-markup"),
+        (
+            "markup[image_url]",
+            "markup",
+            "image_url",
+            "https://example.com/markup.png",
+        ),
+    ] {
+        let body = multipart(&[("image", Some("a.png"), "image"), (part, None, value)]);
+        let r = e
+            .post("/v1/images/edits")
+            .header("content-type", "multipart/form-data; boundary=XB")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{part}");
+        let sent: Value =
+            serde_json::from_slice(&e.mock.seen.lock().unwrap().last().unwrap().1).unwrap();
+        assert_eq!(sent[key][field], value);
+    }
+    for (param, parts) in [
+        (
+            "mask",
+            [
+                ("mask", Some("mask.png"), "bytes"),
+                ("mask[file_id]", None, "file-mask"),
+            ],
+        ),
+        (
+            "markup",
+            [
+                ("markup[file_id]", None, "file-markup"),
+                ("markup[image_url]", None, "https://example.com/markup.png"),
+            ],
+        ),
+        (
+            "markup",
+            [
+                ("markup", Some("one.png"), "one"),
+                ("markup", Some("two.png"), "two"),
+            ],
+        ),
+        (
+            "mask",
+            [
+                ("mask[file_id]", None, "file-one"),
+                ("mask[file_id]", None, "file-two"),
+            ],
+        ),
+        ("svg", [("svg", None, "[]"), ("prompt", None, "cat")]),
+        ("stream", [("stream", None, "yes"), ("prompt", None, "cat")]),
+        (
+            "frame_count",
+            [("frame_count", None, "3.5"), ("prompt", None, "cat")],
+        ),
+    ] {
+        let body = multipart(&[("image", Some("a.png"), "image"), parts[0], parts[1]]);
+        let r = e
+            .post("/v1/images/edits")
+            .header("content-type", "multipart/form-data; boundary=XB")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{parts:?}");
+        let error = r.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert_eq!(error["error"]["param"], param);
+    }
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
 async fn image_records_wait_for_body_and_direct_sse_is_not_responses() {
     let dir = tempfile::tempdir().unwrap();
     let rec = usage_recorder(dir.path());
@@ -79,7 +442,7 @@ async fn image_records_wait_for_body_and_direct_sse_is_not_responses() {
     let r = e
         .post("/v1/images/generations")
         .header("x-test-mode", "image_body_late_error")
-        .json(&serde_json::json!({"model":"gpt-image-2","prompt":"cat"}))
+        .json(&json!({"prompt":"cat"}))
         .send()
         .await
         .unwrap();
@@ -116,6 +479,7 @@ async fn image_records_wait_for_body_and_direct_sse_is_not_responses() {
     let ok = rows.iter().find(|r| r["error"].is_null()).unwrap();
     assert_eq!(ok["transport"], "sse");
     for r in rows {
+        assert_eq!(r["model"], "gpt-image-2");
         assert!(r["ttft_ms"].is_null());
         assert!(r["input_tokens"].is_null() && r["output_tokens"].is_null());
     }
@@ -336,7 +700,7 @@ async fn image_response_incomplete_is_recorded_not_truncated() {
     let r = e
         .post("/v1/images/generations")
         .header("x-test-mode", "image_incomplete")
-        .json(&serde_json::json!({"prompt":"cat"}))
+        .json(&json!({"model":"gpt-image-1","prompt":"cat"}))
         .send()
         .await
         .unwrap();
@@ -351,7 +715,7 @@ async fn image_response_incomplete_is_recorded_not_truncated() {
         let r = e
             .post("/v1/images/generations")
             .header("x-test-mode", "image_content_filter")
-            .json(&serde_json::json!({"prompt":"cat","stream":stream}))
+            .json(&json!({"model":"gpt-image-1","prompt":"cat","stream":stream}))
             .send()
             .await
             .unwrap();
@@ -402,7 +766,7 @@ async fn image_wrapper_reports_limit_once_and_records_it() {
             let r = e
                 .post("/v1/images/generations")
                 .header("x-test-mode", mode)
-                .json(&serde_json::json!({"prompt":"cat","stream":stream}))
+                .json(&json!({"model":"gpt-image-1","prompt":"cat","stream":stream}))
                 .send()
                 .await
                 .unwrap();
