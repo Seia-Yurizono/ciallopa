@@ -3,6 +3,8 @@
 //!   enqueue  <rows> <queue> <batch>   — producer try_send latency + drops under overload
 //!   gen      <db> <rows> <days> <accounts> <models> [--threads N] [--quota-every K]
 //!   query    <db> [--account-index]   — summary/records/quota/history/session timings
+//!   gen/query default to realistic models; use --synthetic-models for legacy fixtures.
+//!   Run query via /usr/bin/time -v to report peak RSS.
 //!   purge    <db> <days_to_drop> <chunk> — purge oldest days (chunked)
 //!   crashw   <db>                     — write forever (for kill -9 tests)
 //!   open     <db>                     — migrate/open/shutdown/checkpoint
@@ -42,7 +44,14 @@ impl Rng {
     }
 }
 
-fn fake(r: &Recorder, rng: &mut Rng, ms: i64, accounts: u64, models: u64) -> Record {
+fn fake(
+    r: &Recorder,
+    rng: &mut Rng,
+    ms: i64,
+    accounts: u64,
+    models: u64,
+    synthetic: bool,
+) -> Record {
     let id = r.ids.next_at(ms);
     let ws = rng.below(3) != 0;
     let mut x = Record::new(
@@ -52,7 +61,24 @@ fn fake(r: &Recorder, rng: &mut Rng, ms: i64, accounts: u64, models: u64) -> Rec
     );
     let a = rng.below(accounts);
     x.account = Some(format!("codex-{a:08x}-user{a}@example.com-plus"));
-    x.model = Some(format!("gpt-5.{}", rng.below(models)));
+    let model = rng.below(models);
+    x.model = Some(if synthetic {
+        format!("gpt-5.{model}")
+    } else if rng.below(20) == 0 {
+        "bench-unknown".into()
+    } else {
+        REALISTIC_MODELS[model as usize].0.into()
+    });
+    if !synthetic {
+        x.service_tier = Some(
+            if rng.below(5) == 0 {
+                "priority"
+            } else {
+                "standard"
+            }
+            .into(),
+        );
+    }
     x.effort = Some(["low", "medium", "high", "xhigh"][rng.below(4) as usize].into());
     x.status = 200;
     let err = rng.below(100);
@@ -88,21 +114,61 @@ fn option(args: &[String], name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn prices() -> PriceTable {
+// Fixed fixture USD rates per million input, cached input, and output tokens.
+// Credits use the built-in rates for these served model names.
+const REALISTIC_MODELS: [(&str, f64, f64, f64); 4] = [
+    ("gpt-6.3-astra", 12.0, 1.2, 60.0),
+    ("gpt-6.2-sol", 2.5, 0.25, 15.0),
+    ("gpt-6.1-terra", 1.25, 0.125, 7.5),
+    ("gpt-5.6-sol", 5.0, 0.5, 30.0),
+];
+
+fn prices(synthetic: bool) -> PriceTable {
+    if !synthetic {
+        let source: String = REALISTIC_MODELS
+            .iter()
+            .map(|(model, input, cached, out)| {
+                format!(
+                    "[[model]]\nmodel = \"{model}\"\nin = {input}\ncache = {cached}\nout = {out}\n"
+                )
+            })
+            .collect();
+        return PriceTable::parse(&source).unwrap();
+    }
     let source: String = (0..500)
         .map(|i| format!("[[model]]\nmodel = \"gpt-5.{i}\"\nin = 2.5\nout = 10\ncache = 0.25\n"))
         .collect();
     PriceTable::parse(&source).unwrap()
 }
 
-fn measure<T>(name: &str, mut query: impl FnMut() -> T) {
-    let mut times = Vec::new();
-    for _ in 0..5 {
+fn timings<T>(mut query: impl FnMut() -> T) -> (T, serde_json::Value) {
+    let mut run = || {
         let start = Instant::now();
-        std::hint::black_box(query());
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        let result = std::hint::black_box(query());
+        (result, start.elapsed().as_secs_f64() * 1000.0)
+    };
+    let mut times = [0.0; 5];
+    let mut last = run();
+    times[0] = last.1;
+    for ms in &mut times[1..] {
+        last = run();
+        *ms = last.1;
     }
-    println!("{}", serde_json::json!({"bench": name, "ms_runs": times}));
+    let mut sorted = times;
+    sorted.sort_unstable_by(f64::total_cmp);
+    (
+        last.0,
+        serde_json::json!({
+            "ms_runs": times, "ms_min": sorted[0], "ms_median": sorted[2], "ms_max": sorted[4],
+        }),
+    )
+}
+
+fn measure<T>(name: &str, query: impl FnMut() -> T) -> T {
+    let (last, mut result) = timings(query);
+    result["bench"] = name.into();
+    println!("{result}");
+    last
 }
 
 fn set_req_index(p: &str, v: &str) {
@@ -208,7 +274,7 @@ fn main() {
                 let io0 = proc_io();
                 let t = Instant::now();
                 for i in 0..rows {
-                    r.record_blocking(fake(&r, &mut rng, t0 + (i / 10) as i64, 8, 4));
+                    r.record_blocking(fake(&r, &mut rng, t0 + (i / 10) as i64, 8, 4, true));
                 }
                 r.flush_blocking().unwrap();
                 let elapsed = t.elapsed();
@@ -235,7 +301,7 @@ fn main() {
             let mut rng = Rng(7);
             let t0 = now_ms();
             let recs: Vec<Record> = (0..rows)
-                .map(|i| fake(&r, &mut rng, t0 + i as i64, 8, 4))
+                .map(|i| fake(&r, &mut rng, t0 + i as i64, 8, 4, true))
                 .collect();
             let mut lat = Vec::with_capacity(rows);
             let t = Instant::now();
@@ -265,7 +331,13 @@ fn main() {
             let rows: u64 = a[3].parse().unwrap();
             let days: i64 = a[4].parse().unwrap();
             let accounts: u64 = a[5].parse().unwrap();
+            let synthetic = a.iter().any(|arg| arg == "--synthetic-models");
             let models: u64 = a[6].parse().unwrap();
+            let models = if synthetic {
+                models
+            } else {
+                models.min(REALISTIC_MODELS.len() as u64)
+            };
             let threads = option(&a, "--threads", 0);
             let quota_every = option(&a, "--quota-every", 0);
             assert!(
@@ -279,7 +351,7 @@ fn main() {
                 .open(p)
                 .expect("gen requires a new database path");
             let r = Recorder::open(&cfg(p, 65_536, 4096, 50)).unwrap();
-            r.set_prices(prices());
+            r.set_prices(prices(synthetic));
             let mut rng = Rng(99);
             let span = days * 86_400_000;
             let start = now_ms() - span;
@@ -287,7 +359,7 @@ fn main() {
             let t = Instant::now();
             for i in 0..rows {
                 let ms = start + (i as i128 * span as i128 / rows as i128) as i64;
-                let mut row = fake(&r, &mut rng, ms, accounts, models);
+                let mut row = fake(&r, &mut rng, ms, accounts, models, synthetic);
                 if threads > 0 {
                     row.thread_id = Some(format!("session-{:016x}", i % threads));
                 }
@@ -315,6 +387,7 @@ fn main() {
             result["days"] = days.into();
             result["accounts"] = accounts.into();
             result["models"] = models.into();
+            result["model_mix"] = if synthetic { "synthetic" } else { "realistic" }.into();
             result["threads"] = threads.into();
             result["quota_every"] = quota_every.into();
             result["start_ms"] = start.into();
@@ -337,28 +410,32 @@ fn main() {
                 serde_json::json!({"db_bytes": std::fs::metadata(p).unwrap().len()})
             );
             let r = Recorder::open(&cfg(p, 1024, 256, 50)).unwrap();
-            r.set_prices(prices());
+            r.set_prices(prices(a.iter().any(|arg| arg == "--synthetic-models")));
             let now = now_ms();
-            for (name, ms) in [
-                ("24h", 86_400_000i64),
-                ("7d", 7 * 86_400_000),
-                ("30d", 30 * 86_400_000),
+            for (name, ms, mode) in [
+                ("24h", 86_400_000i64, "full"),
+                ("7d", 7 * 86_400_000, "full"),
+                ("30d", 30 * 86_400_000, "full"),
+                ("30d", 30 * 86_400_000, "total_only"),
+                ("30d", 30 * 86_400_000, "bucket=day"),
             ] {
-                let mut ts = vec![];
-                let mut cnt = 0;
-                for _ in 0..3 {
-                    let t = Instant::now();
-                    let s = rt
-                        .block_on(r.summary(SummaryQuery {
-                            from_ms: now - ms,
-                            to_ms: now,
-                            ..Default::default()
-                        }))
-                        .unwrap();
-                    ts.push(t.elapsed().as_millis() as u64);
-                    cnt = s.total.count;
-                }
-                println!("{{\"bench\":\"summary\",\"range\":\"{name}\",\"rows_in_range\":{cnt},\"ms_runs\":{ts:?},\"ms_min\":{}}}", ts.iter().min().unwrap());
+                let (summary, mut result) = timings(|| {
+                    rt.block_on(r.summary(SummaryQuery {
+                        from_ms: now - ms,
+                        to_ms: now,
+                        total_only: mode == "total_only",
+                        bucket_day: (mode == "bucket=day").then_some(0),
+                        ..Default::default()
+                    }))
+                    .unwrap()
+                });
+                result["bench"] = "summary".into();
+                result["range"] = name.into();
+                result["mode"] = mode.into();
+                result["rows_in_range"] = summary.total.count.into();
+                result["unknown_price"] = summary.total.unknown_price.into();
+                result["unknown_credits"] = summary.total.unknown_credits.into();
+                println!("{result}");
             }
             let t = Instant::now();
             let rows = rt
@@ -389,10 +466,30 @@ fn main() {
                 rows.len(),
                 t.elapsed().as_secs_f64() * 1e3
             );
-            measure("quota", || rt.block_on(r.quota()).unwrap());
-            measure("quota_history", || {
+            let quota = measure("quota", || rt.block_on(r.quota()).unwrap());
+            let history = measure("quota_history", || {
                 rt.block_on(r.quota_history(None, now - 30 * 86_400_000, now))
                     .unwrap()
+            });
+            let quota_estimates = quota
+                .iter()
+                .flat_map(|a| [&a.primary.estimate, &a.secondary.estimate])
+                .filter(|e| e.capacity_credits.is_some() && e.api_cost_usd.is_some())
+                .count();
+            let history_estimates = history
+                .iter()
+                .flat_map(|a| &a.cycles)
+                .filter(|c| c.capacity_credits.is_some() && c.api_cost_usd.is_some())
+                .count();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "quota_accounts": quota.len(), "priced_quota_estimates": quota_estimates,
+                    "history_accounts": history.len(), "priced_history_estimates": history_estimates,
+                })
+            );
+            measure("scope_values", || {
+                rt.block_on(r.scope_values(200_000)).unwrap()
             });
             measure("recent_thread", || {
                 rt.block_on(r.recent(RecentQuery {
@@ -406,6 +503,10 @@ fn main() {
                 rt.block_on(r.resolve_thread("0000000000000001".into()))
                     .unwrap()
             });
+            let wal_bytes = std::fs::metadata(format!("{p}-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            println!("{}", serde_json::json!({"wal_bytes": wal_bytes}));
             r.shutdown();
             drop(r);
             println!(
@@ -446,7 +547,7 @@ fn main() {
             let mut rng = Rng(now_ms() as u64 | 1);
             loop {
                 for _ in 0..1000 {
-                    r.record_blocking(fake(&r, &mut rng, now_ms(), 8, 4));
+                    r.record_blocking(fake(&r, &mut rng, now_ms(), 8, 4, true));
                 }
                 std::thread::sleep(Duration::from_micros(200));
             }
@@ -470,7 +571,7 @@ fn main() {
             let t0 = now_ms() - 7 * 86_400_000;
             let recs: Vec<Record> = (0..rows)
                 .map(|i| {
-                    let mut x = fake(&r, &mut rng, t0 + i as i64 * 3, accounts, 8);
+                    let mut x = fake(&r, &mut rng, t0 + i as i64 * 3, accounts, 8, true);
                     x.thread_id = Some(format!("session-{:016x}", i % 5000));
                     x
                 })
