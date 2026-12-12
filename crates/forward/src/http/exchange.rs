@@ -17,6 +17,7 @@ use crate::AppState;
 use axum::body::Body;
 use axum::response::Response;
 use bytes::BytesMut;
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_core::Outcome;
 use futures::StreamExt;
 use http::{HeaderMap, StatusCode};
@@ -83,7 +84,7 @@ impl Prelude {
                         }
                         let advice = classified.frame_headers();
                         match classified.class {
-                            Class::RateLimits(Some(quota)) => {
+                            Class::RateLimits(Some((quota, _))) => {
                                 // A pre-output error may bypass the body pump entirely.
                                 observe(&quota);
                                 None
@@ -177,7 +178,7 @@ fn prelude_verdict(end: &PreludeEnd, ctx: &ReplayCtx) -> PreludeVerdict {
             code: response_read_failure(error).0,
         },
         PreludeEnd::Idle => PreludeVerdict::TruncatedTail {
-            code: "idle_timeout",
+            code: ErrorCode::IdleTimeout.as_str(),
         },
     }
 }
@@ -474,7 +475,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                             "upstream response body produced no data for {}s (idle timeout)",
                             idle.as_secs()
                         ),
-                        "idle_timeout",
+                        ErrorCode::IdleTimeout.as_str(),
                         true,
                     ),
                 };

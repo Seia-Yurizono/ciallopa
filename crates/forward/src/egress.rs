@@ -1,5 +1,6 @@
 //! Cloudflare blocks affect shared egress: report them without switching or cooling accounts.
 use axum::response::Response;
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_routing::{cloudflare_block, CloudflareBlock};
 use http::{HeaderMap, StatusCode};
 use serde::Serialize;
@@ -25,11 +26,11 @@ pub(crate) fn detect(status: u16, h: &HeaderMap, body: &[u8]) -> Option<Block> {
     }
     match cloudflare_block(h.contains_key("cf-mitigated"), body)? {
         CloudflareBlock::Challenge => Some(Block {
-            code: "challenge",
+            code: ErrorCode::Challenge.as_str(),
             cf_code: None,
         }),
         CloudflareBlock::Error(n) => Some(Block {
-            code: "cf_blocked",
+            code: ErrorCode::CfBlocked.as_str(),
             cf_code: n,
         }),
     }

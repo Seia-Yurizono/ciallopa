@@ -1,5 +1,6 @@
 //! Error provenance and attempt chains stay in the log; client errors keep the upstream shape.
 use axum::response::{IntoResponse, Response};
+use ciallopa_core::catalog::ErrorCode;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Serialize;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -130,8 +131,8 @@ pub(crate) fn body_code(b: &[u8]) -> Option<String> {
 
 /// Prefer nested error codes over types; normalize quota and code-less 429 failures.
 pub(crate) fn event_code(v: &serde_json::Value) -> String {
-    if crate::classify::quota_event(v) == Some("usage_limit") {
-        return "usage_limit".into();
+    if crate::classify::quota_event(v) == Some(ErrorCode::UsageLimit.as_str()) {
+        return ErrorCode::UsageLimit.as_str().into();
     }
     if let Some(c) = crate::classify::overload_code(v) {
         return c;
@@ -157,17 +158,15 @@ pub(crate) fn event_code(v: &serde_json::Value) -> String {
         .or_else(|| v.get("status_code"))
         .and_then(|s| s.as_u64());
     if status == Some(429) {
-        return RATE_LIMIT_CODE.into();
+        return ErrorCode::RateLimitExceeded.as_str().into();
     }
     match v.get("type").and_then(|t| t.as_str()) {
-        Some("response.failed") => "response_failed".into(),
-        _ => "upstream_error_event".into(),
+        Some("response.failed") => ErrorCode::ResponseFailed.as_str().into(),
+        _ => ErrorCode::UpstreamErrorEvent.as_str().into(),
     }
 }
 
 /// Logged for a 429 / rate limit that carries no quota code (cools the model only).
-pub(crate) const RATE_LIMIT_CODE: &str = "rate_limit_exceeded";
-
 pub(crate) fn sse_block_code(event: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(event).ok()?;
     let data: String = text
@@ -225,7 +224,7 @@ pub(crate) fn upstream_code(status: u16, h: &HeaderMap, b: &[u8]) -> String {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("html"));
     if html && (h.contains_key("cf-mitigated") || h.contains_key("cf-ray")) && status == 403 {
-        return "challenge".into();
+        return ErrorCode::Challenge.as_str().into();
     }
     body_code(b).unwrap_or_else(|| format!("http_{status}"))
 }
@@ -295,7 +294,7 @@ pub(crate) fn local(
     let body = match status.as_u16() {
         503 => serde_json::json!({"error": {
             "type": "server_error",
-            "code": "server_is_overloaded",
+            "code": ErrorCode::ServerIsOverloaded.as_str(),
             "message": "The server is overloaded or not ready yet. Please retry your request.",
             "param": null}}),
         504 => serde_json::json!({"error": {
@@ -329,7 +328,7 @@ pub(crate) fn key_account_cap() -> Response {
     );
     response.extensions_mut().insert(ErrMeta {
         source: SRC_LOCAL,
-        code: "key_account_cap".into(),
+        code: ErrorCode::KeyAccountCap.as_str().into(),
         upstream_status: None,
         upstream_request_id: None,
         message: None,
@@ -347,19 +346,19 @@ pub(crate) fn quota_exhausted(retry: Duration, all: bool) -> Response {
     let mut r = with_json(
         StatusCode::TOO_MANY_REQUESTS,
         serde_json::json!({"error": {
-            "type": "usage_limit_reached",
+            "type": ErrorCode::UsageLimitReached.as_str(),
             "message": "The usage limit has been reached",
             "resets_at": resets_at,
             "resets_in_seconds": secs}}),
     );
     let (code, message) = if all {
         (
-            "all_quota_exhausted",
+            ErrorCode::AllQuotaExhausted.as_str(),
             format!("every account is out of usage quota; the first resets in {secs}s"),
         )
     } else {
         (
-            "first_quota_reset",
+            ErrorCode::FirstQuotaReset.as_str(),
             format!(
                 "every account is cooling down; the first to recover is out of usage quota and resets in {secs}s"
             ),
@@ -384,7 +383,7 @@ pub(crate) fn all_cooling(
     let mut r = local(
         StatusCode::SERVICE_UNAVAILABLE,
         SRC_LOCAL,
-        "all_cooling",
+        ErrorCode::AllCooling.as_str(),
         retry,
     );
     let secs = recovers_in.as_secs_f64().ceil() as u64;
@@ -452,26 +451,26 @@ pub(crate) fn net_code(e: &reqwest::Error, via_proxy: bool) -> &'static str {
     let s = format!("{e:?}").to_ascii_lowercase();
     if via_proxy && e.is_connect() {
         if s.contains("certificate") || s.contains("invalidcontenttype") || s.contains("tls") {
-            "tls"
+            ErrorCode::Tls.as_str()
         } else if e.is_timeout() {
-            "proxy_timeout"
+            ErrorCode::ProxyTimeout.as_str()
         } else {
-            "proxy_connect"
+            ErrorCode::ProxyConnect.as_str()
         }
     } else if e.is_timeout() {
         if e.is_connect() {
-            "timeout_connect"
+            ErrorCode::TimeoutConnect.as_str()
         } else {
-            "timeout"
+            ErrorCode::Timeout.as_str()
         }
     } else if s.contains("dns") || s.contains("failed to lookup") {
-        "dns"
+        ErrorCode::Dns.as_str()
     } else if s.contains("tls") || s.contains("certificate") || s.contains("handshake") {
-        "tls"
+        ErrorCode::Tls.as_str()
     } else if e.is_connect() {
-        "connect"
+        ErrorCode::Connect.as_str()
     } else {
-        "transport"
+        ErrorCode::Transport.as_str()
     }
 }
 
@@ -510,7 +509,7 @@ pub(crate) fn preparation_timeout() -> Response {
     local(
         StatusCode::GATEWAY_TIMEOUT,
         SRC_LOCAL,
-        "preparation_timeout",
+        ErrorCode::PreparationTimeout.as_str(),
         None,
     )
 }
@@ -519,17 +518,19 @@ pub(crate) fn preparation_timeout() -> Response {
 pub(crate) fn ws_connect_code(e: &ciallopa_upstream::UpstreamError) -> &'static str {
     use ciallopa_upstream::UpstreamError as U;
     match e {
-        U::ConnectTimeout => return "timeout_connect",
-        U::Ws(b) if matches!(b.as_ref(), tungstenite::Error::Tls(_)) => return "tls",
+        U::ConnectTimeout => return ErrorCode::TimeoutConnect.as_str(),
+        U::Ws(b) if matches!(b.as_ref(), tungstenite::Error::Tls(_)) => {
+            return ErrorCode::Tls.as_str()
+        }
         _ => {}
     }
     let s = chain(e).to_ascii_lowercase();
     if s.contains("failed to lookup") || s.contains("dns") || s.contains("resolve") {
-        "dns"
+        ErrorCode::Dns.as_str()
     } else if s.contains("tls") || s.contains("certificate") {
-        "tls"
+        ErrorCode::Tls.as_str()
     } else {
-        "connect"
+        ErrorCode::Connect.as_str()
     }
 }
 

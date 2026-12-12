@@ -1,5 +1,6 @@
 //! Per-request/turn usage: Drop submits without waiting for persistence.
 use crate::AppState;
+use ciallopa_core::catalog::{lookup, ErrorCode};
 use ciallopa_core::{AccountId, RouteRequest, Router};
 use ciallopa_usage::{credits::credits_or_weighted, prices::Usage, Tier};
 use ciallopa_usage::{
@@ -655,7 +656,7 @@ impl Tracker {
                     && self.rec.status < 400 =>
             {
                 self.fail_msg(
-                    "observation_incomplete",
+                    ErrorCode::ObservationIncomplete.as_str(),
                     "response transfer ended, but an event exceeded the observation limit; final outcome is unknown",
                 );
                 self.source(crate::errors::SRC_LOCAL);
@@ -879,7 +880,7 @@ impl Tracker {
                 if crate::classify::quota_event(v).is_some()
                     && ciallopa_routing::is_usage_limit(text.as_bytes())
                 {
-                    self.fail("usage_limit");
+                    self.fail(ErrorCode::UsageLimit.as_str());
                 } else {
                     self.fail(&crate::errors::event_code(v));
                 }
@@ -1033,7 +1034,7 @@ fn cancel_record(rec: &mut Record, start: Instant, last_upstream: Option<Instant
             // Admission returns 503 when force interrupts a handler before headers.
             rec.status = 503;
         }
-        ("shutdown", crate::errors::SRC_LOCAL, None)
+        (ErrorCode::Shutdown.as_str(), crate::errors::SRC_LOCAL, None)
     } else {
         let message = match last_upstream {
             Some(t) => format!(
@@ -1045,7 +1046,11 @@ fn cancel_record(rec: &mut Record, start: Instant, last_upstream: Option<Instant
                 start.elapsed().as_secs_f64()
             ),
         };
-        ("client_closed", crate::errors::SRC_CLIENT, Some(message))
+        (
+            ErrorCode::ClientClosed.as_str(),
+            crate::errors::SRC_CLIENT,
+            Some(message),
+        )
     };
     rec.error.get_or_insert_with(|| code.into());
     rec.err_source.get_or_insert(source);
@@ -1165,8 +1170,8 @@ impl Drop for Tracker {
 }
 
 fn describe(kind: &str, status: u16) -> String {
-    match ciallopa_core::catalog::lookup(kind) {
-        Some(spec) => spec.en_desc.into(),
+    match lookup(kind).map(|spec| spec.en_desc) {
+        Some(description) => description.into(),
         None if status > 0 => format!("HTTP {status} ({kind})"),
         None => kind.to_string(),
     }
@@ -1196,6 +1201,21 @@ pub(crate) fn incomplete_code(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptions_include_catalog_codes_and_keep_unknown_upstream_codes() {
+        use ciallopa_core::catalog::ERROR_CATALOG;
+
+        for code in [ErrorCode::KeyAccountCap, ErrorCode::ImageOutputTooLarge] {
+            let spec = &ERROR_CATALOG[code as usize];
+            assert_eq!(describe(spec.code, 503), spec.en_desc);
+        }
+        assert_eq!(
+            describe("new_provider_code", 503),
+            "HTTP 503 (new_provider_code)"
+        );
+        assert_eq!(describe("new_provider_code", 0), "new_provider_code");
+    }
 
     #[test]
     fn drop_outcome_and_status_table() {

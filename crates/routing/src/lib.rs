@@ -11,8 +11,8 @@ pub mod session;
 use quota::is_cloudflare_challenge;
 pub use quota::{
     cloudflare_block, is_usage_limit, long_window, parse_codex_retry_after, parse_credits,
-    parse_plan, parse_quota, parse_quota_at, parse_quota_event_headers, retry_after_for_429,
-    CloudflareBlock, CreditsHeader,
+    parse_plan, parse_quota, parse_quota_at, parse_quota_event_headers,
+    parse_quota_event_headers_value, retry_after_for_429, CloudflareBlock, CreditsHeader,
 };
 #[cfg(test)]
 use session::bound_session_identity;
@@ -28,6 +28,7 @@ use ciallopa_core::{
 };
 use quota::{ms, CycleShareState};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -193,7 +194,7 @@ struct AccountState {
     cooled_at: Option<SystemTime>,
 }
 impl AccountState {
-    fn observe_plan(&mut self, plan: &str) -> bool {
+    fn observe_plan(&mut self, plan: &str, cycle_changed: &mut bool) -> bool {
         let plan = plan.trim().to_ascii_lowercase();
         if plan.is_empty() || self.observed_plan.as_deref() == Some(plan.as_str()) {
             return false;
@@ -201,7 +202,7 @@ impl AccountState {
         let upgraded = self.observed_plan.is_some() && plan != "free";
         if self.observed_plan.is_some() {
             self.quota = None;
-            self.cycle = None;
+            *cycle_changed |= self.cycle.take().is_some();
         }
         self.observed_plan = Some(plan);
         self.observed_models = None;
@@ -217,17 +218,23 @@ impl AccountState {
             || self.quota_at.is_some_and(|last| at < last)
     }
 
-    fn apply_quota(&mut self, q: &QuotaSnapshot, at: SystemTime, now: SystemTime) -> bool {
+    fn apply_quota(
+        &mut self,
+        q: &QuotaSnapshot,
+        at: SystemTime,
+        now: SystemTime,
+        cycle_changed: &mut bool,
+    ) -> bool {
         if self.stale(at) {
             return false;
         }
         let changed = q
             .plan
             .as_deref()
-            .is_some_and(|plan| self.observe_plan(plan));
+            .is_some_and(|plan| self.observe_plan(plan, cycle_changed));
         if q.primary.is_some() || q.secondary.is_some() {
             if let Some(window) = long_window(q, now) {
-                CycleShareState::observe(&mut self.cycle, window, at, now);
+                *cycle_changed |= CycleShareState::observe(&mut self.cycle, window, at, now);
             }
             self.quota
                 .get_or_insert_default()
@@ -245,13 +252,13 @@ impl AccountState {
         weight: f64,
         sent_at: SystemTime,
         request_id: Option<i64>,
-    ) {
+    ) -> bool {
         if self.quota_reset_at.is_some_and(|reset| sent_at < reset) {
-            return;
+            return false;
         }
-        if let Some(cycle) = &mut self.cycle {
-            cycle.record(label, weight, sent_at, request_id);
-        }
+        self.cycle
+            .as_mut()
+            .is_some_and(|cycle| cycle.record(label, weight, sent_at, request_id))
     }
 
     fn used_fraction(&self, now: SystemTime) -> f64 {
@@ -434,6 +441,7 @@ pub struct CpaRouter {
     cfg: arc_swap::ArcSwap<RoutingConfig>,
     clock: Clock,
     st: Mutex<State>,
+    cycle_share_gen: AtomicU64,
 }
 
 /// CPA `canonicalModelKey`: trim and strip a trailing `(thinking)` suffix.
@@ -486,6 +494,7 @@ impl CpaRouter {
         Self {
             cfg: arc_swap::ArcSwap::from_pointee(cfg),
             clock,
+            cycle_share_gen: AtomicU64::new(1),
             st: Mutex::new(State {
                 rr_last: HashMap::new(),
                 wrr: HashMap::new(),
@@ -499,6 +508,13 @@ impl CpaRouter {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Publish while holding the state lock so a baseline read sees the new state.
+    fn mark_cycle_share_changed(&self, changed: bool) {
+        if changed {
+            self.cycle_share_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Whether another account meets the request eligibility rules and
@@ -695,7 +711,7 @@ impl Router for CpaRouter {
     }
     fn forget_account(&self, id: &AccountId) {
         let mut st = self.lock();
-        st.accounts.remove(id);
+        self.mark_cycle_share_changed(st.accounts.remove(id).is_some_and(|a| a.cycle.is_some()));
         st.cache.invalidate_auth(id);
         st.rr_last.retain(|_, v| v != id);
         for state in st.wrr.values_mut() {
@@ -805,14 +821,16 @@ impl Router for CpaRouter {
             return;
         }
         let mut st = self.lock();
+        let mut cycle_changed = false;
         if st
             .accounts
             .entry(id.clone())
             .or_default()
-            .observe_plan(plan)
+            .observe_plan(plan, &mut cycle_changed)
         {
             st.plan_generation += 1;
         }
+        self.mark_cycle_share_changed(cycle_changed);
     }
     fn observed_plan(&self, id: &AccountId) -> Option<String> {
         self.lock().accounts.get(id)?.observed_plan.clone()
@@ -857,14 +875,16 @@ impl Router for CpaRouter {
     fn observe_quota(&self, id: &AccountId, quota: &QuotaSnapshot, at: SystemTime) {
         let now = (self.clock)();
         let mut st = self.lock();
-        if st
-            .accounts
-            .entry(id.clone())
-            .or_default()
-            .apply_quota(quota, at, now)
-        {
+        let mut cycle_changed = false;
+        if st.accounts.entry(id.clone()).or_default().apply_quota(
+            quota,
+            at,
+            now,
+            &mut cycle_changed,
+        ) {
             st.plan_generation += 1;
         }
+        self.mark_cycle_share_changed(cycle_changed);
     }
 
     fn reset_account_quota(&self, id: &AccountId, at: SystemTime) -> bool {
@@ -878,7 +898,10 @@ impl Router for CpaRouter {
         a.quota = None;
         a.quota_at = None;
         a.quota_reset_at = Some(at);
-        a.cycle = Some(CycleShareState::reset(at));
+        let cycle = Some(CycleShareState::reset(at));
+        let changed = a.cycle != cycle;
+        a.cycle = cycle;
+        self.mark_cycle_share_changed(changed);
         cleared
     }
 
@@ -894,9 +917,12 @@ impl Router for CpaRouter {
         sent_at: SystemTime,
         request_id: Option<i64>,
     ) {
-        if let Some(a) = self.lock().accounts.get_mut(id) {
-            a.record_usage(key_label, weight, sent_at, request_id);
-        }
+        let mut st = self.lock();
+        self.mark_cycle_share_changed(
+            st.accounts
+                .get_mut(id)
+                .is_some_and(|a| a.record_usage(key_label, weight, sent_at, request_id)),
+        );
     }
 
     fn hydrate_cycle_share(&self, id: &AccountId, data: CycleShareHydration) {
@@ -910,6 +936,7 @@ impl Router for CpaRouter {
         let now = (self.clock)();
         let mut st = self.lock();
         let a = st.accounts.entry(id.clone()).or_default();
+        let previous_cycle = a.cycle.take();
         let mut baseline = data.baseline;
         let start =
             SystemTime::UNIX_EPOCH + Duration::from_millis(baseline.baseline_started_ms as u64);
@@ -932,13 +959,16 @@ impl Router for CpaRouter {
                 a.record_usage(&label, weight, start, None);
             }
         }
-        let mut changed = data.quota.is_some_and(|(q, at)| a.apply_quota(&q, at, now));
+        let mut cycle_changed = false;
+        let mut changed = data
+            .quota
+            .is_some_and(|(q, at)| a.apply_quota(&q, at, now, &mut cycle_changed));
         // Compare against the original cursor throughout, including when a
         // quota and completion in the tail share the same millisecond.
         for event in data.events {
             match event {
                 CycleShareEvent::Quota { quota, at } if cursor.is_none_or(|last| ms(at) > last) => {
-                    changed |= a.apply_quota(&quota, at, now);
+                    changed |= a.apply_quota(&quota, at, now, &mut cycle_changed);
                 }
                 CycleShareEvent::Usage {
                     request_id,
@@ -955,6 +985,7 @@ impl Router for CpaRouter {
                 _ => {}
             }
         }
+        self.mark_cycle_share_changed(a.cycle != previous_cycle);
         if changed {
             st.plan_generation += 1;
         }
@@ -963,6 +994,10 @@ impl Router for CpaRouter {
     fn cycle_share_snapshot(&self, id: &AccountId) -> Option<CycleShareSnapshot> {
         let now = (self.clock)();
         Some(self.lock().accounts.get(id)?.live_cycle(now)?.snapshot())
+    }
+
+    fn cycle_share_generation(&self) -> u64 {
+        self.cycle_share_gen.load(Ordering::Acquire)
     }
 
     fn cycle_share_baselines(&self) -> BTreeMap<AccountId, CycleShareBaseline> {
@@ -1257,11 +1292,19 @@ impl Router for CpaRouter {
         {
             return;
         }
+        let quota = match outcome {
+            Outcome::Success { quota } | Outcome::RateLimited { quota, .. } => quota.as_ref(),
+            _ => None,
+        };
+        if let Some(quota) = quota {
+            let mut cycle_changed = false;
+            if a.apply_quota(quota, at, now, &mut cycle_changed) {
+                *plan_generation += 1;
+            }
+            self.mark_cycle_share_changed(cycle_changed);
+        }
         let kind = match outcome {
-            Outcome::Success { quota } => {
-                if quota.as_ref().is_some_and(|q| a.apply_quota(q, at, now)) {
-                    *plan_generation += 1;
-                }
+            Outcome::Success { .. } => {
                 if !a.on_success(&model, req.attempt_at) {
                     return;
                 }
@@ -1270,11 +1313,8 @@ impl Router for CpaRouter {
             Outcome::RateLimited {
                 retry_after,
                 usage_limit,
-                quota,
+                ..
             } => {
-                if quota.as_ref().is_some_and(|q| a.apply_quota(q, at, now)) {
-                    *plan_generation += 1;
-                }
                 if *usage_limit {
                     a.health.on_rate_limit(now, *retry_after, true);
                     let until = a.health.live_until(now).expect("new usage cooldown");

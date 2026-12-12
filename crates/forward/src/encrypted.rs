@@ -3,11 +3,12 @@
 
 use axum::response::Response;
 use bytes::Bytes;
+use ciallopa_core::catalog::ErrorCode;
 use http::StatusCode;
 use serde_json::Value;
 
 /// Upstream error code, kept in every rewritten error and used as the usage-log error code.
-pub(crate) const CODE: &str = "invalid_encrypted_content";
+pub(crate) const CODE: &str = ErrorCode::InvalidEncryptedContent.as_str();
 
 /// The message the client sees instead of the upstream's opaque one.
 pub(crate) const MESSAGE: &str = "The encrypted reasoning content in this conversation's \

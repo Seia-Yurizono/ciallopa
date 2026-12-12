@@ -3,6 +3,7 @@ use crate::headers::upstream_headers;
 use crate::limits::{read_body, BODY_TIMEOUT, ERROR_BODY_LIMIT};
 use crate::usage::Tracker;
 use crate::{errors, AppState};
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_core::{AccountId, Credentials, RouteRequest};
 use http::HeaderMap;
 use std::time::Duration;
@@ -30,7 +31,7 @@ impl Transport for HttpTransport<'_> {
             Ok(client) => client,
             Err(e) => {
                 return Dialed::Transport {
-                    code: "transport",
+                    code: ErrorCode::Transport.as_str(),
                     cause: errors::chain(&e),
                 }
             }
@@ -53,7 +54,7 @@ impl Transport for HttpTransport<'_> {
         let response = match tokio::time::timeout(self.header_timeout, request.send()).await {
             Err(_) => {
                 return Dialed::Transport {
-                    code: "header_timeout",
+                    code: ErrorCode::HeaderTimeout.as_str(),
                     cause: format!(
                         "waiting for upstream response headers exceeded {}s",
                         self.header_timeout.as_secs()

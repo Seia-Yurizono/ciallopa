@@ -1588,6 +1588,12 @@ fn quota_event_headers_table() {
     for (name, payload, want, absent) in cases {
         let h =
             parse_quota_event_headers(payload.as_bytes()).unwrap_or_else(|| panic!("{name}: none"));
+        let event = serde_json::from_str(payload).unwrap();
+        assert_eq!(
+            parse_quota_event_headers_value(&event).as_ref(),
+            Some(&h),
+            "{name}"
+        );
         for (k, v) in want {
             assert_eq!(hg(&h, k), v, "{name}: {k}");
         }
@@ -1609,6 +1615,9 @@ fn quota_event_headers_rejects() {
         r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":42}}}"#.into(),
     ] {
         assert!(parse_quota_event_headers(p.as_bytes()).is_none(), "{p}");
+        if let Ok(event) = serde_json::from_str(&p) {
+            assert!(parse_quota_event_headers_value(&event).is_none(), "{p}");
+        }
     }
     let large = format!(
         r#"{{"type":"codex.rate_limits","rate_limits":{{"primary":{{"used_percent":42,"window_minutes":10080,"reset_after_seconds":3600}}}},"padding":"{big}"}}"#
@@ -2561,6 +2570,79 @@ fn long_window_requires_future_reset_and_more_than_a_day() {
         q.primary.as_mut().unwrap().window_minutes = minutes;
         assert!(long_window(&q, t0()).is_none());
     }
+}
+
+#[test]
+fn cycle_share_generation_tracks_changes_only() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &acct("a").id;
+    let initial = r.cycle_share_generation();
+    assert_ne!(initial, 0);
+    r.record_key_usage(id, "rin", 1., t0());
+    r.observe_plan(id, "plus");
+    assert_eq!(r.cycle_share_generation(), initial);
+
+    let quota = cycle(10.);
+    r.observe_quota(id, &quota, t0());
+    let observed = r.cycle_share_generation();
+    assert!(observed > initial);
+    r.observe_quota(id, &quota, t0());
+    r.observe_quota(id, &cycle(30.), t0() - Duration::from_secs(1));
+    r.record_key_usage(id, "rin", 0., t0());
+    assert_eq!(r.cycle_share_generation(), observed);
+
+    r.record_key_usage(id, "rin", 1., t0());
+    let recorded = r.cycle_share_generation();
+    assert!(recorded > observed);
+
+    let req = RouteRequest {
+        attempt_at: Some(t0()),
+        ..rq("m")
+    };
+    let success = Outcome::Success {
+        quota: Some(cycle(12.)),
+    };
+    r.report(&req, id, &success);
+    let reported = r.cycle_share_generation();
+    assert!(reported > recorded);
+    r.report(&req, id, &success);
+    assert_eq!(r.cycle_share_generation(), reported);
+
+    r.observe_plan(id, "pro");
+    let changed_plan = r.cycle_share_generation();
+    assert!(changed_plan > reported);
+
+    let reset_at = t0() + Duration::from_secs(1);
+    r.reset_account_quota(id, reset_at);
+    let reset = r.cycle_share_generation();
+    assert!(reset > changed_plan);
+    r.reset_account_quota(id, reset_at);
+    assert_eq!(r.cycle_share_generation(), reset);
+
+    let restored = r.cycle_share_baselines().remove(id).unwrap();
+    r.forget_account(id);
+    let removed = r.cycle_share_generation();
+    assert!(removed > reset);
+    r.forget_account(id);
+    assert_eq!(r.cycle_share_generation(), removed);
+
+    r.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: restored.clone(),
+            ..Default::default()
+        },
+    );
+    let hydrated = r.cycle_share_generation();
+    assert!(hydrated > removed);
+    r.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: restored,
+            ..Default::default()
+        },
+    );
+    assert_eq!(r.cycle_share_generation(), hydrated);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use crate::AppState;
 use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_core::{AccountId, Outcome, RouteRequest};
 use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -67,9 +68,9 @@ pub(crate) type UpStream = futures::stream::BoxStream<'static, reqwest::Result<B
 
 pub(crate) fn response_read_failure(error: &reqwest::Error) -> (&'static str, &'static str) {
     if crate::response_body::is_decode_error(error) {
-        ("response_decode_error", errors::SRC_STREAM)
+        (ErrorCode::ResponseDecodeError.as_str(), errors::SRC_STREAM)
     } else {
-        ("stream_read_error", errors::SRC_NETWORK)
+        (ErrorCode::StreamReadError.as_str(), errors::SRC_NETWORK)
     }
 }
 
@@ -371,7 +372,7 @@ fn finish(observer: &Observer, end: &BodyEnd) -> Finish {
                 result.warn = Some("observation_limit");
             } else {
                 result.record = End::Failed {
-                    code: "stream_truncated".into(),
+                    code: ErrorCode::StreamTruncated.as_str().into(),
                     source: errors::SRC_STREAM,
                     message: Some("upstream stream ended without a terminal event".into()),
                 };
@@ -381,7 +382,7 @@ fn finish(observer: &Observer, end: &BodyEnd) -> Finish {
         }
         BodyEnd::Eof => {}
         BodyEnd::Idle => {
-            result.record = failed("idle_timeout", errors::SRC_NETWORK);
+            result.record = failed(ErrorCode::IdleTimeout.as_str(), errors::SRC_NETWORK);
             result.router = Some(Outcome::Transport);
             result.warn = Some("idle_timeout");
             result.tail = if responses {
@@ -471,7 +472,7 @@ impl<'a> BodyPump<'a> {
                     t.meta_err(&errors::ErrMeta {
                         source: errors::SRC_STREAM,
                         code: errors::sse_block_code(&error.event)
-                            .unwrap_or_else(|| "upstream_error_event".into()),
+                            .unwrap_or_else(|| ErrorCode::UpstreamErrorEvent.as_str().into()),
                         upstream_status: Some(self.status.as_u16()),
                         upstream_request_id: self.upstream_request_id.clone(),
                         message: Some(error.message),

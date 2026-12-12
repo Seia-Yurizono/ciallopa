@@ -2,6 +2,7 @@ use super::policy::{classify, decide, Ctx, Final, RetryWait, Seen, Verdict};
 use super::*;
 use crate::classify::log_account_error;
 use crate::timing::{scale, switch_jitter};
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_core::Credentials;
 use std::future::Future;
 use std::time::SystemTime;
@@ -97,7 +98,7 @@ impl Phase {
             Self::Selecting | Self::Holding => return,
         };
         let mut a = errors::attempt(account, "preparation");
-        a.code = Some("preparation_timeout".into());
+        a.code = Some(ErrorCode::PreparationTimeout.as_str().into());
         a.action = Next::Stop.into();
         if let Some((status, request_id)) = head {
             a.status = Some(status);
@@ -159,7 +160,7 @@ impl<T: Transport> Loop<'_, T> {
                     // A confirmed rejection after prelude failover leaves the
                     // known supporter excluded for this request only.
                     let code = if accounts.is_empty() {
-                        "no_account"
+                        ErrorCode::NoAccount.as_str()
                     } else if self.route.exclude.last().is_some_and(|last| {
                         let model = ciallopa_routing::canonical_model_key(&self.route.model);
                         self.st
@@ -171,7 +172,7 @@ impl<T: Transport> Loop<'_, T> {
                     }) {
                         "server_is_overloaded"
                     } else {
-                        "no_usable_account"
+                        ErrorCode::NoUsableAccount.as_str()
                     };
                     if code != "server_is_overloaded" {
                         errors::warn_unroutable(code, accounts.len());
@@ -420,13 +421,13 @@ impl<T: Transport> Loop<'_, T> {
                     } => {
                         self.record(&id, "http", |a| {
                             a.status = Some(status);
-                            a.code = Some("unsupported_response_encoding".into());
+                            a.code = Some(ErrorCode::UnsupportedResponseEncoding.as_str().into());
                             a.action = Next::Stop.into();
                         });
                         let mut response = errors::local(
                             StatusCode::BAD_GATEWAY,
                             errors::SRC_UPSTREAM,
-                            "unsupported_response_encoding",
+                            ErrorCode::UnsupportedResponseEncoding.as_str(),
                             None,
                         );
                         if let Some(meta) = response.extensions_mut().get_mut::<errors::ErrMeta>() {
@@ -708,7 +709,7 @@ impl Failed {
             Self::Network(code, cause) => {
                 let mut response = errors::network(code);
                 // WS has no attempt chain. Keep the proxy timeout stage internal.
-                if code == "proxy_timeout" {
+                if code == ErrorCode::ProxyTimeout.as_str() {
                     if let Some(meta) = response.extensions_mut().get_mut::<errors::ErrMeta>() {
                         meta.message = Some(cause);
                     }

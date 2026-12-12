@@ -2,6 +2,7 @@
 use crate::errors;
 use axum::response::Response;
 use bytes::{Bytes, BytesMut};
+use ciallopa_core::catalog::ErrorCode;
 use futures::StreamExt;
 use http::{HeaderMap, StatusCode};
 use std::time::Duration;
@@ -29,10 +30,10 @@ pub(crate) struct BodyFailure {
 impl BodyFailure {
     pub fn code(&self, models: bool) -> &'static str {
         match (&self.failure, models) {
-            (Failure::Timeout, false) => "error_body_timeout",
-            (Failure::TooLarge, false) => "error_body_too_large",
-            (Failure::Read, false) => "error_body_read",
-            (Failure::Decode, _) => "response_decode_error",
+            (Failure::Timeout, false) => ErrorCode::ErrorBodyTimeout.as_str(),
+            (Failure::TooLarge, false) => ErrorCode::ErrorBodyTooLarge.as_str(),
+            (Failure::Read, false) => ErrorCode::ErrorBodyRead.as_str(),
+            (Failure::Decode, _) => ErrorCode::ResponseDecodeError.as_str(),
             (Failure::Timeout, true) => "models_body_timeout",
             (Failure::TooLarge, true) => "models_body_too_large",
             (Failure::Read, true) => "models_body_read",

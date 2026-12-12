@@ -5,15 +5,13 @@ use crate::attempt::{
     quota_plan, Cooling, Next, OverloadPlan, Policy, MAX_MODEL_UNSUPPORTED_SWITCHES,
 };
 use crate::budget::PreparationBudget;
-#[cfg(test)]
-use crate::classify::classify_observed;
 use crate::classify::{classify, Class, Terminal};
 use crate::timing;
 use crate::usage::{endpoint_of, start_attempt, Created, End, StreamObservation, Tracker};
 use crate::ws_upgrade::DownWs;
 use crate::AppState;
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_core::{Account, AccountId, Outcome, RouteError, RouteRequest};
-use ciallopa_routing::parse_quota_event_headers;
 use ciallopa_upstream::drain::{Phase, CUT_FLUSH_MAX};
 use ciallopa_upstream::ws::send_message;
 use ciallopa_upstream::ws_close::{CloseCode, CloseFrame as UpCloseFrame};
@@ -332,7 +330,7 @@ impl Session {
                 // A write was abandoned mid-message and the upstream's answer is handled:
                 // the link may hold a partial frame, so it is never written to again.
                 self.fail(
-                    "upstream_ws_send_error",
+                    ErrorCode::UpstreamWsSendError.as_str(),
                     crate::errors::SRC_UPSTREAM,
                     "upstream answered before the client message was fully written; connection not reused",
                 );
@@ -517,10 +515,10 @@ impl Session {
             self.initial_account = None;
         }
         let code = match why {
-            Redial::AccountUnavailable => "no_usable_account",
-            Redial::ModelCooldown => "model_cooldown",
-            Redial::QuotaFull => "quota_full",
-            Redial::KeyShare => "key_account_cap",
+            Redial::AccountUnavailable => ErrorCode::NoUsableAccount.as_str(),
+            Redial::ModelCooldown => ErrorCode::ModelCooldown.as_str(),
+            Redial::QuotaFull => ErrorCode::QuotaFull.as_str(),
+            Redial::KeyShare => ErrorCode::KeyAccountCap.as_str(),
             Redial::Overload { code, .. } => code,
             Redial::ModelUnsupported { code } => code,
             Redial::Quota { code } => code,
@@ -590,7 +588,7 @@ impl Session {
             RedialFailed::ClientClosed => Flow::Close(Close::Interrupted),
             RedialFailed::Budget => {
                 self.fail(
-                    "preparation_timeout",
+                    ErrorCode::PreparationTimeout.as_str(),
                     crate::errors::SRC_LOCAL,
                     "websocket preparation budget exhausted across retries/account switches",
                 );
@@ -647,7 +645,7 @@ impl Session {
         let (why, code, reason) = if !accounts.iter().any(|a| a.id == *id && !a.disabled) {
             (
                 Redial::AccountUnavailable,
-                "no_usable_account",
+                ErrorCode::NoUsableAccount.as_str(),
                 "account disabled or removed",
             )
         } else if router.key_share_exhausted(&self.route, id) {
@@ -656,7 +654,7 @@ impl Session {
             }
             (
                 Redial::KeyShare,
-                "key_account_cap",
+                ErrorCode::KeyAccountCap.as_str(),
                 "key quota share reached",
             )
         } else if create
@@ -670,13 +668,13 @@ impl Session {
             }
             (
                 Redial::ModelCooldown,
-                "model_cooldown",
+                ErrorCode::ModelCooldown.as_str(),
                 "account cooling down for this model",
             )
         } else if create && router.prefer_other(&self.route, id, &accounts) {
             (
                 Redial::QuotaFull,
-                "quota_full",
+                ErrorCode::QuotaFull.as_str(),
                 "account window full (purchased credits)",
             )
         } else {
@@ -920,7 +918,7 @@ impl Session {
                         // Codex 0.170+ send the turn over HTTP at once.
                         tracing::warn!(account = %ciallopa_core::a(&self.up.account), %error, "upstream closed 1009 (message too big) after a failed send; closing 1009");
                         self.fail(
-                            "upstream_ws_too_big",
+                            ErrorCode::UpstreamWsTooBig.as_str(),
                             crate::errors::SRC_UPSTREAM,
                             format!("upstream closed with 1009 (message too big) after a failed send (transport error: {error})"),
                         );
@@ -932,7 +930,7 @@ impl Session {
                     if !forced {
                         self.warn("write_error");
                         self.fail(
-                            "upstream_ws_send_error",
+                            ErrorCode::UpstreamWsSendError.as_str(),
                             crate::errors::SRC_NETWORK,
                             format!("upstream websocket send failed (transport error: {error})"),
                         );
@@ -950,7 +948,7 @@ impl Session {
             Upstream::CutDone => {
                 let _ = self.flush_held(false).await;
                 self.fail(
-                    "shutdown",
+                    ErrorCode::Shutdown.as_str(),
                     crate::errors::SRC_LOCAL,
                     "closed by server shutdown before the turn finished",
                 );
@@ -972,13 +970,13 @@ impl Session {
                 let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
                 if code == CLOSE_TOO_BIG {
                     self.fail(
-                        "upstream_ws_too_big",
+                        ErrorCode::UpstreamWsTooBig.as_str(),
                         crate::errors::SRC_UPSTREAM,
                         format!("upstream closed with 1009 (message too big) {reason}").trim_end(),
                     );
                 } else {
                     self.fail(
-                        "upstream_ws_close",
+                        ErrorCode::UpstreamWsClose.as_str(),
                         crate::errors::SRC_STREAM,
                         format!("upstream websocket closed mid-turn (code {code}) {reason}")
                             .trim_end(),
@@ -1026,16 +1024,12 @@ impl Session {
             .map(|c| &c.class)
             .unwrap_or(&Class::Preamble);
         let done = classified.as_ref().is_some_and(|c| c.ends_ws_turn());
-        if let Class::RateLimits(Some(quota)) = class {
+        if let Class::RateLimits(Some((quota, headers))) = class {
             if let Some(at) = self.route.attempt_at {
                 self.st.router.observe_quota(&self.up.account, quota, at);
             }
-            if let Message::Text(text) = &message {
-                if let Some(headers) = parse_quota_event_headers(text.as_bytes()) {
-                    if let Some(tracker) = self.tracker_mut() {
-                        tracker.quota(&headers);
-                    }
-                }
+            if let Some(tracker) = self.tracker_mut() {
+                tracker.quota(headers);
             }
         }
         if matches!(
@@ -1377,7 +1371,7 @@ impl Session {
     fn on_idle(&mut self) -> Flow {
         self.warn("idle_timeout");
         self.fail(
-            "idle_timeout",
+            ErrorCode::IdleTimeout.as_str(),
             crate::errors::SRC_NETWORK,
             format!(
                 "upstream websocket idle for {}s (timeout)",
@@ -1782,7 +1776,7 @@ fn upstream_end(
     match r {
         None => (
             "eof",
-            "upstream_ws_eof",
+            ErrorCode::UpstreamWsEof.as_str(),
             "upstream websocket ended without a close frame (connection closed)".into(),
         ),
         Some(Err(
@@ -1791,18 +1785,18 @@ fn upstream_end(
             | E::Protocol(ProtocolError::ResetWithoutClosingHandshake)),
         )) => (
             "eof",
-            "upstream_ws_eof",
+            ErrorCode::UpstreamWsEof.as_str(),
             format!("upstream websocket ended without a close frame ({e})"),
         ),
         Some(Err(e)) => (
             "read_error",
-            "upstream_ws_read_error",
+            ErrorCode::UpstreamWsReadError.as_str(),
             format!("upstream websocket read failed (transport error: {e})"),
         ),
         // Callers handle every message; kept total for the signature.
         Some(Ok(_)) => (
             "eof",
-            "upstream_ws_eof",
+            ErrorCode::UpstreamWsEof.as_str(),
             "upstream websocket ended without a close frame".into(),
         ),
     }
@@ -1987,11 +1981,13 @@ mod tests {
                 warnings.0.lock().unwrap().clear();
                 let mut progress = StreamObservation::new();
                 progress.activity();
-                classify_observed(r#"{"type":"response.created"}"#, &mut progress);
-                classify_observed(
+                for text in [
+                    r#"{"type":"response.created"}"#,
                     r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#,
-                    &mut progress,
-                );
+                ] {
+                    let classified = classify(None, text).ws_view(text);
+                    progress.event(classified.ty.as_deref().unwrap());
+                }
                 assert_eq!(progress.events, 2);
 
                 // A real WS handshake on a tiny in-memory transport. The redialed

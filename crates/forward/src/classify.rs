@@ -1,7 +1,9 @@
+use ciallopa_core::catalog::{lookup, ErrorCode};
 use ciallopa_core::retry_after::{parse as parse_retry_after, Format};
 use ciallopa_core::{AccountId, Outcome};
+use ciallopa_routing::quota::{is_usage_limit_value, retry_after_for_429_value};
 use ciallopa_routing::{
-    is_usage_limit, parse_quota, parse_quota_event_headers, retry_after_for_429,
+    is_usage_limit, parse_quota, parse_quota_event_headers_value, retry_after_for_429,
 };
 use http::{HeaderMap, HeaderValue};
 use std::borrow::Cow;
@@ -10,7 +12,7 @@ use std::time::{Duration, SystemTime};
 #[derive(Debug, PartialEq)]
 pub(crate) enum Class {
     Preamble,
-    RateLimits(Option<ciallopa_core::QuotaSnapshot>),
+    RateLimits(Option<(ciallopa_core::QuotaSnapshot, HeaderMap)>),
     Created,
     Output,
     SoftError,
@@ -106,9 +108,7 @@ fn quota_code(v: Option<&serde_json::Value>) -> bool {
 /// capacity limit `turn_rate_limit_exceeded` ("Codex is at capacity").
 fn rate_limit_code(v: Option<&serde_json::Value>) -> Option<&'static str> {
     let code = v?.get("code")?.as_str()?.trim();
-    ciallopa_core::catalog::lookup(code)
-        .filter(|s| s.is_rate_limit)
-        .map(|s| s.code)
+    lookup(code).filter(|s| s.is_rate_limit).map(|s| s.code)
 }
 
 /// Return the normalized code for a structured quota or rate-limit error.
@@ -125,9 +125,9 @@ pub(crate) fn quota_event(v: &serde_json::Value) -> Option<&'static str> {
         _ => return None,
     };
     if quota_code(error) {
-        Some("usage_limit")
+        Some(ErrorCode::UsageLimit.as_str())
     } else {
-        rate_limit_code(error).or(status_429.then_some(crate::errors::RATE_LIMIT_CODE))
+        rate_limit_code(error).or(status_429.then_some(ErrorCode::RateLimitExceeded.as_str()))
     }
 }
 
@@ -323,7 +323,7 @@ pub(crate) fn classify<'a>(ty: Option<&'a str>, text: &'a str) -> Classified<'a>
         };
     };
     let ty = v.get("type").and_then(|t| t.as_str());
-    let class = classify_value(ty.unwrap_or(""), text, &v);
+    let class = classify_value(ty.unwrap_or(""), &v);
     Classified {
         ty: ty.map(|ty| Cow::Owned(ty.to_owned())),
         class,
@@ -331,12 +331,13 @@ pub(crate) fn classify<'a>(ty: Option<&'a str>, text: &'a str) -> Classified<'a>
     }
 }
 
-fn classify_value(ty: &str, text: &str, v: &serde_json::Value) -> Class {
+fn classify_value(ty: &str, v: &serde_json::Value) -> Class {
     match ty {
         "" => return Class::Preamble,
         "codex.rate_limits" => {
             return Class::RateLimits(
-                parse_quota_event_headers(text.as_bytes()).and_then(|h| parse_quota(&h)),
+                parse_quota_event_headers_value(v)
+                    .and_then(|headers| Some((parse_quota(&headers)?, headers))),
             );
         }
         _ if !needs_value(ty) => return simple_class(ty),
@@ -349,20 +350,20 @@ fn classify_value(ty: &str, text: &str, v: &serde_json::Value) -> Class {
         return Class::Terminal(Terminal::Encrypted(message));
     }
     if let Some(code) = quota_event(v) {
-        let quota = parse_quota_event_headers(text.as_bytes()).and_then(|h| parse_quota(&h));
-        let usage_limit = code == "usage_limit" || is_usage_limit(text.as_bytes());
+        let quota = parse_quota_event_headers_value(v).and_then(|h| parse_quota(&h));
+        let usage_limit = code == ErrorCode::UsageLimit.as_str() || is_usage_limit_value(v);
         return Class::Terminal(Terminal::Quota(
             Outcome::RateLimited {
                 // Body reset time first, then the event's `Retry-After`, as for an HTTP 429.
-                retry_after: retry_after_for_429(
-                    &frame_headers(v),
-                    text.as_bytes(),
-                    SystemTime::now(),
-                ),
+                retry_after: retry_after_for_429_value(&frame_headers(v), v, SystemTime::now()),
                 usage_limit,
                 quota,
             },
-            if usage_limit { "usage_limit" } else { code },
+            if usage_limit {
+                ErrorCode::UsageLimit.as_str()
+            } else {
+                code
+            },
         ));
     }
     if let Some(code) = overload_code(v) {
@@ -615,71 +616,6 @@ pub(crate) fn is_model_unsupported(body: &[u8]) -> bool {
         return model_unsupported_code(&v).is_some();
     }
     model_unsupported_message(&String::from_utf8_lossy(body))
-}
-
-#[cfg(test)]
-use crate::usage::StreamObservation;
-
-#[cfg(test)]
-#[derive(Debug, PartialEq)]
-pub(crate) enum EventKind {
-    Preamble,
-    Quota(Outcome, &'static str),
-    Overloaded(String),
-    ModelUnsupported(String),
-    Encrypted(String),
-    Content,
-}
-
-#[cfg(test)]
-impl From<Class> for EventKind {
-    fn from(class: Class) -> Self {
-        match class {
-            Class::Preamble | Class::RateLimits(_) | Class::Created => Self::Preamble,
-            Class::Terminal(Terminal::Quota(o, code)) => Self::Quota(o, code),
-            Class::Terminal(Terminal::Overloaded(code)) => Self::Overloaded(code),
-            Class::Terminal(Terminal::ModelUnsupported(code)) => Self::ModelUnsupported(code),
-            Class::Terminal(Terminal::Encrypted(message)) => Self::Encrypted(message),
-            Class::Output | Class::SoftError | Class::Terminal(_) => Self::Content,
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn event_kind(text: &str) -> EventKind {
-    event_kind_observed(text, None)
-}
-
-#[cfg(test)]
-pub(crate) fn event_kind_observed(
-    text: &str,
-    progress: Option<&mut crate::usage::StreamObservation>,
-) -> EventKind {
-    let classified = classify(None, text);
-    if let (Some(progress), Some(ty)) = (progress, classified.ty.as_deref()) {
-        progress.event(ty);
-    }
-    classified.class.into()
-}
-
-/// Compatibility view for the existing WS session driver.
-#[cfg(test)]
-pub(crate) fn classify_observed(
-    text: &str,
-    progress: &mut crate::usage::StreamObservation,
-) -> (EventKind, bool, Option<Outcome>) {
-    let classified = classify(None, text).ws_view(text);
-    if let Some(ty) = classified.ty.as_deref() {
-        progress.event(ty);
-    }
-    let done = classified.ends_ws_turn();
-    let snapshot = match &classified.class {
-        Class::RateLimits(Some(quota)) => Some(Outcome::Success {
-            quota: Some(quota.clone()),
-        }),
-        _ => None,
-    };
-    (classified.class.into(), done, snapshot)
 }
 
 /// Whether Codex ends the turn on this `error` frame. Mirrors codex-api 0.172.0's WS reader:
@@ -1021,7 +957,6 @@ mod quota_tests {
                 let value = serde_json::from_str(text).unwrap();
                 assert_eq!(quota_event(&value), Some(*code), "{text}");
             }
-            assert_eq!(event_kind(text), EventKind::from(expected), "{text}");
         }
     }
 
@@ -1092,13 +1027,19 @@ mod quota_tests {
             "organization_spend_limit_exceeded",
         ];
         for code in CODES {
-            for ev in [
-                format!(
-                    r#"{{"type":"response.failed","response":{{"error":{{"code":"{code}","message":"x"}}}}}}"#
+            for (ev, terminal) in [
+                (
+                    format!(
+                        r#"{{"type":"response.failed","response":{{"error":{{"code":"{code}","message":"x"}}}}}}"#
+                    ),
+                    Terminal::Failed,
                 ),
-                format!(r#"{{"type":"error","error":{{"code":"{code}","message":"x"}}}}"#),
+                (
+                    format!(r#"{{"type":"error","error":{{"code":"{code}","message":"x"}}}}"#),
+                    Terminal::Error,
+                ),
             ] {
-                assert!(matches!(event_kind(&ev), EventKind::Content), "{ev}");
+                assert_eq!(classify(None, &ev).class, Class::Terminal(terminal), "{ev}");
             }
             let body = format!(r#"{{"error":{{"code":"{code}","message":"x"}}}}"#);
             assert_eq!(overload_body(400, body.as_bytes()), None, "{code}");
@@ -1116,29 +1057,34 @@ mod quota_tests {
         assert!(classified.ends_ws_turn());
 
         for (ev, want) in [
-            (prod, EventKind::ModelUnsupported("model_not_found".into())),
+            (
+                prod,
+                Class::Terminal(Terminal::ModelUnsupported("model_not_found".into())),
+            ),
             (
                 r#"{"type":"response.failed","response":{"error":{"code":"model_not_found","subreason":"model_not_in_accessible_catalog","message":"x"}}}"#,
-                EventKind::ModelUnsupported("model_not_found".into()),
+                Class::Terminal(Terminal::ModelUnsupported("model_not_found".into())),
             ),
             (
                 r#"{"type":"error","status":400,"error":{"subreason":"model_not_in_accessible_catalog","type":"invalid_request_error","message":"x"}}"#,
-                EventKind::ModelUnsupported("model_not_in_accessible_catalog".into()),
+                Class::Terminal(Terminal::ModelUnsupported(
+                    "model_not_in_accessible_catalog".into(),
+                )),
             ),
             (
                 r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","param":"temperature","message":"Unsupported parameter: 'temperature' is not supported with this model."}}"#,
-                EventKind::Content,
+                Class::Terminal(Terminal::Error),
             ),
             (
                 r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"unsupported_value","param":"reasoning.effort","message":"Unsupported value: 'xhigh' is not supported with the 'gpt-5' model."}}"#,
-                EventKind::Content,
+                Class::Terminal(Terminal::Error),
             ),
             (
                 r#"{"type":"response.output_text.delta","delta":"model_not_found"}"#,
-                EventKind::Content,
+                Class::Output,
             ),
         ] {
-            assert_eq!(event_kind(ev), want, "{ev}");
+            assert_eq!(classify(None, ev).class, want, "{ev}");
         }
 
         let o = ciallopa_core::config::UpstreamOpts::default();
@@ -1318,47 +1264,74 @@ mod tests {
     use super::*;
     use crate::ws::frames::replayable;
 
-    fn classify(text: &str) -> (EventKind, bool, Option<Outcome>) {
-        classify_observed(text, &mut StreamObservation::new())
+    fn ws_classify(text: &str) -> Classified<'_> {
+        classify(None, text).ws_view(text)
+    }
+
+    #[test]
+    fn ws_rate_limits_provide_router_snapshot_and_usage_headers() {
+        let classified = ws_classify(
+            r#"{"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"primary":{"used_percent":37,"window_minutes":10080,"reset_after_seconds":3600}},"credits":{"has_credits":true,"unlimited":false,"balance":"50"}}"#,
+        );
+        assert!(!classified.ends_ws_turn());
+        let Class::RateLimits(Some((quota, headers))) = classified.class else {
+            panic!("expected quota data");
+        };
+        assert_eq!(quota.plan.as_deref(), Some("pro"));
+        assert_eq!(quota.primary.unwrap().used_percent, 37.0);
+        assert_eq!(headers["x-codex-credits-balance"], "50");
     }
 
     #[test]
     fn classifies() {
-        let (k, d, _) = classify(
+        let classified = ws_classify(
             r#"{"type":"error","status":429,"error":{"type":"usage_limit_reached","resets_in_seconds":60},"headers":{"x-codex-primary-used-percent":"100"}}"#,
         );
-        assert!(d);
-        match k {
-            EventKind::Quota(
+        assert!(classified.ends_ws_turn());
+        match classified.class {
+            Class::Terminal(Terminal::Quota(
                 Outcome::RateLimited {
                     usage_limit,
                     retry_after,
                     quota,
                 },
                 "usage_limit",
-            ) => {
+            )) => {
                 assert!(usage_limit);
                 assert_eq!(retry_after, Some(Duration::from_secs(60)));
                 assert!(quota.is_some());
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(
-            classify(
-                r#"{"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}"#
-            )
-            .0,
-            EventKind::Quota(_, "usage_limit")
-        ));
-        assert!(classify(r#"{"type":"response.completed"}"#).1);
-        assert_eq!(
-            classify(r#"{"type":"response.created"}"#).0,
-            EventKind::Preamble
-        );
-        assert_eq!(
-            classify(r#"{"type":"response.output_text.delta"}"#).0,
-            EventKind::Content
-        );
+        for (text, expected, done) in [
+            (
+                r#"{"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}"#,
+                Class::Terminal(Terminal::Quota(
+                    Outcome::RateLimited {
+                        retry_after: None,
+                        usage_limit: true,
+                        quota: None,
+                    },
+                    "usage_limit",
+                )),
+                true,
+            ),
+            (
+                r#"{"type":"response.completed"}"#,
+                Class::Terminal(Terminal::Completed),
+                true,
+            ),
+            (r#"{"type":"response.created"}"#, Class::Created, false),
+            (
+                r#"{"type":"response.output_text.delta"}"#,
+                Class::Output,
+                false,
+            ),
+        ] {
+            let classified = ws_classify(text);
+            assert_eq!(classified.class, expected, "{text}");
+            assert_eq!(classified.ends_ws_turn(), done, "{text}");
+        }
         assert!(replayable(r#"{"type":"response.create","input":[]}"#));
     }
 
@@ -1368,53 +1341,49 @@ mod tests {
     #[test]
     fn ws_bookkeeping_and_standalone_overload_keep_their_existing_view() {
         for (text, expected, done) in [
-            (r#"{"type":"keepalive"}"#, EventKind::Content, false),
-            (r#"{"type":"codex.metadata"}"#, EventKind::Content, false),
+            (r#"{"type":"keepalive"}"#, Class::Output, false),
+            (r#"{"type":"codex.metadata"}"#, Class::Output, false),
             (
                 r#"{"type":"responsesapi.websocket_timing"}"#,
-                EventKind::Content,
+                Class::Output,
                 false,
             ),
             (
                 r#"{"type":"codex.response.metadata"}"#,
-                EventKind::Preamble,
+                Class::Preamble,
                 false,
             ),
-            (
-                r#"{"type":"response.metadata"}"#,
-                EventKind::Preamble,
-                false,
-            ),
+            (r#"{"type":"response.metadata"}"#, Class::Preamble, false),
             (
                 r#"{"type":"codex.rate_limits"}"#,
-                EventKind::Preamble,
+                Class::RateLimits(None),
                 false,
             ),
-            (r#"{}"#, EventKind::Content, false),
+            (r#"{}"#, Class::Output, false),
             (
                 r#"{"type":"slow_down","message":"busy"}"#,
-                EventKind::Content,
+                Class::Output,
                 false,
             ),
             (
                 r#"{"type":"service_unavailable_error","code":"server_is_overloaded"}"#,
-                EventKind::Content,
+                Class::Output,
                 false,
             ),
             (
                 r#"{"type":"service_unavailable_error","error":{"code":"server_is_overloaded"}}"#,
-                EventKind::Overloaded("server_is_overloaded".into()),
+                Class::Terminal(Terminal::Overloaded("server_is_overloaded".into())),
                 false,
             ),
             (
                 r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#,
-                EventKind::Overloaded("server_is_overloaded".into()),
+                Class::Terminal(Terminal::Overloaded("server_is_overloaded".into())),
                 true,
             ),
         ] {
-            let (kind, finished, _) = classify(text);
-            assert_eq!(kind, expected, "{text}");
-            assert_eq!(finished, done, "{text}");
+            let classified = ws_classify(text);
+            assert_eq!(classified.class, expected, "{text}");
+            assert_eq!(classified.ends_ws_turn(), done, "{text}");
         }
         let soft = super::classify(None, r#"{"type":"error","error":{"code":"notice"}}"#)
             .ws_view(r#"{"type":"error","error":{"code":"notice"}}"#);
@@ -1455,7 +1424,7 @@ mod tests {
 
     #[test]
     fn error_frame_ends_turn_on_codex_0_172_terminal_codes() {
-        let done = |t: &str| classify(t).1;
+        let done = |t: &str| ws_classify(t).ends_ws_turn();
         let mut wrong = Vec::new();
         for code in CODEX_0_172_TERMINAL_CODES {
             if !codex_terminal_code(code) {
@@ -1510,7 +1479,7 @@ mod tests {
 
     #[test]
     fn error_frame_ends_turn_like_codex() {
-        let done = |t: &str| classify(t).1;
+        let done = |t: &str| ws_classify(t).ends_ws_turn();
         assert!(!done(
             r#"{"type":"error","error":{"code":"some_notice","message":"x"}}"#
         ));
@@ -1568,19 +1537,20 @@ mod tests {
             r#"{"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":45}}"#,
             r#"{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":45}}}"#,
         ] {
-            let (class, terminal, _) = classify(frame);
-            assert!(terminal, "{frame}");
+            let classified = ws_classify(frame);
+            assert!(classified.ends_ws_turn(), "{frame}");
+            let class = classified.class;
             assert!(
                 matches!(
                     class,
-                    EventKind::Quota(
+                    Class::Terminal(Terminal::Quota(
                         Outcome::RateLimited {
                             usage_limit: true,
                             retry_after: Some(d),
                             ..
                         },
                         "usage_limit"
-                    ) if d == Duration::from_secs(45)
+                    )) if d == Duration::from_secs(45)
                 ),
                 "{frame}: {class:?}"
             );

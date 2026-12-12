@@ -1,6 +1,7 @@
 use crate::errors::json_error;
 use axum::response::Response;
 use base64::Engine;
+use ciallopa_core::catalog::ErrorCode;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -28,7 +29,11 @@ pub(super) struct Form {
 }
 
 pub(super) fn bad(msg: &str) -> Response {
-    json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+    json_error(
+        StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidRequestError.as_str(),
+        msg,
+    )
 }
 
 fn sniff_mime(b: &[u8]) -> &'static str {

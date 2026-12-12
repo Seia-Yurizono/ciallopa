@@ -7,6 +7,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_upstream::drain::{Lease, Refused, CUT_FLUSH_MAX};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use std::{
@@ -23,7 +24,10 @@ pub(crate) const BUSY_RETRY_AFTER_SECS: u64 = 3;
 pub(crate) fn refused(reason: Refused) -> Response {
     let (code, message) = match reason {
         Refused::Busy => ("gateway_busy", "Gateway is busy; retry shortly."),
-        Refused::Draining => ("shutdown", "Gateway is shutting down; retry shortly."),
+        Refused::Draining => (
+            ErrorCode::Shutdown.as_str(),
+            "Gateway is shutting down; retry shortly.",
+        ),
     };
     let mut r = crate::errors::json_error(StatusCode::SERVICE_UNAVAILABLE, code, message);
     // Outside the Retry-After filter: set both headers here.

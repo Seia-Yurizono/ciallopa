@@ -4,6 +4,7 @@ use crate::AppState;
 use axum::extract::{FromRequest, Request};
 use axum::response::Response;
 use bytes::Bytes;
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_upstream::drain::BodyPermit;
 use futures::StreamExt;
 use http::StatusCode;
@@ -47,7 +48,7 @@ impl ReqBody {
 fn too_large() -> Response {
     crate::errors::json_error(
         StatusCode::PAYLOAD_TOO_LARGE,
-        "invalid_request_error",
+        ErrorCode::InvalidRequestError.as_str(),
         "Request body is too large.",
     )
 }
@@ -55,7 +56,7 @@ fn too_large() -> Response {
 fn unreadable() -> Response {
     crate::errors::json_error(
         StatusCode::BAD_REQUEST,
-        "invalid_request_error",
+        ErrorCode::InvalidRequestError.as_str(),
         "Failed to read the request body.",
     )
 }

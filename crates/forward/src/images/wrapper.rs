@@ -13,6 +13,7 @@ use crate::{
 use crate::{session_route, AppState};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use ciallopa_core::catalog::ErrorCode;
 use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde_json::{json, Value};
@@ -27,7 +28,7 @@ const EVENT_BYTES: usize = 20 << 20;
 const RESULT_ITEMS: usize = 16;
 // One buffered response or one SSE frame, including escaped metadata, usage and data URLs.
 const OUTPUT_BYTES: usize = 20 << 20;
-const TOO_LARGE: &str = "image_output_too_large";
+const TOO_LARGE: &str = ErrorCode::ImageOutputTooLarge.as_str();
 
 fn sse(event: &str, data: &Value) -> Bytes {
     Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
@@ -107,11 +108,11 @@ pub(super) async fn run(
         "b64_json"
     };
 
+    let tier = crate::usage::request_tier(json_body.as_ref());
     if DIRECT_MODELS.contains(&base_model.as_str()) {
         // (b) direct passthrough to /codex/images/*.
-        let payload = match (&json_body, &form) {
-            (Some(j), _) => {
-                let mut j = j.clone();
+        let payload = match (json_body, &form) {
+            (Some(mut j), _) => {
                 if let Some(o) = j.as_object_mut() {
                     o.insert("model".into(), json!(base_model));
                     if stream {
@@ -140,7 +141,7 @@ pub(super) async fn run(
             route,
             expect_sse: false,
             decode_response: false,
-            tier: crate::usage::request_tier(json_body.as_ref()),
+            tier,
         };
         return match crate::attempt::send_tracked(&st, ob, trk).await {
             Ok(c) => crate::http::pump::stream_back_tracked(&st, c, trk.take(), false, true),
@@ -214,7 +215,7 @@ pub(super) async fn run(
             router: st.router.clone(),
             account: c.account,
             route,
-            tier: crate::usage::request_tier(json_body.as_ref()),
+            tier,
         }),
         ..Default::default()
     };
@@ -296,9 +297,7 @@ impl Collector {
                 None
             }
             Some("codex.rate_limits") => {
-                if let Some(headers) =
-                    ciallopa_routing::parse_quota_event_headers(event.to_string().as_bytes())
-                {
+                if let Some(headers) = ciallopa_routing::parse_quota_event_headers_value(&event) {
                     if let Some(attempt) = &self.attempt {
                         attempt.attribution().quota(&headers);
                     }
@@ -365,7 +364,7 @@ impl Collector {
             } else {
                 fail(
                     trk,
-                    "image_output_missing",
+                    ErrorCode::ImageOutputMissing.as_str(),
                     errors::SRC_STREAM,
                     "upstream completed without image output",
                 );
@@ -423,7 +422,12 @@ impl ImageStep {
             Self::NoImage => (None, json!("upstream did not return image output")),
             Self::Failed { code, message } => (Some(code), message),
             Self::Truncated => {
-                fail(trk, "stream_truncated", errors::SRC_STREAM, TRUNCATED);
+                fail(
+                    trk,
+                    ErrorCode::StreamTruncated.as_str(),
+                    errors::SRC_STREAM,
+                    TRUNCATED,
+                );
                 (
                     None,
                     json!(if stream {
@@ -662,7 +666,7 @@ async fn buffered_images(
             .into_response(),
         Err(error) => {
             fail(trk, error.code, error.source, &error.message);
-            let status = if error.code == "idle_timeout" {
+            let status = if error.code == ErrorCode::IdleTimeout.as_str() {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
                 StatusCode::BAD_GATEWAY
@@ -816,14 +820,14 @@ fn sse_events(
                 None => match tokio::time::timeout(idle, up.next()).await {
                     Err(_) => {
                         return Err(ImageError {
-                            code: "idle_timeout",
+                            code: ErrorCode::IdleTimeout.as_str(),
                             source: errors::SRC_NETWORK,
                             message: "stream idle timeout".into(),
                         })
                     }
                     Ok(Some(Err(e))) => {
                         return Err(ImageError {
-                            code: "stream_read_error",
+                            code: ErrorCode::StreamReadError.as_str(),
                             source: errors::SRC_NETWORK,
                             message: e.to_string(),
                         })

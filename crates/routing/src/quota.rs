@@ -4,12 +4,14 @@
 use ciallopa_core::{
     retry_after::{parse, Format},
     CycleShareBaseline, CycleShareKeyUsage, CycleShareSnapshot, QuotaSnapshot, QuotaWindow,
+    RESET_TOLERANCE_SECS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
 
-const RESET_TOLERANCE_MS: i64 = ciallopa_core::RESET_TOLERANCE_SECS * 1000;
+// Relative reset headers can carry subsecond precision.
+const RESET_TOLERANCE_MS: i64 = RESET_TOLERANCE_SECS * 1000;
 const MAX_ADDITIONAL: usize = 8;
 /// CPA `codexMaxHeaderRetryAfter`.
 pub const MAX_HEADER_RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
@@ -79,7 +81,7 @@ pub(super) fn ms(t: SystemTime) -> i64 {
         .as_millis() as i64
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct CycleShareState {
     pub baseline: CycleShareBaseline,
     pub current_used_pct: f64,
@@ -98,13 +100,15 @@ impl CycleShareState {
         }
     }
 
-    fn advance_cursor(&mut self, at: SystemTime) {
+    fn advance_cursor(&mut self, at: SystemTime) -> bool {
         let at = ms(at);
         if self.baseline.checkpoint_at_ms.is_none_or(|last| at > last) {
             self.baseline.checkpoint_at_ms = Some(at);
             self.baseline.checkpoint_usage_count = 0;
             self.baseline.checkpoint_usage_ids.clear();
+            return true;
         }
+        false
     }
 
     pub fn observe(
@@ -112,7 +116,7 @@ impl CycleShareState {
         window: &QuotaWindow,
         at: SystemTime,
         now: SystemTime,
-    ) {
+    ) -> bool {
         let resets_at_ms = ms(window.resets_at.expect("live window"));
         let window_minutes = window.window_minutes.expect("long window") as u32;
         let pct = window.used_percent;
@@ -133,27 +137,33 @@ impl CycleShareState {
             && window_minutes == old.window_minutes
             && resets_at_ms.saturating_add(RESET_TOLERANCE_MS) < old.resets_at_ms
         {
-            return;
+            return false;
         }
         // Match the usage classifier's five-point threshold. A small correction
         // within the same cycle is not a reset unless usage goes all the way to zero.
-        if !old.fresh_reset
+        let restarted = !old.fresh_reset
             && (old.resets_at_ms <= ms(now)
-                || resets_at_ms > old.resets_at_ms + RESET_TOLERANCE_MS
+                || resets_at_ms > old.resets_at_ms.saturating_add(RESET_TOLERANCE_MS)
                 || cycle.current_used_pct - pct >= 5.0
-                || (cycle.current_used_pct > 0.0 && pct == 0.0))
-        {
+                || (cycle.current_used_pct > 0.0 && pct == 0.0));
+        if restarted {
             *cycle = Self::reset(at);
         }
-        cycle.advance_cursor(at);
+        let advanced = cycle.advance_cursor(at);
         let ledger = &mut cycle.baseline;
+        let changed = restarted
+            || advanced
+            || ledger.window_minutes != window_minutes
+            || ledger.resets_at_ms != resets_at_ms
+            || ledger.fresh_reset
+            || cycle.current_used_pct != pct;
         ledger.window_minutes = window_minutes;
         ledger.resets_at_ms = resets_at_ms;
         ledger.fresh_reset = false;
         cycle.current_used_pct = pct;
         let delta = pct - ledger.high_water_pct;
         if delta <= 0.0 {
-            return;
+            return changed;
         }
         ledger.high_water_pct = pct;
         let total: f64 = ledger.interval_weights.values().sum();
@@ -166,6 +176,7 @@ impl CycleShareState {
             // Headers and WS rate limits can arrive before the completion's usage.
             ledger.pending_pct += delta;
         }
+        true
     }
 
     pub fn record(
@@ -174,9 +185,9 @@ impl CycleShareState {
         weight: f64,
         sent_at: SystemTime,
         request_id: Option<i64>,
-    ) {
+    ) -> bool {
         if weight <= 0.0 || !weight.is_finite() || ms(sent_at) < self.baseline.baseline_started_ms {
-            return;
+            return false;
         }
         self.advance_cursor(sent_at);
         let ledger = &mut self.baseline;
@@ -194,6 +205,7 @@ impl CycleShareState {
         // The next observation can still include this completion's own work.
         *ledger.interval_weights.entry(label.to_owned()).or_default() += weight;
         *ledger.key_credits.entry(label.to_owned()).or_default() += weight;
+        true
     }
 
     fn distributable(&self) -> f64 {
@@ -496,14 +508,25 @@ fn is_quota_header_name(name: &str) -> bool {
 /// CPA `ParseCodexQuotaEventHeaders`: `codex.rate_limits` frames / `error` frames
 /// (with a `headers` object) → synthetic quota headers. `None` for anything else.
 pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
-    if payload.is_empty() {
-        return None;
-    }
     let kind = event_kind(payload);
     if kind == Kind::Other {
         return None;
     }
     let root: Value = serde_json::from_slice(payload).ok()?;
+    quota_event_headers(&root, kind)
+}
+
+/// Extract quota headers from an event whose JSON has already been parsed.
+pub fn parse_quota_event_headers_value(root: &Value) -> Option<HeaderMap> {
+    let kind = match root.get("type")?.as_str()? {
+        "error" => Kind::Error,
+        "codex.rate_limits" => Kind::RateLimits,
+        _ => return None,
+    };
+    quota_event_headers(root, kind)
+}
+
+fn quota_event_headers(root: &Value, kind: Kind) -> Option<HeaderMap> {
     let mut h = HeaderMap::new();
     if kind == Kind::Error {
         let obj = root.get("headers")?.as_object()?;
@@ -519,9 +542,9 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
     let mut has = add_rate_limit(
         &mut h,
         "X-Codex-",
-        first(&root, &["rate_limits", "rateLimit"]),
+        first(root, &["rate_limits", "rateLimit"]),
     );
-    if let Some(add) = first(&root, &["additional_rate_limits", "additionalRateLimits"]) {
+    if let Some(add) = first(root, &["additional_rate_limits", "additionalRateLimits"]) {
         let items: Vec<(String, &Value)> = match add {
             Value::Object(m) => m.iter().map(|(k, v)| (k.trim().to_string(), v)).collect(),
             Value::Array(a) => a
@@ -560,9 +583,9 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
     has |= add_rate_limit(
         &mut h,
         "X-Codex-Code-Review-",
-        first(&root, &["code_review_rate_limits", "codeReviewRateLimits"]),
+        first(root, &["code_review_rate_limits", "codeReviewRateLimits"]),
     );
-    if let Some(c) = first(&root, &["credits"]).filter(|v| v.is_object()) {
+    if let Some(c) = first(root, &["credits"]).filter(|v| v.is_object()) {
         has |= set_from(
             &mut h,
             "X-Codex-Credits-Has-Credits",
@@ -572,7 +595,7 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
         has |= set_from(&mut h, "X-Codex-Credits-Unlimited", c, &["unlimited"]);
         has |= set_from(&mut h, "X-Codex-Credits-Balance", c, &["balance"]);
     }
-    if let Some(p) = first_str(&root, &["plan_type", "planType"]) {
+    if let Some(p) = first_str(root, &["plan_type", "planType"]) {
         if valid_text(&p) {
             has |= set(&mut h, "X-Codex-Plan-Type", &p);
         }
@@ -581,7 +604,7 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
         return None;
     }
     if let Some(a) = first_str(
-        &root,
+        root,
         &[
             "metered_limit_name",
             "meteredLimitName",
@@ -624,7 +647,11 @@ fn usage_limit_objs(body: &Value) -> impl Iterator<Item = &Value> {
 /// Account-level usage-limit errors (`usage_limit_reached`,
 /// `subscription_sharing_usage_limit_exceeded`) in `type` or `code`.
 pub fn is_usage_limit(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body).is_ok_and(|v| usage_limit_objs(&v).next().is_some())
+    serde_json::from_slice::<Value>(body).is_ok_and(|v| is_usage_limit_value(&v))
+}
+
+pub fn is_usage_limit_value(body: &Value) -> bool {
+    usage_limit_objs(body).next().is_some()
 }
 
 /// CPA `parseCodexRetryAfter`: 429 usage_limit body → `resets_at` (if future) else `resets_in_seconds`.
@@ -633,7 +660,11 @@ pub fn parse_codex_retry_after(status: u16, body: &[u8], now: SystemTime) -> Opt
         return None;
     }
     let v: Value = serde_json::from_slice(body).ok()?;
-    for q in usage_limit_objs(&v) {
+    codex_retry_after(&v, now)
+}
+
+fn codex_retry_after(body: &Value, now: SystemTime) -> Option<Duration> {
+    for q in usage_limit_objs(body) {
         let at = q.get("resets_at").map(as_i64).unwrap_or(0);
         if at > 0 {
             if let Some(d) = SystemTime::UNIX_EPOCH
@@ -665,6 +696,15 @@ pub fn header_retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Durati
 /// Body reset time first, then `Retry-After` header (CPA `withCodexRetryAfterHeader`).
 pub fn retry_after_for_429(headers: &HeaderMap, body: &[u8], now: SystemTime) -> Option<Duration> {
     parse_codex_retry_after(429, body, now).or_else(|| header_retry_after(headers, now))
+}
+
+/// Read 429 retry advice from a parsed event.
+pub fn retry_after_for_429_value(
+    headers: &HeaderMap,
+    body: &Value,
+    now: SystemTime,
+) -> Option<Duration> {
+    codex_retry_after(body, now).or_else(|| header_retry_after(headers, now))
 }
 
 /// CPA `isCloudflareChallengeErrorMessage` (callers: only for status < 500).

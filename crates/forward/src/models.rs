@@ -7,6 +7,7 @@ use axum::extract::{OriginalUri, State};
 use axum::response::Response;
 use axum::Extension;
 use bytes::Bytes;
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_core::AccountId;
 use futures::{stream, StreamExt};
 use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, COOKIE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH};
@@ -136,7 +137,7 @@ async fn fetch_headers(
         let (client, via_proxy) = st
             .upstream
             .http_for_attempt(id)
-            .map_err(|_| FetchFailure::Other("transport"))?;
+            .map_err(|_| FetchFailure::Other(ErrorCode::Transport.as_str()))?;
         let mut h = upstream_headers(headers, &creds);
         if let Some(cookie) = st.upstream.cookie_header(id, url) {
             h.insert(COOKIE, cookie);
@@ -171,14 +172,14 @@ async fn fetch(
     let deadline = tokio::time::Instant::now() + timeout;
     let resp = tokio::time::timeout_at(deadline, fetch_headers(st, id, url, headers))
         .await
-        .map_err(|_| FetchFailure::Other("header_timeout"))??;
+        .map_err(|_| FetchFailure::Other(ErrorCode::HeaderTimeout.as_str()))??;
     if resp.status() != StatusCode::OK {
         return Err(FetchFailure::Status(resp.status()));
     }
     let h = resp.headers().clone();
     let plan = ciallopa_routing::parse_plan(&h);
-    let resp =
-        response_body::prepare(resp).map_err(|_| FetchFailure::Other("response_decode_error"))?;
+    let resp = response_body::prepare(resp)
+        .map_err(|_| FetchFailure::Other(ErrorCode::ResponseDecodeError.as_str()))?;
     let body = read_body(
         resp,
         MODELS_BODY_LIMIT,
@@ -352,9 +353,9 @@ pub(crate) async fn handler(
         .collect();
     if candidates.is_empty() {
         let code = if accounts.is_empty() {
-            "no_account"
+            ErrorCode::NoAccount.as_str()
         } else {
-            "no_usable_account"
+            ErrorCode::NoUsableAccount.as_str()
         };
         errors::warn_unroutable(code, accounts.len());
         return errors::local(

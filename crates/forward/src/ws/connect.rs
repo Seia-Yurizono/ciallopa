@@ -3,6 +3,7 @@ use crate::headers::upstream_headers;
 use crate::usage::{quota_obs, Tracker};
 use crate::{errors, AppState};
 use axum::response::Response;
+use ciallopa_core::catalog::ErrorCode;
 use ciallopa_core::{AccountId, Credentials, RouteRequest};
 use ciallopa_upstream::ws::handshake_status;
 use ciallopa_upstream::UpstreamWs;
@@ -149,8 +150,12 @@ impl Transport for WsTransport<'_> {
                     }
                 } else {
                     let code = match &e {
-                        ciallopa_upstream::UpstreamError::Proxy(_) => "proxy_connect",
-                        ciallopa_upstream::UpstreamError::ProxyTimeout(_) => "proxy_timeout",
+                        ciallopa_upstream::UpstreamError::Proxy(_) => {
+                            ErrorCode::ProxyConnect.as_str()
+                        }
+                        ciallopa_upstream::UpstreamError::ProxyTimeout(_) => {
+                            ErrorCode::ProxyTimeout.as_str()
+                        }
                         _ => errors::ws_connect_code(&e),
                     };
                     Dialed::Transport {

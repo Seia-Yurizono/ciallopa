@@ -15,6 +15,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::response::Response;
 use bytes::Bytes;
+use ciallopa_core::catalog::ErrorCode;
 use http::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use serde_json::Value;
@@ -115,7 +116,7 @@ impl HttpBody for RecordedBody {
                     this.body.is_end_stream().then_some(End::Completed)
                 }
                 Poll::Ready(Some(Err(e))) => Some(End::Failed {
-                    code: "stream_read_error".into(),
+                    code: ErrorCode::StreamReadError.as_str().into(),
                     source: errors::SRC_NETWORK,
                     message: Some(format!("response body error: {e}")),
                 }),

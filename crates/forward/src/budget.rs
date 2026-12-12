@@ -28,3 +28,38 @@ impl PreparationBudget {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use ciallopa_core::catalog::ErrorCode;
+    use tokio::time::{sleep, Instant};
+
+    #[tokio::test(start_paused = true)]
+    async fn preparation_budget_charges_each_attempt_and_stops_at_the_remaining_deadline() {
+        let start = Instant::now();
+        let mut budget = PreparationBudget::new(Duration::from_secs(10));
+        budget.run(sleep(Duration::from_secs(3))).await.unwrap();
+        budget.run(sleep(Duration::from_secs(4))).await.unwrap();
+
+        let timeout = budget.run(sleep(Duration::from_secs(5))).await.unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            timeout
+                .extensions()
+                .get::<crate::errors::ErrMeta>()
+                .unwrap()
+                .code,
+            ErrorCode::PreparationTimeout.as_str()
+        );
+
+        let timeout = budget
+            .run(async { panic!("exhausted budget polled a new attempt") })
+            .await
+            .unwrap_err();
+        assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+}
