@@ -18,11 +18,8 @@ Retain every manifest referenced by those images, recursively, including the run
 of each platform of a multi-arch index, SBOM and provenance manifests. These may still appear as untagged in GitHub.
 GitHub deletes package versions rather than individual tag aliases, so all aliases attached
 to a retained digest survive. No cleanup is attempted if no tagged image exists or a retained
-manifest cannot be read. The current release publish job (which tags the multi-arch index) and cleanup share a
-concurrency group, so those workflow versions cannot modify the package concurrently. The published `v0.1.0`
-commit (`56ece6c`) predates that lock: rerunning its old release workflow does not inherit
-the current protection. Before such a rebuild, pause cleanup triggers and wait for any running
-cleanup to finish; avoid manual cleanup until publication is done, then restore the triggers.
+manifest cannot be read. The release publish job and cleanup share a concurrency group
+so they cannot modify the package concurrently.
 External publishers must also coordinate with cleanup. Its snapshot check before deletion
 does not make an uncoordinated upload atomic.
 

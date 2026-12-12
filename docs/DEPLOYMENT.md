@@ -41,8 +41,8 @@ host account. Run it as a non-root account.
 Use exact release tags or a registry digest for controlled upgrades. A Git tag `vX.Y.Z`
 publishes image tag `X.Y.Z`; the [Compose example](../packaging/docker/compose.yaml) pins
 the version of its source checkout. Update that image tag before pulling and recreating.
-The `latest` alias follows successful tagged builds, including prereleases.
-Only stable releases move the corresponding `major.minor` alias.
+Only stable releases update `latest` and the corresponding `major.minor` alias.
+Prereleases publish only their exact version tag.
 Keep the previous image locally, save it as an offline archive, and retain its image
 ID/digest plus a pre-upgrade data backup for rollback. A digest does not keep a deleted
 registry version pullable, and an image rollback alone does not reverse a data migration.
