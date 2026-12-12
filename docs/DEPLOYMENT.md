@@ -22,7 +22,7 @@ image user is `65532:65532`; the Compose example overrides it so files remain ow
 host account. Run it as a non-root account.
 
 - Mount the **config directory**, not just `config.toml`: settings saves use atomic rename,
-  with a backup and audit file beside the config.
+  with a backup beside the config.
 - Keep data on a local filesystem. Accounts, usage SQLite, prices and learned client metadata
   live under `data/` with the default configuration. Include any custom paths in backups.
 - Keep the root filesystem read-only, drop capabilities and retain `no-new-privileges`.
@@ -33,7 +33,7 @@ host account. Run it as a non-root account.
   gateway port. Set streaming response buffering and idle timeouts deliberately, and support
   WebSocket upgrades; measure first-token latency through the complete proxy chain.
 - The bounded `json-file` log rotation in Compose covers container stdout/stderr. It does not
-  rotate the config audit file or bound the usage database. Configure usage retention and
+  bound the usage database. Configure usage retention and
   monitor the filesystem containing both mounts.
 
 ## Image tags and upgrades
@@ -113,9 +113,9 @@ through the response body; a WebSocket turn holds one until its terminal event, 
 WebSocket holds none. At capacity HTTP receives 503 `gateway_busy` and `Retry-After: 3` before
 its body is read; a WS turn gets the same error as a frame and the connection stays open. There is no queue;
 health, admin and usage queries remain outside this limit. `0` disables rejection while
-continuing to count occupancy. This is a conservative guard, not a measured capacity or memory
+continuing to count active work. This is a conservative guard, not a measured capacity or memory
 guarantee: body sizes, stream buffers and idle connections still matter. Observe current
-occupancy in the overview, then measure representative traffic before increasing it or
+usage under 设置 → 运行状态, then measure representative traffic before increasing it or
 choosing a container memory limit. See [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Self-check: `ciallopa doctor`

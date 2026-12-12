@@ -1,7 +1,7 @@
 # Usage log (per-request records)
 
-Status: implemented on branch `usage-log` (crate `crates/usage`). Benchmarks with fake data:
-`crates/usage/examples/usage_bench.rs`.
+The [usage crate](../crates/usage) records local traffic. See [PERFORMANCE.md](PERFORMANCE.md)
+for measurements with synthetic data.
 
 Current metric definitions, exact record lookup and pagination are described in [METRICS.md](METRICS.md).
 
@@ -38,9 +38,7 @@ writer OS thread "usage-writer":  recv first msg → collect until batch_size or
   byte substrings. A later normally sized terminal event restores its actual outcome;
   actual transport errors and client cancellation retain their own classifications.
   This is not strict validation of arbitrarily large events, and no missing tokens are reconstructed.
-- SQLite via `rusqlite 0.39` (bundled SQLite, `libsqlite3-sys 0.37.0` = same as codex-rs).
-  Not on the network path; `scripts/lock-check.sh` allowlists only `rusqlite` and its pure-Rust
-  helpers, the TLS/h2/WS stack is unchanged.
+- The recorder uses bundled SQLite through `rusqlite` on a dedicated writer thread.
 - PRAGMAs: `journal_mode=WAL`, `synchronous=NORMAL` (no fsync per commit; a power loss can
   lose recent committed rows while SQLite maintains transaction consistency), `busy_timeout=5s`.
   File mode 0600.
@@ -91,8 +89,8 @@ gets 502 (504 only for `idle_timeout`).
 | `account` / `first_account` | final selected account; first selected account only when failover changed it. HTTP and initial WS handshake cancellation before headers retain the selected candidate, even if credential acquisition or the network attempt has not completed; null when none was selected. Successful WS handshakes add no separate business row |
 | `model`, `effort` | from body / `response.create` (`reasoning.effort`) |
 | `transport` | 1 sse, 2 ws, 3 http (ordinary JSON/non-stream; Images follows its actual reply) |
-| `endpoint` | `responses`, `compact`, `images`, `prewarm` (Codex WS `response.create` with `generate:false`). The panel shows prewarm greyed with a 预热 badge. For prewarm summary filters, see [API](#api-behind-the-same-client-key). |
-| `status` | recorded HTTP response status (WS turn: 200 or the status of a local error frame); 0 when no status was recorded, such as cancellation before response headers. UI shows “–” / “未记录 HTTP 状态” for 0 |
+| `endpoint` | `responses`, `compact`, `images`, `prewarm` (Codex WS `response.create` with `generate:false`). For prewarm summary filters, see [API](#api-behind-the-same-client-key). |
+| `status` | recorded HTTP response status (WS turn: 200 or the status of a local error frame); 0 when no status was recorded, such as cancellation before response headers. |
 | `error` | error code, NULL = ok. Upstream HTTP errors keep the upstream's own `error.code` / `error.type` (e.g. `server_is_overloaded`, `invalid_prompt`, `usage_limit_reached`), else `http_<status>`. Local / network / stream codes: see [Error sources](#error-sources). |
 | `err_source` | v9: `client`, `local`, `network`, `upstream` or `stream` (NULL = ok) |
 | `up_status` | v9: last upstream HTTP status of the request; differs from `status` when the client got a local error (e.g. upstream 503 then no account left) |
@@ -110,13 +108,10 @@ gets 502 (504 only for `idle_timeout`).
 | `key` | **label** of the client key that made the request (`[[api_keys]] label`, or `key-<sha256[..8]>` for plain keys). The raw key is never stored. |
 | `instance` | `instance_id` of the ciallopa that wrote the row (default: hostname) |
 | `plan`, `p_pct`, `p_reset`, `s_pct`, `s_reset` | upstream quota snapshot for the recorded attempt. HTTP uses response headers and can update them from SSE `codex.rate_limits` events. WS turns use `codex.rate_limits` frames. Successful WS handshakes can write a separate `quota_obs` row. A window without `window-minutes` whose reset is "now" (free plan's empty secondary) is treated as absent. |
-Timing starts at different points: Responses excludes Body reading and the initial JSON
-inspection; Images excludes Body extraction but includes subsequent parsing; WS starts at
-the turn, while a failed WS handshake includes its credential/connect/retry wait. These
-are not uniform full-ingress latency measurements. Legacy per-record `tps` is computed at query time as
-`1000 × out_tok / (duration_ms − (ttft_ms or 0))`, in token/s; nonpositive output or generation
-time gives null. The current UI uses the stricter `generation_tps` sample rules described in
-[METRICS.md](METRICS.md), not an average of this legacy row value.
+
+HTTP timings start at forwarding ingress. WebSocket timings start at the turn or,
+for a failed handshake, at handshake ingress. See [METRICS.md](METRICS.md) for sample
+rules and differences in older records.
 
 Not recorded: `/models`, `/wham/*` and other passthrough, WS handshakes that succeed (only turns).
 
@@ -153,19 +148,15 @@ exhaustion is counted as a failure yet charted apart from real faults:
 `all_quota_exhausted` is `quota` with source `local`).
 
 Key share or full-window rejections are recorded as `local / key_account_cap`. The client
-sees 429 `api_key_spend_limit_exceeded` without retry advice. The request detail links to
-`/ui/keys`, where admins can inspect or change the share. Query
+sees 429 `api_key_spend_limit_exceeded` without retry advice. Admins can inspect or change
+the share at `/ui/accounts?tab=keys`. Query
 `/usage/v1/summary?group=key&error=key_account_cap&exclude_prewarm=false` for per-key block
 counts including WS prewarm.
 
-Panel labels: `quota` 额度用尽, `rate_limit` 限流, `request` 请求内容, `upstream` 上游错误, `network` 网络,
-`stream` 流中断, `local` 本地, `other` 其他. `first_quota_reset` is shown as 额度用尽 like the
-other quota codes; the code itself stays in the record.
-
 Rates (business requests: prewarm, and nothing else, is left out of the denominator):
-- **failure rate** (`failures / count`): every failure class; cancellations, unknown outcomes and
-  refusals are not failures. Refusals are not requests at all (no row in `requests`), so they
-  are in neither side and are reported apart (`refusals`).
+- **Failure rate** (`failures / count`) covers every failure class. Cancellations and unknown
+  outcomes do not add failures. Admission limits can reject work before a request row exists.
+  See `GET /admin/v1/runtime` for process counters.
 - **upstream failure rate** (`upstream_failures / count`, field `upstream_failure_rate`):
   failures whose `err_source` is `upstream`, i.e. an error HTTP response from the upstream,
   including upstream quota and rate-limit 429s. Local (including the locally synthesized
@@ -420,90 +411,28 @@ the rejected attempt even when no other account could be tried.
   `password`/`secret`/`session` values (JSON keys and `k=v` / `k: v` text) and e-mail
   addresses become `[REDACTED…]`.
 - Purged with the same `retention_days` cutoff as `requests`.
-- `/ui`: the error column shows a colored source badge (`客户端` / `ciallopa` / `网络` /
-  `上游 <status>` / `流内`) and the code; the status column shows `502←上游 503` when the client
-  status differs from the last upstream one. The status chip is green for a 2xx success, amber
-  for 429, orange-red for other 4xx failures and red with an outline for 5xx; cancelled,
-  unknown-outcome and prewarm rows stay neutral (the code and its tooltip carry the meaning,
-  colour only reinforces it). Filters: problem chips and causes (see *Request problems*), account,
-  model and key; source, code, errors only and retried/switched only under 更多. Clicking a row
-  opens the detail panel with a 结论 block, the attempt timeline, upstream request id, headers
-  and body (copy button).
+- See [UI.md](UI.md) for the request list, filters and detail view.
 - `GET /usage/v1/records` filters: `source=upstream,network` (comma list), `error=<code>`,
   `retried=1`.
 
 ## Schema
-```sql
-CREATE TABLE labels(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);  -- interned strings
-CREATE TABLE threads(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); -- v16, session ids
-CREATE TABLE requests(
-  id INTEGER PRIMARY KEY, account INTEGER, first_account INTEGER, model INTEGER, effort INTEGER,
-  transport INTEGER NOT NULL, endpoint INTEGER, status INTEGER NOT NULL, error INTEGER,
-  retries INTEGER NOT NULL, switches INTEGER NOT NULL, ttft_ms INTEGER, duration_ms INTEGER NOT NULL,
-  in_tok INTEGER, out_tok INTEGER, cached_tok INTEGER, reasoning_tok INTEGER,
-  key INTEGER, instance INTEGER, plan INTEGER,                -- labels.id
-  p_pct REAL, p_reset INTEGER, s_pct REAL, s_reset INTEGER,
-  tier INTEGER, cw_tok INTEGER, thread INTEGER, turn TEXT,    -- v3
-  req_tier INTEGER, resp_model INTEGER, resp_effort INTEGER,  -- v5
-  incomplete INTEGER,                                         -- v7
-  err_source INTEGER, up_status INTEGER,                      -- v9
-  attempt_at_ms INTEGER);                                     -- v24
-CREATE INDEX requests_thread ON requests(thread) WHERE thread IS NOT NULL;
-CREATE INDEX requests_account ON requests(account); -- v17; rowid already carries id
--- quota changes from requests, plus standalone observations
-CREATE TABLE quota_obs(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, instance INTEGER,
-  plan INTEGER, p_pct REAL, p_reset INTEGER, p_win INTEGER, s_pct REAL, s_reset INTEGER, s_win INTEGER,
-  cards INTEGER,                                  -- v15, available reset-card count when known
-  cr_flags INTEGER, cr_balance REAL,              -- v19, 点数: 1 has, 2 unlimited, 4 overage reached, 8 spend control
-  attempt_at_ms INTEGER);                        -- v24
-CREATE INDEX quota_obs_account ON quota_obs(account, id);
--- v15: reset events and per-cycle capacity / API-cost estimates
-CREATE TABLE quota_reset_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL, window TEXT NOT NULL,
-  kind TEXT NOT NULL, at_ms INTEGER NOT NULL, obs_id INTEGER NOT NULL,
-  prev_pct REAL, next_pct REAL, prev_reset INTEGER, next_reset INTEGER,
-  prev_cards INTEGER, next_cards INTEGER, card_source TEXT, cycle_id INTEGER,
-  UNIQUE(account, window, obs_id));
-CREATE INDEX quota_reset_events_acct ON quota_reset_events(account, at_ms);
-CREATE TABLE quota_cycle_estimates (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL, window TEXT NOT NULL,
-  started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL, ended_obs_id INTEGER NOT NULL,
-  cycle_reset_at INTEGER, close_kind TEXT NOT NULL,
-  capacity_credits REAL, capacity_lo REAL, capacity_hi REAL, delta_pct REAL,
-  credits_used REAL, api_cost_usd REAL, requests INTEGER, snapshots INTEGER, -- api_cost_usd: 额度 only (v20)
-  coverage_gap INTEGER NOT NULL DEFAULT 0, confidence TEXT NOT NULL, card_source TEXT,
-  over_credits REAL, over_api_usd REAL,           -- v19, 点数 spent after the window was full
-  UNIQUE(account, window, ended_obs_id));
-CREATE INDEX quota_cycle_estimates_acct ON quota_cycle_estimates(account, ended_ms);
--- v19: manual estimate resets (soft; undo = undone_ms), grp shared by an "all windows" reset
-CREATE TABLE quota_est_epochs(id INTEGER PRIMARY KEY AUTOINCREMENT, grp INTEGER NOT NULL,
-  account INTEGER NOT NULL, window TEXT NOT NULL, from_id INTEGER NOT NULL,
-  created_ms INTEGER NOT NULL, by_key TEXT, undone_ms INTEGER);
--- failed requests, plus retried / switched successes; id = requests.id
-CREATE TABLE error_detail(id INTEGER PRIMARY KEY, message TEXT, body TEXT,
-  body_len INTEGER NOT NULL, truncated INTEGER NOT NULL, headers TEXT NOT NULL,
-  up_req_id TEXT, attempts TEXT);                             -- v9
--- v10: requests refused by a local limit, one row per minute and group (label columns: labels.id or 0)
-CREATE TABLE refusals(minute INTEGER NOT NULL, reason INTEGER NOT NULL, transport INTEGER NOT NULL,
-  key INTEGER NOT NULL, route INTEGER NOT NULL, ua INTEGER NOT NULL, model INTEGER NOT NULL,
-  account INTEGER NOT NULL, instance INTEGER NOT NULL, lim INTEGER NOT NULL,
-  count INTEGER NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
-  max_inflight INTEGER NOT NULL, max_ws INTEGER NOT NULL, max_buffered INTEGER NOT NULL,
-  max_bytes INTEGER, sum_bytes INTEGER,
-  PRIMARY KEY(minute, reason, transport, key, route, ua, model, account, instance, lim));
--- v11: process occupancy, one row per minute and instance (labels.id or 0)
-CREATE TABLE occupancy(minute INTEGER NOT NULL, instance INTEGER NOT NULL, samples INTEGER NOT NULL,
-  inflight_sum INTEGER NOT NULL, inflight_peak INTEGER NOT NULL, ws_sum INTEGER NOT NULL,
-  ws_peak INTEGER NOT NULL, buffered_sum INTEGER NOT NULL, buffered_peak INTEGER NOT NULL,
-  lim_inflight INTEGER NOT NULL, lim_ws INTEGER NOT NULL, lim_buffered INTEGER NOT NULL,
-  PRIMARY KEY(minute, instance));
-```
-- Schema is at `user_version = 24`. Opening an older file upgrades it in place. v24 adds
-  nullable `attempt_at_ms` to `requests` and `quota_obs` for HTTP, Images and WS attempts,
-  WS upgrade observations and manual or automatic `/wham/usage` syncs. For legacy NULL
-  rows, cycle-share replay estimates send time from the id's start time plus the recorded
-  send offset or preparation time when available. Standalone legacy observations use the
-  time in their id.
+
+[The schema and migration](../crates/usage/src/schema.rs) define `user_version = 25`.
+An empty file starts at v25. Existing databases must be v24 (v0.8.4) or v25.
+Upgrade older databases with v0.8.4 first. Back up the database and ensure all account
+files are present and readable before the first start.
+
+The v24 upgrade backfills `outcome`, `cause`, hourly aggregates and cycle revisions.
+Before restoring the router or binding the listener, the server checks `kv.alias_key`.
+With the legacy key it reconstructs aliases for currently loaded account IDs and restores
+the matching labels, reset receipts and account keys in `cycle_share_state_v2` and
+`cycle_share_baselines_v1`. A single immediate transaction commits those changes and
+removes the key. A failure aborts startup and leaves the key for retry. An account absent
+at that start cannot be resolved later from its old alias alone.
+
+- `attempt_at_ms` records the upstream attempt start. For older NULL values, replay uses
+  the request ID time plus the available send offset or preparation time. Standalone
+  observations fall back to the time encoded in the ID.
 - Request-linked `quota_obs` rows are written when quota changes (for example, used %, window
   length or plan changes, or a reset time moves by more than 120 s). WS upgrade observations
   and `/wham/usage` snapshots have their own rows. Within an attempt, partial quota updates
@@ -515,61 +444,17 @@ CREATE TABLE occupancy(minute INTEGER NOT NULL, instance INTEGER NOT NULL, sampl
   `requests_account(account)` index keeps quota/cycle scans proportional to one account,
   including request-id ranges and ordering through the implicit rowid.
   Time ranges and retention still use the ordered request id. Other strings live in `labels`;
-  sessions live in `threads`. Retention removes orphan dictionary entries after the final chunk.
-  The writer caches at most 10,000 labels and does not cache session names.
-- Usage reads share four reusable read-only connections. Each call uses one transaction;
-  records/counts and current/previous summaries with refusals each share one snapshot.
-  Excess queries wait for a read permit. Reset writes and synchronous startup/shutdown KV calls
-  use separate non-migrating write connections; async KV reads can use the read pool.
-
-## Refusals (local limits)
-Capacity refusals at admission are counted in memory and merged into `refusals`, one
-row per minute and group.
-
-- `reason`: `inflight` (`max_inflight_requests`, 503 `gateway_busy`; over `ws` a refused turn, not a handshake), `ws` (WebSocket connection
-  cap), `body` (buffered request body budget), `ws_msg` (buffered WebSocket message budget).
-- Group: reason, transport (`http`/`ws`), client key, route (client path without query, ids
-  collapsed), User-Agent, instance, limit in effect, and model/account (known only for WebSocket turns: `ws_msg`, and `inflight` over `ws`).
-- Per row: `count`, `first_ms`/`last_ms`, and the highest occupancy seen at a refusal
-  (`max_inflight`, `max_ws`, `max_buffered`), plus `max_bytes`/`sum_bytes` for body kinds. This is
-  the context needed to tune a limit: a refusal at `64 / 64` means 64 HTTP requests and running
-  WS turns at once (idle WebSockets hold no inflight slot; they count only in `max_ws`).
-- The usage writer flushes the counters every 5 s, at shutdown and on an explicit flush; a
-  failed write keeps the counters for the next flush. Rows follow `retention_days` like requests.
-  With `[usage] enabled = false` nothing is stored; the process-lifetime counters in
-  `GET /admin/v1/config` → `runtime.rejected_by` still work.
-- Refusals while draining (shutdown) are not counted: the client is told to retry elsewhere.
-- Exempt from the inflight cap (GET only): `/v1/models`, `/backend-api/codex/models`,
-  `/backend-api/wham/usage`, `/api/codex/usage`. They are cheap and Codex polls them; refusing
-  them made the client look broken while the cap was full.
-- Logs: at most one WARN per reason per minute, carrying `refused=<n>` (refusals since the
-  previous line). Counting log lines (`grep -c`) therefore undercounts; sum `refused` or use the API.
-
-## Occupancy history
-How full the local limits were over time, so a limit can be tuned from history rather than
-from the moment of a refusal:
-- About once a second the process samples the counters behind `max_inflight_requests` (HTTP
-  requests plus running WebSocket turns), `ws_max_connections` and `max_buffered_body_mb`, plus
-  the **exact peak since the previous sample** (tracked on every increment, so a burst that
-  starts and ends between two samples still shows), and the limits in effect.
-- Samples are summed in memory per minute (atomic reads plus a short mutex; no I/O on the
-  proxy path). The usage writer stores each minute once it is complete, so about one write
-  per minute and instance; shutdown and an explicit flush also store the current minute
-  (later samples merge into the same row). Memory holds at most a day of unstored minutes.
-- Per row: `samples` (≈ seconds the process ran in that minute), sums for averages
-  (`*_sum / samples`), exact peaks, and the latest limits (`0` = unlimited). Several
-  instances sharing one database each write their own rows.
-- Rows follow `retention_days`. With `[usage] enabled = false` nothing is sampled.
+  sessions live in `threads`. The writer caches at most 10,000 labels.
+- Usage queries share a read-only connection pool. Each read transaction has its own
+  snapshot. Current and previous summaries are separate reads. Reset writes and startup
+  key/value operations use separate write connections.
 
 ## Retention
 - `retention_days` (default 90; `0` = keep forever, no purge at all). Error details follow the
   same cutoff. The writer purges at startup and then hourly, in
   chunks of 20 000 rows per transaction (~20 ms each) so a large backlog never stalls inserts.
-- Freed pages are reused; the file does not shrink (no VACUUM). Steady-state size ≈
-  rows-per-retention-window × 51 B.
-- **No hourly rollup** (decision from the benchmark): a 30-day summary over 1M rows takes
-  ~0.4 s, 24 h over 10M rows ~0.13 s. Revisit (hourly rollup with histogram buckets) only if
-  real data exceeds ~5M rows per retention window.
+- SQLite reuses freed pages. Purge removes hourly aggregates for expired hours and
+  rebuilds the partially retained hour from its remaining requests.
 
 ## Failure modes
 | failure | effect |
@@ -584,21 +469,16 @@ from the moment of a refusal:
 Scope filters include `account=`, `model=`, `key=<label>` and `instance=`.
 The account match is exact and case-sensitive. `model`, key **label**
 (not the secret key), and `instance` match literal substrings after Unicode lowercase
-conversion, like the dashboard suggestions (`toLowerCase().includes()`). All supplied conditions are ANDed. Selecting a complete name
-still means contains: `model=gpt-5.6-terra` also matches `gpt-5.6-terra-plus`.
+conversion. All supplied filters must match. Set `exact_model=1`, `exact_key=1` or
+`exact_instance=1` to select a complete label.
 
 The usage database and session affinity file store account IDs as supplied, which can include
 email addresses. Protect these files and their backups. `log.redact_emails` controls log output.
-Earlier rows and checkpoints stored under aliases stay separate from the current account IDs.
 
-Admin keys see the stored account ID. For other keys, the server returns `acct_` followed by
-the first eight hexadecimal digits of the account ID's SHA-256 digest. Those keys may filter
-by the masked ID of a configured account. Raw or unknown IDs return HTTP 400.
-
-The same scope applies to records/counts, summary totals/groups/trend buckets, and key/instance
-refusal totals/rows/buckets. Occupancy history uses the same instance matching; account/model
-filters do not apply to refusals or occupancy. Thread-id resolution and exact internal label
-lookups are unchanged.
+Admin keys see stored account IDs. Other keys see `acct_` followed by the first eight lowercase
+hex digits of HMAC-SHA256 over the ID. The server generates a random 32-byte key in memory
+at startup and never persists it. Fetch fresh IDs after a restart. Filters accept only a
+configured account's current masked ID for non-admin callers. Raw or unknown IDs return HTTP 400.
 
 `%`, `_` and backslash are ordinary characters, not SQL wildcards (URL-encode parameter values,
 e.g. `key=%25` searches for a literal `%`). Unicode lowercase is locale-independent, using
@@ -618,7 +498,7 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
   every aggregate. Omitted, empty, `0` or `false` includes them in token and cost totals.
   Ordinary request counts, failures and latency still exclude prewarm. With
   `error=key_account_cap`, including prewarm also counts those rejections in the filtered
-  summary's `count` and `failures`. The dashboard sends `1` unless 「含预热」 is ticked.
+  summary's `count` and `failures`.
   `GET /admin/v1/accounts` excludes prewarm rows from `usage_24h` by default.
   Pass `?include_prewarm=1` to include their tokens and cost.
 - `GET /usage/v1/scope-values` → `{"model":[…],"key":[…],"instance":[…],"rows_scanned_max":200000,"cache_secs":60}`;
@@ -641,90 +521,45 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
   another `outcome` matches nothing; an unknown class → 400). Each row also has `problem`
   (`error` | `unfinished` | null), `cause`, `upstream_fault`, `rescued` and `next` (see
   *Request problems*). `problem=all|error|upstream|unfinished` with an optional
-  `cause=<cause>` filters by those buckets (`problem=refused`, an unknown value or a cause
-  without a problem → 400; refusals are in `/usage/v1/refusals?reason=`).
+  `cause=<cause>` filters by those buckets. Unknown values or a cause without a problem return 400.
   `thread=<id>` keeps one Codex session (thread id): the full id, or a fragment of at least 8
   chars of `[A-Za-z0-9-]` found anywhere in the id (ASCII case-insensitive; a leading `…` is
   ignored). It composes with the time range and every other filter. The reply then carries
   `"thread"`: the resolved full id (the input itself when no session has it, which matches
   nothing). A fragment shared by several sessions → 400; UUIDv7 ids of one minute share their
   leading chars, so prefer the tail.
-- `GET /usage/v1/records/counts?<same filters>` → `{all, error, upstream, unfinished, refused,
-  causes:{error:{quota, rate_limit, request, upstream, network, gateway, stream}, upstream:{unrescued,
-  rescued}, unfinished:{client_closed, reconnect, truncated, content_filter, unconfirmed}, refused:{inflight, ws, body,
-  ws_msg}}}`. `problem`, `cause` and paging are ignored. `refused` (and `causes.refused`)
-  covers the same range, key and instance from the refusals table, and is null when an
-  account, model, `thread` or another request-only filter is set.
+- `GET /usage/v1/records/counts?<same filters>` returns `all`, `error`, `upstream`,
+  `unfinished` and their `causes`. Counts ignore problem, cause and paging filters.
 - `GET /usage/v1/records/{request_id}` → `{record: …}` for a preserved success, failure or prewarm.
   It does not require captured error detail. Returns 404 if the record is absent and 400 for an invalid ID.
 - `GET /usage/v1/records/{request_id}/detail` → `{request_id, ts_ms, message, body, body_len,
   truncated, headers:{…}}` (404 if none, 400 if the id is not 16 hex chars). See *Error details*.
-- `GET /usage/v1/records/{request_id}/observation` → `{request_id, ts_ms, up_first_text_ms, …}`
-  (404 if none, 400 for an invalid id). See *Gateway downstream observation*.
+- `GET /usage/v1/records/{request_id}/observation` returns phase timings and IDs
+  (404 if absent, 400 for an invalid ID). See [Gateway observation](#gateway-observation).
 - `GET /usage/v1/summary?range=24h&group=key,instance&<filters>` (or `7d`, `30m`, …; or
-  `from=<ms>&to=<ms>`). `group` = comma list of `account,model,key,instance,effort,transport,endpoint,tier,response_model,error,err_source`
-  (default `account,model`; unknown → 400)
-  → `{"summary":{"group_by":[…],"total":{…},"groups":[{group:{key:…,instance:…}, count, errors, error_rate,
-  failures, failure_classes:{quota, rate_limit, …}, upstream_failures, upstream_failure_rate, retried, switched,
-  downgraded, ttft_p50_ms, ttft_p90_ms, ttft_p99_ms, duration_p50_ms, duration_p90_ms, duration_p99_ms,
-  stream_ttft_p50_ms, stream_ttft_p90_ms, stream_ttft_p99_ms, input_tokens, output_tokens,
-  cached_tokens, reasoning_tokens, tps, cost_usd, unknown_price}]}, "unknown_price_models":[…]}, "recorder":{accepted, dropped, written,
-  write_errors, purged}}`. Percentiles are exact (nearest rank). `retried` = requests that
-  retried or switched accounts, `switched` = switched accounts, `downgraded` = asked for
-  priority / flex and were served another tier (business requests only).
-- `GET /usage/v1/summary?…&compare=1` also returns `"previous":{from, to, total, buckets,
-  refusals}`: the same filters over the equal-length window ending 1 ms before `from` (total
-  only, no groups; `buckets` with `bucket=`; `refusals` null under an account or model filter).
-  Without `compare` it is `null`. One extra scan of the previous window.
-- `GET /usage/v1/summary?…&bucket=day&tz=<minutes east of UTC>` (or `bucket=hour`) additionally returns
-  `"buckets":[{day:"YYYY-MM-DD", start_ms, end_ms, count, errors, failures, failure_classes, upstream_failures,
-  stream_ttft_p50_ms, stream_ttft_p90_ms, stream_ttft_p99_ms, duration_p50_ms, duration_p90_ms, duration_p99_ms,
-  refused, refusals:{inflight, ws, body, ws_msg}, input_tokens, output_tokens,
-  cached_tokens, reasoning_tokens, cost_usd, unknown_price}]` (ascending, empty days omitted;
-  `refused` / `refusals` are local-limit refusals in the bucket, only without an account or model
-  filter; a bucket may hold only refusals (`count` 0);
-  `tz` −840..840, default 0; unsupported `bucket` values → 400). `end_ms` is exclusive;
-  partial first/last buckets are clipped to the shared scope by the `/ui` trend chart.
-- `GET /usage/v1/refusals?range=24h&reason=inflight&key=<label>&instance=&limit=50&offset=0`
-  (or `from`/`to`; `to` is inclusive at minute granularity) → `{"totals":{count, rows, inflight, ws,
-  body, ws_msg}, "rows":[{minute_ms, reason, transport, key, route, ua, model, account, instance,
-  limit, count, first_ms, last_ms, max_inflight, max_ws, max_buffered_bytes, max_bytes,
-  sum_bytes}]}` newest first. Unknown `reason` → 400. Account and model filters do not apply
-  (refusals happen before an account is picked).
-- `GET /usage/v1/occupancy?range=24h&instance=&step=1m&tz=<minutes east of UTC>` (or `from`/`to`;
-  `tz` aligns hour / day buckets to local time like the summary) → `{from, to, step_min,
-  "rows":[{minute_ms, instance, samples, inflight_avg, inflight_peak, ws_avg, ws_peak,
-  buffered_avg_bytes, buffered_peak_bytes, max_inflight_requests, ws_max_connections,
-  max_buffered_body_bytes, full_minutes}]}` oldest first, one row per bucket and instance. `step` is a whole
-  number of minutes (`5m`, `1h`) and is widened so a range has at most 1440 buckets
-  (`step_min` is the width used). In a bucket, averages are over all its samples, peaks are
-  the highest and limits the highest seen. `full_minutes` counts the minutes in the bucket whose
-  peak reached a configured limit (`inflight_peak ≥ max_inflight_requests > 0` or
-  `ws_peak ≥ ws_max_connections > 0`). Bad `range` / `step` → 400.
-- `GET /usage/v1/summary` also returns `"refusals"`: the totals for the same range, key and
-  instance, or `null` when an `account` or `model` filter is set.
+  `from=<ms>&to=<ms>`). `group` accepts a comma-separated list of `account`, `model`,
+  `key`, `instance`, `effort`, `transport`, `endpoint`, `tier`, `response_model`,
+  `error` or `err_source`. The default is `account,model`. Unknown names return 400.
+  The response includes `summary` with totals and groups, plus `recorder` process
+  counters. See [METRICS.md](METRICS.md) for sample and percentile definitions.
+- `compare=1` adds `previous` with `from`, `to`, `total` and `buckets` for the preceding
+  equal-length window. Without comparison, `previous` is null.
+- `bucket=day` or `bucket=hour` adds time buckets. `tz` is minutes east of UTC (−840 to 840,
+  default 0). Each bucket includes `start_ms` and an exclusive `end_ms`. Empty buckets are omitted.
 - `GET /usage/v1/quota` → `{"accounts":[{account, email, disabled, needs_relogin, quota:
   {plan, observed_at_ms, observed_by, primary:{used_pct, resets_at, window_minutes, estimate},
-  secondary:{…}}}], "note": …}`. `estimate` includes the legacy weighted-token fields and
+  secondary:{…}}}], "note": …}`. `estimate` includes
   `capacity_credits` / `remaining_credits` / `capacity_lo` / `capacity_hi` / `coverage_gap` /
   `capacity_api_usd` (capacity at the cycle's average API $/credit; `capacity_api_lo` for the lower bound alone) /
-  `confidence` / `api_cost_usd` / `over_credits` / `over_api_usd` / `since_ms` (start after an
-  estimate reset), and `quota.credits` is the 点数 state (see *Purchased credits*). Every configured account is listed (`quota: null` if never
+  `credits_used` / `confidence` / `api_cost_usd` / `over_credits` / `over_api_usd`. `quota.credits` tracks
+  purchased credits. Every configured account is listed (`quota: null` if never
   observed); accounts seen in the log but no longer configured carry `configured: false`.
-- `GET /usage/v1/quota/history?days=30` (optional `account=<id>`, `from`/`to` ms; without
+- `GET /usage/v1/quota/history` (optional `account=<id>`, `from`/`to` ms; without
   `account`, every account with history) →
   `{from_ms, to_ms, accounts:[{account, events:[{kind, window, at_ms, prev_pct, next_pct,
   prev_reset, next_reset, card_source}], cycles:[{window, started_ms, ended_ms,
   cycle_reset_at, close_kind, capacity_credits, capacity_lo, capacity_hi, credits_used,
-  api_cost_usd, over_credits, over_api_usd, coverage_gap, confidence, trend, open, archived}],
-  epochs:[{id, window, from_ms, created_ms, undone_ms, undo_until_ms, active}]}]}`. See *Quota estimate*.
-- `POST /admin/v1/accounts/{id}/quota-estimate/reset` — `{"window": "primary"|"secondary"|"all",
-  "confirm": "<id>"}` (admin key, JSON, same-origin; `confirm` must equal the path id) →
-  `{epoch_id, from_ms, windows, archived_cycles, undo_until_ms}`. Applied by the usage writer in
-  order with the records queued before it, and answered after it is on disk. 400 bad body,
-  404 unknown account / no snapshot for it yet / usage log disabled.
-- `POST /admin/v1/accounts/{id}/quota-estimate/reset/{epoch_id}/undo` → `{epoch_id, undone}`;
-  404 when not found, already undone, or older than 30 days.
+  api_cost_usd, over_credits, over_api_usd, coverage_gap, confidence, trend, open}]}]}`.
 - 404 when `[usage] enabled = false`.
 - `POST /admin/v1/accounts/{id}/quota-refresh` and `POST /admin/v1/accounts/quota-refresh` (all
   accounts, four at a time; admin key, JSON body, same-origin) ask upstream `GET /wham/usage`
@@ -736,10 +571,8 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
   Every opted-in account is scheduled on its own: its next refresh is drawn uniformly in [min, max] minutes
   after its last one, and the first one (server start, switch just turned on, range just
   turned on) also waits a random [min, max], so accounts are never asked in lockstep. Next
-  times are kept in memory only. Codex TUI polls usage while running with adaptive
-  60/30/15/5 s by used% and no jitter; ciallopa's multi-account default when enabled (UI fills
-  5–10 min) is intentionally coarser. The post-consume fetch after a successful reset
-  card also hits `/wham/usage`.
+  times are kept in memory only. After a successful card reset the gateway also
+  queries `/wham/usage`.
   Result per account: `{account, ok:true, quota:{plan, primary, secondary}, observed_at_ms,
   usage_available_count, allowed, limit_reached, cooldown_cleared?}` or
   `{account, ok:false, error:{kind: rate_limited|http|network|timeout|credentials|token_invalid|decode,
@@ -796,10 +629,7 @@ Each account has a separate estimate for each window (primary / secondary).
    span. Report capacity as the larger of `100 × slope` and `U`, with no upper bound.
    If fewer than 5 points or no positive cost remain, show only a positive usage floor
    when available.
-6. The older weighted-token fields (`capacity_tokens`, …) use fixed weights of 1 for
-   uncached input, 0.1 for cached input and 4 for output. The minimum change is 5 percentage
-   points. The loader ignores old `[usage.quota_weights]` tables. A past reset gives
-   `window_reset` and an absent window gives `no_window`.
+6. A past reset gives `window_reset` and an absent window gives `no_window`.
 
 When a window resets, the event and the just-closed cycle's estimate are written in the
 same SQLite transaction as the triggering `quota_obs` row (no extra writes on the hot
@@ -847,9 +677,7 @@ started before the newest snapshot, its observation still counts toward the hist
 estimate. It cannot close a cycle or count as a drop. Before v0.5.4
 both cases could write spurious rows: a limit change wrote a row that was only a prefix of the
 cycle that went on, and an old-window response finishing after a reset closed the old cycle a
-second time (with the new window's first requests counted in its used credits). The UI shows
-one row per cycle start (the open cycle, else the first reset that closed it) and lists the
-merged rows in its details; 「重置估算」 archives them, and they age out with the retention.
+second time (with the new window's first requests counted in its used credits).
 
 Each cycle row stores `capacity_credits` (and lo/hi), `credits_used`, `api_cost_usd` (sum of
 nominal API list prices for the included requests in that cycle, the existing `cost_usd` formula;
@@ -857,36 +685,16 @@ requests paid from 点数 are priced separately in `over_api_usd`),
 `coverage_gap`, `confidence`, and `card_source` (`manual` / `auto`) when a local card was
 used. In-progress cycles are computed at read time. A request that finishes late within an
 already closed cycle updates its stored totals and estimate in the writer transaction.
-Schema v23 replays the credits and estimates of closed cycles with retained source data.
-It checks the recorded start, closing observation/event and request/snapshot counts;
-incomplete cycles keep their stored figures. Historical API dollar amounts keep the prices
-recorded at close. Trends compare capacity with the median of earlier closed cycles
+Historical API dollar amounts keep the prices recorded at close.
+Trends compare capacity with the median of earlier closed cycles
 for the same window, plan and duration. Below 0.7× is `down` and above 1.4× is `up`.
-Skip archived rows and old `limit_change` prefixes. Only the earliest close for each
+Skip old `limit_change` prefixes. Only the earliest close for each
 window and start contributes. A cycle with no retained duration has no trend.
 Rows older than the usage retention period (default 90 days) are purged with the
 rest of the log.
 
-`GET /usage/v1/quota/history?days=30` (optional `account=<id>`, or `from`/`to` ms; `days`
-default 30, max 90) returns `{from_ms, to_ms, accounts:[{account, events, cycles}]}`. The
-accounts page reads it once for all accounts (no `account`, at most once a minute, again after
-a card is used) and draws each row's 30-day sparkline from it (the long window only, 周 on plus and
-pro: step line and a hollow dot per reset). Expanding a row shows 「额度周期 · 30 天」 for one window
-at a time: accounts with both windows (by `window_minutes`) get a 周 | 5h toggle (default 周, kept
-for the browser session), weekly-only accounts just show 周. Each cycle is one row, newest first,
-with every row on the same credits scale: the blue block is the estimated capacity (light-blue
-hatching = low–high range; a fading end when only a lower bound is known) and the dark inset bar (light
-in dark mode) inside it is included quota used (`credits_used`). The bar shows 额度 only. Right of
-the bar: `used / capacity` and the 额度 API price. 点数 (purchased credits) spent after the window
-was full is never drawn on the bar: a separate orange chip under it reads `点数 N · $x.xx`
-(`over_credits`, `over_api_usd`). A cycle whose capacity is not known yet says 「估算中」 (dashed
-outline at the median of earlier cycles, or across the whole track without one), never 0. Clicking a row (or Enter / Space) opens its
-details in groups: 额度 (capacity and range, used, 额度 API price), 点数 (amount and its own API
-price, only when used), then exact start/end, Δ% / snapshots / requests, confidence, how it ended (card use,
-used % before/after) and the trend flag. Nothing is tooltip-only. 5h shows the newest 12 cycles
-with 「再显示 N 个周期」. The scale's top ignores far-off capacities (Tukey upper fence on the
-estimates, IQR floored at 20% of the median, ×1.5); longer bars are cut at the edge and the real
-numbers stay on the right.
+The history endpoint defaults to the last 30 days. An explicit
+`from`/`to` range uses Unix milliseconds. The subscription drawer shows recent cycles.
 
 **Purchased credits (点数).** In this UI 「额度」 is the subscription quota (unit: credits) and
 「点数」 the credits bought on top. When a window is full and the account still has 点数, upstream
@@ -906,27 +714,13 @@ For the estimate:
 - `GET /usage/v1/quota` carries `quota.credits: {has_credits, unlimited, balance,
   overage_limit_reached?, spend_control_reached?}` from the last `x-codex-credits-*` headers or
   `/wham/usage` `credits` (like Codex `/status` "Credits"), `null` when upstream never sent it.
-  The account list shows it under the quota bar (「点数 812.5」, 「点数 不限」, 「无点数」) and the
-  details' 状态 section repeats it. These fields are stored in `quota_obs.cr_flags` /
+  These fields are stored in `quota_obs.cr_flags` /
   `cr_balance` (v19). A balance-only change is written at most once per 60 s per account and only
   when it moved by ≥ 1% (min 1); a change of the flags is written at once; responses without the
   headers keep the last known state.
 
-**Estimate reset.** 「重置估算…」 next to the toggle (admin key; it only writes the usage log, so it works with the config read-only) opens a confirm dialog:
-reset this window, or all windows of this account (only offered when the account has more than
-one). Nothing is deleted. A row in `quota_est_epochs` marks the request id from which estimates
-start again: the open cycle restarts from the latest snapshot, closed cycles that ended before
-it are returned with `archived: true` (greyed, left out of trend flags), and `estimate.since_ms`
-shows the new start. The panel then shows 「已重置 · <time> 起重新统计 · 撤销」 for 30 days; undo
-just stamps `undone_ms`. Undone resets are purged 30 days later. Requests, costs, reset events
-and cycle rows are untouched. There is no automatic recompute of old cycles.
-
-`primary` / `secondary` are the upstream header slots, stored as sent; they are not "5h" and
-"weekly". Upstream fills them by position: Plus sends 5h as primary and weekly as secondary, while a
-plan with a single window (Pro: weekly only; free: 30 days) sends it as primary. The UI labels and
-groups windows by `window_minutes` (300 → 5h, 10080 → 周), so a Pro account shows only a weekly
-bar and chart (no 周 | 5h toggle), and the overview's pooled 5h bar leaves it out (each bar shows how
-many accounts it covers; accounts with no quota yet stay in as dashed unknowns).
+`primary` and `secondary` identify upstream slots. Use `window_minutes` to distinguish
+short and long windows. A single weekly window can occupy the primary slot.
 
 ## Cost (notional)
 **For subscription (ChatGPT plan) traffic the cost is notional**: what the same tokens would
@@ -935,7 +729,7 @@ token counts and `cost_usd` is computed at query time from the price table, so a
 re-prices history.
 
 Price table: `[usage] prices` (default `~/.ciallopa/prices.toml`; missing ⇒ all costs null).
-A new install has none: prices are pulled on request (see "Price updates"). Entries are
+Maintain the file locally. Entries are
 `[[model]]` with `model`, optional `tier` (`standard` | `flex` | `priority-fast` |
 `ultrafast`), `in`, `cache` (cache read), `write` (cache write), `out` in USD per 1M tokens,
 optional `long = {threshold, in_x, out_x}`, `flex_x`, `fast_x`, `ultra_x`
@@ -961,51 +755,11 @@ cost = (in − cached − cache_write)·P_in + cached·P_cache + cache_write·P_
   it is a lower bound.
 - Model names match exactly (case-insensitive); add aliases as extra entries.
 
-### Price updates
-Nothing is fetched in the background. An update downloads the dataset named by
-`[usage] prices_source` through the configured egress (`proxy_url` when `proxy_enabled`; no
-account data is sent), keeps the OpenAI text models (`gpt-*`, `codex*`, `o<n>*`, without
-audio / realtime / image / search variants and dated snapshots) and diffs them against the local
-table: `+` new, `~` changed, `!` the model has a dated/promo entry locally ⇒ never touched, `?`
-local entry not in the dataset ⇒ kept. Applying writes the table only when something changes,
-after copying the previous file to `prices.toml.bak` (comments are not preserved; per-model
-multipliers the dataset does not give and `note`s are kept). New prices apply at once, history
-included.
+### Local price table
 
-- Management page: settings → 「价格」 shows the number of priced models, the file time and the
-  source. 「检查更新」 downloads and lists the changes; 「应用」 writes them (`POST
-  /admin/v1/prices/check` → `POST /admin/v1/prices/apply {token}`; a check expires after 15
-  minutes or when the file changes meanwhile). `GET /admin/v1/prices` also lists the models of
-  the last 30 days without a price; the overview and settings pages show them as a hint.
-  Summaries carry `price_models` (entries in the table; 0 = no table yet).
-- Unpriced, ignored and hand-priced models: the same 「价格」 panel lists each unpriced model with
-  「设置价格」 (input / cache / output, USD per 1M tokens; written as an undated standard entry
-  with `custom = true`) and 「忽略」 (added to the table's top-level `ignore = [...]`). Ignored
-  models cost exactly 0 (`price_status = "ignored"`): they are not counted in `unknown_price`,
-  not listed as unpriced and do not turn totals into a lower bound; zero rather than excluded so
-  request counts and token totals stay complete. 「取消忽略」 / 「删除」 undo either. Updates
-  (`check` / `apply` / `prices sync`) never add, change or remove ignored or custom models
-  (`skip_ignored` / `skip_custom`, shown with the promo skips). API: `POST
-  /admin/v1/prices/models {model, action: ignore|unignore|set|unset, in, cache, out}` (model
-  1–128 chars, no control characters, case-insensitive; prices 0–10000; unchanged ⇒ no write).
-  Edits are written atomically at most once a second; the first edit of a hand-written file
-  copies it to `prices.toml.bak` (an edit rewrites the file without its comments). Applied at
-  once, history included; audited as `price <action>`.
-- CLI: `ciallopa prices sync [--from litellm|models.dev|<url>|<file.json>] [--write]`, dry run
-  without `--write`. On a `.deb` install run it as the service user
-  (`sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c /etc/ciallopa/config.toml prices sync
-  --write`).
-
-`prices_source` formats:
-- LiteLLM `model_prices_and_context_window.json` (default,
-  `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`,
-  ~3 MB): standard, cache read / write, `*_above_272k_tokens` (long context) and
-  `_priority` / `_flex` / `_ultrafast` prices. A tier whose input and output scale alike becomes
-  a multiplier, otherwise an explicit tier entry.
-- models.dev `api.json` (`https://models.dev/api.json`, ~6 MB): standard, cache, long context
-  and the Fast mode price; no Flex / Ultrafast prices.
-
-Manual export/import is intentionally not provided (the DB is a plain SQLite file).
+The settings watcher reloads the file on changes. `GET /admin/v1/prices` reports its
+path, modification time, model count, custom and ignored entries, and recently observed
+models without a standard price.
 
 ## Client keys & instance
 ```toml
@@ -1045,7 +799,7 @@ Both live attribution and replay exclude WS prewarm (`generate:false`) from key 
 HTTP SSE and WS `response.incomplete` contribute only for `reason == "interrupted"` with
 valid usage. The Images wrapper also requires confirmed image output. Model and tier use
 the terminal response, then `response.created`, then the request as a fallback. With
-`usage.enabled = false`, enforcement and the Accounts drawer still use the in-memory ledger.
+`usage.enabled = false`, enforcement and the user share view still use the in-memory ledger.
 After restart, the first live long-window observation anchors a new baseline.
 
 Cycle attribution Credits include estimated weights for unknown models. Summary Credits
@@ -1074,119 +828,12 @@ queue_size = 8192                   # in-memory records between proxy and writer
 batch_size = 256                    # rows per transaction (≈97% of max throughput)
 flush_ms = 50                       # max wait before committing a partial batch
 ```
-`[usage] prices = "~/.ciallopa/prices.toml"` — price table; `prices_source = "<url>"` — dataset
-for price updates (empty = updates off). Both apply without a restart (see "Cost").
+Set `prices` under `[usage]` to select the local price table (default `~/.ciallopa/prices.toml`).
 
 ## Web UI (`/ui`)
-`[ui] enabled = true` (default). Static pages (`/ui`, `/ui/settings`, `/ui/accounts`), no data
-without the key; every call goes to the endpoints above (and `/admin/v1/*`, see
-[SETTINGS.md](SETTINGS.md)) with the key from `sessionStorage`. Read-only, except the opt-in reset-credit
-consume action below (off unless `[ui] allow_reset_consume = true`) and settings / account changes
-(off unless `[ui] allow_config_write = true`).
-Headers: CSP `default-src 'none'; script-src 'sha256-…'; style-src 'sha256-…'; connect-src
-'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
-`Cache-Control: no-store`. Hashes are computed per page from the embedded files at startup, so
-editing `crates/server/src/{ui,settings,accounts}.html` needs no manual CSP update.
-`GET /favicon.ico` serves the tab icon (SVG).
 
-Page behavior:
-- Theme follows the system (`prefers-color-scheme`); the ◐ / ☀ / ☾ header button switches
-  between system, light and dark and is remembered in `localStorage` (`ciallopa_theme`).
-- `/ui` keeps the request filters and the time range / grouping / trend mode in the URL query
-  (shareable, survives reload; `清除筛选` resets the request filters). Time range, grouping and
-  trend mode are also remembered in `localStorage` as the defaults for a URL without them.
-- Results of actions (refresh, enable / disable, save, copy) appear as toasts; load and save
-  errors stay in a banner at the top of the page.
-- Below 720 px the request and account tables switch to one card per row.
-- Settings layout: a left nav groups the pages, each with its own hash link —
-  转发 (`#routing` 账号调度, `#network` 网络, `#forward` 限流与容错, `#images` 图片接口),
-  数据与账号 (`#usage` 用量与价格, `#prices` 模型价格, `#accounts` 账号与重置卡) and
-  系统 (`#general` 常规, `#keys` 客户端密钥, `#audit` 变更记录). Old single-page anchors
-  (`#g-base`, `#g-routing`, `#g-upstream_opts`, `#g-images`, `#g-log`, `#g-usage`, `#g-ui`,
-  `#keysec`) still open the page that now holds that group. Below 760 px the nav becomes a list
-  with a one-line summary per page that drills down (‹ 设置 goes back).
-- Each page ends with a collapsed 「高级」 section; it opens by itself when it holds an unsaved
-  change or a search hit. The search box searches every page (name, key, description, help);
-  「只看已修改」 lists the settings that differ from their defaults.
-- A setting whose value differs from the default has a blue left bar and 「默认 X · 恢复」.
-  Settings that only apply when another one is on are indented under it and greyed with the
-  reason while it is off; their values are kept. Numbers where 0 means off are a switch plus the
-  value (turning the switch off keeps the number for next time). The 出错时冷却 table lists each
-  upstream error with when it cools the account and for how long.
-- Unsaved edits: the row is tinted and marked 未保存, a changed switch shows diagonal stripes in
-  its new value's color (the saved value is in its tooltip), the nav marks the page 未保存, and
-  a floating bar shows the count per page with 放弃并载入最新 / 检查并保存. Leaving the page
-  with unsaved edits asks first. Irreversible confirmations carry a 不可逆 tag.
-- 变更记录 refreshes when its page is opened, every 15 s while it is visible, and after price
-  actions, so account changes and file reloads appear without reloading the page.
-- Settings → 网络 → 允许 IPv6 出口: a switch that writes `ipv6` at once, like the proxy switch below.
-- Settings → 网络 → 启用出口代理: the switch writes `proxy_enabled` at once (no review dialog); the
-  address row shows the current egress and a 测试连接 button (`POST /admin/v1/proxy/test`) that
-  probes the address as typed, saved or not, and shows exit IP, location, Cloudflare colo and
-  latency, or the failure.
-- The 请求 tile shows 「已拒绝 N」 for the current range, key and instance (orange when N > 0;
-  hidden under an account or model filter). Hover or tap opens the per-reason breakdown with
-  「查看记录 ›」, which sets 结果 = 已拒绝: the request list then shows the per-minute refusal rows
-  (time, reason, key, route, UA, ×count, limit / occupancy). The 实时 row shows the current
-  转发 / WS occupancy and, for the selected range, 「峰值 转发 a/b · WS c/d · 满载 n 分钟」 from
-  `/usage/v1/occupancy` (满载 is `full_minutes` summed over instances); clicking it switches the
-  trend to 占用与拒绝.
-- Failures are broken down in place, no separate panel. The 失败率 tile shows the failure rate
-  (all failures / business requests; refusals, cancellations, incomplete and unknown outcomes are
-  not counted), 「上游 x%」 (the upstream failure rate above), a thin bar by failure class and the
-  top three classes as links that open the matching records. Class colours are the same in the
-  bar, the trend and the 分布 table, in both themes.
-- 对比上一周期 (switch next to the trend metric, on by default, `localStorage`
-  `ciallopa_compare`) requests `compare=1`: KPI tiles show the change against the equal-length
-  previous window (green / red by direction for 失败率, 首输出 and 生成速度; neutral for volume,
-  Token and cost) and the trend draws the previous period as a dashed line. For a rolling range
-  the previous period is cached for 60 s, so auto-refresh does not rescan it every tick.
-- Trend metrics: 请求, Token, 费用, 失败原因 (bars stacked by class; the tooltip has the failure
-  and upstream rates and the bucket's refusals, marked as not counted), 延迟分位 (首输出 p50 / p90
-  / p99, tooltip adds 耗时 percentiles) and 占用与拒绝 (转发 / WS peaks against their limits, each limit a dashed
-  line in its series' colour on the left axis, refusals as bars on the right axis; the tooltip adds
-  the per-minute averages, summed over instances).
-- 分布 groups: 账号, 模型, 密钥, 实例, 接口, 推理, 传输, 档位, 错误码, 错误来源. Columns add
-  上游 (upstream failure rate), 重试 and 降级. 错误码 rows show the Chinese label, with the raw
-  code on hover. Clicking an error code, source or tier row filters the request list to it.
-- Request problems: the list opens with chips 全部 / 报错 / 上游出错 / 未完成 / 本地拒绝, each
-  with its count (`fproblem` in the URL), and a cause row under the chosen one (`fcause`):
-  - 报错 = the client got an error (counts in 失败率). Causes 额度, 限流, 请求内容 (`request`), 上游, 网络代理, 网关
-    (local and other), 流中断.
-  - 上游出错 = the upstream side (upstream / stream / network source) failed at least once,
-    including requests a retry or account switch rescued. Causes 未救回 and 已救回; the hint
-    shows both counts. 上游失败率 on the dashboard keeps its definition and no new rate is added.
-  - 未完成 = 客户端断开 (`client_closed`), 需重连 (`reconnect`: WS lifecycle codes), 上游截断 (`response.incomplete` other than `interrupted` / `content_filter`), 内容过滤 (`content_filter`) and 未确认结束
-    (the former 结果未知); not counted as failures.
-  - 本地拒绝 = refusals by a local limit (503 before a row exists), by reason; disabled while an
-    account, model or request-only filter is set.
-  There is no 慢 bucket. 全部 excludes prewarm unless 含预热 is ticked under 更多.
-  Classification lives in `crates/usage/src/problem.rs`; the page only shows the row fields.
-  Rescued rows are tagged 已救回 with “重试 N 次后成功” or “换号 A → B 后成功”. `retries`
-  counts transport retries only, so a same-account overload wait+retry keeps its attempt chain
-  but is not marked 已救回.
-- Next steps: each problem row has up to two 下一步 buttons (one on a phone) and the detail
-  panel repeats them under its 结论. They only navigate: 刷新额度 scrolls to the quota card's
-  normal 刷新 button (or opens the account page), 看账号 / 账号状态 open the 账号 page,
-  看冷却 opens the account, 检查出口 and the 本地拒绝 hint open 设置 (网络 / 限流与容错),
-  尝试链 opens the detail at the attempt timeline, 新开会话 opens the detail whose 结论 explains why
-  (encrypted reasoning from another account; switching cannot fix it).
-  Nothing consumes a reset card.
-- Request filters under 更多: 结果 (完成 / 失败 / 客户端断开 / 上游截断 · incomplete / 未确认结束 /
-  预热 / 本地拒绝), 失败原因 (`fclass`, `failure_class=`), 错误来源, 档位, 错误码, 重试 and
-  含预热. They and the old `outcome`, `failure_class`, `source`, `error`, `retried` and `errors`
-  params keep working, so old links open; picking one clears the problem chip. They show as
-  chips and are kept in the URL.
-- 会话 ID (`fthread`, `thread=`) under 更多 takes a full Codex thread id or a unique 8+ char
-  fragment; the UI swaps in the full id the API returns. Unlike the other 更多 filters it
-  combines with the problem chips and drops the time range (whole retention, shown as
-  「不限时间」) unless a chart period is picked. The detail shows the id tail with 复制 and
-  只看这个会话, which also clears the shared account / model / key / instance
-  scope so a session that switched accounts shows in full; a pasted id keeps the scope.
-- Quota cards show **remaining** percent (bar width = remaining). Color follows remaining:
-  green when ≥ 50%, yellow when < 50%, red when < 20%. The card top strip is yellow when
-  the account's max used percent is over 50%, and red when over 80%.
+See [UI.md](UI.md) for the Chinese management pages and [SETTINGS.md](SETTINGS.md)
+for admin permissions and live settings.
 
 ## Reset credits (重置卡)
 Manual, plus an opt-in per-account automatic use. Nothing else consumes a credit. Integration
@@ -1194,7 +841,7 @@ tests verify that card-list and quota refreshes never spend a card, including wh
 consumption is enabled. The shared consume path is reached from the admin handler and the
 opt-in automatic use.
 
-**快到期时自动使用** (账号 page, per account, default off; needs `allow_config_write`): when on,
+**快到期时自动使用** (订阅 page, per account, default off; needs `allow_config_write`): when on,
 the account's earliest-expiring available card is used once it is within
 `[ui] reset_credits_auto_lead_mins` (default 10, 5–1440) of its expiry, so a card is not wasted.
 `allow_reset_consume` does not gate it. One background sweep (sleeps ≤ 60 s, first run 20 s after
@@ -1204,7 +851,7 @@ lead time, then calls the same consume path with key label `(auto)`. `nothing_to
 that card silently; other failures are retried at most 5 times per card, ≥ 60 s apart, never after
 the card expires; an unresolved attempt is retried with the same `redeem_request_id` (also after a
 restart, from the consume log). Switches are stored in the usage DB (debounced 2 s, flushed on
-shutdown); the row shows 「下次自动使用 HH:MM」. Several instances sharing one account are not
+shutdown); the next scheduled attempt is reported in `auto_next_ms`. Several instances sharing one account are not
 coordinated. Recovery and race tests: `crates/server/tests/it/auto_reset.rs`.
 
 Recovery reads each account's recent history using its account ID, independently
@@ -1304,7 +951,7 @@ Forwarded requests themselves are never changed.
   `[usage] enabled = false`, `client_fingerprint.json` next to the usage path; re-validated on
   restore. Fallback: `codex_cli_rs/0.177.3` + `codex_cli_rs`.
 - `GET /usage/v1/client-fingerprint` → `{user_agent, originator, source: learned|default,
-  learned_at_ms, key}` (key = client key label). Shown in the `/ui` header.
+  learned_at_ms, key}` (key = client key label).
 
 ## Infrastructure cookies (`[upstream_opts] cloudflare_cookies`, default off)
 
@@ -1327,7 +974,7 @@ connection pool, dropped when the account disappears) so these cookies never lin
 
 ## Egress address family (`ipv6`, default off)
 - `ipv6 = false`: direct connections (Codex HTTP and WebSocket traffic, token refresh, usage
-  polling, login, `prices sync`, the proxy test) and connections to the proxy host use IPv4
+  polling, login, the proxy test) and connections to the proxy host use IPv4
   addresses only; no IPv6 connection is attempted. A host with only IPv6 addresses (or an IPv6
   literal upstream / proxy address) then fails to connect.
 - `ipv6 = true`: IPv6 and IPv4 are both used, with Happy Eyeballs:
@@ -1368,43 +1015,17 @@ thread):
 
 | Path | Policy |
 |---|---|
-| Usage SQLite (`[usage]`) | Writer thread: batch up to `batch_size` rows or `flush_ms`, then one transaction. Refusal counters every 5 s; occupancy once per completed minute. |
+| Usage SQLite (`[usage]`) | The writer batches up to `batch_size` rows or `flush_ms` and updates hourly aggregates in the same transaction. |
 | Learned client fingerprint | One background writer; coalesces to the latest UA/originator; saves on change, at most once per 60 s, and at most hourly for an unchanged pair. Request path never blocks on I/O. Flushed on graceful shutdown. |
 | Auth files (`auth_dir`) | Only on login / import / token refresh / admin account edits — never per forward. |
 | Config write-back + `.bak` | Only on an explicit admin save. |
-| `.audit.jsonl` | Append-only on admin actions (rare). |
 
 Anything that would thrash the disk per request is a bug; prefer in-memory + a single coalescing
 writer (see `ciallopa_core::fingerprint`).
 
-## Gateway downstream observation (schema v14)
+## Gateway observation
 
-One optional `request_obs` row per tracked request or WS turn (`id` = `requests.id`),
-aggregated in memory and written in the same transaction as its `requests` row (no per-chunk
-writes); purged with it. Exports and `/records` are unchanged. Every column is nullable:
-NULL means not observed / not applicable / older row. Event times are ms since the record
-start (same zero as `ttft_ms`); `*_us` are microseconds. For the v22 preparation, header and
-first-content delivery fields, see [request phase timings](METRICS.md#请求阶段耗时).
-
-These are **gateway** observations only. Nothing here is a client receive, parse or render
-time, a socket flush or a TCP acknowledgement; only the client can measure those.
-
-| field | meaning |
-|---|---|
-| `up_first_text_ms` / `up_first_reasoning_ms` / `up_first_tool_ms` | first `response.output_text.delta`·`refusal.delta` / `response.reasoning*.delta` / `response.*_call*.delta` parsed from the final upstream attempt |
-| `up_last_event_ms`, `up_terminal_ms`, `up_events` | last complete event (any type, also a tail after the terminal one while the record is open), terminal event, event count |
-| `up_bytes` | upstream payload bytes of the final attempt (SSE: body bytes after HTTP content decoding; WS: text/binary payload after inflate) |
-| `response_id`, `upstream_request_id` | `response.id`; upstream `x-request-id`/`x-oai-request-id`/`cf-ray` (≤128 chars of `[A-Za-z0-9._:-]`, else NULL) |
-| `sse_first_queue_ms` / `sse_last_queue_ms`, `sse_queue_chunks`, `sse_queue_bytes` | chunk accepted into the 16-slot body queue |
-| `sse_queue_blocked_us` / `_max_us` | total / longest time a send waited on a full queue |
-| `sse_first_yield_ms` / `sse_last_yield_ms`, `sse_yield_chunks`, `sse_yield_bytes` | chunk handed from the queue to hyper's body poll (not a socket write) |
-| `ws_first_send_ms` / `ws_last_send_ms`, `ws_send_msgs`, `ws_send_bytes` | a turn message's `sink.send` completed: frame written and tungstenite's flush returned (bytes accepted by the OS send buffer); bytes are payload before deflate |
-| `ws_sink_blocked_us` / `_max_us` | total / longest time a `sink.send` stayed Pending |
-| `down_incomplete` | SSE body dropped before its end (client gone, including a normal close right after the terminal event), or a WS send error |
-| `ws_deflate_down` / `ws_ext_down`, `ws_deflate_up` / `ws_ext_up` | permessage-deflate **negotiation** per leg (client↔ciallopa, ciallopa↔upstream) and the normalised answer (`unrecognized` if not a plain RFC 7692 answer). Whether each frame was compressed is not recorded |
-
-An SSE row is written when the body ends. Its `duration_ms` ends at producer completion. A WS
-turn fixes `duration_ms` when its terminal frame arrives, before the frame's observed send. On a WS replay (switch /
-wait+retry) the upstream fields restart for the final attempt; times stay relative to the turn
-start. Frames after a WS turn's terminal frame belong to no turn. Non-stream HTTP rows can carry
-preparation and header timings. No bodies, tokens or headers other than the two ids above are stored.
+An optional `request_obs` row shares the request ID. It retains `prep_ms`, `cred_ms`,
+`hold_ms`, `headers_at_ms`, `send_to_headers_ms`, `response_id`, `up_req_id` (returned as
+`upstream_request_id`) and `down_incomplete`. Missing values are null. See
+[request phase timings](METRICS.md#请求阶段耗时) for the measurement boundaries.

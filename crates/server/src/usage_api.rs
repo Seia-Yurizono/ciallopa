@@ -42,6 +42,7 @@ pub fn routes(
     egress: Arc<EgressStatus>,
     config: Option<Arc<SharedConfig>>,
 ) -> Router {
+    mask_key();
     Router::new()
         .route("/usage/v1/records", get(records))
         .route("/usage/v1/records/counts", get(record_counts))
@@ -89,11 +90,77 @@ impl From<FiltersQ> for Filters {
     }
 }
 
+// HMAC-SHA256 for 32-byte keys. The v24 and public IDs use independent keys.
+fn account_alias(key: &[u8; 32], id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut inner = [0x36; 64];
+    let mut outer = [0x5c; 64];
+    for (i, byte) in key.iter().enumerate() {
+        inner[i] ^= byte;
+        outer[i] ^= byte;
+    }
+    let digest = Sha256::new()
+        .chain_update(inner)
+        .chain_update(id.as_bytes())
+        .finalize();
+    let [a, b, c, d, ..]: [u8; 32] = Sha256::new()
+        .chain_update(outer)
+        .chain_update(digest)
+        .finalize()
+        .into();
+    format!("acct_{a:02x}{b:02x}{c:02x}{d:02x}")
+}
+
+fn mask_key() -> &'static [u8; 32] {
+    use rand::Rng;
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| rand::rng().random())
+}
+
 /// Presentation only. Never use a masked id as a storage or routing key.
 pub(crate) fn mask_account(id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let [a, b, c, d, ..]: [u8; 32] = Sha256::digest(id).into();
-    format!("acct_{a:02x}{b:02x}{c:02x}{d:02x}")
+    account_alias(mask_key(), id)
+}
+
+/// Resolve v24 aliases in the same sorted account order used by startup hydration.
+pub fn migrate_legacy_accounts<'a>(
+    rec: &Recorder,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine;
+    let Some(encoded) = rec.kv_get("alias_key")? else {
+        return Ok(());
+    };
+    let key: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())?
+        .try_into()
+        .map_err(|_| "invalid usage alias_key length")?;
+    let mut counts = std::collections::HashMap::new();
+    let mut aliases = Vec::new();
+    for id in ids {
+        // The old aliaser passed already-aliased IDs through unchanged.
+        if id.strip_prefix("acct_").is_some_and(|tail| {
+            let (hex, suffix) = tail
+                .split_once('-')
+                .map_or((tail, None), |(h, n)| (h, Some(n)));
+            hex.len() == 8
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && suffix.is_none_or(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }) {
+            continue;
+        }
+        let base = account_alias(&key, id);
+        let count = counts.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let alias = if *count == 1 {
+            base
+        } else {
+            format!("{base}-{count}")
+        };
+        aliases.push((alias, id));
+    }
+    rec.unalias_legacy_accounts(&aliases)?;
+    Ok(())
 }
 
 fn mask(id: &mut Option<String>) {

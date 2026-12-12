@@ -45,7 +45,80 @@ impl Source {
     }
 }
 
+// A v25 process may already have written the raw ID. Preserve the shared label
+// dictionary for other dimensions, but consolidate every account reference.
+fn merge_account(c: &Connection, old: i64, raw: i64) -> rusqlite::Result<()> {
+    for table in [
+        "requests",
+        "quota_obs",
+        "quota_reset_events",
+        "quota_cycle_estimates",
+    ] {
+        c.execute(
+            &format!("UPDATE {table} SET account=?1 WHERE account=?2"),
+            [raw, old],
+        )?;
+    }
+    c.execute(
+        "UPDATE requests SET first_account=?1 WHERE first_account=?2",
+        [raw, old],
+    )?;
+    c.execute("INSERT INTO cycle_revision SELECT ?1,last_id,generation FROM cycle_revision WHERE account=?2
+                ON CONFLICT(account) DO UPDATE SET last_id=max(last_id,excluded.last_id),generation=generation+1",
+        [raw, old])?;
+    c.execute("DELETE FROM cycle_revision WHERE account=?", [old])?;
+    Ok(())
+}
+
 impl Recorder {
+    /// Startup only, before hydration or traffic. This separate connection changes
+    /// data_version, so WriterState::refresh drops cached labels and quota on its next batch.
+    pub fn unalias_legacy_accounts(&self, aliases: &[(String, &str)]) -> Result<(), UsageError> {
+        let mut conn = crate::schema::open_write(self.path())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut merged = false;
+        for (alias, raw) in aliases {
+            if let Some(old) = crate::filter::label_id(&tx, alias)? {
+                if let Some(id) = crate::filter::label_id(&tx, raw)? {
+                    merge_account(&tx, old, id)?;
+                    merged = true;
+                } else {
+                    tx.execute("UPDATE labels SET name=?1 WHERE id=?2", params![raw, old])?;
+                }
+            }
+            tx.execute(
+                "UPDATE reset_consume SET account=?1 WHERE account=?2",
+                params![raw, alias],
+            )?;
+        }
+        if merged {
+            // Two accounts can now share an hourly primary key. Recompute once from raw rows.
+            tx.execute_batch("DELETE FROM hourly_rollup; DELETE FROM hourly_scope;")?;
+            crate::rollup::rebuild(&tx, 0, i64::MAX, false)?;
+        }
+        for key in [CHECKPOINTS_KEY, LEGACY_BASELINES_KEY] {
+            let Some(json) = tx
+                .query_row("SELECT v FROM kv WHERE k=?", [key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let mut map: BTreeMap<String, serde_json::Value> = serde_json::from_str(&json)?;
+            for (alias, raw) in aliases {
+                if let Some(entry) = map.remove(alias) {
+                    // An existing raw checkpoint was written by a newer server.
+                    map.entry((*raw).to_owned()).or_insert(entry);
+                }
+            }
+            crate::reset::write_kv(&tx, key, &serde_json::to_string(&map)?)?;
+        }
+        tx.execute("DELETE FROM kv WHERE k='alias_key'", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Restore live quota even when the account never opened a long cycle.
     pub async fn load_cycle_shares(
         &self,

@@ -12,7 +12,7 @@ Triggers:
 |---|---|
 | File change | The config file, the price table (`[usage] prices`) and `auth_dir` are watched. Events are debounced (500 ms); a change whose content equals what is already applied (own write-back, `touch`) is skipped. |
 | `SIGHUP` | `kill -HUP <pid>` / `systemctl reload ciallopa` with the packaged unit — reload config and re-scan accounts. |
-| `POST /admin/v1/config/reload` | Same as SIGHUP; also the "重新加载配置文件" button. |
+| `POST /admin/v1/config/reload` | Same as SIGHUP; also the "重新加载配置" button. |
 | `PUT /admin/v1/config`, key add / delete | Write-back (below), then the same reload. |
 
 `systemctl reload` returns after delivering the signal. Configuration validation and apply
@@ -34,8 +34,7 @@ streaming, including Images; a reload cannot shorten an already-running stream's
 
 ## What applies when
 
-Every schema key has one `effect`; the save dialog on the settings page groups changes by it and
-says what saving does to open client WebSockets.
+The settings schema declares when each field takes effect.
 
 | `effect` | Meaning | Keys |
 |---|---|---|
@@ -54,8 +53,8 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | Keys | Effect |
 |---|---|
 | `api_keys` | New keys work and removed keys get 401 from the next request. Open WebSockets pick up quota-share changes on the next turn. If the key's label was removed, that turn gets a 401 `invalid_api_key` error frame. |
-| `max_inflight_requests` | Default 64. HTTP holds one slot from before reading the body through response EOF/drop. A WS turn holds one slot from the client request to its terminal event, cancel or close; an idle WS holds none (connections are bounded by `ws_max_connections`), and the handshake itself is outside this limit. A WS turn at capacity is not forwarded: the client gets an error frame with status 503 `gateway_busy` and `retry-after: 3`, the connection stays open, and the refusal is recorded as `inflight` over `ws`. At capacity, new forwarding requests receive 503 `gateway_busy` with `Retry-After: 3`, without a queue or reading their bodies. Lowering the limit never interrupts existing work. `0` disables rejection but continues counting; re-enabling the limit includes that existing work. Health, admin and usage routes, and GET `/v1/models`, `/backend-api/codex/models`, `/backend-api/wham/usage`, `/api/codex/usage`, are outside the limit. Refusals are stored per minute (see USAGE.md *Refusals*). |
-| `max_buffered_body_mb` | Default 256 MiB; `0` = unlimited, otherwise at least `max_body_mb` (max 65536). Total request bytes buffered at once across all forwarding routes: HTTP request bodies and client WebSocket messages. A body reserves its declared `Content-Length` before any byte is read (chunked bodies reserve as they arrive) and keeps it until every copy is freed (retries, in-stream replay, the zstd-compressed copy). Without room a request waits at most 1 s, then gets the same 503 `gateway_busy` with `Retry-After: 3`; the rest of its body is read and discarded first (at most 10 s) so the client sees the response, not a reset; the part already read and its reservation are released before that. The next body reads the new value. A client WebSocket message reserves its size (at most the whole budget) when it arrives and, as for HTTP, keeps it only while its replay copy exists: it is released when output is committed to the client (the first output frame, or held preamble frames past 1 MiB), when the turn ends or when the next client message arrives, while the turn keeps its `max_inflight_requests` slot until it ends. Without room it waits at most 1 s, then the client gets an error frame with status 503 `gateway_busy` and `retry-after: 3`, and the connection stays open. Process memory is about 1.4–2× this budget for HTTP (the parsed JSON and the compressed copy exist at the same time). For WebSocket the budget does not bound peak memory: per-connection receive and inflate buffers exist before a message can be counted, so `ws_max_connections` × `ws_max_message_mb` is the bound. Responses are not counted. `runtime.buffered_body_bytes` reports the current reservation. |
+| `max_inflight_requests` | Default 64. HTTP holds one slot from before reading the body through response EOF/drop. A WS turn holds one slot from the client request to its terminal event, cancel or close; an idle WS holds none (connections are bounded by `ws_max_connections`), and the handshake itself is outside this limit. A WS turn at capacity is not forwarded: the client gets an error frame with status 503 `gateway_busy` and `retry-after: 3`, the connection stays open, and the `inflight` rejection counter increases. At capacity, new forwarding requests receive 503 `gateway_busy` with `Retry-After: 3`, without a queue or reading their bodies. Lowering the limit never interrupts existing work. `0` disables rejection but continues counting; re-enabling the limit includes that existing work. Health, admin and usage routes, and GET `/v1/models`, `/backend-api/codex/models`, `/backend-api/wham/usage`, `/api/codex/usage`, are outside the limit. See `GET /admin/v1/runtime` for cumulative rejection counts since startup. |
+| `max_buffered_body_mb` | Default 256 MiB; `0` = unlimited, otherwise at least `max_body_mb` (max 65536). Total request bytes buffered at once across all forwarding routes: HTTP request bodies and client WebSocket messages. A body reserves its declared `Content-Length` before any byte is read (chunked bodies reserve as they arrive) and keeps it until every copy is freed (retries, in-stream replay, the zstd-compressed copy). Without room a request waits at most 1 s, then gets the same 503 `gateway_busy` with `Retry-After: 3`; the rest of its body is read and discarded first (at most 10 s) so the client sees the response, not a reset; the part already read and its reservation are released before that. The next body reads the new value. A client WebSocket message reserves its size (at most the whole budget) when it arrives and, as for HTTP, keeps it only while its replay copy exists: it is released when output is committed to the client (the first output frame, or held preamble frames past 1 MiB), when the turn ends or when the next client message arrives, while the turn keeps its `max_inflight_requests` slot until it ends. Without room it waits at most 1 s, then the client gets an error frame with status 503 `gateway_busy` and `retry-after: 3`, and the connection stays open. Process memory is about 1.4–2× this budget for HTTP (the parsed JSON and the compressed copy exist at the same time). For WebSocket the budget does not bound peak memory: per-connection receive and inflate buffers exist before a message can be counted, so `ws_max_connections` × `ws_max_message_mb` is the bound. Responses are not counted. `buffered_bytes` on `GET /admin/v1/runtime` reports the current reservation. |
 | `ws_max_connections` | Default 24; `0` = unlimited. Client WebSockets open at once, idle ones included. Over the cap the handshake gets 503 `gateway_busy` with `Retry-After: 3` / `retry-after-ms: 3000` and Codex falls back to HTTP for that turn. Lowering it never closes open connections; the next handshake reads the new value. |
 | `ws_max_message_mb` | Default 16 MiB (1–4096). Largest client WebSocket message (and frame) after permessage-deflate inflation; a larger one closes the connection with 1009 *message too big*. Applies to new connections. The 101 advertises `x-codex-websocket-max-message-bytes` = min(upstream value, this limit), which Codex 0.170+ uses to send larger turns over HTTP. The default of 16 protects the memory bound below; it is not the upstream's limit. The advertised value never exceeds the upstream's own, so raising this only helps when the upstream advertises more than 16 MiB and the host has memory for it (see ARCHITECTURE.md, WS 消息大小上限; the upstream value is logged at DEBUG). Together with `ws_max_connections` this bounds WS receive memory: the defaults (24 × 16 MiB) peaked at 1026 MiB RSS in the worst-case test, fitting a 2 GB host. |
 | `shutdown_drain_secs` | Default 5 (0–60). Read when SIGTERM/SIGINT arrives, so a saved value applies to the next stop. See the shutdown paragraph below. |
@@ -74,7 +73,6 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | `log.level` | Immediately, unless `RUST_LOG` is set (it takes precedence; the page says so). |
 | `usage.retention_days` | Picked up by the writer within a minute. |
 | `usage.prices` (file content) | Reloaded; costs are computed at query time, so history is re-priced. |
-| `usage.prices_source` | Used by the next price check (「检查更新」 / `ciallopa prices sync`). |
 | `ui.allow_reset_consume`, `ui.allow_config_write` | Next request. **File only.** |
 | `ui.reset_credits_refresh_mins`, `ui.reset_credits_refresh_max_mins` | Range in minutes; the poller re-reads it at least every 30 s and redraws pending times from the start of their gap when it changes (`0` = on demand only; 1–60 when on; max `0` = same as min). |
 | `ui.quota_refresh_mins`, `ui.quota_refresh_max_mins` | Background 刷新额度 range for accounts with 「自动刷新额度」 on, each account at its own random time; re-read at least every 30 s (`0` = off; 1–60 when on; max `0` = same as min). |
@@ -145,7 +143,7 @@ establish gateway behavior, not a real provider's support, compression ratio or 
 
 ## API key quota shares
 
-Set `quota_share_percent` on a `[[api_keys]]` entry or edit it in `/ui/keys`. Accepts
+Set `quota_share_percent` on a `[[api_keys]]` entry or edit it in `/ui/accounts?tab=keys`. Accepts
 integers from 1 to 100. Omitting it gives the key unlimited access to quota. The share
 budget is per account for a live quota window longer than 24 hours. It is the configured
 share of the included quota remaining at the cycle baseline. For example, a 50% share
@@ -172,15 +170,17 @@ All routes sit behind the client-key middleware.
 
 | Route | |
 |---|---|
-| `GET /admin/v1/config` | `version` (also the `ETag`), `current_key_label` (authenticated key label), `path`, `write_enabled`, `values` (file, masked), `running` (masked), `schema` (key, kind, `effect` = `hot`/`new_connection`/`ws_after_turn`/`restart`, `editable`, options, description), `pending_restart`, `last_reload`, `file_error`, `overrides`, `egress` (effective proxy, masked, and `direct`), `runtime` (current `inflight`, `limit`, process-lifetime capacity `rejected` and per-reason `rejected_by` (`inflight`, `ws`, `body`, `ws_msg`), `ws_connections`, `draining`). Runtime values are a response-time snapshot; the version is still the configuration write token. |
-| `GET /admin/v1/runtime` | Lightweight live `{egress, runtime, proxy_errors_1h}` snapshot for page headers. The first two fields match the config response; the count sums `proxy_connect` and `proxy_timeout` records from the last hour (0 when usage logging is disabled). Does not read or parse the config file. |
+| `GET /admin/v1/meta` | Error catalog and settings schema (`errors` and `settings_schema`). |
+| `GET /admin/v1/config` | Version and ETag, current key label, path, write permission, masked file and running values, defaults, pending restart, reload status, file error, overrides and egress. |
+| `GET /admin/v1/runtime` | Current `inflight`, `limit`, `ws_connections`, `ws_limit`, `buffered_bytes`, `buffered_limit`, `draining`, process counters in `refused_by_reason` and `rss_bytes` (null when unavailable). |
+| `GET /admin/v1/prices` | Read-only status of the local price table and recent unpriced models. |
+| `GET /admin/v1/keys/status` | Per-key subscription pool and cycle shares. |
 | `POST /admin/v1/config/validate` | `{"changes": {"routing.strategy": "fill-first", …}}` → `{ok, errors, diff}`. Dry run; never writes. |
 | `PUT /admin/v1/config` | Same body plus `If-Match: "<version>"`. Missing → 428, stale → 412. Returns `applied`, `pending_restart`, new `version`. `null` removes the key (built-in default). |
 | `POST /admin/v1/config/reload` | Re-read the file and re-scan accounts. |
 | `POST /admin/v1/config/keys` | `{"label": "phone", "quota_share_percent": 50}` + `If-Match` → a server-generated key, returned **once**. The share is optional. Labels `.` and `..` are invalid. |
 | `PUT /admin/v1/config/keys/{label}` | `{"quota_share_percent": 50}` + `If-Match` updates the share. Use `null` to clear the cap. Editing a plain key converts it to a table entry with the same derived label. |
 | `DELETE /admin/v1/config/keys/{label}` | `If-Match`; the key used by the current session cannot delete itself. |
-| `GET /admin/v1/config/audit?limit=50` | Recent audit entries. |
 | `POST /admin/v1/proxy/test` | `{"proxy_url"?: "…"}` (absent or the masked saved value = the saved address, `""` = direct; unsaved candidates allowed) → `GET <upstream origin>/cdn-cgi/trace` with a fresh client: no account, no credentials, no cookies, not the account pools. Returns `ok`, `direct`, `proxy` (masked), `target`, `latency_ms`, and `ip` / `loc` / `colo` / `status` on a response, or `stage` (`connect` / `timeout` / `transport`) and `error` on failure. Never writes; needs the admin key and the JSON/CSRF rule, not `allow_config_write`. |
 | `GET /admin/v1/accounts` | id, email, plan, status (`normal` / `cooling` / `disabled` / `token_invalid`), account-wide cooldown end and reason (including `usage_limit`, `auth`, `workspace_deactivated` and `payment_required`), `model_cooldowns` (including `overloaded`), live `cycle_share`, `quota_full` (any live window is at least 100% used), weight, priority, last-24h requests and token counts. An account with only model cooldowns keeps status `normal`. |
 | `PATCH /admin/v1/accounts/{id}` | `{"disabled"?, "weight"?, "priority"?}`; takes effect on the next selection. |
@@ -204,9 +204,7 @@ All routes sit behind the client-key middleware.
   label that scope as configuration read-only. Runtime actions such as clearing account cooldowns
   remain available to admin keys; this is not a promise that every management operation is disabled. Validate and
   reload stay available without `allow_config_write` (they only read the file the operator
-  already controls), but they still need an admin key. Price updates (settings → 「价格」,
-  `POST /admin/v1/prices/check` / `apply` / `models`) need an admin key only: they write the price table,
-  not `config.toml`.
+  already controls), but they still need an admin key. Edit the local price table on disk.
 - Same CSRF rules as the reset-credit action: client key in a header (`Authorization: Bearer` or
   `x-api-key`; cookies are ignored, never used for auth), `Content-Type: application/json`
   (else 400), and a browser request must be same-origin: `Sec-Fetch-Site` `same-origin` / `none`
@@ -224,8 +222,8 @@ All routes sit behind the client-key middleware.
 
 ## Audit log
 
-Every applied change is appended to `<config file>.audit.jsonl` (mode 0600) and logged under the
-`ciallopa::audit` target: time, actor (client key label; empty for file / signal), action,
+Applied changes are logged under the `ciallopa::audit` target with
+the actor (client key label when available), action,
 source and the changed keys with masked old and new values. Account actions record the account
 id and the changed fields, never tokens. Editing or clearing a key share records `admin:key-limit`.
 
@@ -242,12 +240,3 @@ preserves the millisecond delay and rounds seconds up.
 WS error frames carry the pair in `headers`. Local quota errors include `resets_at` without
 retry headers. Authentication, payment and workspace cooldowns beyond the wait budget also
 omit retry headers.
-
-## `GET /admin/v1/memory`
-
-Admin only. `{"now":{at_ms,rss_bytes,allocated_bytes,resident_bytes,buffered_body_bytes,
-ws_connections,ws_bytes},"rss_peak_bytes","jemalloc","buffered_body_limit_bytes",
-"ws_max_connections","ws_max_message_bytes","sample_every_secs","history":[samples]}`. RSS comes from `/proc/self/status`
-(Linux, including Docker Desktop on macOS) and is `null` elsewhere; jemalloc figures appear only
-in the release binary. A sample is kept every 10 s for 15 minutes, in memory only. The 概览
-内存 panel reads it on each refresh.

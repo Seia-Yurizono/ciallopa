@@ -3,28 +3,13 @@
 性能结论必须带机器、构建、负载与失败口径。现有局部测量支持继续使用单进程和 SQLite，
 不构成生产容量或默认并发 64 的调优证明。当前仍需代表性 Linux/TLS、持久磁盘和持续混合负载。
 
-## 可复现的本地对照
+## 本地转发对照
 
-使用已经构建的 release 二进制和假数据；脚本不自动下载、构建或连接真实供应商。
-
-```sh
-cargo build --release --locked -p ciallopa --bin ciallopa --example loadbench
-python3 scripts/bench-local.py --build-ref "$(git rev-parse HEAD)"
-```
-
-默认 32/64 并发，各比较直连 mock、网关 usage 关闭、网关 usage 开启。
-每个场景使用新进程，一次请求预热后进行一次短突发；它不是持续负载，也没有预热全部连接池。
-网关保留默认请求压缩，直连发送明文，因此对照包含压缩工作，不是相同的上游网络字节。
-需要检查顺序效应时使用 `--rounds 2`。
-
-脚本保存配置、版本声明、二进制摘要、结果和自有进程退出状态。`--build-ref` 不能单独证明旧二进制
-来自该提交。结果同时检查全部错误、拒绝数和仅成功请求的延迟；退出 0 只表示实验完整运行，
-不表示全部负载成功。RSS 分开采样 mock 和 gateway，并记录采样峰值与内核 VmHWM。
-
-`loadbench` 是固定并发的闭环工具：响应变慢会降低到达率。评估过载时还要独立增加工作，
-观察及时拒绝、管理面响应和取消释放；不能由闭环吞吐单独推导过载能力。
-脚本的 cap=1 生命周期场景验证 Body 期间持有租约，但小正文不足以证明真实 TCP 背压。
-
+用相同的合成请求分别测量直连假上游、网关关闭 usage 和网关开启 usage。
+记录提交、构建参数、并发、请求压缩、预热方式、成功数和各类失败数。
+区分首次连接突发与连接池预热后的持续负载，记录首输出和完整响应耗时。
+固定并发下响应变慢也会降低到达率。验证过载时应另行保持活动请求并增加新请求，
+观察准入、管理接口和取消后的资源释放。
 ## SQLite 查询与记录
 
 只使用新生成的数据库。`usage_bench` 会启动 writer 并可能执行保留期维护，不能指向生产 usage 库。
@@ -81,13 +66,7 @@ release、SQLite 3.54.1（rusqlite 0.41.1 bundled），数据库位于 `/tmp` �
 quota snapshot；两个窗口均保持一个周期。查询串行，quota/history 各 5 次，summary 各 3 次；
 首次调用也计入样本，不代表冷磁盘、生产容量或写入压力下的尾延迟。未发生队列丢弃或查询错误。
 
-```sh
-cargo build --release --locked -p ciallopa-usage --example usage_bench
-target/release/examples/usage_bench gen /tmp/usage.db 1000000 7 100 500 --threads 100000 --quota-every 100
-target/release/examples/usage_bench query /tmp/usage.db
-# 在无索引基线的副本上测量单独增加索引：
-target/release/examples/usage_bench query /tmp/usage-index.db --account-index
-```
+这组历史对照使用旧版数据库。当前版本的测量命令见上面的「SQLite 查询与记录」。
 
 基线为 `2e58dce` 加上扩展后的 benchmark，已使用读取连接池，仍是 v15 schema。
 同一份数据的副本用于只加 account 索引的对照；完整改动另用副本升级到 v16。

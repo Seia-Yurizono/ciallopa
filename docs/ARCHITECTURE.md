@@ -55,7 +55,7 @@ flowchart LR
 
 请求先鉴权，再在读取大请求体之前获得转发租约，随后准备请求、选账号、取得凭据并发起尝试。
 允许重放的错误在输出提交前处理；开始输出后不会将另一账号的回答接在原流后面。
-HTTP 租约跟随响应 Body，WS 升级将同一个租约移交给连接任务，不能在 handler 返回响应头时释放。
+HTTP 租约跟随响应 Body。WS 连接和活动 turn 分别计数，握手和空闲连接不占请求槽。
 控制面和数据面职责分开，仍共享同一个进程、runtime 和主机资源。
 
 ## 生命周期与资源边界
@@ -113,12 +113,12 @@ HTTP 请求占一个槽直到 Body EOF、错误或丢弃；WS 每个 turn 从客
 错误帧、不转发，连接保持，并记为 ws 的 `inflight` 拒绝。没有每客户端 key、每账号公平调度或等待队列。
 
 超额立即返回503、`gateway_busy` 和 `Retry-After: 3`。停机时拒绝新转发为 `shutdown`。
-准入只包住 Responses、compact、models、images 及已有透传路由；health、UI、admin和usage查询不占槽。
+health、UI、admin 和 usage 查询不占请求槽。模型列表与用量查询的 GET 豁免路径见 [admission.rs](../crates/forward/src/admission.rs)。
 这使它们不会被同一准入计数挡住，但不保证在CPU、内存或磁盘过载时仍有独立资源。
 
 热降上限不杀已有请求；设0仅关闭拒绝，已有操作仍计数，重新启限时不会漏掉存量。
 拒绝发生在 `Tracker` 之前，只有进程累计拒绝数，不伪造某个模型的usage记录。
-管理配置API的 `runtime` 返回 `inflight/limit/rejected/ws_connections/draining`，这些不是历史窗口指标。
+`GET /admin/v1/runtime` 返回当前并发、WS 连接、缓冲、排空状态、RSS 和启动以来的 `refused_by_reason`。
 
 并发数量不等于字节或RSS上界，HTTP请求体和客户端WS消息另由 `max_buffered_body_mb`（默认256MiB，可热更新）限总字节。
 请求体按声明的 `Content-Length` 在读取前预留（chunked按到达量预留），一直占用到所有副本释放：
@@ -143,29 +143,33 @@ chatgpt.com 的 Responses WS 按整条消息限大小：解压、拼完分片后
 
 ### 停机与取消
 
-SIGTERM/SIGINT停止监听并进入Draining：已有HTTP/SSE最多等待60秒自然结束；
+SIGTERM/SIGINT 停止监听并进入 Draining。已有 HTTP/SSE 的排空时间由 `shutdown_drain_secs` 指定，默认 5 秒，上限 60 秒。
 空闲WS正常关闭，活跃WS在当前turn结束后关闭。期限到达或第二次停止信号进入Force：
 未返回响应头的工作取消，已经输出的HTTP流截断，WS尝试以1001关闭。
 HTTP producer独立监听Force，不依赖慢客户端继续poll；WS被阻塞的send/connect也有强制释放出口。
 
 随后最多留3秒完成关闭，再给usage/指纹flush最多5秒，最后runtime关闭等待2秒。
-各阶段约70秒，与Docker/systemd的75秒停机余量衔接；这不是任意调度和外部I/O下的严格墙钟保证。
+默认各阶段合计约 15 秒，Docker 和 systemd 的停机超时为 20 秒。调整排空时间时同步检查外层超时。
 `spawn_blocking` 超时并不会撤销已经发起的文件写入，最终记录与flush仍是尽力完成，不能承诺持久化成功。
 usage writer收到Stop会立即结束批次等待并写出已排队内容；较长的flush间隔不能成为停机时继续空等的理由。
 
 客户端丢弃响应Body时，通道producer会取消，即使上游已经静默也不用等下一块数据。
 记录器使用 `try_send`，排队满时计数并丢记录，不让SQLite写入反压转发；查询先获取四个读取许可之一，
-再在 blocking 路径复用只读连接。每次调用使用一个事务，列表与计数、当前与前期汇总及拒绝统计共用快照。
+再在 blocking 路径复用只读连接。每次读取独立使用事务，当前与前期汇总分别查询。
 调用方取消时，中断当前借用的 SQLite 查询，工作线程结束后释放许可。并发 quota 调用在取许可前共享一次读取，最后一个等候者离开时取消读取。
 
 ### 记录与页面
 
+usage v25 在写入时记录请求结果和原因，并维护小时汇总、延迟直方图和周期修订号。
+首次升级时，服务端先用已加载账号和旧密钥还原匹配的账号记录，再恢复路由份额并开始监听。
+数据库保存原始账号 ID。非管理员查询使用进程内随机密钥生成的展示标识，重启后需重新获取。
+升级条件与数据边界见 [USAGE.md](USAGE.md#schema)。
 请求列表可按完整记录ID查询并用ID游标翻页；固定时间窗加游标是弱一致浏览，不是数据库快照。
 概况与趋势复用一次summary，同一时间/账号/模型/密钥/实例范围下继续钻取请求。
 失败、取消、incomplete、观察不完整的unknown和预热分开；新TTFT/生成速度字段保留空样本，费用与缓存有明确分母。
 超大SSE仍透传，观察不足不再猜测成功或客户端取消；时间桶的usage样本数区分未上报和真实零。
 
-本地记录ID依赖usage开启，计时起点因Responses、Images、WS turn与失败握手而异，详见[METRICS](METRICS.md)。
+本地记录ID依赖usage开启，HTTP 从转发入口计时，WS 分别按 turn 和失败握手计时，详见[METRICS](METRICS.md)。
 因此它不是独立的入口trace ID，现有时长也不包含所有入口阶段。失败握手现在保留实际开始时间与等待耗时。
 历史非流Responses曾被标成SSE，不能可靠回填；新写入已区分实际HTTP回复。
 普通HTTP与Images记录已跟随Body完成、失败和丢弃，不在响应头到达时提前算成功。
@@ -225,7 +229,7 @@ SSE/WS 的异常终止日志使用有限事件类型、事件数、活动/事件
 时间是应用观察间隔，可能受调度或背压影响；观察不足不能被解释为成功或上游必然漏发终止。
 完整定义见 [RECOVERY.md](RECOVERY.md)。不默认记录 prompt、工具参数和模型正文。
 
-UI 保持静态嵌入与原生 keyed 行复用，按实际维护和交互成本决定组件化，见 [UI.md](UI.md)。
+[中文管理页](UI.md)使用 Preact 和 HTM，编译时嵌入二进制。
 验证保持小型：改变哪条契约就验证哪条契约，整批通过共享 gate，见 [TESTING.md](TESTING.md)。
 
 

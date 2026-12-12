@@ -1,11 +1,11 @@
 # 故障恢复与诊断
 
-本页说明当前恢复与诊断边界。客户端行为使用官方 Codex 0.164.0、本地 ciallopa、假上游，
-以及 Caddy 2.11.7 验证；没有连接真实模型供应商。运行命令见 [TESTING.md](TESTING.md)。
+下列客户端和重载实验记录了当时的行为。环境为官方 Codex 0.164.0、本地 ciallopa、假上游和
+Caddy 2.11.7。当前仓库的[自动化测试](TESTING.md)覆盖网关侧行为，未重跑这些客户端实验。
 
 ## 工具结果提交之后断流
 
-`scripts/cli-smoke.py --suite tool-recovery` 覆盖 SSE / WS，各在工具结果续轮的首输出前、后断流。
+实验在 SSE 和 WS 的工具结果续轮中，分别于首输出前、后断流。
 Codex 通过 app-server 请求动态工具 `test_echo`，驱动实际更新本地计数文件并返回带序号的结果。
 假上游收到包含该结果的下一次生成请求后等待屏障；输出后场景还要等到 Codex 实际报告文本 delta，
 才由驱动触发断流。恢复预算显式设为 `request_max_retries=0`、`stream_max_retries=1`。
@@ -27,7 +27,7 @@ Codex 通过 app-server 请求动态工具 `test_echo`，驱动实际更新本�
 
 ## 工具结果尚未确认与客户端崩溃
 
-`--suite tool-faults` 在 SSE/WS 各验证四个窗口。工具调用已被 Codex 分派，但驱动暂不返回结果；
+实验在 SSE 和 WS 各验证四个窗口。工具调用已被 Codex 分派，但驱动暂不返回结果；
 每次使用独立目录和固定的本地计数工具。崩溃场景使用持久线程，重启同一个临时 CODEX_HOME，
 通过 `thread/resume` 继续，不能用新的临时对话冒充恢复。
 
@@ -46,7 +46,7 @@ Codex 通过 app-server 请求动态工具 `test_echo`，驱动实际更新本�
 
 ## Caddy 重载与延迟关闭
 
-`scripts/caddy-smoke.py` 将首输出前、后分别与三种重载行为交叉，共六个场景。
+实验将首输出前、后分别与三种重载行为交叉，共六个场景。
 重载必须让独立 HTTP 探针读到新的 revision，不能只以 reload 命令退出成功判定配置生效。
 
 - **默认关闭**：旧响应在终止事件前断开，Codex 恢复；两次生成、一次中断记录和一次成功记录。
@@ -93,25 +93,13 @@ WS upstream request ID 来自握手，不是上游给每一轮重新分配的 re
 主动客户端取消保持安静，Force 保留 shutdown 归因。这仍不是完整的逐阶段尝试链。
 
 客户端报错里的 `request id: cp-<16 位 hex>` 就是该 record ID（非 2xx 响应的 `x-request-id`，WS 为
-`type:error` 帧 `headers` 里的同名键）。请求页搜索框接受带或不带 `cp-` 前缀的 ID；上游原 ID 见记录详情的
+`type:error` 帧 `headers` 里的同名键）。在请求页搜索去掉 `cp-` 前缀的 16 位 ID；上游原 ID 见记录详情的
 `upstream_request_id` 与响应头 `x-upstream-request-id`。没有 record（未启用 usage、认证前拒绝）时不带此头。
 
-本轮不改数据库、UI、重试/超时默认值、转发内容或故障后的恢复策略。
 需要调查时按 record ID 查请求行，再用 thread/turn ID 合并客户端新请求；
 不要把客户端再次生成算作某行的网关内部 `retries`。
 
-## 隔离与复现
+## 实验范围
 
-命令见 [TESTING.md](TESTING.md)。所有服务只监听 `127.0.0.1`，客户端用新的 `CODEX_HOME`、
-只读临时工作目录、假环境密钥和自定义本地 Responses provider；网关使用假账号与本地上游，
-关闭出口代理和后台额度刷新。子进程不继承用户的代理、认证或应用配置环境变量。
-关闭 Codex analytics、feedback、web search 和 plugins；不安装或下载客户端。
-这属于明确配置的本地集成测试，不宣称提供操作系统级出网隔离。
-
-只结束本轮创建的子进程。每次运行保留版本、二进制摘要、配置、合成请求、app-server 事件、
-计数文件、网关记录和退出状态；失败运行也保留证据。`TMPDIR` 可指定仓库外的证据磁盘，
-避免大二进制副本占满 `/tmp`。读取正在追加的 JSONL 时只解析已换行的完整记录，
-完整行格式损坏仍报错，不吞掉损坏记录。
-
-产品日志与这些合成请求快照是两回事：生产诊断不应保存用户 prompt 或工具结果。
-
+实验只使用本地回环服务、独立的客户端目录、合成账号和请求。判断工具是否已执行要核对实际副作用、
+持久历史和恢复请求。生产日志不应保存用户 prompt 或工具结果。

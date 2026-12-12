@@ -159,7 +159,6 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
     const ADMIN: &str = "sk-quota-admin-0123456789";
     const USER: &str = "sk-quota-user-0123456789";
     const ACCOUNT: &str = "codex-private-quota-fixture";
-    const MASKED: &str = "acct_a178af93";
     const EMAIL: &str = "quota-private@example.invalid";
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::parse(&format!(
@@ -263,6 +262,13 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
     let expired = &list["accounts"][0]["quota_slots"]["long"];
     assert_eq!(expired["expired"], true);
     assert_eq!(expired["remaining_pct"], 100.0);
+    let public = get("/usage/v1/quota".into(), USER, StatusCode::OK).await;
+    let masked = public["accounts"][0]["account"].as_str().unwrap();
+    let hex = masked.strip_prefix("acct_").unwrap();
+    assert_eq!(hex.len(), 8);
+    assert!(hex
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     let pick: [(&str, &[&str]); 7] = [
         (
             "/usage/v1/quota",
@@ -286,7 +292,7 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
     ];
     for (path, fields) in pick {
         let path = path.replace("{rid}", &rid);
-        for (key, account) in [(ADMIN, ACCOUNT), (USER, MASKED)] {
+        for (key, account) in [(ADMIN, ACCOUNT), (USER, masked)] {
             let json = get(path.clone(), key, StatusCode::OK).await;
             if path == "/usage/v1/quota" {
                 assert_eq!(json["accounts"].as_array().unwrap().len(), 1);
@@ -314,9 +320,9 @@ async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
         ("quota/history", "/accounts/0/account"),
     ] {
         let url = |id: &str| format!("/usage/v1/{path}?account={id}");
-        let json = get(url(MASKED), USER, StatusCode::OK).await;
+        let json = get(url(masked), USER, StatusCode::OK).await;
         let expected = if path == "quota/history" {
-            json!(MASKED)
+            json!(masked)
         } else {
             json!(1)
         };

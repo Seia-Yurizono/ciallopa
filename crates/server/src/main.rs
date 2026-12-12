@@ -251,6 +251,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         config: Arc::new(cfg.into()),
         egress: Default::default(),
     };
+    if let Some(rec) = &usage {
+        let accounts = state.accounts.accounts();
+        ciallopa::usage_api::migrate_legacy_accounts(rec, accounts.iter().map(|a| a.id.as_str()))?;
+    }
     ciallopa::hydrate_cycle_shares(&state).await;
     let known: std::collections::HashSet<String> = state
         .accounts

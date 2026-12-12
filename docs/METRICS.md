@@ -9,10 +9,8 @@
 `account` / `model` / `key` / `instance`。`key` 是密钥标签，不是原始密钥。
 一次刷新先确定同一对绝对时间，再发送各个查询；不要让三个 `range=24h` 各自使用不同的当前时间。
 
-内置面板默认不含预热：概况 Token、费用、趋势、分组、账号页的 24 小时用量和请求列表都带 `exclude_prewarm=1`（账号列表为默认行为，`include_prewarm=1` 计入）；
-在筛选范围勾选「含预热」（保存在本浏览器 `localStorage`）后计入。API 默认仍包含预热，脚本行为不变。
-请求列表“全部结果”跟随该开关；“业务请求（不含预热）”始终对应 `exclude_prewarm=1`，“预热”结果始终可选。
-点击概况请求总数时采用该条件，使列表 total 与同范围的 `count` 采用相同分母。
+概览汇总使用 `exclude_prewarm=1`，订阅的 24 小时用量默认排除预热。
+请求列表默认包含预热，API 可传 `exclude_prewarm=1` 对齐业务请求口径。
 请求列表可继续按 `outcome`、`source`、`error`、`retried`、`tier`、`downgraded` 缩小范围。
 这些是请求调查条件，不改变上方概况的分母。点击失败数只应筛出相同范围的失败请求；
 点击时间桶只收窄请求列表时间，并保留账号、模型等共同条件。
@@ -41,7 +39,8 @@
 WS 从当次 turn 收到请求消息起算；失败握手从握手入口起算。
 首输出包含文本、推理摘要/文本或工具参数等模型输出事件，不是响应头，也不一定是屏幕上的首字。
 首输出样本包括后来失败或取消的流：已经实际观测到的等待不应只因后续失败而消失。
-分位数沿用 nearest-rank；只提供 p50/p90 和样本数，不给小样本制造“精确 p99”的印象。
+分位数按直方图中的 nearest-rank 取 p50、p90、p99。127 ms 以内保留原值，
+其后至 1 小时使用相对误差小于 1% 的桶代表值，超过 1 小时按上限计。
 
 `generation_tps` 是网关观测估算，并非模型纯解码速度。output 中包含 reasoning tokens，
 其中有些可能在可见首输出前生成；总时长也包含尾部传输和收尾。现有记录不能复原逐 token 时间或
@@ -77,14 +76,13 @@ reasoning token 已包含在输出中，不能重复相加。这里的缓存比�
 ### 请求列表的问题分组
 
 请求列表按用户能感知的问题分组，规则只在后端 `crates/usage/src/problem.rs` 实现一次，
-列表筛选、计数和每行字段共用，测试校验 Rust 与 SQL 两套判定一致。
+列表筛选、计数和每行字段共用写入时确定的结果与原因。
 
 | 分组 | `problem` | 含义 | `cause` |
 |---|---|---|---|
 | 报错 | `error` | 客户端收到错误，即 `outcome=failed`；计入失败率 | `quota` 额度、`rate_limit` 限流、`request` 请求内容（上游拒绝请求本身，不计入上游出错）、`upstream` 上游、`network` 网络代理、`gateway` 网关（`local`/`other`）、`stream` 流中断 |
 | 上游出错 | `upstream` | 上游侧（`err_source` 为 upstream/stream/network）至少失败过一次（`request` 类除外），含被重试或换号救回的请求 | `unrescued` 未救回（最终报错）、`rescued` 已救回（`retries>0` 或 `switches>0` 后正常完成） |
 | 未完成 | `unfinished` | 客户端断开、上游 `response.incomplete`、未确认结束；**不计入失败率** | `client_closed` 客户端断开（原“取消”）、`reconnect` 需重连（WS `websocket_connection_limit_reached` / `previous_response_not_found`，客户端会重连重发）、`truncated` 上游截断（原 incomplete，不含 `interrupted`）、`content_filter` 内容过滤、`unconfirmed` 未确认结束（原“结果未知”） |
-| 本地拒绝 | `refused` | 本地上限在生成请求记录前直接返回 503，数据来自拒绝表 | `inflight`、`ws`、`body`、`ws_msg` |
 
 “上游出错”与“报错”可以重叠（未救回的上游错误两边都算），不是第二个失败率。
 概况的“上游失败率”口径不变，没有新增比率；已救回的请求最终正常完成，不计入失败率。
@@ -135,15 +133,13 @@ HTTP/SSE 的 idle、缺终止事件 EOF 与 bootstrap idle 警告会附上现有
 - `before_id=<16位十六进制>`：排他游标，查询 `id < before_id`；与 offset 同时传时忽略 offset。
 - `next_before_id`：还有下一页时为本页最后一条记录 ID，否则为 `null`。
 - `outcome`：上述五种结果。旧 `errors=1` 仍含取消和错误预热记录，不等同于 `outcome=failed`。
-- `problem=all|error|upstream|unfinished` 与 `cause=<上表原因>`：问题分组筛选；`problem=refused`
-  返回400（拒绝记录在 `/usage/v1/refusals?reason=`）；未知值返回400；`cause` 需与 `problem` 同传。
+- `problem=all|error|upstream|unfinished` 可配合 `cause` 筛选。未知值或单独传 `cause` 返回 400。
 - `thread=<会话 ID>`：只看一个 Codex 会话。可传完整 ID，或 ID 中任意位置不少于 8 个字符的片段
   （忽略大小写和开头的 `…`）；片段对应多个会话时返回400。响应带 `thread`（解析出的完整 ID）。
 - `GET /usage/v1/records/counts`：与列表相同的筛选（忽略 `problem`、`cause` 和分页），返回
-  `{all, error, upstream, unfinished, refused, causes:{error:{…}, upstream:{unrescued, rescued},
-  unfinished:{client_closed, reconnect, truncated, content_filter, unconfirmed}, refused:{inflight, ws, body, ws_msg}}}`。
-  `refused` 按相同时间、密钥和实例统计；设置了账号、模型、会话或其他仅请求有的条件时为 `null`，
-  因为拒绝发生在这些信息确定之前。
+  `{all, error, upstream, unfinished, causes:{error:{…}, upstream:{unrescued, rescued},
+  unfinished:{client_closed, reconnect, truncated, content_filter, unconfirmed}}}`。
+  准入阶段的拒绝计入 `GET /admin/v1/runtime` 的 `refused_by_reason`，按进程累计。
 - `exclude_prewarm=1`：排除 `endpoint=prewarm`，匹配概况 `count` 的业务请求范围；默认不排除。
   与其余请求条件取交集，因此与 `outcome=prewarm` 同传时返回空列表。分页与 `total` 沿用此条件。
 
@@ -168,8 +164,8 @@ HTTP 以转发入口（读正文前）为起点；WS 握手与收到 `response.c
 | `prep_ms` | 入口到首次上游 send 开始，包含正文处理、选路、此前的凭据与等待。已有 WS 连接的 turn 取首次消息发送，需先重拨时取首次拨号。 |
 | `cred_ms`、`hold_ms` | 跨尝试累计凭据获取（含 401 强刷）、主动等待（冷却、切换抖动、重试退避）。取消时计入已经过的时间。两项与 prep 可重叠。 |
 | `send_to_headers_ms`、`headers_at_ms` | 最后一次 transport send 到响应头、入口到同一响应头。HTTP 在读取错误正文前取值；WS 只在该记录内拨号并取得 101 时取值。重试后可用后一项和首内容直接比较。 |
-| 流式 `ttft_ms`（请求行）、`up_first_text_ms` / `up_first_reasoning_ms` / `up_first_tool_ms` | 首个模型输出及各类首输出在网关解析到的时刻；`ttft_ms − headers_at_ms` 给出等头之后到首输出的时间。 |
-| `down_first_content_ms` | 首内容对应的 SSE chunk 交给 hyper 或 WS 消息 send 完成的时刻。减去流式 `ttft_ms` 得到网关内交付耗时。已有的首次 queue/yield/send 也可能来自前导消息。 |
+| 流式 `ttft_ms`（请求行） | 首个模型输出在网关解析到的时刻。 |
+| `down_incomplete` | SSE 正文在结束前被丢弃，或 WS 发送失败。 |
 
 成功的初始 WS 握手沿用原有记录策略，不单列请求；普通 turn 的凭据和 101 字段为空，
 turn 内重拨则记录本次拨号。下行交付的边界止于网关，客户端接收时间须在客户端测量。
