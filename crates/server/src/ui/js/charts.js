@@ -1,11 +1,20 @@
 "use strict";
-// Charts: hand-drawn SVG / HTML charts following the dataviz rules (single y axis, hairline grid,
-// bars <= 24px with a 4px rounded data end, 2px lines, a legend for 2+ series, text in text colours,
-// tooltips that list every series at the hovered x). Colours are CSS classes (charts.css) keyed by
-// s1..s4 | other | neutral | accent | ok | warn | err, so a theme switch needs no redraw.
-// Charts draw at the container's real pixel width and redraw on resize.
+// Charts: the hand-drawn SVG trend chart (single y axis, hairline grid, bars <= 24px with a 4px
+// rounded data end, 2px lines, a legend for 2+ series, tooltips that list every series at the
+// hovered x, mouse brushing, keyboard stepping). Colours are CSS classes (app.css) keyed by
+// s1..s4 | other | neutral | accent | ok | warn | err, so a theme switch needs no redraw. It draws
+// imperatively into a container that ui.js wraps as the <TrendChart> Preact component.
 const Charts = (() => {
-  const {h, svg, clear} = Core;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const make = (el, attrs, kids) => {
+    for (const k in attrs || {}) if (attrs[k] !== null && attrs[k] !== undefined) el.setAttribute(k, String(attrs[k]));
+    for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) el.append(c);
+    return el;
+  };
+  const h = (tag, attrs, ...kids) => make(document.createElement(tag), typeof attrs === "string" ? {class: attrs} : attrs, kids);
+  const svg = (tag, attrs, ...kids) => make(document.createElementNS(SVG_NS, tag), typeof attrs === "string" ? {class: attrs} : attrs, kids);
+  const clear = el => el.replaceChildren();
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const SLOTS = ["s1", "s2", "s3", "s4"];
   const colorOf = (s, i) => s.color || SLOTS[i % SLOTS.length];
 
@@ -20,7 +29,7 @@ const Charts = (() => {
   }
 
   function tickFormat(max) {
-    return v => (max < 10000 ? Core.fmt.exact(Math.round(v * 100) / 100) : Core.fmt.n(v));
+    return v => (max < 10000 ? Fmt.exact(Math.round(v * 100) / 100) : Fmt.n(v));
   }
 
   // Bar path: square at the baseline, 4px rounded data end (top), r clamped to the bar size.
@@ -95,7 +104,7 @@ const Charts = (() => {
       }
       if (!n || dataMax <= 0) {
         s.appendChild(svg("text", {class: "chart-empty", x: left + plotW / 2, y: top + plotH / 2, "text-anchor": "middle"},
-          o.empty || I18n.t("chart.empty")));
+          o.empty || "暂无数据"));
       }
       // marks
       const marks = svg("g");
@@ -203,13 +212,13 @@ const Charts = (() => {
       rows.forEach(sr => {
         const si = o.series.indexOf(sr);
         const v = sr.values[i];
-        const text = o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Core.fmt.NONE : Core.fmt.exact(v);
+        const text = o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Fmt.NONE : Fmt.exact(v);
         tip.appendChild(h("div", "chart-tip-row", h("span", "legend-key sw-" + colorOf(sr, si)),
           h("span", "chart-tip-name", sr.label), h("span", "chart-tip-value", text)));
       });
       (o.kind || "bar") === "bar" && (o.lines || []).forEach((sr, li) => {
         const v = sr.values[i];
-        const text = o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Core.fmt.NONE : Core.fmt.exact(v);
+        const text = o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Fmt.NONE : Fmt.exact(v);
         tip.appendChild(h("div", "chart-tip-row", h("span", "legend-key line sw-" + colorOf(sr, o.series.length + li)),
           h("span", "chart-tip-name", sr.label), h("span", "chart-tip-value", text)));
       });
@@ -246,7 +255,7 @@ const Charts = (() => {
       const r = root.getBoundingClientRect();
       const x = clientX - r.left - geo.left;
       if (x < 0 || x > geo.plotW) return -1;
-      return Core.clamp(Math.floor(x / geo.band), 0, geo.n - 1);
+      return clamp(Math.floor(x / geo.band), 0, geo.n - 1);
     }
 
     function localX(clientX) {
@@ -306,7 +315,7 @@ const Charts = (() => {
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         e.preventDefault();
         const step = e.key === "ArrowRight" ? 1 : -1;
-        const i = hover < 0 ? (step > 0 ? 0 : geo.n - 1) : Core.clamp(hover + step, 0, geo.n - 1);
+        const i = hover < 0 ? (step > 0 ? 0 : geo.n - 1) : clamp(hover + step, 0, geo.n - 1);
         showHover(i, false);
       } else if (e.key === "Enter" && hover >= 0 && o.onClick) {
         e.preventDefault();
@@ -324,7 +333,6 @@ const Charts = (() => {
       if (Math.floor(root.clientWidth) !== width) draw();
     }) : null;
     if (ro) ro.observe(root);
-    const offLang = I18n.onChange(() => draw());
     draw();
 
     return {
@@ -343,7 +351,6 @@ const Charts = (() => {
       },
       destroy() {
         if (ro) ro.disconnect();
-        offLang();
         wrap.remove();
       },
     };
@@ -396,147 +403,12 @@ const Charts = (() => {
 
   function defaultXFormat(xs) {
     const span = xs.length > 1 ? xs[xs.length - 1] - xs[0] : 0;
-    return span <= 2 * 864e5 ? ms => Core.fmt.hm(ms) : ms => Core.fmt.day(ms);
+    return span <= 2 * 864e5 ? ms => Fmt.hm(ms) : ms => Fmt.day(ms);
   }
 
   function defaultTipTitle(xs, i) {
-    return Core.fmt.time(xs[i], true);
+    return Fmt.time(xs[i], true);
   }
 
-  // ---------- sparkline ----------
-  // sparkline(values, {color, width, height, area, label}) → <svg>; null values break the line.
-  // The last point carries an end dot.
-  function sparkline(values, o) {
-    o = o || {};
-    const W = o.width || 96, H = o.height || 28, pad = 3;
-    const nums = values.filter(v => v !== null && v !== undefined).map(Number);
-    const max = Math.max(...nums, 0), min = Math.min(...nums, 0);
-    const span = max - min || 1;
-    const x = i => pad + (values.length > 1 ? (i * (W - 2 * pad)) / (values.length - 1) : (W - 2 * pad) / 2);
-    const y = v => H - pad - ((Number(v) - min) / span) * (H - 2 * pad);
-    const color = o.color || "s1";
-    const s = svg("svg", {class: "spark", width: W, height: H, viewBox: "0 0 " + W + " " + H, role: o.label ? "img" : null,
-      "aria-label": o.label || null, "aria-hidden": o.label ? null : "true"});
-    // One line path with gaps at nulls; the optional area wash is closed per contiguous run.
-    let d = "", area = "", run = [], lastIdx = -1;
-    const closeRun = () => {
-      if (run.length) area += "M" + run[0][0] + "," + (H - pad) + run.map(p => "L" + p[0] + "," + p[1]).join("") +
-        "L" + run[run.length - 1][0] + "," + (H - pad) + "Z";
-      run = [];
-    };
-    values.forEach((v, i) => {
-      if (v === null || v === undefined) {
-        closeRun();
-        return;
-      }
-      const pt = [round1(x(i)), round1(y(v))];
-      d += (run.length ? "L" : "M") + pt[0] + "," + pt[1];
-      run.push(pt);
-      lastIdx = i;
-    });
-    closeRun();
-    if (o.area && area) s.appendChild(svg("path", {class: "mark-area c-" + color, d: area}));
-    if (d) s.appendChild(svg("path", {class: "mark-line c-" + color, d}));
-    if (lastIdx >= 0) s.appendChild(svg("circle", {class: "mark-dot c-" + color, cx: round1(x(lastIdx)), cy: round1(y(values[lastIdx])),
-      r: 2.5}));
-    return s;
-  }
-
-  // ---------- horizontal bars ----------
-  // hbars(rows, {format, max}) → element with .update(rows). rows: [{key, label, value, color?, sub?,
-  // onClick?, title?}] — fixed order (the caller's); a row with onClick is a button.
-  function hbars(rows, o) {
-    o = o || {};
-    const el = h("div", "hbars");
-    el.update = next => {
-      const max = o.max || Math.max(0, ...next.map(r => Number(r.value) || 0)) || 1;
-      Core.keyed(el, next, r => r.key, r => {
-        const node = h(r.onClick ? "button" : "div", {class: "hbar", type: r.onClick ? "button" : null},
-          h("span", "hbar-label"), h("span", "hbar-track", h("span", "hbar-fill")), h("span", "hbar-value"));
-        node.addEventListener("click", () => node._row && node._row.onClick && node._row.onClick());
-        return node;
-      }, () => {});
-      for (const node of el.children) {
-        const r = next.find(x => String(x.key) === node.dataset.key);
-        node._row = r;
-        const [label, track, value] = node.children;
-        Core.fill(label, r.label);
-        if (r.title) node.title = r.title;
-        const fillEl = track.firstChild;
-        fillEl.className = "hbar-fill sw-" + (r.color || "s1") + (Number(r.value) > 0 ? "" : " zero");
-        fillEl.style.setProperty("width", ((Number(r.value) || 0) / max) * 100 + "%");
-        Core.fill(value, (o.format || Core.fmt.exact)(r.value), r.sub ? h("span", "sub", r.sub) : null);
-      }
-    };
-    el.update(rows);
-    return el;
-  }
-
-  // ---------- segmented ratio bar ----------
-  // segments(parts, {tall, legend, format, label}) — parts: [{label, value, color}]. Widths are
-  // proportional; a zero part draws nothing. Thin (8px) by default; tall (28px) prints the share
-  // inside a part when it fits. The legend lists names in block order.
-  function segments(parts, o) {
-    o = o || {};
-    const total = parts.reduce((a, p) => a + (Number(p.value) || 0), 0);
-    const track = h("div", {class: "segbar-track", role: "img",
-      "aria-label": (o.label ? o.label + ": " : "") + parts.map(p => p.label + " " + (o.format || Core.fmt.exact)(p.value)).join(", ")});
-    if (!total) track.appendChild(h("span", "segbar-empty"));
-    for (const p of parts) {
-      const v = Number(p.value) || 0;
-      if (!v) continue;
-      const share = v / total;
-      const part = h("span", {class: "segbar-part sw-" + (p.color || "s1"), title: p.label + " · " + (o.format || Core.fmt.exact)(v) +
-        " · " + Core.fmt.pct(share)});
-      part.style.setProperty("flex-basis", "calc(" + share * 100 + "% - 2px)");
-      part.style.setProperty("flex-grow", "1");
-      if (o.tall && share >= 0.08) part.textContent = Core.fmt.pct(share);
-      track.appendChild(part);
-    }
-    const el = h("div", "segbar" + (o.tall ? " tall" : ""), track);
-    if (o.legend !== false) {
-      el.appendChild(h("div", "chart-legend", parts.map(p => h("span", "legend-item", h("span", "legend-key sw-" + (p.color || "s1")),
-        p.label, h("span", "num strong", (o.format || Core.fmt.exact)(p.value))))));
-    }
-    return el;
-  }
-
-  // ---------- meter ----------
-  // meter({value, range: [lo, hi], open, tone, label, text, stale, title, tall}) — value and range in
-  // 0..1. The solid fill is the known part (value, or lo when a range is given); the hatched part
-  // is the estimate range up to hi; open: only a lower bound is known, the range fades out.
-  // tone: accent (default) | ok | warn | err | neutral, or "auto" (remaining: < 5% err, < 20% warn).
-  function meter(o) {
-    const el = h("div", {class: "meter", title: o.title || null});
-    const fillEl = h("span", "meter-fill");
-    const rangeEl = h("span", "meter-range");
-    const track = h("span", {class: "meter-track", role: "meter", "aria-valuemin": "0", "aria-valuemax": "100"}, rangeEl, fillEl);
-    const label = h("span", "meter-label");
-    const value = h("span", "meter-value");
-    el.append(label, track, value);
-    el.update = next => {
-      o = Object.assign({}, o, next);
-      const v = Core.isNum(o.value) ? Core.clamp(Number(o.value), 0, 1) : null;
-      const lo = o.range ? Core.clamp(Number(o.range[0]), 0, 1) : v;
-      const hi = o.range ? Core.clamp(Number(o.range[1] === null || o.range[1] === undefined ? 1 : o.range[1]), 0, 1) : null;
-      let tone = o.tone || "accent";
-      if (tone === "auto") tone = v === null ? "neutral" : v < 0.05 ? "err" : v < 0.2 ? "warn" : "accent";
-      el.className = "meter" + (tone !== "accent" ? " " + tone : "") + (o.open ? " open" : "") + (o.stale ? " stale" : "") +
-        (o.tall ? " tall" : "");
-      fillEl.style.setProperty("width", (lo === null ? 0 : lo * 100) + "%");
-      rangeEl.style.setProperty("left", (lo === null ? 0 : lo * 100) + "%");
-      rangeEl.style.setProperty("width", hi === null || lo === null ? "0%" : Math.max(0, hi - lo) * 100 + "%");
-      label.textContent = o.label || "";
-      label.classList.toggle("hide", !o.label);
-      value.textContent = o.text !== undefined ? o.text : v === null ? Core.fmt.NONE : Core.fmt.pct(v, 0);
-      value.classList.toggle("hide", o.text === "");
-      if (v === null) track.removeAttribute("aria-valuenow");
-      else track.setAttribute("aria-valuenow", String(Math.round(v * 100)));
-      track.setAttribute("aria-label", o.ariaLabel || o.label || "");
-    };
-    el.update({});
-    return el;
-  }
-
-  return {SLOTS, niceScale, barPath, xTicks, keepIndex, legend, timeSeries, sparkline, hbars, segments, meter};
+  return {timeSeries};
 })();

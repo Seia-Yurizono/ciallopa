@@ -1,8 +1,9 @@
 //! Built-in management UI: one static single-page document served at `/ui`, `/ui/requests`,
-//! `/ui/accounts`, `/ui/keys`, `/ui/settings` and `/ui/system` (client-side routing). It is assembled from
-//! `ui/index.html` plus the stylesheets and scripts under `ui/` (see `ui/README.md`), all inline,
-//! no external resources. The page holds no data: it asks for the access key (sessionStorage, sent
-//! as `Authorization: Bearer`) and calls the key-protected `/usage/v1/*` and `/admin/v1/*` APIs.
+//! `/ui/accounts` and `/ui/settings` (client-side routing; the old `/ui/keys` and `/ui/system`
+//! still serve it and the page redirects them). It is assembled from `ui/index.html` plus the
+//! stylesheets and scripts under `ui/` (see `ui/README.md`), all inline, no external resources.
+//! The page holds no data: it asks for the access key (sessionStorage, sent as
+//! `Authorization: Bearer`) and calls the key-protected `/usage/v1/*` and `/admin/v1/*` APIs.
 //!
 //! CSP allows exactly the page's inline `<script>` / `<style>` by SHA-256 hash; everything
 //! else is `'none'` except `connect-src 'self'`.
@@ -15,51 +16,23 @@ use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
 // The page manifest: one document, its stylesheets and scripts concatenated in this order.
-// scripts/lib/page.cjs (Node checks and the dev server) parses these include_str! lines, so this
-// list is the single source of the load order.
+// scripts/ui-dev.cjs parses these include_str! lines, so this list is the single source of the
+// load order. The vendored Preact + HTM build comes first; main.js renders the app last.
 const SHELL: &str = include_str!("ui/index.html");
 const CSS: &str = concat!(
     include_str!("ui/css/tokens.css"),
     include_str!("ui/css/base.css"),
-    include_str!("ui/css/components.css"),
-    include_str!("ui/css/charts.css"),
-    include_str!("ui/css/shell.css"),
-    include_str!("ui/css/overview.css"),
-    include_str!("ui/css/requests.css"),
-    include_str!("ui/css/accounts.css"),
-    include_str!("ui/css/keys.css"),
-    include_str!("ui/css/settings.css"),
-    include_str!("ui/css/system.css"),
+    include_str!("ui/css/app.css"),
 );
 const JS: &str = concat!(
+    include_str!("ui/js/vendor/preact-htm.js"),
     include_str!("ui/js/core.js"),
-    include_str!("ui/js/i18n.js"),
-    include_str!("ui/js/i18n/zh.js"),
-    include_str!("ui/js/i18n/en.js"),
-    include_str!("ui/js/api.js"),
-    include_str!("ui/js/components.js"),
     include_str!("ui/js/charts.js"),
-    include_str!("ui/js/shell.js"),
+    include_str!("ui/js/ui.js"),
     include_str!("ui/js/views/overview.js"),
-    include_str!("ui/js/views/requests/text.js"),
-    include_str!("ui/js/views/requests/model.js"),
-    include_str!("ui/js/views/requests/detail.js"),
     include_str!("ui/js/views/requests.js"),
-    include_str!("ui/js/views/accounts/i18n.js"),
-    include_str!("ui/js/views/accounts/model.js"),
-    include_str!("ui/js/views/accounts/history.js"),
-    include_str!("ui/js/views/accounts/detail.js"),
-    include_str!("ui/js/views/accounts/add.js"),
     include_str!("ui/js/views/accounts.js"),
-    include_str!("ui/js/views/keys/text.js"),
-    include_str!("ui/js/views/keys/model.js"),
-    include_str!("ui/js/views/keys.js"),
-    include_str!("ui/js/views/settings/text.js"),
-    include_str!("ui/js/views/settings/model.js"),
-    include_str!("ui/js/views/settings/controls.js"),
-    include_str!("ui/js/views/settings/panels.js"),
     include_str!("ui/js/views/settings.js"),
-    include_str!("ui/js/views/system.js"),
     include_str!("ui/js/main.js"),
 );
 
@@ -207,6 +180,23 @@ mod tests {
         assert!(!PAGE.contains("/*@css*/") && !PAGE.contains("/*@js*/"));
         // An inline "</script>" inside the bundle would end the block early.
         assert!(!JS.contains("</script") && !CSS.contains("</style"));
+        // The hash-only CSP has no 'unsafe-eval' and no 'unsafe-inline' for style attributes;
+        // page code renders text through Preact, never markup strings.
+        let vendor = include_str!("ui/js/vendor/preact-htm.js");
+        let own = JS.replacen(vendor, "", 1);
+        assert!(JS.starts_with(vendor) && own.len() < JS.len());
+        for banned in ["eval(", "new Function", "Function("] {
+            assert!(!JS.contains(banned), "{banned}");
+        }
+        for banned in [
+            "innerHTML",
+            "dangerouslySetInnerHTML",
+            "style=\"",
+            "cssText",
+            "setAttribute(\"style",
+        ] {
+            assert!(!own.contains(banned) && !SHELL.contains(banned), "{banned}");
+        }
         for tag in ["script", "style"] {
             let h = hashes(&PAGE, tag);
             assert!(h.starts_with("'sha256-") && CSP.contains(&h), "{tag}");

@@ -2,21 +2,25 @@
 """Real-browser user flows against the synthetic ui_demo (no provider account, no network).
 
     uv run --no-project --with playwright==1.65.2 python scripts/ui-browser-check.py \
-        --demo target/debug/examples/ui_demo [--self-test] [--check NAME]
+        --demo target/debug/examples/ui_demo [--self-test] [--check NAME] [--evidence DIR]
 
-Each check drives the pages the way a user does and states its expected result independently of
-the page code: the chosen account is the only account listed, focus comes back to the row that
-opened a dialog, Esc in "more filters" discards typed text, names containing markup stay text, a phone-width page does not scroll
-sideways, a narrow settings search shows its results, "/" reaches a control that is on screen, and
-the next-step action is reachable on tablets and phones. `--self-test` also runs every check against a
-fault injected at a boundary the page does not control (an HTTP reply, a DOM API, a style) and requires that run to fail, so a check
+Each check drives the admin pages the way a user does in Chromium and states its expected result
+independently of the page code (from the demo's fixed data or from the API): login, no console /
+page / CSP errors, old paths redirect, names containing markup stay text, the overview drills into
+requests with exact filters (user `dev` lists no `dev-test` rows), a `?range=24h` link survives a
+remembered 7-day range and a reload, request search / problem tabs / filter chips / detail, a failed
+distribution refresh shows no stale chart, both account tabs, settings `@modified`, save and the
+leave guard, runtime counters, and no sideways scrolling at 390 px and 1280 px.
+
+`--self-test` also runs a check against a fault injected at a boundary the page does not control (an
+HTTP reply, a DOM API, a style) and requires that run to fail with the expected message, so a check
 that can no longer fail is reported. Exit 0 passed, 1 failed, 77 browser tooling unavailable.
 """
 import argparse
 import asyncio
-import contextlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -25,7 +29,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit
 
 try:
     from playwright.async_api import Error as PlaywrightError
@@ -37,8 +41,7 @@ except ImportError:
 
 DEMO_KEY = "sk-demo-0123456789abcdef"  # crates/server/examples/ui_demo.rs
 EVIL = '<img src=x onerror="window.__xss=1">'  # the demo's account email, key label and model name
-NAME_PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/keys"]
-PAGES = NAME_PAGES + ["/ui/system"]
+PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/accounts?tab=keys", "/ui/settings"]
 WAIT_MS = 15_000  # watchdog for one user-visible result, not a speed requirement
 
 
@@ -52,27 +55,28 @@ class Run:
     def __init__(self, browser, base, evidence, name):
         self.browser, self.base, self.evidence, self.name = browser, base, evidence, name
         self.step_name = "start"
-        self.page_errors, self.server_errors = [], []
+        self.page_errors, self.server_errors, self.console_errors = [], [], []
+        self.expect_5xx = None  # a path whose 5xx replies the check injects itself
 
     async def open(self, viewport=(1280, 900), init_script=None):
         self.ctx = await self.browser.new_context(
-            viewport={"width": viewport[0], "height": viewport[1]}, locale="zh-CN",
-            has_touch=viewport[0] < 600)
-        if init_script:
-            await self.ctx.add_init_script(init_script)
+            viewport={"width": viewport[0], "height": viewport[1]}, locale="zh-CN", has_touch=viewport[0] < 600)
+        for script in [CSP_WATCH] + ([init_script] if init_script else []):
+            await self.ctx.add_init_script(script)
         self.page = await self.ctx.new_page()
         self.page.set_default_timeout(WAIT_MS)
         self.page.on("pageerror", lambda e: self.page_errors.append(f"{self.step_name}: {e}"))
+        self.page.on("console", self._console)
         self.page.on("response", self._response)
         return self.page
 
-    async def reopen(self, viewport, init_script=None):
-        """A fresh context at another size (the previous one is closed); logs in again as the caller does."""
-        await self.ctx.close()
-        return await self.open(viewport, init_script)
+    def _console(self, msg):
+        # Failed fetches are logged by the browser itself; the checks assert on their replies instead.
+        if msg.type == "error" and not msg.text.startswith("Failed to load resource"):
+            self.console_errors.append(f"{self.step_name}: {msg.text}")
 
     def _response(self, r):
-        if r.url.startswith(self.base) and r.status >= 500:
+        if r.url.startswith(self.base) and r.status >= 500 and not (self.expect_5xx and self.expect_5xx in r.url):
             self.server_errors.append(f"{self.step_name}: {r.status} {r.url}")
 
     def step(self, name):
@@ -83,267 +87,407 @@ class Run:
             raise CheckFailed(f"{self.step_name}: {what}")
 
     async def close(self, failed):
-        if failed and getattr(self, "page", None) and not self.page.is_closed():
-            shot = self.evidence / f"{self.name}.png"
-            try:
-                await self.page.screenshot(path=str(shot), full_page=True)
-            except PlaywrightError:
-                pass
+        if getattr(self, "page", None) and not self.page.is_closed():
+            if failed:
+                try:
+                    await self.page.screenshot(path=str(self.evidence / f"{self.name}.png"), full_page=True)
+                except PlaywrightError:
+                    pass
+            await self.page.unroute_all(behavior="ignoreErrors")
         if getattr(self, "ctx", None):
-            if getattr(self, "page", None) and not self.page.is_closed():
-                await self.page.unroute_all(behavior="ignoreErrors")  # replies a failed check still held
             await self.ctx.close()
 
-    def assert_clean(self):
+    async def assert_clean(self):
+        csp = await self.page.evaluate("() => window.__csp || []")
+        self.check(not csp, f"CSP violations: {csp}")
         self.check(not self.page_errors, f"uncaught page errors: {self.page_errors}")
+        self.check(not self.console_errors, f"console errors: {self.console_errors}")
         self.check(not self.server_errors, f"server errors: {self.server_errors}")
 
 
-async def login(run, path="/ui/requests", key=DEMO_KEY):
+CSP_WATCH = """document.addEventListener('securitypolicyviolation', e =>
+  (window.__csp ||= []).push(e.violatedDirective + ' ' + (e.blockedURI || e.sample || '')));"""
+
+
+async def login(run, path="/ui", key=DEMO_KEY):
     page = run.page
     await page.goto(run.base + path)
     await page.get_by_label("API Key", exact=True).fill(key)
     await page.get_by_role("button", name="登录", exact=True).click()
+    if key == DEMO_KEY:
+        try:
+            await nav(page).wait_for()
+        except PlaywrightTimeout:
+            raise CheckFailed(f"{run.step_name}: main navigation never appeared after login")
 
 
-def shown(page, text):
-    return page.get_by_text(text).filter(visible=True).first
+def nav(page):
+    return page.get_by_role("navigation", name="主导航").first
 
 
-def requests_section(page):
-    return page.get_by_role("main")
+def query(page):
+    return {k: v[0] for k, v in parse_qs(urlsplit(page.url).query).items()}
 
 
-async def wait_rows(run):
-    rows = requests_section(run.page).locator("table:visible tbody tr[data-key], .rq-card[data-key]:visible")
+def results(page):
+    return page.get_by_role("region", name="筛选结果", exact=True)
+
+
+async def record_rows(page):
+    rows = results(page).locator("table tbody tr[data-key]")
     await rows.first.wait_for()
     return rows
 
 
-async def ready(run, path):
-    """The page has rendered its synthetic data (the request list, or the demo's EVIL names)."""
-    if path == "/ui/requests":
-        await wait_rows(run)
-    elif path == "/ui/system":
-        await run.page.get_by_role("heading", name="用量记录", exact=True).wait_for()
-        await shown(run.page, "读取于").wait_for()
-    else:
-        if path == "/ui":
-            await run.page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
-        await shown(run.page, EVIL).wait_for()
-
-
-async def column(run, header):
-    table = requests_section(run.page).locator("table:visible")
+async def column_texts(page, table, header):
     heads = [h.strip() for h in await table.locator("thead th").all_text_contents()]
-    run.check(header in heads, f"no {header!r} column in {heads}")
-    return heads.index(header)
+    if header not in heads:
+        raise CheckFailed(f"no {header!r} column in {heads}")
+    i = heads.index(header) + 1
+    return [t.strip() for t in await table.locator(f"tbody tr[data-key] td:nth-child({i})").all_text_contents()]
+
+
+async def settled(page):
+    await page.evaluate("() => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)))")
+
+
+def api(base, path, method="GET", body=None, headers=None):
+    req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + DEMO_KEY, "Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read() or b"null")
 
 
 # ---- checks -------------------------------------------------------------------------------------
 
 
 async def check_login(run, fault=None):
-    """A wrong key is refused with a message; the demo key opens the request list."""
+    """A wrong key is refused with a message; the demo key opens the overview."""
     page = await run.open()
     if fault == "api-401":
-        await page.route("**/usage/v1/**", lambda r: r.fulfill(status=401, json={"error": {"message": "x"}}))
+        await page.route("**/admin/v1/meta", lambda r: r.fulfill(status=401, json={"error": {"message": "x"}}))
     run.step("wrong key")
     await login(run, key="sk-wrong-0000000000000000")
-    alert = page.get_by_role("alert").filter(has_text="API Key 无效或已过期")
-    await alert.first.wait_for()
-    run.check(await page.get_by_label("API Key", exact=True).is_visible(), "login form hidden after a wrong key")
+    await page.get_by_role("alert").filter(has_text="API Key 无效").wait_for()
     run.step("demo key")
-    await page.get_by_label("API Key", exact=True).fill(DEMO_KEY)
-    await page.get_by_role("button", name="登录", exact=True).click()
-    try:
-        rows = await wait_rows(run)
-    except PlaywrightTimeout:
-        raise CheckFailed("demo key: request list never showed a row")
-    run.check(await rows.count() > 0, "no request rows")
+    await login(run)
     run.check(not await page.get_by_label("API Key", exact=True).is_visible(), "login form still visible")
-    run.assert_clean()
+    await page.get_by_role("button", name=re.compile("^请求量")).wait_for()
+    await run.assert_clean()
 
 
-async def check_account_filter_with_late_reply(run, fault=None):
-    """Choosing an account lists only that account, even when an earlier reply arrives later."""
-    page = await run.open(init_script=PARSED_MARKER)
+async def check_clean_and_redirects(run, fault=None):
+    """Every page loads without console / CSP errors; /ui/keys and /ui/system land on their new homes."""
+    page = await run.open(init_script=INLINE_STYLE if fault == "inline-style" else None)
     await login(run)
-    await wait_rows(run)
-    col = await column(run, "订阅")
-    held = []
-
-    async def records(route):
-        query = dict(parse_qsl(urlsplit(route.request.url).query))
-        if query.get("account") != "bob":
-            held.append(route)  # the reply for the previous (all accounts) list
-            return
-        if fault == "filter-ignored":  # the server forgets the filter
-            u = urlsplit(route.request.url)
-            query.pop("account")
-            await route.continue_(url=urlunsplit(u._replace(query=urlencode(query))))
-            return
-        await route.continue_()
-
-    await page.route("**/usage/v1/records?*", records)
-    try:
-        run.step("refresh with every account")
-        async with page.expect_request(lambda r: "/usage/v1/records?" in r.url):
-            await page.get_by_role("button", name="立即刷新", exact=True).click()
-        run.step("choose bob while that reply is held")
-        await page.get_by_role("button", name="订阅 全部", exact=True).click()
-        await page.get_by_role("listbox", name="订阅").get_by_role("option", name="bob").click()
-        only_bob = """([col]) => {
-          const t = [...document.querySelectorAll('main table')].find(t => t.offsetParent);
-          const rows = t ? [...t.tBodies[0].rows].filter(r => r.dataset.key) : [];
-          return rows.length > 0 && rows.every(r => r.cells[col].textContent.trim() === 'bob'); }"""
-        try:
-            await page.wait_for_function(only_bob, arg=[col])
-        except PlaywrightTimeout:
-            accounts = await requests_section(page).locator(f"table:visible tbody tr[data-key] td:nth-child({col + 1})").all_text_contents()
-            raise CheckFailed(f"{run.step_name}: rows never showed only bob: {sorted(set(accounts))}")
-        run.step("release the earlier reply")
-        run.check(held, "no earlier records request was held")
-        while held:
-            route = held.pop(0)
-            url = route.request.url
-            await route.continue_()
-            # Barrier: the page has parsed that body, then one more task has run.
-            await page.wait_for_function("(u) => (window.__parsed || []).includes(u)", arg=url)
-        await page.evaluate("() => new Promise(r => setTimeout(r, 0))")
-        run.check(await page.evaluate(only_bob, [col]), "the late reply replaced the bob-only list")
-        run.check(await page.get_by_role("button", name="订阅 bob", exact=True).is_visible(),
-                  "the active account filter does not name bob")
-    finally:  # a failed run must not leave the page's replies held
-        for route in held:
-            with contextlib.suppress(PlaywrightError):
-                await route.continue_()
-    run.assert_clean()
+    for path in PAGES:
+        run.step(path)
+        await page.goto(run.base + path)
+        await page.locator("main .card, main table").first.wait_for()
+        await page.wait_for_load_state("networkidle")
+    run.step("/ui/keys")
+    await page.goto(run.base + "/ui/keys")
+    tab = page.get_by_role("tab", name="用户份额", exact=True)
+    await tab.wait_for()
+    run.check(urlsplit(page.url).path == "/ui/accounts" and query(page).get("tab") == "keys", f"landed on {page.url}")
+    run.check(await tab.get_attribute("aria-selected") == "true", "the 用户份额 tab is not selected")
+    run.step("/ui/system")
+    await page.goto(run.base + "/ui/system")
+    runtime = page.get_by_role("region", name="运行状态", exact=True)
+    await runtime.get_by_text("并发上限").wait_for()
+    run.check(urlsplit(page.url).path == "/ui/settings" and urlsplit(page.url).fragment == "runtime", f"landed on {page.url}")
+    await page.wait_for_function("() => { const r = document.getElementById('runtime').getBoundingClientRect();"
+                                 " return r.top < innerHeight && r.bottom > 0; }")
+    await run.assert_clean()
 
 
-PARSED_MARKER = """(() => { const json = Response.prototype.json;
-  Response.prototype.json = async function () { const v = await json.call(this);
-    (window.__parsed ||= []).push(this.url); return v; }; })();"""
+# Through the DOM: the CSP has no 'unsafe-inline', so a style attribute is a violation.
+INLINE_STYLE = "document.addEventListener('DOMContentLoaded', () => document.body.setAttribute('style', 'color: red'));"
 
 
-async def check_detail_focus(run, fault=None):
-    """A request detail opens with focus inside it; Esc closes it and focus returns to the row."""
-    # At 1100 px detail is a drawer; wider desktops deliberately use a nonmodal side pane.
-    page = await run.open(viewport=(1100, 900), init_script=FOCUS_LOST if fault == "focus-lost" else None)
-    await login(run)
-    rows = await wait_rows(run)
-    opener = rows.first
-    record_id = await opener.get_attribute("data-key")
-    run.step("open the first request")
-    await opener.click()
-    dialog = page.get_by_role("dialog")
-    await dialog.wait_for()
-    inside = await page.evaluate("() => !!document.activeElement?.closest('[role=dialog]')")
-    run.check(inside, "focus is not inside the open dialog")
-    run.step("close with Escape")
-    await page.keyboard.press("Escape")
-    await dialog.wait_for(state="hidden")
-    await page.evaluate("() => new Promise(r => setTimeout(r, 0))")
-    focused = await page.evaluate("() => document.activeElement?.getAttribute('data-key')")
-    run.check(focused == record_id, f"focus went to {focused!r}, not the opener {record_id!r}")
-    run.assert_clean()
-
-
-FOCUS_LOST = """document.addEventListener('keydown', e => { if (e.key === 'Escape')
-  setTimeout(() => document.activeElement && document.activeElement.blur(), 0); }, true);"""
-
-
-async def check_more_filters_escape(run, fault=None):
-    """"More filters": Apply commits the draft; Esc closes and discards what was typed."""
-    page = await run.open(init_script=ESC_UNSEEN if fault == "esc-unseen" else None)
-    await login(run)
-    await wait_rows(run)
-    more = requests_section(page).get_by_role("button", name="更多筛选")
-    dialog = page.get_by_role("dialog")
-    code = dialog.get_by_role("combobox", name="错误码", exact=True)
-    fcode = lambda: dict(parse_qsl(urlsplit(page.url).query)).get("fcode")
-    run.step("type, then Apply")
-    await more.click()
-    await code.fill("usage_limit")
-    await dialog.get_by_role("button", name="应用", exact=True).click()
-    await code.wait_for(state="detached")
-    await page.wait_for_function("() => new URLSearchParams(location.search).get('fcode') === 'usage_limit'")
-    run.step("type, then Escape")
-    await more.click()
-    await code.fill("should_discard")
-    # First Esc closes the combobox list if open; second Esc closes the popover.
-    await page.keyboard.press("Escape")
-    if await dialog.is_visible():
-        await page.keyboard.press("Escape")
-    await code.wait_for(state="detached")
-    await page.evaluate("() => new Promise(r => setTimeout(r, 0))")  # a filter change writes the URL synchronously
-    run.check(fcode() == "usage_limit", f"Escape applied the typed code: fcode={fcode()!r}")
-    run.assert_clean()
-
-
-# Fault injection: force the draft Apply button to click on Escape so Esc commits instead of discarding.
-ESC_UNSEEN = """document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') {
-    const b = document.querySelector('.rq-more-foot .btn-primary');
-    if (b) b.click();
-  }
-}, true);"""
-
-
-async def check_pages_render_names_as_text(run, fault=None):
-    """Overview, requests, accounts and API keys show markup-looking names as text."""
+async def check_names_as_text(run, fault=None):
+    """Overview, requests and both account tabs show markup-looking names as text."""
     page = await run.open(init_script={"names-as-html": NAMES_AS_HTML, "uncaught": UNCAUGHT}.get(fault))
     await login(run)
-    await wait_rows(run)
-    for path in NAME_PAGES:
-        run.step(path)
+    for path in ["/ui", "/ui/requests?range=7d&model=" + EVIL, "/ui/accounts", "/ui/accounts?tab=keys"]:
+        run.step(path.split("&")[0])
         await page.goto(run.base + path)
         if path == "/ui":
             await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
-        elif path == "/ui/requests":
-            # The synthetic name can be beyond the first page; exercise real pagination.
-            rows = await wait_rows(run)
-            more = page.get_by_role("button", name="加载更多", exact=True)
-            while not await shown(page, EVIL).count() and await more.is_visible():
-                count = await rows.count()
-                await more.click()
-                await page.wait_for_function(
-                    "n => document.querySelectorAll('main table tbody tr[data-key]').length > n", arg=count)
         # Rendered either way: as visible text, or as an element built from the name's markup.
         await page.wait_for_function(NAME_RENDERED, arg=EVIL)
-        # The CSP may stop the handler from running; an element made from data is the regression.
-        made = await page.evaluate("() => document.querySelectorAll('[onerror]').length")
+        made = await page.evaluate("() => document.querySelectorAll('img[src=\"x\"], [onerror]').length")
         run.check(made == 0, f"{made} element(s) were built from a name's markup")
         run.check(await page.evaluate("() => window.__xss") is None, "a rendered name executed markup")
-        run.check(await shown(page, EVIL).count() > 0, f"the name {EVIL!r} is not shown as text")
-    run.assert_clean()
+    await run.assert_clean()
 
 
-NAME_RENDERED = """(name) => !!document.querySelector('[onerror]') ||
-  [...document.querySelectorAll('td, span, div, p, li, code, b')].some(e => e.offsetParent && e.textContent.includes(name))"""
+NAME_RENDERED = """(name) => !!document.querySelector('[onerror]') || [...document.querySelectorAll('main *')]
+  .some(e => e.children.length === 0 && e.offsetParent && e.textContent.includes(name))"""
 # An escaping regression anywhere: text given to createTextNode or textContent is parsed as HTML.
 NAMES_AS_HTML = """(() => { const parse = v => { const t = document.createElement('template');
     t.innerHTML = String(v); return t.content; };
   Document.prototype.createTextNode = function (v) { return parse(v); };
   const d = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
   Object.defineProperty(Node.prototype, 'textContent', { configurable: true, get: d.get,
-    set(v) { if (this instanceof Element) { this.replaceChildren(parse(v)); } else d.set.call(this, v); } }); })();"""
+    set(v) { if (this instanceof Element) { this.replaceChildren(parse(v)); } else d.set.call(this, v); } });
+  const data = Object.getOwnPropertyDescriptor(CharacterData.prototype, 'data');
+  Object.defineProperty(CharacterData.prototype, 'data', { configurable: true, get: data.get,
+    set(v) { if (this.parentNode && /</.test(v)) { this.parentNode.replaceChild(parse(v), this); } else data.set.call(this, v); } });
+})();"""
 UNCAUGHT = "window.addEventListener('load', () => setTimeout(() => { throw new Error('injected'); }, 0));"
 
 
-async def check_phone_width(run, fault=None):
-    """At 390 px no page scrolls sideways; wide tables scroll inside their own container."""
+async def check_overview_drilldown(run, fault=None):
+    """KPIs show; the user group row for `dev` opens requests of exactly `dev` (never `dev-test`)."""
+    page = await run.open()
+    if fault == "exact-dropped":  # the server forgets exact matching
+        await page.route("**/usage/v1/records?*", lambda r: r.continue_(url=r.request.url.replace("exact_key=1", "exact_key=0")))
+    await login(run, "/ui?range=7d")
+    run.step("KPIs")
+    for label in ["请求量", "失败率", "可用容量", "费用与用量"]:
+        await page.locator(".kpi").filter(has=page.get_by_text(label, exact=True)).first.wait_for()
+    want = api(run.base, "/usage/v1/summary?group=&from=0&to=%d&exclude_prewarm=1" % (time.time() * 1000 + 6e4))
+    run.check(want["summary"]["total"]["count"] > 0, "the demo has no requests")
+    run.step("group by user")
+    await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
+    groups = page.get_by_role("table", name="分组统计", exact=True)
+    row = groups.locator('tbody tr[data-key="dev"]')
+    caps = await row.locator("td").last.text_content()
+    run.check(caps.strip() == "3", f"超额拦截 for dev shows {caps!r}, the demo has 3")
+    await row.click()
+    run.step("requests of dev")
+    await page.wait_for_url(re.compile(r"/ui/requests\?"))
+    q = query(page)
+    run.check(q.get("key") == "dev" and q.get("exact_key") == "1" and q.get("range") == "7d", f"drill-down URL {page.url}")
+    chips = results(page).get_by_role("group", name="筛选条件", exact=True)
+    await chips.get_by_role("button", name="移除筛选 用户 dev", exact=True).wait_for()
+    await record_rows(page)
+    users = await column_texts(page, results(page).get_by_role("table", name="请求列表"), "用户")
+    run.check(users and set(users) == {"dev"}, f"rows other than dev: {sorted(set(users) - {'dev'})}")
+    await run.assert_clean()
+
+
+async def check_range_survives(run, fault=None):
+    """D1: an explicit ?range=24h is kept over a remembered 7-day range, after a reload too."""
+    page = await run.open(init_script=REMEMBER_7D + (DROP_RANGE if fault == "range-dropped" else ""))
+    await login(run, "/ui/requests?range=24h")
+    seg = page.get_by_role("radiogroup", name="时间范围", exact=True)
+    for step in ["after login", "after reload"]:
+        run.step(step)
+        await record_rows(page)
+        run.check(query(page).get("range") == "24h", f"range=24h did not survive: {page.url}")
+        checked = await seg.get_by_role("radio", checked=True).text_content()
+        run.check(checked.strip() == "24 小时", f"the range control shows {checked!r}")
+        await page.reload()
+    run.step("no range in the link")
+    await page.goto(run.base + "/ui/requests")
+    await record_rows(page)
+    run.check(query(page).get("range") == "7d", f"a link without a range did not use the remembered 7d: {page.url}")
+    await run.assert_clean()
+
+
+REMEMBER_7D = "localStorage.setItem('ciallopa_range', '7d');"
+# A link whose range is lost before the page sees it.
+DROP_RANGE = """(() => { const u = new URL(location.href); if (u.searchParams.has('range')) {
+  u.searchParams.delete('range'); history.replaceState(null, '', u); } })();"""
+
+
+async def check_request_search(run, fault=None):
+    """Search picks a user exactly, a 16-hex id opens its record, problem tabs and chips change one filter."""
+    page = await run.open()
+    await login(run, "/ui/requests?range=7d")
+    rows = await record_rows(page)
+    box = page.get_by_role("combobox", name="搜索请求", exact=True)
+    run.step("search a user")
+    await box.fill("dev-t")
+    await page.get_by_role("listbox", name="搜索建议").get_by_role("option").filter(has_text="dev-test").first.click()
+    await page.wait_for_function("() => new URLSearchParams(location.search).get('key') === 'dev-test'")
+    run.check(query(page).get("exact_key") == "1", f"choosing a user did not filter exactly: {page.url}")
+    await record_rows(page)
+    users = await column_texts(page, results(page).get_by_role("table", name="请求列表"), "用户")
+    run.check(set(users) == {"dev-test"}, f"rows other than dev-test: {sorted(set(users))}")
+    run.step("remove the chip")
+    await page.get_by_role("button", name="移除筛选 用户 dev-test", exact=True).click()
+    await page.wait_for_function("() => !new URLSearchParams(location.search).has('key')")
+    run.check("exact_key" not in query(page), f"the chip left exact_key behind: {page.url}")
+    run.step("open a record by id")
+    rid = await (await record_rows(page)).nth(3).get_attribute("data-key")
+    await box.fill(rid)
+    await box.press("Enter")
+    aside = page.get_by_role("complementary", name="请求 " + rid, exact=True)
+    await aside.get_by_text("HTTP 状态").wait_for()
+    run.check(query(page).get("id") == rid, f"the record id is not in the URL: {page.url}")
+    await aside.get_by_role("button", name="关闭详情").click()
+    await aside.wait_for(state="detached")
+    run.step("problem tabs and causes")
+    tabs = page.get_by_role("tablist", name="问题分组", exact=True)
+    await tabs.get_by_role("tab", name=re.compile("^报错")).click()
+    causes = results(page).get_by_role("group", name="原因", exact=True)
+    pill = causes.locator("button:not([disabled])").nth(1)
+    await pill.click()
+    await page.wait_for_function("() => new URLSearchParams(location.search).has('cause')")
+    run.check(query(page).get("problem") == "error", f"problem tab not in the URL: {page.url}")
+    await tabs.get_by_role("tab", name=re.compile("^全部")).click()
+    await page.wait_for_function("() => !new URLSearchParams(location.search).has('problem')")
+    run.check("cause" not in query(page), f"switching to 全部 kept the cause: {page.url}")
+    run.step("D4: one removal clears one filter")
+    await page.goto(run.base + "/ui/requests?range=7d&failure_class=quota&model=gpt-5.5")
+    chip = page.get_by_role("button", name="移除筛选 失败 额度", exact=True)
+    run.check(await chip.count() == 1, f"the failure-class chip is shown {await chip.count()} times")
+    await chip.click()
+    await page.wait_for_function("() => !new URLSearchParams(location.search).has('failure_class')")
+    run.check(query(page).get("model") == "gpt-5.5", f"removing one chip touched another filter: {page.url}")
+    await run.assert_clean()
+
+
+async def check_detail(run, fault=None):
+    """Narrow screens: detail is a drawer that takes focus, Esc returns it to the row; observation timings show."""
+    page = await run.open(viewport=(1100, 900), init_script=FOCUS_LOST if fault == "focus-lost" else None)
+    await login(run, "/ui/requests?range=7d&thread=demo-obs-thread")
+    rows = await record_rows(page)
+    rid = await rows.first.get_attribute("data-key")
+    run.step("open the first record")
+    await rows.first.click()
+    dialog = page.get_by_role("dialog", name="请求 " + rid, exact=True)
+    obs = dialog.get_by_role("region", name="诊断耗时", exact=True)
+    await obs.wait_for()
+    run.check(await obs.locator("dt").count() == 8, "the observation card does not list 8 fields")
+    run.check(await page.evaluate("() => !!document.activeElement?.closest('[role=dialog]')"), "focus is not inside the drawer")
+    run.step("close with Escape")
+    await page.keyboard.press("Escape")
+    await dialog.wait_for(state="detached")
+    await settled(page)
+    focused = await page.evaluate("() => document.activeElement?.getAttribute('data-key')")
+    run.check(focused == rid, f"focus went to {focused!r}, not the opener {rid!r}")
+    run.check("id" not in query(page), f"closing kept the id in the URL: {page.url}")
+    await run.assert_clean()
+
+
+FOCUS_LOST = """document.addEventListener('keydown', e => { if (e.key === 'Escape')
+  setTimeout(() => document.activeElement && document.activeElement.blur(), 0); }, true);"""
+
+
+async def check_failed_distribution(run, fault=None):
+    """D6: when the distribution for a new range fails, the old chart is gone and nothing can be brushed."""
+    page = await run.open()
+    await login(run, "/ui/requests?range=24h")
+    dist = page.get_by_role("region", name="范围内全部请求", exact=True)
+    await dist.locator(".chart-box svg").first.wait_for()
+    run.step("switch to 7 days while the summary fails")
+    run.expect_5xx = "/usage/v1/summary"
+    await page.route("**/usage/v1/summary?*", lambda r: r.fulfill(status=500, json={"error": {"message": "injected"}}))
+    await page.get_by_role("radiogroup", name="时间范围", exact=True).get_by_role("radio", name="7 天", exact=True).click()
+    try:
+        await dist.get_by_role("alert").filter(has_text="加载失败").wait_for(timeout=5000)
+    except PlaywrightTimeout:
+        raise CheckFailed(f"{run.step_name}: no failure shown for the distribution")
+    run.check(await dist.locator(".chart-box").count() == 0, "the previous range's chart is still shown")
+    await run.assert_clean()
+
+
+
+async def check_accounts(run, fault=None):
+    """Subscriptions show cards and a cycle history; users list shares and caps; a key is added and deleted."""
+    page = await run.open()
+    await login(run, "/ui/accounts")
+    run.step("subscription cards")
+    alice = page.get_by_role("article", name="订阅 alice", exact=True)
+    await alice.wait_for()
+    await alice.get_by_role("button", name="周期历史").click()
+    drawer = page.get_by_role("dialog", name=re.compile("^周期历史"))
+    await drawer.get_by_role("table", name="周期历史").locator("tbody tr").first.wait_for()
+    await page.keyboard.press("Escape")
+    await drawer.wait_for(state="detached")
+    run.step("users tab")
+    await page.get_by_role("tab", name="用户份额", exact=True).click()
+    table = page.get_by_role("table", name="用户份额", exact=True)
+    dev = table.locator('tbody tr[data-key="dev"]')
+    cap = dev.get_by_role("link", name="3", exact=True)
+    href = await cap.get_attribute("href")
+    run.check("error=key_account_cap" in href and "exact_key=1" in href, f"超额拦截 link {href}")
+    run.check(query(page).get("tab") == "keys", f"the users tab is not in the URL: {page.url}")
+    run.step("add a key")
+    await page.get_by_role("button", name="新增 API Key", exact=True).click()
+    dialog = page.get_by_role("dialog", name="新增 API Key", exact=True)
+    await dialog.get_by_label("名称").fill("ci-check")
+    await dialog.get_by_label("份额（%）").fill("10")
+    await dialog.get_by_role("button", name="生成", exact=True).click()
+    made = page.get_by_role("alert").filter(has_text="已创建「ci-check」")
+    run.check((await made.locator("code").text_content()).startswith("sk-"), "the new key is not shown once")
+    await table.locator('tbody tr[data-key="ci-check"]').wait_for()
+    run.step("delete the key")
+    await table.get_by_role("button", name="删除 ci-check", exact=True).click()
+    confirm = page.get_by_role("dialog", name="删除 API Key？", exact=True)
+    await confirm.get_by_role("textbox").fill("ci-check")
+    await confirm.get_by_role("button", name="删除", exact=True).click()
+    await table.locator('tbody tr[data-key="ci-check"]').wait_for(state="detached")
+    labels = [k["label"] for k in api(run.base, "/admin/v1/keys/status")["keys"]]
+    run.check("ci-check" not in labels, f"the key is still configured: {labels}")
+    await run.assert_clean()
+
+
+async def check_settings(run, fault=None):
+    """D5: @modified follows edits at once; saving writes the file; leaving with edits asks first."""
+    page = await run.open()
+    await login(run, "/ui/settings")
+    field = "shutdown_drain_secs"
+    row = page.locator(f'.setting[data-key="{field}"]')
+    box = page.locator(f"#set-{field}")
+    search = page.get_by_role("searchbox", name="搜索设置", exact=True)
+    run.step("@modified")
+    await search.fill("@modified")
+    await page.locator('.setting[data-key="usage.retention_days"]').wait_for()
+    run.check(await row.count() == 0, f"{field} (default) is listed under @modified")
+    run.step("edit to a non-default value")
+    await search.fill("")
+    await box.fill("7")
+    await search.fill("@modified")
+    await row.wait_for()
+    run.check(await row.get_by_text("未保存", exact=True).count() == 1, "the edited field is not marked unsaved")
+    await box.fill("5")
+    await row.wait_for(state="detached")
+    run.step("leave guard")
+    await search.fill(field)
+    await box.fill("7")
+    await nav(page).get_by_role("link", name="概览").click()
+    guard = page.get_by_role("dialog", name="放弃未保存的修改？", exact=True)
+    await guard.get_by_role("button", name="取消", exact=True).click()
+    run.check(urlsplit(page.url).path == "/ui/settings", f"left the page with unsaved edits: {page.url}")
+    run.step("save")
+    bar = page.get_by_role("region", name="未保存的修改", exact=True)
+    await bar.get_by_role("button", name="保存", exact=True).click()
+    await bar.wait_for(state="detached")
+    run.check(api(run.base, "/admin/v1/config")["values"][field] == 7, "the saved value is not in the config")
+    run.step("restore the default")
+    await row.get_by_role("button", name=re.compile("^恢复默认")).click()
+    await bar.get_by_role("button", name="保存", exact=True).click()
+    await bar.wait_for(state="detached")
+    run.check(api(run.base, "/admin/v1/config")["values"][field] == 5, "the default was not saved back")
+    run.step("runtime counters")
+    runtime = page.get_by_role("region", name="运行状态", exact=True)
+    await runtime.get_by_text("2 / 64").wait_for()
+    run.check(await runtime.get_by_text("1 / 24").count() == 1, "WebSocket connections are not 1 / 24")
+    refused = await runtime.locator(".kv-row").filter(has_text="并发上限").locator("dd").text_content()
+    run.check(refused.strip() == "1", f"inflight refusals show {refused!r}, the demo made 1")
+    await run.assert_clean()
+
+
+async def check_widths(run, fault=None):
+    """At 390 px and 1280 px no page scrolls sideways; wide tables scroll inside their own container."""
     page = await run.open(viewport=(390, 844), init_script=TOO_WIDE if fault == "too-wide" else None)
     await login(run)
-    await wait_rows(run)
-    for path in PAGES:
-        run.step(path)
-        await page.goto(run.base + path)
-        await ready(run, path)
-        page_w, view_w, outside = await page.evaluate(OUTSIDE_VIEWPORT)
-        run.check(page_w <= view_w, f"page is {page_w} px wide in a {view_w} px viewport")
-        run.check(not outside, f"cut off at the right edge (not in a horizontal scroller): {outside}")
-    run.assert_clean()
+    for width in [390, 1280]:
+        await page.set_viewport_size({"width": width, "height": 900})
+        for path in PAGES:
+            run.step(f"{path} at {width} px")
+            await page.goto(run.base + path)
+            await page.locator("main .card, main table").first.wait_for()
+            await page.wait_for_load_state("networkidle")
+            page_w, view_w, outside = await page.evaluate(OUTSIDE_VIEWPORT)
+            run.check(page_w <= view_w, f"page is {page_w} px wide in a {view_w} px viewport")
+            run.check(not outside, f"cut off at the right edge (not in a horizontal scroller): {outside}")
+    await run.assert_clean()
 
 
 # Content clipped by an overflow:hidden ancestor does not widen the page but is still lost.
@@ -352,133 +496,34 @@ OUTSIDE_VIEWPORT = """() => { const w = document.documentElement.clientWidth, ou
     const x = getComputedStyle(p).overflowX; if (x === 'auto' || x === 'scroll') return true; } return false; };
   for (const e of document.body.querySelectorAll('*')) { const r = e.getBoundingClientRect();
     if (!r.width || !r.height || r.right <= w + 1 || getComputedStyle(e).visibility === 'hidden' || scroller(e)) continue;
-    out.push(e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + ' right=' + Math.round(r.right)); }
+    out.push(e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + '.' + e.className + ' right=' + Math.round(r.right)); }
   return [document.documentElement.scrollWidth, w, out.slice(0, 5)]; }"""
 # Through CSSOM: the pages' CSP blocks an injected <style> element.
-TOO_WIDE = "document.addEventListener('DOMContentLoaded', () => document.querySelector('main')?.style.setProperty('min-width', '640px'));"
-
-async def check_settings_phone_search(run, fault=None):
-    """On a phone the settings directory hides the form, but a search shows its matching settings."""
-    page = await run.open(viewport=(390, 844), init_script=HOME_HIDES_MAIN if fault == "main-hidden" else None)
-    await login(run, "/ui/settings")
-    search = page.get_by_label("搜索全部设置", exact=False)
-    await search.wait_for()
-    visible_rows = "() => [...document.querySelectorAll('.st-main [data-q]')].filter(e => e.offsetParent).length"
-    run.step("directory (no query)")
-    run.check(await page.evaluate(visible_rows) == 0, "the form is shown on the phone directory before searching")
-    run.step("search for ui.enabled")
-    await search.fill("ui.enabled")
-    try:
-        await page.wait_for_function(visible_rows + " > 0")
-    except PlaywrightTimeout:
-        raise CheckFailed(f"{run.step_name}: search results are not visible")
-    run.check(await page.evaluate("() => !!document.querySelector('.st-view.is-q.is-home')"),
-              "the search state is not the narrow home screen (the case under test)")
-    run.step("clear the search")
-    await search.fill("")
-    await page.wait_for_function(visible_rows + " === 0")
-    run.assert_clean()
-
-
-# Through CSSOM (the pages' CSP blocks an injected <style>): the old unconditional hide of the main column.
-HOME_HIDES_MAIN = """document.addEventListener('DOMContentLoaded', () => document.styleSheets[0].insertRule(
-  '@media (max-width: 767px) { .st-view.is-home .st-main { display: none !important; } }', document.styleSheets[0].cssRules.length));"""
-
-
-async def check_slash_reaches_visible_control(run, fault=None):
-    """"/" focuses a control that is on screen: the accounts filter on a phone, the filter sheet on a tablet."""
-    page = await run.open(viewport=(390, 844), init_script=NOTHING_LAID_OUT if fault == "nothing-visible" else None)
-    await login(run, "/ui/accounts")
-    await shown(page, EVIL).wait_for()
-    run.step("phone: / on the accounts list")
-    await page.locator("body").press("/")
-    try:
-        await page.wait_for_function("() => document.activeElement?.matches('input[data-search]')", timeout=3_000)
-    except PlaywrightTimeout:
-        raise CheckFailed(f"{run.step_name}: '/' did not reach the account filter")
-    run.check(await page.evaluate("() => !!document.activeElement.offsetParent"), "the focused filter is not on screen")
-    page = await run.reopen((1000, 800), NOTHING_LAID_OUT if fault == "nothing-visible" else None)
-    await login(run, "/ui")
-    await shown(page, "筛选").wait_for()
-    run.step("tablet: / on the overview opens the filter sheet, never the time pin")
-    await page.locator("body").press("/")
-    try:
-        await page.get_by_role("dialog").filter(has_text="筛选").first.wait_for(timeout=3_000)
-    except PlaywrightTimeout:
-        raise CheckFailed(f"{run.step_name}: '/' opened nothing")
-    query = dict(parse_qsl(urlsplit(page.url).query))
-    run.check("from" not in query and "to" not in query, f"'/' pinned the time window: {page.url}")
-    run.assert_clean()
-
-
-# Layout reports nothing as laid out, so no control counts as on screen.
-NOTHING_LAID_OUT = """Object.defineProperty(HTMLElement.prototype, 'offsetParent', {configurable: true, get() { return null; }});
-Element.prototype.getClientRects = function () { return []; };"""
-
-
-async def check_next_step_reachable(run, fault=None):
-    """A failed request's next step is a column on tablets and a 44 px action on phone cards."""
-    page = await run.open(viewport=(1100, 900), init_script=NEXT_HIDDEN if fault == "next-hidden" else None)
-    await login(run)
-    await wait_rows(run)
-    run.step("tablet column")
-    buttons = page.locator("main table td.c-next button:visible")
-    try:
-        await buttons.first.wait_for(timeout=5_000)
-    except PlaywrightTimeout:
-        raise CheckFailed(f"{run.step_name}: no next-step button visible at 1100 px")
-    run.check(await page.locator("main table th.c-next:visible").count() == 1, "the next-step header is not visible at 1100 px")
-    page = await run.reopen((390, 844), SMALL_ACTION if fault == "small-target" else None)
-    await login(run)
-    await wait_rows(run)
-    run.step("phone card action")
-    # egress and cooldown leave the page; attempts opens the detail, which the card does anyway.
-    go = page.locator(".rq-card .rq-card-next[data-next='egress'], .rq-card .rq-card-next[data-next='cooldown']").first
-    try:
-        await go.wait_for(timeout=5_000)
-    except PlaywrightTimeout:
-        raise CheckFailed(f"{run.step_name}: no next-step action on any phone card")
-    box = await go.bounding_box()
-    run.check(box["width"] >= 44 and box["height"] >= 44, f"action target is {box['width']:.0f} x {box['height']:.0f} px")
-    run.check(await page.locator(".rq-card .rq-card-next[data-next='detail']").count() == 0, "a plain detail step got a button")
-    run.step("tap the action")
-    await go.click()
-    await page.wait_for_url(lambda u: urlsplit(u).path in ("/ui/accounts", "/ui/settings"))
-    run.assert_clean()
-
-
-# The old column priority: next-step column dropped below 1280 px.
-NEXT_HIDDEN = """document.addEventListener('DOMContentLoaded', () => document.styleSheets[0].insertRule(
-  '@media (max-width: 1279px) { .table .c-next { display: none !important; } }', document.styleSheets[0].cssRules.length));"""
-SMALL_ACTION = """document.addEventListener('DOMContentLoaded', () => document.styleSheets[0].insertRule(
-  '.rq-card-next { width: 24px !important; height: 24px !important; min-width: 0 !important; ' +
-  'min-height: 0 !important; padding: 0 !important; }',
-  document.styleSheets[0].cssRules.length));"""
+TOO_WIDE = "document.addEventListener('DOMContentLoaded', () => document.getElementById('root').style.setProperty('min-width', '1400px'));"
 
 
 CHECKS = {
     "login": (check_login, ["api-401"]),
-    "account-filter-late-reply": (check_account_filter_with_late_reply, ["filter-ignored"]),
-    "detail-focus": (check_detail_focus, ["focus-lost"]),
-    "more-filters-escape": (check_more_filters_escape, ["esc-unseen"]),
-    "names-as-text": (check_pages_render_names_as_text, ["names-as-html", "uncaught"]),
-    "phone-width": (check_phone_width, ["too-wide"]),
-    "settings-phone-search": (check_settings_phone_search, ["main-hidden"]),
-    "slash-visible-control": (check_slash_reaches_visible_control, ["nothing-visible"]),
-    "next-step-reachable": (check_next_step_reachable, ["next-hidden", "small-target"]),
+    "clean-and-redirects": (check_clean_and_redirects, ["inline-style"]),
+    "names-as-text": (check_names_as_text, ["names-as-html", "uncaught"]),
+    "overview-drilldown": (check_overview_drilldown, ["exact-dropped"]),
+    "range-survives": (check_range_survives, ["range-dropped"]),
+    "request-search": (check_request_search, []),
+    "detail": (check_detail, ["focus-lost"]),
+    "failed-distribution": (check_failed_distribution, []),
+    "accounts": (check_accounts, []),
+    "settings": (check_settings, []),
+    "widths": (check_widths, ["too-wide"]),
 }
 FAULT_FAILURES = {
-    "api-401": "demo key: request list never showed a row",
-    "filter-ignored": "rows never showed only bob",
-    "focus-lost": "close with Escape: focus went to",
-    "esc-unseen": "Escape applied the typed code",
+    "api-401": "demo key: main navigation never appeared after login",
+    "inline-style": "CSP violations:",
     "names-as-html": "element(s) were built from a name's markup",
     "uncaught": "uncaught page errors:",
-    "too-wide": "page is 640 px wide in a 390 px viewport",
-    "main-hidden": "search results are not visible",
-    "nothing-visible": "'/' did not reach the account filter",
-    "next-hidden": "no next-step button visible at 1100 px",
-    "small-target": "action target is 24 x 24 px",
+    "exact-dropped": "rows other than dev:",
+    "range-dropped": "range=24h did not survive",
+    "focus-lost": "close with Escape: focus went to",
+    "too-wide": "px wide in a 390 px viewport",
 }
 
 

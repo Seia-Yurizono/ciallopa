@@ -1,493 +1,430 @@
 "use strict";
-// Core: DOM helpers, storage, locale-aware formatting, keyed lists, focus/scroll keeping.
-// All files share one script scope; each exposes exactly one namespace. Load-time code here only
-// defines things — anything touching `document` runs from Core.init() (called by Shell.start()).
+// Core: Preact + HTM bindings, formatting, the API client, the URL router, the shared time/entity
+// scope, small global stores (meta, toasts, dialogs) and data hooks. Every script shares one scope;
+// load-time code only defines things. The page holds no domain logic: labels for error codes and
+// every setting come from GET /admin/v1/meta, account / key state from the admin views.
 
-// View registry: js/views/<name>.js assigns Views.<name> = { title, mount, unmount, ... }.
-const Views = {};
+const {h, render, Fragment} = preact;
+const {useState, useEffect, useMemo, useRef, useCallback, useReducer, useLayoutEffect} = preactHooks;
+const html = htm.bind(h);
 
-const Core = (() => {
-  const SVG_NS = "http://www.w3.org/2000/svg";
-
-  // ---------- DOM ----------
-  const $ = (sel, root) => (root || document).querySelector(sel);
-  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
-  const byId = id => document.getElementById(id);
-
-  // Children: nodes, strings / numbers (as text nodes), arrays (flattened); null/undefined/false skipped.
-  function add(el, kids) {
-    for (const k of kids) {
-      if (k === null || k === undefined || k === false) continue;
-      if (Array.isArray(k)) add(el, k);
-      else el.appendChild(typeof k === "object" ? k : document.createTextNode(String(k)));
+// ---------- browser storage (each access may throw in private mode or with blocked storage) ----------
+const Store = (() => {
+  const area = kind => (kind === "session" ? globalThis.sessionStorage : globalThis.localStorage);
+  const get = (k, kind) => {
+    try {
+      return area(kind).getItem(k);
+    } catch (_) {
+      return null;
     }
-    return el;
-  }
-
-  // Attributes: class, text (textContent), on<event> (listener), css ({prop: value} through CSSOM,
-  // never a style attribute — the CSP forbids those), dataset ({k: v}); true → empty attribute;
-  // null / undefined / false → omitted.
-  function setAttrs(el, attrs) {
-    for (const k in attrs) {
-      const v = attrs[k];
-      if (v === null || v === undefined || v === false) continue;
-      if (k === "class") el.setAttribute("class", v);
-      else if (k === "text") el.textContent = String(v);
-      else if (k === "css") for (const p in v) el.style.setProperty(p, String(v[p]));
-      else if (k === "dataset") for (const d in v) el.dataset[d] = String(v[d]);
-      else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
-      else if (k === "style") throw new Error("Core.h: use css:{} instead of a style attribute");
-      else el.setAttribute(k, v === true ? "" : String(v));
+  };
+  const set = (k, v, kind) => {
+    try {
+      if (v === null || v === undefined) area(kind).removeItem(k);
+      else area(kind).setItem(k, v);
+    } catch (_) {
+      // storage unavailable: the value just is not remembered
     }
-  }
+  };
+  return {get, set};
+})();
 
-  function h(tag, attrs, ...kids) {
-    const el = document.createElement(tag);
-    if (typeof attrs === "string") el.className = attrs;
-    else if (attrs) setAttrs(el, attrs);
-    return add(el, kids);
-  }
-
-  function svg(tag, attrs, ...kids) {
-    const el = document.createElementNS(SVG_NS, tag);
-    if (typeof attrs === "string") el.setAttribute("class", attrs);
-    else if (attrs) setAttrs(el, attrs);
-    return add(el, kids);
-  }
-
-  function clear(el) {
-    while (el.firstChild) el.removeChild(el.firstChild);
-    return el;
-  }
-
-  // Replace all children in one step.
-  function fill(el, ...kids) {
-    clear(el);
-    return add(el, kids);
-  }
-
-  // ---------- storage (each access may throw in private mode / blocked storage) ----------
-  function store(kind) {
-    const area = () => (kind === "session" ? globalThis.sessionStorage : globalThis.localStorage);
-    return {
-      get(k) {
-        try {
-          return area().getItem(k);
-        } catch (_) {
-          return null;
-        }
-      },
-      set(k, v) {
-        try {
-          area().setItem(k, String(v));
-        } catch (_) {
-          // storage unavailable: the preference lasts for this page only
-        }
-      },
-      del(k) {
-        try {
-          area().removeItem(k);
-        } catch (_) {
-          // ignore
-        }
-      },
-    };
-  }
-  const local = store("local");
-  const session = store("session");
-
-  // ---------- formatting ----------
-  // Locale comes from I18n (loaded after this file); formatting reads it lazily at call time.
-  const loc = () => (typeof I18n !== "undefined" ? I18n.locale() : "zh-CN");
-  const tr = (k, v) => (typeof I18n !== "undefined" ? I18n.t(k, v) : k);
+// ---------- formatting ----------
+const Fmt = (() => {
   const NONE = "—";
-  const p2 = x => String(x).padStart(2, "0");
-  const nfCache = new Map();
-  function nf(opts) {
-    const key = loc() + JSON.stringify(opts || {});
-    if (!nfCache.has(key)) nfCache.set(key, new Intl.NumberFormat(loc(), opts));
-    return nfCache.get(key);
+  const isNum = v => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
+  const nf = new Intl.NumberFormat("zh-CN");
+  const compact = new Intl.NumberFormat("zh-CN", {notation: "compact", maximumFractionDigits: 1});
+  const p2 = v => String(v).padStart(2, "0");
+  const exact = v => (isNum(v) ? nf.format(Number(v)) : NONE);
+  const n = v => (!isNum(v) ? NONE : Math.abs(Number(v)) < 1e4 ? nf.format(Math.round(Number(v) * 100) / 100) : compact.format(Number(v)));
+  // ratio 0..1 → "12.3%"
+  function pct(v, digits) {
+    if (!isNum(v)) return NONE;
+    const d = digits === undefined ? (Math.abs(v) < 0.1 && v !== 0 ? 1 : 0) : digits;
+    return (Number(v) * 100).toFixed(d) + "%";
   }
-  const isNum = n => n !== null && n !== undefined && n !== "" && Number.isFinite(Number(n));
+  // percentage points (0..100) → "42%"
+  const pts = (v, digits) => (isNum(v) ? pct(Number(v) / 100, digits) : NONE);
+  function usd(v) {
+    if (!isNum(v)) return NONE;
+    v = Number(v);
+    if (v > 0 && v < 0.01) return "<$0.01";
+    return "$" + (v >= 1000 ? nf.format(Math.round(v)) : v.toFixed(2));
+  }
+  function ms(v) {
+    if (!isNum(v)) return NONE;
+    v = Number(v);
+    if (v < 1000) return Math.round(v) + " ms";
+    if (v < 60000) return (v / 1000).toFixed(v < 10000 ? 2 : 1) + " s";
+    return Math.floor(v / 60000) + " 分 " + Math.round((v % 60000) / 1000) + " 秒";
+  }
+  // seconds → "3 天 2 小时" / "2 小时 5 分" / "4 分 10 秒"
+  function dur(s) {
+    if (!isNum(s)) return NONE;
+    s = Math.max(0, Math.round(Number(s)));
+    const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+    if (d) return d + " 天" + (hh ? " " + hh + " 小时" : "");
+    if (hh) return hh + " 小时" + (m ? " " + m + " 分" : "");
+    if (m) return m + " 分" + (s % 60 && m < 10 ? " " + (s % 60) + " 秒" : "");
+    return s + " 秒";
+  }
+  function bytes(v) {
+    if (!isNum(v)) return NONE;
+    v = Number(v);
+    const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let i = 0;
+    while (v >= 1024 && i < u.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return (i ? v.toFixed(v < 10 ? 1 : 0) : v) + " " + u[i];
+  }
+  const date = ms => new Date(Number(ms));
+  const day = ms => (isNum(ms) ? p2(date(ms).getMonth() + 1) + "-" + p2(date(ms).getDate()) : NONE);
+  const hm = ms => (isNum(ms) ? p2(date(ms).getHours()) + ":" + p2(date(ms).getMinutes()) : NONE);
+  function time(ms, sec) {
+    if (!isNum(ms)) return NONE;
+    const d = date(ms);
+    return day(ms) + " " + hm(ms) + (sec ? ":" + p2(d.getSeconds()) : "");
+  }
+  function full(ms) {
+    if (!isNum(ms)) return NONE;
+    return date(ms).getFullYear() + "-" + time(ms, true);
+  }
+  // relative to now: "3 分钟前" / "2 小时后"
+  function rel(ms) {
+    if (!isNum(ms)) return NONE;
+    const s = (Number(ms) - Date.now()) / 1000;
+    if (Math.abs(s) < 45) return "刚刚";
+    return s < 0 ? dur(-s) + "前" : dur(s) + "后";
+  }
+  return {NONE, isNum, exact, n, pct, pts, usd, ms, dur, bytes, day, hm, time, full, rel};
+})();
 
-  const fmt = {
-    NONE,
-    // Grouped exact integer / decimal: 12,345.
-    exact(n) {
-      return isNum(n) ? nf().format(Number(n)) : "";
+// ---------- tiny observable ----------
+function observable(initial) {
+  let value = initial;
+  const subs = new Set();
+  return {
+    get: () => value,
+    set(next) {
+      value = typeof next === "function" ? next(value) : next;
+      subs.forEach(f => f(value));
     },
-    // Compact count: 950 · 1.2k · 3.40M · 1.20B (same in both languages, as in tables).
-    n(n) {
-      if (!isNum(n)) return NONE;
-      n = Number(n);
-      const a = Math.abs(n);
-      if (a >= 1e9) return (n / 1e9).toFixed(2) + "B";
-      if (a >= 1e6) return (n / 1e6).toFixed(2) + "M";
-      if (a >= 1e3) return (n / 1e3).toFixed(1) + "k";
-      return String(Math.round(n));
-    },
-    // Durations from milliseconds: 320ms · 1.24s · 12.3s · 4m 12s.
-    ms(n) {
-      if (!isNum(n)) return NONE;
-      n = Number(n);
-      if (n < 1000) return Math.round(n) + "ms";
-      if (n < 6e4) return (n / 1e3).toFixed(n >= 1e4 ? 1 : 2) + "s";
-      const m = Math.floor(n / 6e4);
-      return m + "m " + Math.round((n % 6e4) / 1e3) + "s";
-    },
-    // Estimated USD: $0.00 · <$0.01 · $1,234.56.
-    usd(c) {
-      if (!isNum(c)) return NONE;
-      c = Number(c);
-      if (c === 0) return "$0.00";
-      if (c > 0 && c < 0.01) return "<$0.01";
-      return "$" + c.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
-    },
-    exactUsd(c) {
-      return isNum(c) ? "$" + Number(c).toFixed(6) : "";
-    },
-    // Ratio 0..1 → percent text: 0.0321 → 3.2%. digits defaults to 1 below 10%, else 0.
-    pct(x, digits) {
-      if (!isNum(x)) return NONE;
-      const v = Number(x) * 100;
-      if (digits !== undefined) return v.toFixed(digits) + "%";
-      // One decimal below 100 (13.8%), without a trailing ".0" (50%).
-      return (Math.abs(v) < 100 ? v.toFixed(1).replace(/\.0$/, "") : v.toFixed(0)) + "%";
-    },
-    // Percent value already in 0..100.
-    pct100(v, digits) {
-      return isNum(v) ? fmt.pct(Number(v) / 100, digits) : NONE;
-    },
-    bytes(n) {
-      if (!isNum(n)) return NONE;
-      n = Number(n);
-      const u = ["B", "KB", "MB", "GB", "TB"];
-      let i = 0;
-      while (Math.abs(n) >= 1024 && i < u.length - 1) {
-        n /= 1024;
-        i++;
-      }
-      return (i === 0 ? String(Math.round(n)) : n.toFixed(n >= 100 ? 0 : 1)) + " " + u[i];
-    },
-    // Tokens in → out: "1.7k → 233".
-    io(input, output) {
-      return fmt.n(input) + " → " + fmt.n(output);
-    },
-    // Local wall time "MM-DD HH:mm:ss" (year prefix when not this year).
-    time(ms, noSec) {
-      if (!isNum(ms)) return NONE;
-      const d = new Date(Number(ms));
-      const y = d.getFullYear() !== new Date().getFullYear() ? d.getFullYear() + "-" : "";
-      const hm = p2(d.getHours()) + ":" + p2(d.getMinutes());
-      return y + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + " " + hm + (noSec ? "" : ":" + p2(d.getSeconds()));
-    },
-    hms(ms) {
-      const d = new Date(Number(ms));
-      return p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds());
-    },
-    // Short date for axes: "11-16" / "Nov 16".
-    day(ms) {
-      return new Intl.DateTimeFormat(loc(), {month: "short", day: "numeric"}).format(new Date(Number(ms)));
-    },
-    hm(ms) {
-      const d = new Date(Number(ms));
-      return p2(d.getHours()) + ":" + p2(d.getMinutes());
-    },
-    tzOffset(ms) {
-      const d = new Date(isNum(ms) ? Number(ms) : Date.now());
-      const o = -d.getTimezoneOffset(), a = Math.abs(o);
-      return "UTC" + (o >= 0 ? "+" : "-") + p2(Math.floor(a / 60)) + ":" + p2(a % 60);
-    },
-    // ISO-8601 with the local offset: 2026-11-16T10:00:00+08:00.
-    iso(ms) {
-      const d = new Date(Number(ms));
-      return d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + "T" + p2(d.getHours()) + ":" +
-        p2(d.getMinutes()) + ":" + p2(d.getSeconds()) + fmt.tzOffset(ms).slice(3);
-    },
-    // Countdown from seconds: 3天 9时 / 1时 06分 / 4分 12秒 (zh) · 3d 9h / 1h 06m / 4m 12s (en).
-    dur(s) {
-      if (!isNum(s)) return NONE;
-      s = Number(s);
-      if (s <= 0) return tr("time.due");
-      const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-      if (d) return tr("time.dh", {d, h: hh});
-      if (hh) return tr("time.hm", {h: hh, m: p2(m)});
-      return tr("time.ms", {m, s: p2(Math.floor(s % 60))});
-    },
-    // Relative past time: 刚刚 / 5 分钟前 · just now / 5 min ago.
-    ago(ms) {
-      if (!isNum(ms)) return NONE;
-      const s = Math.max(0, (Date.now() - Number(ms)) / 1000);
-      if (s < 60) return tr("time.now");
-      if (s < 3600) return tr("time.minAgo", {n: Math.floor(s / 60)});
-      if (s < 86400) return tr("time.hourAgo", {n: Math.floor(s / 3600)});
-      return tr("time.dayAgo", {n: Math.floor(s / 86400)});
+    sub(f) {
+      subs.add(f);
+      return () => subs.delete(f);
     },
   };
+}
 
-  // ---------- keyed lists ----------
-  // Reconcile `container`'s children with `items`, reusing the node of every key that is still
-  // present (focus, selection and transitions survive), creating nodes for new keys and removing
-  // the rest. create(item) → Node; update(node, item) refreshes it in place. Node order follows
-  // `items`. Returns {created: Node[], removed: number}.
-  function keyed(container, items, keyOf, create, update) {
-    const old = new Map();
-    for (const n of Array.from(container.children)) if (n.dataset && n.dataset.key !== undefined) old.set(n.dataset.key, n);
-    const created = [];
-    let ref = container.firstElementChild;
-    const seen = new Set();
-    for (const item of items) {
-      const k = String(keyOf(item));
-      if (seen.has(k)) continue;
-      seen.add(k);
-      let n = old.get(k);
-      if (n) {
-        old.delete(k);
-        if (update) update(n, item);
-      } else {
-        n = create(item);
-        n.dataset.key = k;
-        created.push(n);
-      }
-      if (n !== ref) container.insertBefore(n, ref);
-      else ref = ref.nextElementSibling;
+function useObservable(o) {
+  const [, tick] = useState(0);
+  useEffect(() => o.sub(() => tick(x => x + 1)), [o]);
+  return o.get();
+}
+
+// ---------- API ----------
+const Api = (() => {
+  const KEY = "ciallopa_key";
+  const auth = observable(Store.get(KEY, "session") || "");
+  const notice = observable("");
+
+  function setKey(k) {
+    Store.set(KEY, k || null, "session");
+    auth.set(k || "");
+  }
+
+  function failure(message, props) {
+    return Object.assign(new Error(message), props || {});
+  }
+
+  // req(method, path, body?, {signal, ifMatch, key}) → parsed JSON. Errors carry .status / .body;
+  // aborted calls reject with .aborted. A 401 for the current key logs out.
+  async function req(method, path, body, opts) {
+    opts = opts || {};
+    const key = opts.key !== undefined ? opts.key : auth.get();
+    const headers = {Authorization: "Bearer " + key};
+    if (method !== "GET") headers["Content-Type"] = "application/json";
+    if (opts.ifMatch) headers["If-Match"] = '"' + opts.ifMatch + '"';
+    let r;
+    try {
+      r = await fetch(path, {method, headers, cache: "no-store", credentials: "same-origin", redirect: "manual",
+        referrerPolicy: "no-referrer", signal: opts.signal,
+        body: method === "GET" ? undefined : JSON.stringify(body === undefined ? {} : body)});
+    } catch (e) {
+      if (e && e.name === "AbortError") throw failure("aborted", {aborted: true});
+      throw failure("网络错误：" + e.message, {network: true});
     }
-    // Focus inside a removed node moves to the row now at its place (or the last row).
-    const active = document.activeElement;
-    let lostAt = -1;
-    for (const n of old.values()) {
-      if (active && n.contains(active)) lostAt = Array.prototype.indexOf.call(container.children, n);
-      n.remove();
+    // Behind an access gateway an expired login answers with a redirect or an HTML page.
+    if (r.type === "opaqueredirect" || r.status === 0 || (r.headers.get("content-type") || "").includes("text/html")) {
+      throw failure("访问网关要求重新登录，请刷新页面", {gate: true});
     }
-    for (const n of Array.from(container.children)) if (!n.dataset || n.dataset.key === undefined) n.remove();
-    if (lostAt >= 0 && container.children.length) {
-      const row = container.children[Math.min(lostAt, container.children.length - 1)];
-      const target = row.matches("[tabindex],a,button") ? row : row.querySelector("[tabindex],a,button");
-      if (target) target.focus({preventScroll: true});
+    let j = null;
+    try {
+      j = await r.json();
+    } catch (_) {
+      // not JSON: the status decides
     }
-    return {created, removed: old.size};
-  }
-
-  // ---------- focus keeping across re-renders ----------
-  // The last focused control carrying data-fk gets focus back after a render replaced it.
-  // A pointer press elsewhere forgets it.
-  let lastFk = null;
-  function refocus() {
-    if (!lastFk) return;
-    const a = document.activeElement;
-    if (a && a !== document.body && a.isConnected) return;
-    const t = document.querySelector('[data-fk="' + CSS.escape(lastFk) + '"]');
-    if (t && t.offsetParent !== null) t.focus({preventScroll: true});
-  }
-
-  // ---------- steady re-render ----------
-  // f() replaces the content of `boxes`. Focus inside them is released first (removing a focused
-  // node makes the browser lay out the half-empty page and commit a clamped scroll); the focused
-  // control, or else the anchored row nearest the top of the view, keeps its viewport position.
-  // Anchors carry data-fk / data-key / data-anchor, stable across renders.
-  const ANCHORS = ["data-fk", "data-anchor", "data-key"];
-  const ANCHOR_SEL = ANCHORS.map(a => "[" + a + "]").join(",");
-  function anchorSel(e) {
-    for (const a of ANCHORS) if (e.hasAttribute(a)) return "[" + a + '="' + CSS.escape(e.getAttribute(a)) + '"]';
-    return null;
-  }
-  function topEdge() {
-    const bar = document.querySelector("[data-topbar]");
-    return bar ? bar.getBoundingClientRect().bottom : 0;
-  }
-  function pickAnchor() {
-    const top = topEdge();
-    const vis = e => {
-      const r = e.getBoundingClientRect();
-      return r.height > 0 && r.bottom > top && r.top < innerHeight;
-    };
-    const a = document.activeElement;
-    if (a && a !== document.body && a.closest) {
-      const e = a.closest(ANCHOR_SEL);
-      if (e && vis(e)) return e;
+    if (r.status === 401 && opts.key === undefined && key === auth.get()) {
+      setKey("");
+      notice.set("API Key 已失效，请重新登录");
     }
-    for (const f of [0.5, 0.25, 0.75]) {
-      for (let y = top + 8; y < innerHeight; y += 48) {
-        const e = document.elementFromPoint(innerWidth * f, y);
-        const t = e && e.closest && e.closest(ANCHOR_SEL);
-        if (t && vis(t)) return t;
-      }
+    if (!r.ok) {
+      const admin = j && j.error && j.error.type === "admin_required";
+      const msg = admin ? "需要管理员 API Key" : (j && j.error && j.error.message) || path.split("?")[0] + " → HTTP " + r.status;
+      throw failure(msg, {status: r.status, body: j});
     }
-    return null;
-  }
-  function steady(boxes, f) {
-    boxes = boxes.filter(Boolean);
-    const a = document.activeElement;
-    if (a && a !== document.body && boxes.some(b => b.contains(a))) a.blur();
-    // At the top of the page there is nothing to hold: content growing above an anchor must not scroll it away.
-    const e = window.scrollY > 0 ? pickAnchor() : null;
-    const sel = e && anchorSel(e);
-    const before = e ? e.getBoundingClientRect().top : 0;
-    f();
-    const n = sel && document.querySelector(sel);
-    if (n && n.getBoundingClientRect().height > 0) {
-      const d = n.getBoundingClientRect().top - before;
-      if (Math.abs(d) >= 1) scrollBy(0, d);
-    }
-    refocus();
+    return j;
   }
 
-  // ---------- live countdowns: elements with data-until (unix ms) ----------
-  const countdowns = new Set();
-  function track(e) {
-    if (e.nodeType !== 1) return;
-    if (e.hasAttribute("data-until")) countdowns.add(e);
-    for (const n of e.querySelectorAll("[data-until]")) countdowns.add(n);
+  const get = (path, opts) => req("GET", path, undefined, opts);
+  const send = (method, path, body, opts) => req(method, path, body, opts);
+  function qs(o) {
+    const u = new URLSearchParams();
+    for (const k in o) if (o[k] !== "" && o[k] !== null && o[k] !== undefined && o[k] !== false) u.set(k, o[k] === true ? "1" : o[k]);
+    const s = u.toString();
+    return s ? "?" + s : "";
   }
-  function tickCountdowns() {
-    if (document.hidden || !countdowns.size) return;
-    for (const e of countdowns) {
-      if (!e.isConnected) {
-        countdowns.delete(e);
-        continue;
-      }
-      e.textContent = (e.dataset.pre || "") + fmt.dur((Number(e.dataset.until) - Date.now()) / 1000);
-    }
-  }
-
-  // ---------- misc ----------
-  function debounce(fn, ms) {
-    let t = null;
-    const d = (...a) => {
-      clearTimeout(t);
-      t = setTimeout(() => fn(...a), ms);
-    };
-    d.cancel = () => clearTimeout(t);
-    return d;
-  }
-
-  async function copy(text) {
-    await navigator.clipboard.writeText(String(text));
-  }
-
-  const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
-
-  // ---------- search matching & highlighting ----------
-  // Multi-token (whitespace AND) matcher over one or more fields (string or {text, fuzzy?}).
-  // Ranking per token: exact (0) < prefix (10) < boundary substring (20) < substring (30) <
-  // ordered subsequence on short identifiers (50). Returns {score, ranges} or null.
-  const SEP_RE = /[-_./@ :()]/;
-  function mergeSpans(spans) {
-    if (spans.length <= 1) return spans;
-    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    const out = [spans[0].slice()];
-    for (let i = 1; i < spans.length; i++) {
-      const prev = out[out.length - 1], cur = spans[i];
-      if (cur[0] <= prev[1]) prev[1] = Math.max(prev[1], cur[1]);
-      else out.push(cur.slice());
-    }
-    return out;
-  }
-
-  function matchField(lc, tok, allowFuzzy) {
-    if (!lc) return null;
-    if (lc === tok) return {score: 0, spans: [[0, lc.length]]};
-    if (lc.startsWith(tok)) return {score: 10, spans: [[0, tok.length]]};
-    let idx = lc.indexOf(tok), bestBoundary = -1;
-    while (idx >= 0) {
-      if (idx === 0 || SEP_RE.test(lc[idx - 1])) {
-        bestBoundary = idx;
-        break;
-      }
-      idx = lc.indexOf(tok, idx + 1);
-    }
-    if (bestBoundary >= 0) return {score: 20 + bestBoundary * 0.01, spans: [[bestBoundary, bestBoundary + tok.length]]};
-    const sub = lc.indexOf(tok);
-    if (sub >= 0) return {score: 30 + sub * 0.01, spans: [[sub, sub + tok.length]]};
-    if (!allowFuzzy || tok.length < 2 || lc.length > 96) return null;
-    const pos = [];
-    let from = 0;
-    for (let i = 0; i < tok.length; i++) {
-      const ch = tok[i];
-      let found = -1, p = lc.indexOf(ch, from);
-      while (p >= 0) {
-        if (found < 0) found = p;
-        if (p === from || p === 0 || SEP_RE.test(lc[p - 1])) {
-          found = p;
-          break;
-        }
-        p = lc.indexOf(ch, p + 1);
-      }
-      if (found < 0) return null;
-      pos.push(found);
-      from = found + 1;
-    }
-    const spanLen = pos[pos.length - 1] - pos[0] + 1;
-    if (spanLen > Math.max(tok.length * 4, 24)) return null;
-    const spans = mergeSpans(pos.map(p => [p, p + 1]));
-    return {score: 50 + (spanLen - tok.length) * 0.25 + pos[0] * 0.01, spans};
-  }
-
-  function matchTokens(query, fields) {
-    const tokens = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const list = (Array.isArray(fields) ? fields : [fields]).map(f => {
-      if (f && typeof f === "object") {
-        const s = String(f.text ?? "");
-        return {lc: s.toLowerCase(), fuzzy: f.fuzzy !== false};
-      }
-      const s = String(f ?? "");
-      return {lc: s.toLowerCase(), fuzzy: true};
-    });
-    if (!tokens.length) return {score: 0, ranges: list.map(() => [])};
-    const ranges = list.map(() => []);
-    let score = 0;
-    for (const tok of tokens) {
-      let best = null, bestFi = -1, bestScore = Infinity;
-      for (let i = 0; i < list.length; i++) {
-        const m = matchField(list[i].lc, tok, list[i].fuzzy);
-        if (m && m.score + i * 2 < bestScore) {
-          best = m;
-          bestFi = i;
-          bestScore = m.score + i * 2;
-        }
-      }
-      if (!best) return null;
-      score += bestScore;
-      ranges[bestFi].push(...best.spans);
-    }
-    return {score, ranges: ranges.map(mergeSpans)};
-  }
-
-  function highlight(text, ranges) {
-    const s = String(text ?? "");
-    if (!ranges || !ranges.length) return [s];
-    const out = [];
-    let at = 0;
-    for (const [a, b] of ranges) {
-      if (a > at) out.push(s.slice(at, a));
-      if (b > a) out.push(h("mark", "hl-mark", s.slice(a, b)));
-      at = Math.max(at, b);
-    }
-    if (at < s.length) out.push(s.slice(at));
-    return out;
-  }
-
-  function init() {
-    document.addEventListener("focusin", e => {
-      const t = e.target.closest && e.target.closest("[data-fk]");
-      if (t) lastFk = t.dataset.fk;
-      else if (!e.target.closest || !e.target.closest(".toasts")) lastFk = null;
-    });
-    document.addEventListener("pointerdown", e => {
-      if (!e.target.closest || !e.target.closest("[data-fk],.toasts")) lastFk = null;
-    }, true);
-    track(document.body);
-    new MutationObserver(changes => {
-      for (const c of changes) {
-        if (c.type === "attributes") {
-          if (c.target.hasAttribute("data-until")) countdowns.add(c.target);
-          else countdowns.delete(c.target);
-        } else for (const e of c.addedNodes) track(e);
-      }
-    }).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["data-until"]});
-    setInterval(tickCountdowns, 1000);
-  }
-
-  return {$, $$, byId, h, svg, add, clear, fill, local, session, fmt, nf, isNum, keyed, steady, refocus, debounce, copy,
-    clamp, matchTokens, highlight, tickCountdowns, init};
+  return {auth, notice, setKey, req, get, send, qs};
 })();
+
+// ---------- meta: error catalog and settings schema (GET /admin/v1/meta) ----------
+const Meta = (() => {
+  const state = observable({errors: new Map(), schema: [], loaded: false});
+  async function load() {
+    try {
+      const m = await Api.get("/admin/v1/meta");
+      state.set({errors: new Map((m.errors || []).map(e => [e.code, e])), schema: m.settings_schema || [], loaded: true});
+    } catch (e) {
+      state.set({errors: new Map(), schema: [], loaded: true, error: e.message});
+    }
+  }
+  // An unknown code is shown verbatim.
+  function err(code) {
+    const e = code ? state.get().errors.get(code) : null;
+    return {code, label: e ? e.zh_label : code || "", tip: e ? e.zh_tip : null, desc: e ? e.en_desc : null, spec: e};
+  }
+  return {state, load, err};
+})();
+
+// ---------- toasts and dialogs ----------
+const Toasts = observable([]);
+let toastSeq = 0;
+function toast(text, kind) {
+  const id = ++toastSeq;
+  Toasts.set(list => list.concat({id, text, kind: kind || "ok"}).slice(-4));
+  setTimeout(() => Toasts.set(list => list.filter(t => t.id !== id)), kind === "err" ? 7000 : 3500);
+}
+const fail = (e, what) => {
+  if (e && !e.aborted) toast((what ? what + "失败：" : "") + e.message, "err");
+};
+
+// Dialog stack: ask({title, body, ok, danger, cancel}) → Promise<boolean>.
+const Dialogs = observable(null);
+let askSeq = 0;
+function ask(o) {
+  return new Promise(resolve => Dialogs.set(Object.assign({}, o, {id: ++askSeq, resolve: v => {
+    Dialogs.set(null);
+    resolve(v);
+  }})));
+}
+
+// ---------- router (History API) ----------
+const Router = (() => {
+  const loc = observable(0);
+  let guard = null; // () => Promise<boolean>: false keeps the page (unsaved changes)
+  let fix = () => {}; // URL fixups (replaceState) before views see a new location
+  const cur = () => ({path: location.pathname.replace(/\/+$/, "") || "/ui", query: new URLSearchParams(location.search),
+    hash: decodeURIComponent(location.hash.slice(1))});
+  addEventListener("popstate", () => {
+    fix();
+    loc.set(x => x + 1);
+  });
+  // Old paths keep working: they are rewritten before the first render.
+  function normalize() {
+    const p = cur().path;
+    if (p === "/ui/keys") history.replaceState(null, "", "/ui/accounts?tab=keys");
+    else if (p === "/ui/system") history.replaceState(null, "", "/ui/settings#runtime");
+  }
+  async function go(url, opts) {
+    opts = opts || {};
+    const target = new URL(url, location.href);
+    if (!opts.force && guard && target.pathname !== location.pathname && !(await guard())) return false;
+    const moved = target.pathname !== location.pathname;
+    history[opts.replace ? "replaceState" : "pushState"](null, "", target.pathname + target.search + target.hash);
+    fix();
+    loc.set(x => x + 1);
+    if (moved) scrollTo(0, 0);
+    return true;
+  }
+  // setQuery({k: v}) — "" / null / false removes; keeps the path and hash.
+  function setQuery(patch, opts) {
+    const c = cur();
+    const q = new URLSearchParams(c.query);
+    for (const k in patch) {
+      const v = patch[k];
+      if (v === null || v === undefined || v === "" || v === false) q.delete(k);
+      else q.set(k, v === true ? "1" : String(v));
+    }
+    const s = q.toString();
+    return go(c.path + (s ? "?" + s : "") + (c.hash ? "#" + c.hash : ""), Object.assign({force: true}, opts));
+  }
+  function useRoute() {
+    useObservable(loc);
+    return cur();
+  }
+  return {cur, normalize, go, setQuery, useRoute, setGuard: g => (guard = g), onChange: f => (fix = f)};
+})();
+
+// Internal links: <a href="/ui/..."> navigate without a reload.
+function onLink(e) {
+  const a = e.target.closest && e.target.closest("a[href^='/ui']");
+  if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || a.target) return;
+  e.preventDefault();
+  Router.go(a.getAttribute("href"));
+}
+
+// ---------- shared scope: time range and entity filters, kept in the URL ----------
+// URL fields: range (24h | 7d | 30d) or fixed from/to (ms); account, model, key, instance with
+// exact_model / exact_key / exact_instance. The URL is the only source of truth: a range that is in
+// the URL always wins over the one remembered in this browser (which only fills a URL without one).
+const Scope = (() => {
+  const RANGES = {"24h": 864e5, "7d": 7 * 864e5, "30d": 30 * 864e5};
+  const RANGE_LABEL = {"24h": "24 小时", "7d": "7 天", "30d": "30 天"};
+  const ENTITY = ["account", "model", "key", "instance"];
+  const ENTITY_LABEL = {account: "订阅", model: "模型", key: "用户", instance: "实例"};
+  const STORE = "ciallopa_range";
+  const int = v => (v && /^\d+$/.test(v) ? Number(v) : null);
+
+  function read(q) {
+    const from = int(q.get("from")), to = int(q.get("to"));
+    const fixed = from !== null && to !== null && from <= to;
+    const s = {range: RANGES[q.get("range")] ? q.get("range") : "24h", from: fixed ? from : null, to: fixed ? to : null};
+    for (const k of ENTITY) s[k] = q.get(k) || "";
+    for (const k of ["model", "key", "instance"]) s["exact_" + k] = q.get("exact_" + k) === "1";
+    return s;
+  }
+  function setRange(r) {
+    Store.set(STORE, r);
+    Router.setQuery({range: r, from: null, to: null});
+  }
+  // {from, to}: fixed bounds, or the rolling range ending now.
+  function span(s, now) {
+    if (s.from !== null) return {from: s.from, to: s.to, fixed: true};
+    const to = now || Date.now();
+    return {from: to - RANGES[s.range], to, fixed: false};
+  }
+  // API filter params of the entity fields.
+  function filters(s) {
+    const o = {};
+    for (const k of ENTITY) if (s[k]) o[k] = s[k];
+    for (const k of ["model", "key", "instance"]) if (s[k] && s["exact_" + k]) o["exact_" + k] = 1;
+    return o;
+  }
+  // Selecting an entity: account ids are always exact; the others become exact on request.
+  const pick = (field, value) => (field === "account" ? {account: value} : {[field]: value, ["exact_" + field]: value ? 1 : null});
+  const clear = field => (field === "account" ? {account: null} : {[field]: null, ["exact_" + field]: null});
+  const bucket = w => (w.to - w.from > 8 * 864e5 ? "day" : "hour");
+  return {RANGES, RANGE_LABEL, ENTITY, ENTITY_LABEL, read, setRange, span, filters, pick, clear, bucket};
+})();
+
+// ---------- data hooks ----------
+// Bumped by the top bar refresh button (manual) and every 30 s by auto refresh.
+const Refresh = observable({n: 0, manual: false});
+const refreshNow = manual => Refresh.set(r => ({n: r.n + 1, manual}));
+const AutoRefresh = observable(Store.get("ciallopa_auto") !== "0");
+setInterval(() => {
+  if (AutoRefresh.get() && document.visibilityState === "visible" && !Dialogs.get() && !document.body.classList.contains("has-layer")) {
+    refreshNow(false);
+  }
+}, 30000);
+
+// useFetch(loader(signal) → Promise, deps) → {data, error, loading, reload, key}
+// Keeps the previous data while a reload runs; a late reply of an older call is dropped. `key`
+// names the deps of the data on screen, so a view can tell data of an older query apart.
+function useFetch(loader, deps, opts) {
+  opts = opts || {};
+  const [st, set] = useState({data: null, error: null, loading: true, key: null});
+  const seq = useRef(0);
+  const refresh = useObservable(Refresh);
+  const depKey = JSON.stringify(deps);
+  const run = useCallback(quiet => {
+    const id = ++seq.current;
+    const ac = new AbortController();
+    set(s => Object.assign({}, s, {loading: !quiet || s.loading, error: quiet ? s.error : null}));
+    loader(ac.signal).then(
+      data => id === seq.current && set({data, error: null, loading: false, key: depKey}),
+      error => {
+        if (id !== seq.current || error.aborted) return;
+        set(s => Object.assign({}, s, {loading: false, error, data: opts.clearOnError ? null : s.data,
+          key: opts.clearOnError ? null : s.key}));
+      });
+    return ac;
+  }, [depKey]);
+  useEffect(() => {
+    const ac = run(false);
+    return () => ac.abort();
+  }, [depKey]);
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return undefined;
+    }
+    if (opts.noAuto) return undefined;
+    const ac = run(true);
+    return () => ac.abort();
+  }, [refresh]);
+  return Object.assign({}, st, {reload: () => run(true), depKey});
+}
+
+// Re-render every `ms` (relative times, countdowns).
+function useTick(ms) {
+  const [, set] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => set(x => x + 1), ms);
+    return () => clearInterval(t);
+  }, [ms]);
+}
+
+function useMedia(query) {
+  const mq = useMemo(() => matchMedia(query), [query]);
+  const [on, set] = useState(mq.matches);
+  useEffect(() => {
+    const f = () => set(mq.matches);
+    mq.addEventListener("change", f);
+    return () => mq.removeEventListener("change", f);
+  }, [mq]);
+  return on;
+}
+
+// Runs an action with a busy flag; failures become an error toast. → [run, busy]
+function useAction(fn, what) {
+  const [busy, setBusy] = useState(false);
+  const run = async (...args) => {
+    if (busy) return undefined;
+    setBusy(true);
+    try {
+      return await fn(...args);
+    } catch (e) {
+      fail(e, what);
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return [run, busy];
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("已复制");
+  } catch (_) {
+    toast("无法写入剪贴板", "err");
+  }
+}
+
+const cx = (...a) => a.filter(Boolean).join(" ");

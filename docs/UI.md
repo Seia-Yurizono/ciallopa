@@ -247,12 +247,9 @@
 - 设置草稿和进行中的添加订阅流程不会被后台刷新覆盖。
 - 会改变状态的操作给出结果提示；可撤销的操作（停用、权重和优先级、重新校准估算等）在提示里带「撤销」。
 
-## 双语
+## 语言
 
-- 中文与英文全量对照（检查脚本校验两边词条一致）。默认按浏览器语言（zh* 为中文，其余为英文），语言按钮切换后
-  保存在本浏览器；切换不重新加载页面，草稿和展开状态保留。
-- 专业术语保留英文原样（Token、用户、TTFT、WS），中文与英文、数字之间留空格，标点用全角。英文里
-  “Purchased credits”对应加购点数、“Included quota”对应订阅额度；完整术语表见 ui/README.md。
+- 只有中文。专业术语保留英文原样（Token、TTFT、WS），中文与英文、数字之间留空格，标点用全角。
 - 时间按浏览器本地时区显示。
 
 ## 按钮与可点元素约定
@@ -269,8 +266,8 @@
 
 ## 实现与设计依据
 
-当前使用原生 HTML/CSS/JavaScript，按命名空间拆分（Core、I18n、Api、UI、Charts、Shell 与各视图），由 `ui.rs`
-按清单拼成一个文档并嵌入二进制。以后以实际维护成本决定是否组件化，保留静态嵌入交付和 CSP 约束。
+当前使用内置的 Preact + HTM（无构建步骤），四个中文视图共享 `core.js` / `ui.js`，由 `ui.rs` 按清单拼成一个
+文档并嵌入二进制，保留静态嵌入交付和 CSP 约束。文件结构见 [`crates/server/src/ui/README.md`](../crates/server/src/ui/README.md)。
 
 整体层次借鉴 [Linear 的筛选](https://linear.app/docs/filters)、
 [Stripe Workbench](https://docs.stripe.com/workbench) 和 [Vercel Runtime Logs](https://vercel.com/docs/logs/runtime)：
@@ -278,5 +275,5 @@
 [Grafana 面板链接](https://grafana.com/docs/grafana/latest/panels-visualizations/configure-data-links/)
 主要用于指标口径和钻取思路，不作为整页视觉模板。
 
-交互修改用 `scripts/*-check.cjs` 的 Node 状态回归加真实浏览器验收（桌面、中等宽度、手机触屏，中英文，浅色与深色）；
-DOM stub 不证明真实布局或完整可访问性。执行方法见 [TESTING.md](TESTING.md)。
+交互修改用 `scripts/ui-browser-check.py` 在真实 Chromium 中回归（390 px 与 1280 px，零 console / CSP 错误），
+再按需人工查看中等宽度与浅色 / 深色主题。

@@ -1,631 +1,373 @@
 "use strict";
-// Accounts: upstream accounts — health summary, one row per account (status, 5h / weekly remaining,
-// 30-day capacity sparkline, last 24 h, reset cards), details in a right drawer (phone: full-screen
-// page), add / import / rescan. Data and race rules: views/accounts/model.js; history charts:
-// history.js; details and actions: detail.js; add-account dialog: add.js.
-// Deep link from other views: /ui/accounts#acc=<id> (old name kept), optionally &act=quota|cooldown|cards|sched.
-Views.accounts = (() => {
-  const {h} = Core;
-  const t = (k, v) => I18n.t(k, v);
-  const fmt = Core.fmt;
-  const M = AccModel;
-  const T = {timeout: 45000};
+// Subscriptions and users (/ui/accounts, tabs 订阅 | 用户份额; /ui/keys redirects to ?tab=keys).
+// Subscriptions read GET /admin/v1/accounts (quota slots, 24 h usage, status, cooldowns computed by
+// the server) and GET /usage/v1/reset-credits; users read GET /admin/v1/keys/status (pool share
+// computed by the server — the page never re-derives WRR weights or reset tolerances) plus one
+// summary for the per-user cap counts.
 
-  let env = null; // per mount: {…, query: lower-cased list filter, cur: id of the keyboard row}
+const STATUS = {normal: ["正常", "ok"], cooling: ["冷却中", "warn"], disabled: ["已停用", ""], token_invalid: ["需重新登录", "err"]};
+const CLOSE_KIND = {natural: "自然重置", early_reset: "提前重置", manual_card: "手动用卡", auto_card: "自动用卡", external_card: "外部用卡",
+  limit_change: "额度调整"};
+function winLabel(m) {
+  if (m === 300) return "5 小时";
+  if (m === 10080) return "每周";
+  if (!m) return "额度";
+  if (m % 1440 === 0) return m / 1440 + " 天";
+  return m % 60 === 0 ? m / 60 + " 小时" : m + " 分钟";
+}
+const enc = encodeURIComponent;
 
-  // ---------- hash: #acc=<id>[&act=…] ----------
-  function parseHash(hash) {
-    const m = /^#?acc=([^&]+)(?:&act=([a-z]+))?$/.exec(hash || "");
-    if (!m) return null;
-    try {
-      return {id: decodeURIComponent(m[1]), act: m[2] || null};
-    } catch (_) {
-      return null;
-    }
-  }
+function Accounts({route}) {
+  const tab = route.query.get("tab") === "keys" ? "keys" : "accounts";
+  return html`<div class="page">
+    <${Tabs} label="订阅与用户" value=${tab} onChange=${v => Router.setQuery({tab: v === "keys" ? "keys" : null}, {replace: true})}
+      options=${[{value: "accounts", label: "订阅"}, {value: "keys", label: "用户份额"}]} />
+    ${tab === "keys" ? html`<${Users} />` : html`<${Subscriptions} />`}
+  </div>`;
+}
 
-  // ---------- layout ----------
-  function skeleton() {
-    return h("div", "acc-page",
-      h("div", "card acc-summary", UI.skeleton.lines(2)),
-      h("div", "card card-flush", UI.skeleton.rows(6, 6)));
-  }
-
-  function build(root) {
-    const els = {
-      banners: h("div", "acc-banners"),
-      summary: h("div", "acc-sum-main"),
-      toolbar: h("div", "acc-toolbar"),
-      list: h("div", {class: "acc-list", role: "list", "aria-label": t("nav.accounts")}),
-      head: h("div", {class: "acc-row acc-head", "aria-hidden": "true"}),
-      notes: h("div", "acc-notes"),
-      body: h("div", "acc-body"),
-    };
-    // Local filter over the loaded accounts (no request, nothing in the URL): "/" focuses it.
-    const sf = UI.searchField({
-      inputClass: "acc-search-input",
-      ariaLabel: t("accounts.find.label"),
-      placeholder: t("accounts.find.ph"),
-      onInput: v => {
-        env.query = v.trim();
-        if (env.store.state.data) renderList();
-      },
-      onKeyDown: e => {
-        if (e.key === "ArrowDown" || e.key === "Enter") {
-          const row = els.list.querySelector('[tabindex="0"]') || els.list.firstElementChild;
-          if (row) {
-            e.preventDefault();
-            setCurrent(row, true);
-          }
-        }
-      },
-    });
-    els.searchField = sf;
-    els.search = sf.input;
-    els.findCount = h("span", "acc-find-count small muted num hide");
-    els.none = h("div", "acc-find-none muted hide", t("accounts.find.none"));
-    els.find = h("div", "acc-find", sf.el, els.findCount);
-    els.sumCard = h("div", "card acc-summary", els.summary, els.toolbar);
-    els.card = h("div", "card card-flush acc-card", els.find, els.head, els.list, els.none);
-    els.list.addEventListener("keydown", onListKey);
-    els.page = h("div", "acc-page", els.banners, els.sumCard, els.body);
-    Core.fill(root, els.page);
-    return els;
-  }
-
-  // ---------- banners ----------
-  function banners() {
-    const s = env.store.state, out = [], j = s.data;
-    if (s.error && j) {
-      const retry = UI.button(t("ui.retry"), {size: "sm", onClick: () => reload(true).catch(() => {})});
-      out.push(UI.banner({kind: "err", title: t("accounts.err.read"), body: Api.why(s.error) + " · " + t("accounts.err.kept",
-          {time: fmt.hms(s.readAt)}),
-        actions: [retry]}));
-    }
-    if (!j) return Core.fill(env.els.banners, out);
-    if (!j.write_enabled) {
-      out.push(UI.banner({kind: "info", title: t("accounts.ro.title"), body: [t("accounts.ro.body"), " ", UI.info(t("accounts.ro.how"))]}));
-    }
-    const notes = Object.values(s.reads).map(r => r.note).filter(Boolean);
-    if (notes.length) {
-      out.push(UI.banner({kind: "warn", title: t("accounts.reads.title"), body: notes.map(n => h("div", null, noteText(n)))}));
-    }
-    const cool = j.accounts.filter(a => a.status === "cooling");
-    if (cool.length) {
-      const ws = cool.filter(a => a.cooling_reason === "workspace_deactivated").length;
-      out.push(UI.banner({kind: "warn", title: t("accounts.cool.title", {n: cool.length}), body: ws ? t("accounts.cool.wsN", {n: ws}) :
-          t("accounts.cool.body")}));
-    }
-    const af = j.auth_files;
-    if (af) {
-      const bad = (af.skipped || []).filter(f => f.reason !== "unsupported_type");
-      if (bad.length) {
-        const body = [h("div", "small", t("accounts.af.dir", {dir: af.host_dir ? af.host_dir + " (" + t("accounts.af.inContainer",
-            {dir: af.dir}) + ")" : af.dir})),
-          h("ul", "acc-files", bad.map(f => AccAdd.skipLine(f)))];
-        if (bad.some(f => f.reason === "permission_denied") && af.server_uid !== null && af.server_uid !== undefined) {
-          const d = (af.host_dir || af.dir).replace(/\/$/, ""), ids = af.server_uid + ":" + af.server_gid;
-          const cmd = "sudo chown " + ids + " " + d + "/*.json && sudo chmod 600 " + d + "/*.json";
-          const cp = UI.button(t("accounts.af.copy"), {size: "sm", icon: "copy"});
-          cp.addEventListener("click", () => Api.busyRun(cp, t("ui.copy"), async () => {
-            await Core.copy(cmd);
-            UI.toast(t("ui.copied"), {kind: "ok"});
-          }));
-          body.push(h("div", "acc-fix", h("span", "small", t(af.host_dir ? "accounts.af.fixHost" : "accounts.af.fixServer", {ids})),
-              h("code", "mono", cmd), cp));
-        }
-        out.push(UI.banner({kind: "err", title: t("accounts.af.title", {n: bad.length}), body}));
-      }
-    }
-    Core.fill(env.els.banners, out);
-  }
-
-  function noteText(n) {
-    const src = t("accounts.src." + n.source);
-    if (n.kind === "denied") return t("accounts.reads.denied", {src});
-    if (n.kind === "off") return t("accounts.reads.off", {src});
-    if (n.kind === "unavailable") return t("accounts.reads.unavailable", {src});
-    return t("accounts.reads.fail", {src, why: n.why}) + " · " + (n.at ? t("accounts.reads.kept", {time: fmt.time(n.at)}) :
-        t("accounts.reads.noData"));
-  }
-
-  // ---------- summary + toolbar ----------
-  function summary() {
-    const s = env.store.state, j = s.data;
-    if (!j) return Core.clear(env.els.summary);
-    const c = M.counts(j.accounts), n = j.accounts.length, use = j.accounts.filter(M.usable).length;
-    const parts = M.STATUS_ORDER.map(k => ({label: t("accounts.st." + k), value: c[k], color: {normal: "ok", cooling: "warn",
-        disabled: "neutral",
-      token_invalid: "err"}[k]}));
-    Core.fill(env.els.summary,
-      h("div", "acc-sum-num", h("span", "acc-sum-big num", String(use)), h("span", "acc-sum-of num", "/ " + n),
-        h("span", "acc-sum-label", t("accounts.sum.usable"), UI.info(t("accounts.sum.info")))),
-      h("div", "acc-sum-bar", n ? Charts.segments(parts.filter(p => p.value), {label: t("accounts.sum.aria")}) : null,
-        h("div", "acc-sum-meta small muted", t("accounts.sum.strategy"), " ", h("span", "mono", j.strategy || fmt.NONE), " · ",
-          j.write_enabled ? t("accounts.sum.rw") : t("accounts.sum.ro"), s.readAt ? " · " + t("accounts.sum.updated",
-              {time: fmt.hms(s.readAt)}) : "")));
-  }
-
-  // inRender: called from render()'s own steady pass. A separate steady pass there would anchor on a
-  // row the first render just placed and scroll the page by the toolbar's height.
-  function renderToolbar(inRender) {
-    if (!env) return;
-    const s = env.store.state, j = s.data, W = !!(j && j.write_enabled), has = !!(j && j.accounts.length);
-    const kids = [];
-    if (env.device.busy() && !AccAdd.isOpen()) {
-      const pend = UI.chip({label: t("accounts.tb.devicePending"), icon: "clock", onClick: () => AccAdd.open(env, "device")});
-      pend.classList.add("acc-pending");
-      kids.push(pend);
-    }
-    const rescan = UI.button(t("accounts.tb.rescan"), {size: "sm", attrs: {title: t("accounts.tb.rescanTip"), "data-fk": "tb|rescan"}});
-    rescan.addEventListener("click", () => AccAdd.rescan(env, rescan));
-    const qall = UI.button(t("accounts.tb.quotaAll"), {size: "sm", icon: "refresh", attrs: {title: t("accounts.tb.quotaAllTip"),
-        "data-fk": "tb|qall"}});
-    qall.addEventListener("click", () => Api.busyRun(qall, t("accounts.tb.quotaAll"), quotaAll, t("accounts.busyQuery")));
-    const imp = UI.button(t("accounts.tb.import"), {size: "sm", attrs: {title: t("accounts.tb.importTip"), "data-fk": "tb|imp"}});
-    imp.addEventListener("click", () => pickFiles(imp));
-    const add = UI.button(t("accounts.tb.add"), {kind: "primary", size: "sm", icon: "plus", attrs: {"aria-haspopup": "dialog",
-        "data-fk": "tb|add"}});
-    add.addEventListener("click", () => AccAdd.open(env));
-    if (UI.isPhone()) {
-      if (has) kids.push(qall);
-      const more = UI.button("", {size: "sm", icon: "dots", title: t("ui.more"), attrs: {"aria-haspopup": "menu", "data-fk": "tb|more"}});
-      more.addEventListener("click", () => UI.menu(more, [{label: t("accounts.tb.rescan"), icon: "refresh",
-          onSelect: () => AccAdd.rescan(env, more)},
-        W ? {label: t("accounts.tb.import"), icon: "inbox", onSelect: () => pickFiles(more)} : null].filter(Boolean),
-            {title: t("nav.accounts")}));
-      kids.push(more);
-      if (W) kids.push(add);
-    } else {
-      kids.push(rescan);
-      if (has) kids.push(qall);
-      if (W) kids.push(imp, add);
-    }
-    if (inRender === true) Core.fill(env.els.toolbar, kids);
-    else Core.steady([env.els.toolbar], () => Core.fill(env.els.toolbar, kids));
-  }
-
-  async function quotaAll() {
-    const j = await env.ctx.post("/admin/v1/accounts/quota-refresh", {}, T);
-    for (const r of j.results || []) env.store.applyQuota(r);
-    render();
-    const bad = (j.results || []).filter(r => !r.ok && r.error && r.error.kind !== "rate_limited");
-    if (!bad.length) {
-      UI.toast(M.qsummary(j), {kind: "ok"});
-      return;
-    }
-    const sk = j.skipped !== undefined ? j.skipped : (j.results || []).filter(M.qskip).length;
-    const nmOf = id => {
-      const a = env.store.account(id);
-      return a ? M.nameOf(a) : id;
-    };
-    UI.toast(t("accounts.qa.partial", {ok: j.ok || 0, bad: bad.length}) + (sk ? t("accounts.sep") + t("accounts.qs.skipped", {n: sk}) :
-        "") + "\n" +
-      bad.slice(0, 4).map(r => nmOf(r.account) + ": " + M.qerr(r.error)).join("\n") + (bad.length > 4 ? "\n" + t("accounts.qa.more",
-          {n: bad.length - 4}) : ""),
-    {kind: "err"});
-  }
-
-  function pickFiles(btn) {
-    const input = h("input", {type: "file", accept: ".json,application/json", multiple: true, class: "hide"});
-    input.addEventListener("change", () => {
-      const fs = Array.from(input.files || []);
-      input.remove();
-      if (fs.length) AccAdd.importFiles(env, fs, btn && btn.isConnected && !btn.closest(".layer") ? btn : null);
-    });
-    document.body.appendChild(input);
-    input.click();
-  }
-
-  // ---------- rows ----------
-  function winHead(slot, fallback) {
-    const j = env.store.state.data, labels = new Set();
-    for (const a of j.accounts) {
-      const q = env.store.state.quota[a.id], x = M.wslots(q && q.quota)[slot];
-      if (x) labels.add(x[0]);
-    }
-    return labels.size ? Array.from(labels).join(" / ") : fallback;
-  }
-
-  function headRow() {
-    Core.fill(env.els.head,
-      h("div", "c-who", t("term.account")),
-      h("div", "c-q", winHead("s", t("accounts.w.5h"))),
-      h("div", "c-q", winHead("l", t("accounts.w.week"))),
-      h("div", "c-mini", t("accounts.col.mini")),
-      h("div", "c-use", t("accounts.col.h24")),
-      h("div", "c-cards", t("accounts.col.cards")),
-      h("div", "c-act"));
-  }
-
-  // markStale: this cell carries the row's "old data" note (one per row, the snapshot is per account).
-  function qcell(x, qq, slotLabel, markStale) {
-    const cell = h("div", "c-q");
-    if (!x) {
-      // No observation at all → "unknown" (never drawn as 0%). A window upstream does not return for
-      // this account (pro has no 5h) → empty cell, no placeholder.
-      if (!qq) cell.appendChild(Charts.meter({value: null, text: t("accounts.q.unknown"), tone: "neutral", label: slotLabel,
-        ariaLabel: t("accounts.q.unknownAria", {w: slotLabel})}));
-      else cell.classList.add("none");
-      if (!qq) cell.firstChild.classList.add("unk");
-      return cell;
-    }
-    const [lb, w] = x, r = M.rem(w), stale = M.staleQuota(qq);
-    const m = Charts.meter({value: r / 100, tone: "auto", label: lb, stale, text: fmt.pct100(r, 0), ariaLabel: t("accounts.q.leftAria",
-        {w: lb})});
-    if (stale) m.title = t("accounts.q.staleTip", {time: fmt.time(qq.observed_at_ms)});
-    cell.appendChild(m);
-    const rs = M.resetText(w);
-    const old = stale && markStale;
-    if (rs || old) cell.appendChild(h("span", "c-sub num", old ? h("span", {class: "acc-stale", title: m.title}, UI.icon("clock"),
-      t("accounts.q.staleShort")) : null, old && rs ? " · " : null, rs));
-    return cell;
-  }
-
-  function useCell(a) {
-    const u = a.usage_24h, cell = h("div", "c-use");
-    if (!u) {
-      cell.appendChild(h("span", "muted small", env.store.state.data.usage_enabled ? t("accounts.u.none") : fmt.NONE));
-      return cell;
-    }
-    Core.add(cell, [h("span", "num", t("accounts.u.req", {n: fmt.n(u.requests)})),
-      h("span", "c-sub num", fmt.n(u.input_tokens + u.output_tokens) + " Token"),
-      u.errors ? h("span", "c-sub num c-err", t("accounts.u.errors", {n: fmt.exact(u.errors)})) : null]);
-    return cell;
-  }
-
-  function cardCell(a) {
-    const s = env.store.state, rc = s.credits[a.id], n = M.cardCount(rc), au = s.auto[a.id] && s.auto[a.id].on, cell = h("div", "c-cards");
-    if (n === null) {
-      cell.appendChild(h("span", {class: "muted", title: rc && rc.error ? t("accounts.rc.failed", {why: rc.error}) :
-          t("accounts.rc.notYet")}, "?"));
-      return cell;
-    }
-    const near = M.nearest(rc), soon = n > 0 && near !== null && near - Date.now() < M.soonMs;
-    cell.appendChild(h("span", {class: "acc-cardn num" + (n ? "" : " zero") + (soon ? " soon" : ""),
-      title: t("accounts.rc.tip", {n}) + (soon ? t("accounts.rc.tipSoon") : "") + (au ? t("accounts.rc.tipAuto") : "")},
-    soon ? UI.icon("clock") : null, String(n)));
-    if (au) cell.appendChild(h("span", "c-sub", t("accounts.rc.auto")));
-    return cell;
-  }
-
-  function fillRow(row, a, hl) {
-    const s = env.store.state, q = s.quota[a.id], qq = q && q.quota, ws = M.wslots(qq), kind = M.statusKind(a.status);
-    const labelText = M.nameOf(a);
-    const name = h("button", {type: "button", class: "acc-name trunc", "data-fk": a.id + "|open", "aria-haspopup": "dialog",
-      title: a.email ? a.email + " (" + a.id + ")" : a.id}, Core.highlight(labelText, hl && hl[0]));
-    name.addEventListener("click", () => openDetail(a.id, name));
-    const sub = h("div", "c-sub acc-who-sub", h("span", "trunc", Core.highlight(a.id, hl && hl[1]), a.plan ? " · " + a.plan : ""));
-    if (a.status !== "normal") sub.appendChild(h("span", "acc-st " + kind, AccDetail.statusLabel(a.status)));
-    if (a.status === "cooling" && a.cooling_until_ms) {
-      sub.appendChild(h("span", {class: "num c-warn", "data-until": a.cooling_until_ms, title: t("accounts.d.coolUntil",
-          {time: fmt.time(a.cooling_until_ms)})},
-        fmt.dur((a.cooling_until_ms - Date.now()) / 1000)));
-    }
-    const partial = AccDetail.modelCooldownNote(a);
-    const note = partial ? h("div", {class: "c-sub muted trunc", title: partial}, partial) : null;
-    const qcellS = qcell(ws.s, qq, t("accounts.w.5h"), true);
-    const qcellL = qcell(ws.l, qq, t("accounts.w.week"), !ws.s);
-    const cr = M.crText(qq && qq.credits);
-    if (cr) (qcellL.classList.contains("none") && !qcellS.classList.contains("none") ? qcellS : qcellL)
-      .appendChild(h("span", "c-sub acc-cr" + (cr.none ? " none" : ""), cr.text));
-    const hist = env.store.histOf(a.id);
-    const more = UI.button("", {kind: "ghost", size: "sm", icon: "dots", title: t("accounts.menu", {name: M.nameOf(a)}),
-      attrs: {"aria-haspopup": "menu", "data-fk": a.id + "|menu"}});
-    more.addEventListener("click", e => {
-      e.stopPropagation();
-      rowMenu(a.id, more);
-    });
-    Core.fill(row,
-      h("div", "c-who", UI.dot(kind === "off" ? "off" : kind, AccDetail.statusLabel(a.status)), h("div", "acc-who", name, sub, note)),
-      qcellS, qcellL,
-      h("div", "c-mini", h("span", "c-mini-label", t("accounts.col.miniShort")), AccHistory.mini(hist, AccHistory.wins(qq), M.nameOf(a))),
-      useCell(a), cardCell(a),
-      h("div", "c-act", more));
-    row.classList.toggle("is-off", a.status === "disabled" || a.status === "token_invalid");
-    row.classList.toggle("is-selected", !!(env.drawer && env.drawer.id === a.id));
-    markCurrent(row, env.cur === a.id);
-  }
-
-  // ---------- list keyboard: roving current row, j / k move, Enter opens ----------
-  function markCurrent(row, on) {
-    row.setAttribute("tabindex", on ? "0" : "-1");
-    if (on) row.setAttribute("aria-current", "true");
-    else row.removeAttribute("aria-current");
-  }
-
-  function setCurrent(row, focus) {
-    env.cur = row.dataset.key;
-    for (const r of env.els.list.children) markCurrent(r, r === row);
-    if (focus) {
-      row.focus({preventScroll: true});
-      row.scrollIntoView({block: "nearest"});
-    }
-  }
-
-  function onListKey(e) {
-    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
-    const tag = e.target.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable) return;
-    const row = e.target.closest(".acc-row");
-    if (!row) return;
-    if (e.key === "j" || e.key === "k") {
-      const rows = Array.from(env.els.list.children);
-      const next = rows[rows.indexOf(row) + (e.key === "j" ? 1 : -1)];
-      e.preventDefault();
-      if (next) setCurrent(next, true);
-    } else if (e.key === "Enter" && e.target === row) {
-      e.preventDefault();
-      openDetail(row.dataset.key, row.querySelector(".acc-name"));
-    }
-  }
-
-  function rowMenu(id, anchor) {
-    const a = env.store.account(id);
-    if (!a) return;
-    const W = env.W();
-    const busyRow = (label, fn) => async () => {
-      const row = env.els.list.querySelector('[data-key="' + CSS.escape(id) + '"]');
-      if (row) row.classList.add("is-busy");
-      try {
-        await fn();
-      } catch (e) {
-        if (!Api.isQuiet(e)) UI.toast(t("api.failed", {name: label, why: Api.why(e)}), {kind: "err"});
-      } finally {
-        if (row) row.classList.remove("is-busy");
-      }
-    };
-    const items = [
-      {label: t("accounts.menu.details"), icon: "panel", onSelect: () => openDetail(id, anchor)},
-      {label: t("accounts.act.refreshQuota"), icon: "refresh", onSelect: busyRow(t("accounts.act.refreshQuota"),
-          () => AccDetail.refreshQuota(a, env))},
-      (a.status === "cooling" || AccDetail.modelCooldownNote(a)) ? {label: t("accounts.act.clearCooldown"), icon: "clock",
-        onSelect: busyRow(t("accounts.act.clearCooldown"), () => AccDetail.clearCooldown(a, env))} : null,
-      W && a.status !== "token_invalid" ? {label: a.disabled ? t("accounts.act.enable") : t("accounts.act.disable"), icon: a.disabled ?
-          "check" : "x",
-        onSelect: () => AccDetail.setEnabled(a, !!a.disabled, env)} : null,
-      W ? "-" : null,
-      W ? {label: t("accounts.act.delete") + "…", icon: "trash", danger: true, onSelect: () => AccDetail.deleteAccount(a, env)} : null,
-    ].filter(Boolean);
-    UI.menu(anchor, items, {title: M.nameOf(a)});
-  }
-
-  function createRow(a) {
-    const row = h("div", {class: "acc-row", role: "listitem"});
-    row.addEventListener("click", e => {
-      if (e.target.closest("button,a,input,label")) return;
-      if (getSelection && String(getSelection()).length) return;
-      openDetail(row.dataset.key, row.querySelector(".acc-name"));
-    });
-    row._a = a;
-    return row;
-  }
-
-  function renderList() {
-    const s = env.store.state, j = s.data;
-    if (!j.accounts.length) {
-      const W = j.write_enabled;
-      const add = W ? UI.button(t("accounts.tb.add"), {icon: "plus", onClick: () => AccAdd.open(env)}) : null;
-      Core.fill(env.els.body, h("div", "card", UI.empty({icon: "layers", title: t("accounts.empty.title"), body: W ?
-          t("accounts.empty.body") :
-        t("accounts.empty.bodyRo"), actions: add ? [add] : null})));
-      return;
-    }
-    if (!env.els.card.isConnected) Core.fill(env.els.body, env.els.card, env.els.notes);
-    headRow();
-    const q = env.query;
-    const hits = [];
-    for (let i = 0; i < j.accounts.length; i++) {
-      const a = j.accounts[i];
-      if (!q) {
-        hits.push({a, hl: null, score: 0, idx: i});
-        continue;
-      }
-      const m = Core.matchTokens(q, [
-        {text: M.nameOf(a), fuzzy: true},
-        {text: a.id || "", fuzzy: true},
-        {text: a.email || "", fuzzy: true},
-        {text: a.name || "", fuzzy: true},
-        {text: a.alias || "", fuzzy: true},
-        {text: a.plan || "", fuzzy: false},
-      ]);
-      if (m) hits.push({a, hl: m.ranges, score: m.score, idx: i});
-    }
-    if (q) hits.sort((x, y) => x.score - y.score || x.idx - y.idx);
-    const shown = hits.map(x => x.a);
-    const hlBy = new Map(hits.map(x => [x.a.id, x.hl]));
-    env.els.findCount.textContent = q ? t("ui.matchCount", {n: shown.length, total: j.accounts.length}) : "";
-    env.els.findCount.classList.toggle("hide", !q);
-    // The current row stays put while it is listed, else the first one takes over (roving tabindex).
-    if (!shown.some(a => a.id === env.cur)) env.cur = shown.length ? shown[0].id : null;
-    env.els.none.classList.toggle("hide", !!shown.length);
-    env.els.head.classList.toggle("hide", !shown.length);
-    Core.keyed(env.els.list, shown, a => a.id, a => {
-      const r = createRow(a);
-      fillRow(r, a, hlBy.get(a.id));
-      return r;
-    }, (r, a) => fillRow(r, a, hlBy.get(a.id)));
-    const af = j.auth_files, other = af ? (af.skipped || []).filter(f => f.reason === "unsupported_type") : [];
-    Core.fill(env.els.notes, other.length ? h("p", "small muted", t("accounts.af.ignored", {n: other.length,
-      types: Array.from(new Set(other.map(f => f.detail || t("accounts.af.unknownType")))).join(t("accounts.listSep"))})) : null);
-  }
-
-  // ---------- render ----------
-  function render() {
-    if (!env) return;
-    const s = env.store.state;
-    if (s.needAdmin) {
-      Core.fill(env.root, UI.needAdmin());
-      env.els = null;
-      return;
-    }
-    if (!env.els) env.els = build(env.root);
-    Core.steady([env.els.banners, env.els.summary, env.els.toolbar, env.els.list], () => {
-      banners();
-      renderToolbar(true);
-      env.els.sumCard.classList.toggle("hide", !s.data);
-      env.els.searchField.setLabels(t("accounts.find.ph"), t("accounts.find.label"));
-      env.els.none.textContent = t("accounts.find.none");
-      if (!s.data) {
-        if (s.error) Core.fill(env.els.body, UI.errorState({error: s.error, retry: () => reload(true).catch(() => {})}));
-        return;
-      }
-      summary();
-      renderList();
-    });
-    renderDrawer();
-  }
-
-  function renderAccount(id) {
-    if (!env || !env.els) return;
-    const a = env.store.account(id);
-    const row = a && env.els.list.querySelector('[data-key="' + CSS.escape(id) + '"]');
-    if (row) Core.steady([row], () => fillRow(row, a));
-    if (env.drawer && env.drawer.id === id) renderDrawer();
-  }
-
-  // ---------- details drawer ----------
-  function openDetail(id, opener, act) {
-    const a = env.store.account(id);
-    if (!a) return;
-    if (env.drawer && env.drawer.id === id) {
-      if (act) AccDetail.highlight(env.drawer.layer.body, act);
-      return;
-    }
-    if (env.drawer) {
-      env.drawer.id = id;
-      renderDrawer();
-      env.drawer.layer.body.scrollTop = 0;
-    } else {
-      const layer = UI.drawer({title: M.nameOf(a), body: h("div"), className: "acc-drawer", onClose: () => {
-        const was = env && env.drawer;
-        if (env) env.drawer = null;
-        if (env && env.els) for (const r of env.els.list.children) r.classList.remove("is-selected");
-        if (was && parseHash(location.hash)) env.ctx.setHash("");
-      }});
-      if (opener && !UI.isPhone()) layer.opener = opener;
-      env.drawer = {layer, id};
-      renderDrawer();
-    }
-    for (const r of env.els.list.children) r.classList.toggle("is-selected", r.dataset.key === id);
-    if (act) setTimeout(() => env && env.drawer && AccDetail.highlight(env.drawer.layer.body, act), 220);
-  }
-
-  function renderDrawer() {
-    const d = env && env.drawer;
-    if (!d) return;
-    const a = env.store.account(d.id);
-    if (!a) {
-      d.layer.close();
-      return;
-    }
-    d.layer.setTitle(M.nameOf(a));
-    AccDetail.render(d.layer.body, a, env);
-  }
-
-  // /ui/accounts#acc=<id>: highlight the row and open its details.
-  function anchor() {
-    const p = parseHash(location.hash);
-    if (!p || !env || !env.store.state.data || !env.els) return;
-    const row = env.els.list.querySelector('[data-key="' + CSS.escape(p.id) + '"]');
-    if (!row) return;
-    for (const r of env.els.list.querySelectorAll(".acc-row.hl")) r.classList.remove("hl");
-    row.classList.add("hl");
-    row.scrollIntoView({block: "center"});
-    openDetail(p.id, row.querySelector(".acc-name"), p.act);
-  }
-
-  // ---------- loading ----------
-  function reload(forceHist) {
-    if (!env) return Promise.resolve(false);
-    const my = env;
-    const p = my.store.load({prewarm: Shell.scope.get().prewarm}).then(applied => {
-      my.store.loadHist(!!forceHist);
-      return applied;
-    });
-    return my.ctx.busy(p);
-  }
-
-  return {
-    title: () => t("nav.accounts"),
-    // rows the "?" dialog adds for this view: [keys, description]
-    shortcuts: () => [[["/"], t("accounts.keys.find")], [["j", "k"], t("accounts.keys.move")], [["Enter"], t("accounts.keys.open")]],
-    parseHash,
-    mount(root, ctx) {
-      root.appendChild(skeleton());
-      const me = {ctx, root, els: null, drawer: null, drafts: {}, pasteDraft: "", query: "", cur: null};
-      env = me;
-      const alive = () => env === me && ctx.alive();
-      const identity = () => Api.key() + "#" + Api.epoch() + (alive() ? "" : "#gone");
-      me.store = M.createStore({
-        get: (path, o) => ctx.get(path, Object.assign({}, o)),
-        post: (path, body) => ctx.post(path, body, T),
-        identity,
-        onChange: () => alive() && render(),
-        onAccount: id => alive() && renderAccount(id),
-        onError: e => ctx.fail(e),
-      });
-      me.device = M.createDevice({
-        request: (method, path, o) => Api.req(method, path, method === "POST" ? {} : undefined, null, o).then(r => r.j),
-        identity,
-        onUpdate: () => {
-          if (!alive()) return;
-          AccAdd.paint();
-          renderToolbar();
-        },
-        onDone: account => {
-          UI.toast(t("accounts.dev.done", {account}), {kind: "ok"});
-          reload().catch(e => ctx.fail(e));
-        },
-      });
-      me.W = () => !!(me.store.state.data && me.store.state.data.write_enabled);
-      me.reload = () => reload(false);
-      me.hist = force => me.store.loadHist(force);
-      me.renderAccount = renderAccount;
-      me.renderToolbar = renderToolbar;
-      me.pickFiles = () => pickFiles(null);
-      me.closeDetail = id => {
-        if (me.drawer && me.drawer.id === id) me.drawer.layer.close();
-      };
-      ctx.onCleanup(() => {
-        me.device.end();
-        AccAdd.close();
-        if (me.drawer) me.drawer.layer.close();
-      });
-      // A first load that failed shows one error state (with retry) in the page; only a refresh that keeps a
-      // snapshot also toasts.
-      const failRead = e => {
-        if (me.store.state.data) ctx.fail(e, t("accounts.err.read"));
-      };
-      ctx.onRefresh(({auto}) => reload(!auto).catch(e => {
-        if (!auto) failRead(e);
-      }));
-      ctx.onLang(() => {
-        render();
-        AccAdd.paint();
-      });
-      let pw = Shell.scope.get().prewarm;
-      ctx.onScope(sc => {
-        if (sc.prewarm !== pw) {
-          pw = sc.prewarm;
-          reload().catch(e => ctx.fail(e));
-        }
-      });
-      if (typeof matchMedia === "function") {
-        const mq = matchMedia(UI.PHONE_Q);
-        ctx.listen(mq, "change", () => renderToolbar());
-      }
-      reload().then(applied => {
-        if (applied) anchor();
-      }).catch(failRead);
-    },
-    onRoute() {
-      anchor();
-    },
-    unmount() {
-      env = null;
-      AccHistory.clearUi();
-      AccDetail.resetConsume();
-    },
+// ---------- subscriptions ----------
+function Subscriptions() {
+  const acc = useFetch(signal => Api.get("/admin/v1/accounts", {signal}), []);
+  const rc = useFetch(signal => Api.get("/usage/v1/reset-credits", {signal}).catch(e => ({error: e.message, accounts: []})), []);
+  const [hist, setHist] = useState(null);
+  const [edit, setEdit] = useState(null);
+  const [adding, setAdding] = useState(false);
+  const reload = () => {
+    acc.reload();
+    rc.reload();
   };
-})();
+  const [refreshAll, busyAll] = useAction(async () => {
+    const r = await Api.send("POST", "/admin/v1/accounts/quota-refresh");
+    toast(`已刷新 ${r.ok} 个订阅` + (r.skipped ? `，${r.skipped} 个刚刷新过` : "") + (r.failed ? `，${r.failed} 个失败` : ""), r.failed ? "err" : "ok");
+    reload();
+  }, "刷新额度");
+  const [rescan, busyScan] = useAction(async () => {
+    const r = await Api.send("POST", "/admin/v1/accounts/reload");
+    toast(`目录已重新扫描：新增 ${r.added.length}，移除 ${r.removed.length}`);
+    reload();
+  }, "重新扫描");
+  if (acc.error && !acc.data) return html`<${Failed} error=${acc.error} onRetry=${reload} />`;
+  if (!acc.data) return html`<${Skeleton} rows=${6} />`;
+  const d = acc.data;
+  const cards = new Map((rc.data ? rc.data.accounts : []).map(a => [a.account, a]));
+  const skipped = (d.auth_files && d.auth_files.skipped) || [];
+  return html`<div class="stack">
+    <div class="toolbar">
+      <span class="muted small">策略 <code>${d.strategy}</code> · ${d.accounts.length} 个订阅${!d.write_enabled ? " · 只读（allow_config_write = false）" : ""}</span>
+      <span class="grow" />
+      <${Btn} size="sm" icon="refresh" busy=${busyAll} onClick=${refreshAll}>刷新全部额度</${Btn}>
+      <${Btn} size="sm" busy=${busyScan} onClick=${rescan}>重新扫描目录</${Btn}>
+      <${Btn} size="sm" kind="primary" icon="plus" disabled=${!d.write_enabled} onClick=${() => setAdding(true)}>添加订阅</${Btn}>
+    </div>
+    ${skipped.length > 0 && html`<div class="banner warn"><${Icon} name="alert" /><div>${skipped.length} 个文件未加载：
+      ${skipped.map(s => html`<code key=${s.name || s.file}>${s.name || s.file}</code> `)}（目录 <code>${d.auth_files.dir}</code>）</div></div>`}
+    ${rc.data && rc.data.error && html`<div class="banner warn">重置卡状态不可用：${rc.data.error}</div>`}
+    ${!d.accounts.length ? html`<${Empty} title="还没有订阅">添加 Codex 的 auth.json 或 CPA 订阅文件。</${Empty}>` :
+      html`<div class="acct-grid">${d.accounts.map(a => html`<${AccountCard} key=${a.id} a=${a} rc=${cards.get(a.id)} meta=${rc.data}
+        write=${d.write_enabled} reload=${reload} onHistory=${() => setHist(a)} onEdit=${() => setEdit(a)} />`)}</div>`}
+    ${hist && html`<${History} a=${hist} onClose=${() => setHist(null)} />`}
+    ${edit && html`<${EditAccount} a=${edit} onClose=${() => setEdit(null)} reload=${reload} />`}
+    ${adding && html`<${AddAccount} onClose=${() => setAdding(false)} reload=${reload} />`}
+  </div>`;
+}
+
+function Slot({slot, name}) {
+  if (!slot) return null;
+  const left = slot.remaining_pct / 100;
+  const est = slot.estimate && slot.estimate.status === "ok" ? slot.estimate : null;
+  return html`<div class="slot">
+    <${Meter} label=${winLabel(slot.window_minutes) || name} value=${left} tone=${left < 0.05 ? "err" : left < 0.2 ? "warn" : ""}
+      text=${"剩 " + Fmt.pct(left, 0)} />
+    <div class="slot-s muted small">${slot.expired ? "已过重置时间，等待刷新" : slot.resets_at_ms ? Fmt.rel(slot.resets_at_ms) + "重置" : ""}
+      ${est && Fmt.isNum(est.remaining_credits) && html` · 约剩 ${Fmt.n(est.remaining_credits)} / ${Fmt.n(est.capacity_credits)} 点`}</div>
+  </div>`;
+}
+
+function AccountCard({a, rc, meta, write, reload, onHistory, onEdit}) {
+  useTick(30000);
+  const [label, tone] = STATUS[a.status] || [a.status, ""];
+  const u = a.usage_24h;
+  const credits = rc && rc.reset_credits;
+  const available = credits ? credits.available_count || 0 : 0;
+  const [act, busy] = useAction(async (what, fn) => {
+    await fn();
+    reload();
+  });
+  const refresh = () => act("刷新额度", async () => {
+    const r = await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/quota-refresh`);
+    if (r.ok) toast("额度已刷新");
+    else toast("刷新额度失败：" + ((r.error && r.error.message) || "未知错误"), "err");
+  });
+  const consume = () => act("使用重置卡", async () => {
+    if (!(await ask({title: "使用重置卡？", body: `将为 ${a.email || a.id} 使用最早到期的一张重置卡，立即重置额度窗口。`, ok: "使用"}))) return;
+    const r = await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/reset-credits/consume`, {confirm: a.id});
+    toast(r && r.ok === false ? "未能使用：" + (r.code || r.error || "") : "已使用重置卡", r && r.ok === false ? "err" : "ok");
+  });
+  const toggle = (path, on, what) => act(what, async () => {
+    await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/${path}`, {enabled: on});
+    toast(what + (on ? "已开启" : "已关闭"));
+  });
+  const remove = () => act("删除订阅", async () => {
+    if (!(await ask({title: "删除订阅？", body: "会删除订阅文件，正在使用该订阅的会话将换到其他订阅。", ok: "删除", danger: true, confirmText: a.id}))) return;
+    await Api.send("DELETE", "/admin/v1/accounts/" + enc(a.id), {confirm: a.id});
+    toast("已删除 " + a.id);
+  });
+  const clearCool = () => act("清除冷却", async () => {
+    const r = await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/clear-cooldown`);
+    toast(r.cleared ? "已清除冷却" : "该订阅没有冷却");
+  });
+  return html`<article class="card acct" aria-label=${"订阅 " + a.id} data-account=${a.id}>
+    <header class="acct-h">
+      <div class="acct-name"><span class="strong trunc">${a.email || a.id}</span>
+        <span class="muted small trunc">${a.id}${a.plan ? " · " + a.plan : ""} · 权重 ${a.weight} · 优先级 ${a.priority}</span></div>
+      <${Tag} tone=${tone} title=${a.cooling_reason || null}>${label}${a.status === "cooling" && a.cooling_until_ms ? " · " +
+        Fmt.rel(a.cooling_until_ms) + "恢复" : ""}</${Tag}>
+    </header>
+    <div class="slots"><${Slot} slot=${a.quota_slots.short} name="短窗口" /><${Slot} slot=${a.quota_slots.long} name="长窗口" />
+      ${!a.quota_slots.short && !a.quota_slots.long && html`<p class="muted small">还没有额度观测，刷新额度或等它处理请求。</p>`}</div>
+    <div class="acct-meta small">
+      <span>24 小时：${u ? html`请求 <b class="num">${Fmt.exact(u.requests)}</b> · 失败 <b class="num">${Fmt.exact(u.errors)}</b> ·
+        <b class="num">${Fmt.usd(u.cost_usd)}</b>` : "无请求"}</span>
+      ${a.overload_24h && a.overload_24h.overloaded > 0 && html`<span class="t-warn">过载 ${a.overload_24h.overloaded} / ${a.overload_24h.attempts} 次尝试</span>`}
+      ${(a.model_cooldowns || []).filter(m => m.model).map(m => html`<span key=${m.model} class="tag warn">${m.model} 冷却 · ${Fmt.rel(m.until_ms)}恢复</span>`)}
+    </div>
+    ${rc && html`<div class="acct-cards small">
+      <span>重置卡 <b class="num">${available}</b> 张${credits && credits.nearest_expires_at ? " · 最近 " + Fmt.rel(Date.parse(credits.nearest_expires_at)) +
+        "到期" : ""}${credits && credits.error ? html` · <span class="t-err">${credits.error}</span>` : ""}</span>
+      ${meta && meta.auto_available && html`<${Switch} label="快到期时自动使用" checked=${rc.auto} busy=${busy}
+        onChange=${on => toggle("reset-credits/auto", on, "自动使用重置卡")} />
+        <${Switch} label="自动刷新额度" checked=${rc.quota_auto} busy=${busy} onChange=${on => toggle("quota-refresh/auto", on, "自动刷新额度")} />`}
+      ${rc.auto && rc.auto_next_ms && html`<span class="muted">下次自动使用 ${Fmt.rel(rc.auto_next_ms)}</span>`}
+    </div>`}
+    <footer class="acct-f">
+      <${Btn} size="sm" icon="refresh" busy=${busy} onClick=${refresh}>刷新额度</${Btn}>
+      ${meta && meta.can_consume && available > 0 && html`<${Btn} size="sm" busy=${busy} onClick=${consume}>使用重置卡</${Btn}>`}
+      ${a.status === "cooling" && html`<${Btn} size="sm" onClick=${clearCool}>清除冷却</${Btn}>`}
+      <${Btn} size="sm" kind="ghost" icon="clock" onClick=${onHistory}>周期历史</${Btn}>
+      <span class="grow" />
+      <${Btn} size="sm" kind="ghost" disabled=${!write} onClick=${onEdit}>编辑</${Btn}>
+      <${Btn} size="sm" kind="ghost" icon="trash" disabled=${!write} aria-label=${"删除 " + a.id} title="删除" onClick=${remove} />
+    </footer>
+  </article>`;
+}
+
+function History({a, onClose}) {
+  const h = useFetch(signal => Api.get("/usage/v1/quota/history" + Api.qs({account: a.id}), {signal}), [a.id], {noAuto: true});
+  const acct = h.data && h.data.accounts[0];
+  const cycles = acct ? acct.cycles.slice().sort((x, y) => y.started_ms - x.started_ms) : [];
+  const cols = [
+    {key: "t", label: "周期", render: c => html`<span class="num">${Fmt.time(c.started_ms)} – ${c.open ? "进行中" : Fmt.time(c.ended_ms)}</span>`},
+    {key: "w", label: "窗口", pri: 2, render: c => c.window === "primary" ? "主窗口" : "副窗口"},
+    {key: "k", label: "结束方式", render: c => c.open ? html`<${Tag} tone="ok">进行中</${Tag}>` : CLOSE_KIND[c.close_kind] || c.close_kind},
+    {key: "u", label: "已用点数", num: true, render: c => Fmt.n(c.credits_used)},
+    {key: "cap", label: "估计容量", num: true, pri: 2, render: c => Fmt.n(c.capacity_credits)},
+    {key: "cost", label: "API 价值", num: true, pri: 3, render: c => Fmt.usd(c.api_cost_usd)},
+    {key: "n", label: "请求", num: true, pri: 3, render: c => Fmt.exact(c.requests)},
+  ];
+  return html`<${Layer} kind="drawer" wide title=${"周期历史 · " + (a.email || a.id)} onClose=${onClose}>
+    ${h.error ? html`<${Failed} error=${h.error} onRetry=${h.reload} />` : !h.data ? html`<${Skeleton} rows=${6} />` :
+      html`<p class="muted small">近 30 天 · ${cycles.length} 个周期 · ${acct ? acct.events.length : 0} 次重置事件</p>
+      <${Table} label="周期历史" cols=${cols} rows=${cycles} rowKey=${c => c.window + c.id} empty=${html`<${Empty} title="没有周期记录" />`} />`}
+  </${Layer}>`;
+}
+
+function EditAccount({a, onClose, reload}) {
+  const [v, set] = useState({weight: a.weight, priority: a.priority, disabled: a.disabled});
+  const [save, busy] = useAction(async () => {
+    const patch = {};
+    for (const k of ["weight", "priority", "disabled"]) if (v[k] !== a[k]) patch[k] = v[k];
+    if (Object.keys(patch).length) await Api.send("PATCH", "/admin/v1/accounts/" + enc(a.id), patch);
+    toast("已保存");
+    onClose();
+    reload();
+  }, "保存");
+  const num = k => e => set(Object.assign({}, v, {[k]: Number(e.currentTarget.value)}));
+  return html`<${Layer} title=${"编辑订阅 · " + a.id} onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
+      <${Btn} kind="primary" busy=${busy} onClick=${save}>保存</${Btn}>`}>
+    <div class="stack">
+      <${Field} label="权重" help="加权轮询时按权重比例分配；0 = 不参与加权轮询"><input class="input" type="number" min="0" step="1"
+        value=${v.weight} onInput=${num("weight")} data-autofocus /></${Field}>
+      <${Field} label="优先级" help="数值大的订阅优先使用"><input class="input" type="number" step="1" value=${v.priority} onInput=${num("priority")} /></${Field}>
+      <${Switch} label="停用该订阅" checked=${v.disabled} onChange=${on => set(Object.assign({}, v, {disabled: on}))} />
+    </div></${Layer}>`;
+}
+
+function AddAccount({onClose, reload}) {
+  const [text, setText] = useState("");
+  const [result, setResult] = useState(null);
+  const [paste, busy] = useAction(async () => {
+    let doc;
+    try {
+      doc = JSON.parse(text);
+    } catch (_) {
+      throw new Error("不是有效的 JSON");
+    }
+    const dry = await Api.send("POST", "/admin/v1/accounts/import", {auth_json: doc, dry_run: true});
+    if (dry.exists && !(await ask({title: "替换已有订阅的令牌？", body: `订阅 ${dry.account} 已存在，导入会替换它的令牌。`, ok: "替换", danger: true}))) return;
+    const r = await Api.send("POST", "/admin/v1/accounts/import", {auth_json: doc});
+    toast("已导入 " + r.account);
+    reload();
+    onClose();
+  }, "导入");
+  const [upload, busyUp] = useAction(async files => {
+    const list = await Promise.all(Array.from(files).map(async f => ({name: f.name, content: await f.text()})));
+    if (!list.length) return;
+    const r = await Api.send("POST", "/admin/v1/accounts/import-files", {files: list});
+    setResult(r);
+    reload();
+  }, "上传");
+  return html`<${Layer} title="添加订阅" onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>关闭</${Btn}>
+      <${Btn} kind="primary" busy=${busy} disabled=${!text.trim()} onClick=${paste}>导入粘贴内容</${Btn}>`}>
+    <div class="stack">
+      <${Field} label="上传订阅文件" help="Codex 的 auth.json 或 CPA 订阅文件，可多选；已存在的订阅保持不变">
+        <input class="input" type="file" accept=".json,application/json" multiple disabled=${busyUp}
+          onChange=${e => upload(e.currentTarget.files)} /></${Field}>
+      ${result && html`<div class="banner ok">新增 ${result.added} · 已存在 ${result.exists} · 跳过 ${result.skipped}
+        ${result.results.filter(r => r.status === "skipped").map(r => html`<div class="small" key=${r.name}><code>${r.name}</code>：${r.reason}</div>`)}</div>`}
+      <${Field} label="或粘贴 auth.json 内容"><textarea class="input mono" rows="6" spellcheck="false" value=${text}
+        onInput=${e => setText(e.currentTarget.value)} /></${Field}>
+    </div></${Layer}>`;
+}
+
+// ---------- users (API keys) ----------
+const POOL_ICON = {lock: ["lock", "err", "份额已封顶"], alert: ["alert", "warn", "部分订阅受限"], clock: ["clock", "", "有订阅暂不可用"]};
+function poolText(p) {
+  switch (p.kind) {
+    case "unlimited":
+      return "不限份额";
+    case "none":
+      return "没有可用订阅";
+    case "zero_budget":
+      return "预算为 0";
+    case "open":
+      return p.open + " 个订阅尚无当前周期";
+    case "unknown":
+      return p.range ? "已用 " + Fmt.pct(p.range[0], 0) + "–" + Fmt.pct(p.range[1], 0) : "未知";
+    default:
+      return "已用 " + Fmt.pct(p.ratio, 0) + (Fmt.isNum(p.reachable) ? " · 最多可达 " + Fmt.pct(p.reachable, 0) : p.reach ?
+        " · 可达 " + Fmt.pct(p.reach[0], 0) + "–" + Fmt.pct(p.reach[1], 0) : "") + (p.weighted ? "（按点数加权）" : "");
+  }
+}
+
+function Users() {
+  const st = useFetch(signal => Api.get("/admin/v1/keys/status", {signal}), []);
+  const cfg = useFetch(signal => Api.get("/admin/v1/config", {signal}), []);
+  const sum = useFetch(signal => {
+    const to = Date.now();
+    return Api.get("/usage/v1/summary" + Api.qs({from: to - 864e5, to, group: "key", exclude_prewarm: 1}), {signal});
+  }, []);
+  const [open, setOpen] = useState(null);
+  const [share, setShare] = useState(null);
+  const [adding, setAdding] = useState(false);
+  const [made, setMade] = useState(null);
+  const reload = () => {
+    st.reload();
+    cfg.reload();
+  };
+  if (st.error && !st.data) return html`<${Failed} error=${st.error} onRetry=${reload} />`;
+  if (!st.data) return html`<${Skeleton} rows=${5} />`;
+  const c = cfg.data;
+  const write = !!(c && c.write_enabled);
+  const usage = new Map((sum.data ? sum.data.summary.groups : []).map(g => [g.group.key, g]));
+  const remove = async k => {
+    if (!(await ask({title: "删除 API Key？", body: `使用「${k.label}」的客户端将立即无法访问。`, ok: "删除", danger: true, confirmText: k.label}))) return;
+    try {
+      await Api.send("DELETE", "/admin/v1/config/keys/" + enc(k.label), {}, {ifMatch: c.version});
+      toast("已删除 " + k.label);
+    } catch (e) {
+      fail(e, "删除");
+    }
+    reload();
+  };
+  const cols = [
+    {key: "label", label: "用户", render: k => html`<a class="link strong trunc" href=${"/ui/requests?" + new URLSearchParams({key: k.label,
+      exact_key: "1"})} title="查看该用户的请求">${k.label}</a>${k.admin && html` <${Tag} tone="info">管理员</${Tag}>`}
+      ${c && c.current_key_label === k.label && html` <${Tag}>当前</${Tag}>`}`},
+    {key: "share", label: "份额", num: true, render: k => (k.quota_share_percent ? k.quota_share_percent + "%" : "不限")},
+    {key: "pool", label: "订阅池额度", render: k => {
+      const p = k.pool_share;
+      const ic = POOL_ICON[p.icon];
+      return html`<div class="pool">${Fmt.isNum(p.ratio) && html`<${Meter} value=${p.ratio} hi=${p.reachable} text=""
+        tone=${p.self_exhausted ? "err" : ""} title=${poolText(p)} />`}
+        <span class="small">${ic && html`<span class=${"t-" + ic[1]} title=${ic[2]}><${Icon} name=${ic[0]} /></span> `}${poolText(p)}
+        ${p.self_exhausted && html` <${Tag} tone="err">份额用尽</${Tag}>`}</span>
+        <span class="muted small">可用 ${p.available} / ${p.n}${p.temp ? " · 暂不可用 " + p.temp : ""}${p.out ? " · 已封顶 " + p.out : ""}</span></div>`;
+    }},
+    {key: "req", label: "24 小时请求", num: true, pri: 2, render: k => Fmt.exact(usage.get(k.label) ? usage.get(k.label).count : 0)},
+    {key: "cap", label: "超额拦截", num: true, pri: 2, render: k => {
+      const n = usage.get(k.label) ? usage.get(k.label).key_cap_count : 0;
+      return n ? html`<a class="link t-err" href=${"/ui/requests?" + new URLSearchParams({key: k.label, exact_key: "1", error: "key_account_cap"})}>${n}</a>` : "0";
+    }},
+    {key: "act", label: "操作", cls: "nowrap", render: k => html`<${Btn} size="sm" kind="ghost" onClick=${() => setOpen(open === k.label ? null : k.label)}
+        aria-expanded=${open === k.label ? "true" : "false"}>各订阅</${Btn}>
+      <${Btn} size="sm" kind="ghost" disabled=${!write} onClick=${() => setShare(k)}>份额</${Btn}>
+      <${Btn} size="sm" kind="ghost" icon="trash" aria-label=${"删除 " + k.label} title=${c && c.current_key_label === k.label ? "不能删除当前登录的 Key" : "删除"}
+        disabled=${!write || (c && c.current_key_label === k.label)} onClick=${() => remove(k)} />`},
+  ];
+  const detail = st.data.keys.find(k => k.label === open);
+  return html`<div class="stack">
+    <div class="toolbar"><span class="muted small">份额是该用户在每个订阅当前长周期里可用的比例；超过后请求被拦截（超额拦截）。</span>
+      <span class="grow" /><${Btn} size="sm" kind="primary" icon="plus" disabled=${!write} onClick=${() => setAdding(true)}>新增 API Key</${Btn}></div>
+    ${made && html`<div class="banner ok" role="alert"><div class="grow">已创建「${made.label}」，Key 只显示这一次：<code class="wrap-any">${made.key}</code></div>
+      <${CopyBtn} text=${made.key} label="复制 Key" /><${Btn} size="sm" kind="ghost" icon="x" aria-label="关闭" onClick=${() => setMade(null)} /></div>`}
+    <${Table} label="用户份额" cols=${cols} rows=${st.data.keys} rowKey=${k => k.label} empty=${html`<${Empty} title="没有 API Key" />`} />
+    ${detail && html`<${Card} title=${"「" + detail.label + "」在各订阅的份额"}><${KeyAccounts} k=${detail} /></${Card}>`}
+    ${share && html`<${ShareEdit} k=${share} version=${c && c.version} onClose=${() => setShare(null)} reload=${reload} />`}
+    ${adding && html`<${NewKey} version=${c && c.version} onClose=${() => setAdding(false)} onMade=${r => {
+      setMade(r);
+      reload();
+    }} />`}
+  </div>`;
+}
+
+function KeyAccounts({k}) {
+  const state = r => (r.available ? ["可用", "ok"] : r.spent ? ["份额用尽", "err"] : r.full ? ["窗口已满", "warn"] : r.temp ? ["暂不可用", "warn"] : ["不可用", ""]);
+  const cols = [
+    {key: "a", label: "订阅", render: r => html`<span class="trunc">${r.account}</span>`},
+    {key: "s", label: "状态", render: r => html`<${Tag} tone=${state(r)[1]}>${state(r)[0]}</${Tag}>`},
+    {key: "u", label: "该用户已用", num: true, render: r => Fmt.pts(r.used, 1)},
+    {key: "b", label: "预算", num: true, render: r => (Fmt.isNum(r.budget) ? Fmt.pts(r.budget, 1) : "不限")},
+    {key: "c", label: "订阅已用", num: true, pri: 2, render: r => Fmt.pts(r.current, 0)},
+    {key: "r", label: "周期重置", pri: 3, render: r => (r.resets_at_ms ? Fmt.rel(r.resets_at_ms) : Fmt.NONE)},
+  ];
+  return html`<${Table} label="各订阅份额" cols=${cols} rows=${k.accounts} rowKey=${r => r.account} empty=${html`<${Empty} title="没有可路由的订阅" />`} />`;
+}
+
+function ShareEdit({k, version, onClose, reload}) {
+  const [v, set] = useState(k.quota_share_percent ? String(k.quota_share_percent) : "");
+  const n = v.trim() === "" ? null : Number(v);
+  const bad = n !== null && !(Number.isInteger(n) && n >= 1 && n <= 100);
+  const [save, busy] = useAction(async () => {
+    await Api.send("PUT", "/admin/v1/config/keys/" + enc(k.label), {quota_share_percent: n}, {ifMatch: version});
+    toast("份额已保存");
+    onClose();
+    reload();
+  }, "保存份额");
+  return html`<${Layer} title=${"份额 · " + k.label} onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
+      <${Btn} kind="primary" busy=${busy} disabled=${bad} onClick=${save}>保存</${Btn}>`}>
+    <${Field} label="每个订阅可用的百分比" help="1–100；留空 = 不限" error=${bad ? "请输入 1 到 100 的整数，或留空" : null}>
+      <input class="input" inputmode="numeric" value=${v} onInput=${e => set(e.currentTarget.value)} data-autofocus /></${Field}>
+  </${Layer}>`;
+}
+
+function NewKey({version, onClose, onMade}) {
+  const [label, setLabel] = useState("");
+  const [share, setShare] = useState("");
+  const n = share.trim() === "" ? null : Number(share);
+  const badShare = n !== null && !(Number.isInteger(n) && n >= 1 && n <= 100);
+  const badLabel = label && !/^[\p{L}\p{N}_.@-]{1,64}$/u.test(label);
+  const [save, busy] = useAction(async () => {
+    const r = await Api.send("POST", "/admin/v1/config/keys", {label: label.trim(), quota_share_percent: n}, {ifMatch: version});
+    onMade(r);
+    onClose();
+  }, "新增 API Key");
+  return html`<${Layer} title="新增 API Key" onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
+      <${Btn} kind="primary" busy=${busy} disabled=${!label.trim() || badLabel || badShare} onClick=${save}>生成</${Btn}>`}>
+    <div class="stack">
+      <${Field} label="名称" help="1–64 个字母、数字或 - _ . @" error=${badLabel ? "名称格式不对" : null}>
+        <input class="input" value=${label} onInput=${e => setLabel(e.currentTarget.value)} data-autofocus spellcheck="false" /></${Field}>
+      <${Field} label="份额（%）" help="1–100；留空 = 不限" error=${badShare ? "请输入 1 到 100 的整数，或留空" : null}>
+        <input class="input" inputmode="numeric" value=${share} onInput=${e => setShare(e.currentTarget.value)} /></${Field}>
+    </div></${Layer}>`;
+}

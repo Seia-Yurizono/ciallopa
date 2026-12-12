@@ -1,8 +1,9 @@
 name: checks
 
 # Work lands on main as local merges; a release pushes main and its tag together. Pushes to
-# main run lint + test and refresh the musl release caches that the next tag's packaging
-# restores (a tag run can read main's caches, never another tag's).
+# main run lint + test and keep the musl release caches that the next tag's packaging restores
+# (a tag run can read main's caches, never another tag's). Pull requests use the quicker nextest
+# profile `pr` (skips the slow real-restart test); main pushes and release tags run `ci`.
 on:
   push:
     branches: [main]
@@ -45,8 +46,6 @@ jobs:
         run: |
           python3 scripts/release-version.py --check
           python3 scripts/ghcr-cleanup-test.py
-      - name: UI state checks
-        run: for f in scripts/*-check.cjs; do echo "== $f"; node "$f"; done
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
@@ -62,9 +61,29 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Test binaries run in parallel, each test in its own process; includes example tests.
-      - run: cargo nextest run --workspace --all-targets --locked --profile ci
+      - run: cargo nextest run --workspace --all-targets --locked --profile ${{ github.event_name == 'pull_request' && 'pr' || 'ci' }}
+      # Admin pages in real Chromium against the synthetic demo (no account, no network).
+      - name: Playwright Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pw"
+          "$RUNNER_TEMP/pw/bin/pip" install -q playwright==1.65.2
+          "$RUNNER_TEMP/pw/bin/python" -m playwright install --with-deps --only-shell chromium
+          echo "$RUNNER_TEMP/pw/bin" >> "$GITHUB_PATH"
+      - name: UI browser checks
+        run: |
+          cargo build --locked -p ciallopa --example ui_demo
+          python3 scripts/ui-browser-check.py --demo target/debug/examples/ui_demo --evidence "$RUNNER_TEMP/ui-evidence"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: ui-browser-evidence
+          path: ${{ runner.temp }}/ui-evidence
+          if-no-files-found: ignore
 
-  # Keeps the release build cache warm for the next tag (see the note at the top).
+  # Keeps the release build cache warm for the next tag (see the note at the top). The cache holds
+  # dependencies only (rust-cache drops workspace crates) and its key follows Cargo.lock, the
+  # manifests and the toolchain, so the build runs only when that key has no entry yet; otherwise
+  # the restore alone keeps the entry from expiring.
   musl-cache:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     strategy:
@@ -81,9 +100,12 @@ jobs:
       - uses: actions/checkout@v7
       - name: Toolchain (rust-toolchain.toml) + musl target
         run: rustup toolchain install && rustup target add "$TARGET"
-      - name: musl-tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - uses: Swatinem/rust-cache@v2
+        id: cache
         with:
           shared-key: musl-${{ matrix.target }}
-      - run: scripts/package.sh --build-only
+      - name: musl-tools
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/package.sh --build-only
