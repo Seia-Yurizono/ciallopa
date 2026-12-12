@@ -44,6 +44,15 @@ fn email_re() -> &'static Regex {
     })
 }
 
+/// Log display only. Storage and account lookups always use the original id.
+pub fn log_account(id: &str) -> String {
+    if REDACT_EMAILS.load(Ordering::Relaxed) && id.contains('@') {
+        email_re().replace_all(id, "[email]").into_owned()
+    } else {
+        id.to_owned()
+    }
+}
+
 pub fn redact(s: &str) -> String {
     let mut out = s.to_string();
     for (re, rep) in patterns() {
@@ -176,6 +185,8 @@ mod tests {
     #[test]
     fn redacts_emails_when_enabled() {
         set_redact_emails(true);
+        assert_eq!(super::log_account("a@example.com"), "[email]");
+        assert_eq!(super::log_account("plain-id"), "plain-id");
         let r = redact("account=codex-deadbeef-alice@example.com-plus user=bob.carol+tag@x.io");
         assert!(
             !r.contains("alice@example.com") && !r.contains("bob.carol+tag@x.io"),
@@ -183,6 +194,7 @@ mod tests {
         );
         assert!(r.contains("[email]"), "{r}");
         set_redact_emails(false);
+        assert_eq!(super::log_account("a@example.com"), "a@example.com");
         let r = redact("alice@example.com");
         assert!(r.contains("alice@example.com"), "{r}");
         set_redact_emails(true); // restore default for other tests

@@ -1,7 +1,6 @@
 use crate::classify::WindowKind;
 use crate::filter::LabelNames;
 use crate::{UsageError, SEQ_BITS};
-use ciallopa_core::config::QuotaWeights;
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -128,7 +127,6 @@ pub(crate) fn empty_estimate(status: &'static str) -> Estimate {
 /// Latest snapshot + capacity estimate per account (see docs/USAGE.md "Quota").
 pub(crate) fn quota(
     c: &Connection,
-    w: &QuotaWeights,
     prices: &crate::prices::PriceTable,
     now_ms: i64,
 ) -> Result<Vec<AccountQuota>, UsageError> {
@@ -171,7 +169,7 @@ pub(crate) fn quota(
             let estimate = match (used, reset) {
                 (None, _) => empty_estimate("no_window"),
                 (Some(_), Some(r)) if r * 1000 <= now_ms => empty_estimate("window_reset"),
-                (Some(_), r) => estimate(c, w, prices, account, which, r)?,
+                (Some(_), r) => estimate(c, prices, account, which, r)?,
             };
             Ok(WindowQuota {
                 used_pct: used,
@@ -206,7 +204,6 @@ pub(crate) fn price_capacity(e: &mut Estimate, usd_per_credit: f64) {
 /// Weighted tokens between the first and last snapshot of the current window.
 fn estimate(
     c: &Connection,
-    w: &QuotaWeights,
     prices: &crate::prices::PriceTable,
     account: i64,
     which: WindowKind,
@@ -224,7 +221,8 @@ fn estimate(
     e.sample_from_ms = Some(first >> SEQ_BITS);
     e.sample_to_ms = Some(last >> SEQ_BITS);
     let [inp, cached, out] = data.tokens;
-    let weighted = w.input * inp + w.cached * cached + w.output * out;
+    // Fixed historical defaults for the token-based estimate.
+    let weighted = inp + 0.1 * cached + 4.0 * out;
     e.requests = Some(data.token_requests);
     e.weighted_tokens = Some(weighted);
     let cap = data.capacity();
@@ -241,7 +239,7 @@ fn estimate(
     e.over_credits = data.over_credits;
     e.over_api_usd = data.over_api_cost;
     e.remaining_credits = cap.remaining;
-    if delta < w.min_delta_pct || weighted <= 0.0 {
+    if delta < 5.0 || weighted <= 0.0 {
         return Ok(e);
     }
     let tpp = weighted / delta;

@@ -30,9 +30,8 @@ const SettingsModel = (() => {
     {g: "data", id: "usage", secs: [
       {t: "usageLog", rows: ["usage.enabled", {k: "usage.retention_days", p: "usage.enabled"}]},
       {t: "priceRow", rows: [{fn: "prices"}]}],
-    adv: [{k: "usage.quota_weights.input", p: "usage.enabled"}, {k: "usage.quota_weights.cached", p: "usage.enabled"},
-      {k: "usage.quota_weights.output", p: "usage.enabled"}, {k: "usage.quota_weights.min_delta_pct", p: "usage.enabled"},
-      {k: "usage.queue_size", p: "usage.enabled"}, {k: "usage.batch_size", p: "usage.enabled"}, {k: "usage.flush_ms", p: "usage.enabled"}]},
+    adv: [{k: "usage.queue_size", p: "usage.enabled"}, {k: "usage.batch_size", p: "usage.enabled"},
+      {k: "usage.flush_ms", p: "usage.enabled"}]},
     {g: "data", id: "prices", secs: [{box: "prices"}, {t: "priceSource", rows: ["usage.prices", "usage.prices_source"]}]},
     {g: "data", id: "accounts", secs: [
       {t: "accounts", rows: [{fn: "accounts"}, "auth_dir"]},

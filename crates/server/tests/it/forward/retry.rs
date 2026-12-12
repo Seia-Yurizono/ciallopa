@@ -588,6 +588,12 @@ async fn cloudflare_block_is_egress_not_auth() {
         .await
         .unwrap();
     let b = &q["egress_block"];
+    assert!(b["account"].as_str().unwrap().starts_with("acct_"), "{b}");
+    assert!(q["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["account"] == b["account"]));
     assert_eq!(b["active"], true, "{q}");
     assert_eq!(b["count"], 3, "{q}");
     assert_eq!(b["code"], "challenge", "{q}");

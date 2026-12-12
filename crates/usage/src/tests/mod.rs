@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
-use crate::problem::{failure_class, LIFECYCLE_ERRORS};
+use crate::problem::failure_class;
 
 mod credits;
 mod cycles;

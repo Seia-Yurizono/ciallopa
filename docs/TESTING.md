@@ -53,7 +53,7 @@ cargo test --locked -p ciallopa --lib refresh_sched::tests
 cargo test --locked -p ciallopa-usage reset::tests
 ```
 
-The reset fixtures install the production account aliaser. Their loopback upstream records
+The reset fixtures use the same account IDs in the router and database. The loopback upstream records
 request ids and actual reset side effects separately, can lose a response after committing
 a reset, and can produce real disconnects/timeouts. Unix process tests launch the compiled
 server, exercise SIGTERM flush, then restart it against the same database and upstream

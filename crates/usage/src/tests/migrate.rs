@@ -1,213 +1,5 @@
 use super::*;
 
-#[tokio::test]
-async fn alias_key_stable_across_reopen_and_labels_store_aliases() {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("u.db");
-    let cfg = ciallopa_core::config::UsageConfig {
-        path: path.clone(),
-        ..Default::default()
-    };
-    let id = "codex-dead-user@example.com-plus";
-    let r1 = Recorder::open_as(&cfg, "i1").unwrap();
-    let al1 = r1.load_or_create_aliaser().unwrap();
-    let alias = al1.alias(id);
-    assert!(alias.starts_with("acct_"));
-    assert!(!alias.contains('@'));
-    let mut rec = Record::new(r1.ids.next(), Transport::Sse, "responses");
-    rec.account = Some(id.into());
-    rec.model = Some("m".into());
-    rec.status = 200;
-    rec.duration_ms = 1;
-    // record() aliases before enqueue
-    assert!(r1.record(rec));
-    r1.flush_blocking().unwrap();
-    let key1 = r1.kv_get("alias_key").unwrap().unwrap();
-    r1.shutdown();
-
-    let r2 = Recorder::open_as(&cfg, "i1").unwrap();
-    let al2 = r2.load_or_create_aliaser().unwrap();
-    assert_eq!(al2.alias(id), alias);
-    assert_eq!(r2.kv_get("alias_key").unwrap().unwrap(), key1);
-    let c = crate::schema::open_ro(&path).unwrap();
-    let name: String = c
-        .query_row(
-            "SELECT name FROM labels WHERE name LIKE 'acct_%' LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(name, alias);
-    // Raw email must not appear in labels.
-    let n: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM labels WHERE name LIKE '%@%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(n, 0);
-    r2.shutdown();
-}
-
-/// Build a v11-shaped DB with email-bearing account labels and a juicy error body,
-/// migrate to v12, then assert no `@` remains anywhere in the DB file bytes.
-#[test]
-fn migrate_v11_db_has_no_emails() {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("u.db");
-    let rid = (now_ms() - 5_000) << SEQ_BITS;
-    {
-        let mut c = rusqlite::Connection::open(&p).unwrap();
-        create_fixture(&mut c, 11);
-        c.execute_batch(&format!(
-            "DELETE FROM requests; DELETE FROM error_detail; DELETE FROM reset_consume;
-             DELETE FROM quota_obs; DELETE FROM refusals; DELETE FROM labels;
-             INSERT INTO labels(id, name) VALUES
-               (1, 'codex-x-alice@example.com-plus'),
-               (2, 'gpt-5.5'),
-               (3, 'Mozilla/5.0 very-long-user-agent-string-that-should-be-clipped-beyond-sixty-chars-ABCDEF');
-             INSERT INTO requests(id, account, model, transport, status, error, retries, switches, duration_ms)
-               VALUES({rid}, 1, 2, 1, 500, 2, 0, 0, 10);
-             INSERT INTO error_detail(id, message, body, body_len, truncated, headers, attempts)
-               VALUES({rid},
-                 'upstream failed for alice@example.com',
-                 '{{ \"type\":\"response.failed\", \"response\": {{ \"id\":\"resp_1\", \"status\":\"failed\", \"error\": {{ \"message\":\"boom\", \"code\":\"x\" }}, \"instructions\":\"SECRET PROMPT\", \"output\":[{{ \"content\":\"hi\" }}], \"model\":\"gpt-5.5\" }} }}',
-                 200, 0, '{{}}',
-                 '[{{ \"account\": \"codex-x-alice@example.com-plus\", \"status\": 500, \"body_snippet\": \"{{\\\"instructions\\\":\\\"SECRET\\\",\\\"error\\\":{{\\\"message\\\":\\\"x\\\"}}}}\" }}]');
-             INSERT INTO reset_consume(account, redeem_request_id, started_ms, status)
-               VALUES('codex-x-alice@example.com-plus', 'rr-1', 1, 'done');
-             INSERT INTO refusals(minute, reason, transport, key, route, ua, model, account, instance, lim,
-                                  count, first_ms, last_ms, max_inflight, max_ws, max_buffered)
-               VALUES(1, 1, 3, 0, 0, 3, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0);
-             DELETE FROM kv WHERE k = 'alias_key';
-             PRAGMA user_version = 11;"
-        ))
-        .unwrap();
-    }
-    // Migrate via open_rw.
-    {
-        let _c = crate::schema::open_rw(&p).unwrap();
-    }
-    // Column-level check (raw `@` also appears in SQLite page headers as 0x40).
-    {
-        let c = rusqlite::Connection::open(&p).unwrap();
-        let mut dirty = Vec::new();
-        for (sql,) in [
-            ("SELECT name FROM labels",),
-            ("SELECT account, COALESCE(error,''), COALESCE(credit_id,'') FROM reset_consume",),
-            ("SELECT COALESCE(message,''), COALESCE(body,''), COALESCE(attempts,''), COALESCE(headers,'') FROM error_detail",),
-        ] {
-            let mut st = c.prepare(sql).unwrap();
-            let cols = st.column_count();
-            for row in st
-                .query_map([], |r| {
-                    let mut s = String::new();
-                    for i in 0..cols {
-                        let v: String = r.get::<_, Option<String>>(i).ok().flatten().unwrap_or_default();
-                        s.push_str(&v);
-                        s.push(' ');
-                    }
-                    Ok(s)
-                })
-                .unwrap()
-            {
-                let s = row.unwrap();
-                if s.contains('@') || s.contains("SECRET") {
-                    dirty.push(s);
-                }
-            }
-        }
-        assert!(
-            dirty.is_empty(),
-            "sensitive text still in columns: {dirty:?}"
-        );
-    }
-    let bytes = std::fs::read(&p).unwrap();
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(
-        !text.contains("example.com") && !text.contains("SECRET PROMPT"),
-        "fixture secrets still in db file bytes"
-    );
-    // Labels are aliases; UA was clipped.
-    let c = rusqlite::Connection::open(&p).unwrap();
-    let v: i64 = c
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(v, crate::schema::SCHEMA_VERSION);
-    let names: Vec<String> = {
-        let mut st = c.prepare("SELECT name FROM labels ORDER BY id").unwrap();
-        st.query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
-    let acct = names
-        .iter()
-        .find(|n| ciallopa_core::Aliaser::looks_like_alias(n))
-        .expect("aliased account label");
-    assert!(acct.starts_with("acct_"));
-    let ua = names
-        .iter()
-        .find(|n| n.starts_with("Mozilla"))
-        .expect("ua label");
-    assert!(ua.chars().count() <= 60, "ua len {}", ua.chars().count());
-    let rc_acct: String = c
-        .query_row("SELECT account FROM reset_consume LIMIT 1", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert!(ciallopa_core::Aliaser::looks_like_alias(&rc_acct));
-}
-
-#[test]
-fn migrate_v12_is_idempotent() {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("u.db");
-    {
-        let mut c = rusqlite::Connection::open(&p).unwrap();
-        create_fixture(&mut c, 11);
-        c.execute_batch(
-            "INSERT INTO labels(id, name) VALUES (1, 'codex-x-bob@example.com-plus');
-             INSERT INTO requests(id, account, transport, status, retries, switches, duration_ms)
-               VALUES(1, 1, 1, 200, 0, 0, 1);
-             DELETE FROM kv WHERE k = 'alias_key';
-             PRAGMA user_version = 11;",
-        )
-        .unwrap();
-    }
-    {
-        let mut c = rusqlite::Connection::open(&p).unwrap();
-        crate::schema::migrate(&mut c).unwrap();
-    }
-    let name1: String = {
-        let c = rusqlite::Connection::open(&p).unwrap();
-        c.query_row("SELECT name FROM labels WHERE id = 1", [], |r| r.get(0))
-            .unwrap()
-    };
-    let key1: String = {
-        let c = rusqlite::Connection::open(&p).unwrap();
-        c.query_row("SELECT v FROM kv WHERE k = 'alias_key'", [], |r| r.get(0))
-            .unwrap()
-    };
-    // Rewriting aliases a second time must preserve both aliases and the stored key.
-    {
-        let c = rusqlite::Connection::open(&p).unwrap();
-        crate::migrate_v12::rewrite(&c).unwrap();
-    }
-    let c = rusqlite::Connection::open(&p).unwrap();
-    let name2: String = c
-        .query_row("SELECT name FROM labels WHERE id = 1", [], |r| r.get(0))
-        .unwrap();
-    let key2: String = c
-        .query_row("SELECT v FROM kv WHERE k = 'alias_key'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(name1, name2);
-    assert_eq!(key1, key2);
-    assert!(ciallopa_core::Aliaser::looks_like_alias(&name1));
-}
-
-// Frozen v15 DDL is independent of the production LATEST and migration steps.
 fn create_fixture(c: &mut rusqlite::Connection, version: i64) {
     let request_columns = [
         (
@@ -297,9 +89,6 @@ fn create_fixture(c: &mut rusqlite::Connection, version: i64) {
             lines[previous] = column.to_string();
         }
         c.execute_batch(&lines.join("\n")).unwrap();
-    }
-    if version >= 12 {
-        crate::migrate_v12::load_or_create_aliaser(c).unwrap();
     }
     if version >= 16 {
         // Freeze the v16 additions on top of v15, independently of LATEST.
@@ -422,9 +211,7 @@ fn historical_schemas_upgrade_and_roundtrip() {
         assert_eq!(rows.len(), 1, "v{version}");
         assert_eq!(rows[0].output_tokens, Some(7));
         assert_eq!(rows[0].model.as_deref(), Some("gpt-5.5"));
-        assert!(ciallopa_core::Aliaser::looks_like_alias(
-            rows[0].account.as_deref().unwrap()
-        ));
+        assert_eq!(rows[0].account.as_deref(), Some("acct_01234567"));
         assert_eq!(c.prepare("SELECT req_tier,resp_model,resp_effort,incomplete,err_source,up_status FROM requests").unwrap().column_count(), 6);
         crate::schema::migrate(&mut c).unwrap();
     }
@@ -444,8 +231,7 @@ fn v15_threads_preserve_ids_shared_labels_and_all_persisted_data() {
         INSERT INTO quota_cycle_estimates(id,account,window,started_ms,ended_ms,ended_obs_id,close_kind,capacity_credits,confidence) VALUES(21,1,'primary',0,1000,1048576,'natural',123.5,'high');
         INSERT INTO refusals(minute,reason,transport,key,route,ua,model,account,instance,lim,count,first_ms,last_ms,max_inflight,max_ws,max_buffered) VALUES(60000,1,3,0,0,11,0,1,0,1,9,60000,60001,1,0,0);
         INSERT INTO occupancy(minute,instance,samples,inflight_sum,inflight_peak,ws_sum,ws_peak,buffered_sum,buffered_peak,lim_inflight,lim_ws,lim_buffered) VALUES(60000,0,3,4,5,0,0,0,0,6,0,0);").unwrap();
-    let key: String = c
-        .query_row("SELECT v FROM kv WHERE k='alias_key'", [], |r| r.get(0))
+    c.execute("INSERT INTO kv(k,v) VALUES('fixture','preserved')", [])
         .unwrap();
     crate::schema::migrate(&mut c).unwrap();
     assert_eq!(
@@ -484,10 +270,10 @@ fn v15_threads_preserve_ids_shared_labels_and_all_persisted_data() {
         "reset"
     );
     assert_eq!(
-        c.query_row("SELECT v FROM kv WHERE k='alias_key'", [], |r| r
+        c.query_row("SELECT v FROM kv WHERE k='fixture'", [], |r| r
             .get::<_, String>(0))
             .unwrap(),
-        key
+        "preserved"
     );
     for (sql, expected) in [
         ("SELECT count(*) FROM labels WHERE id=12", 0),

@@ -109,6 +109,10 @@ pub trait Router: Send + Sync + 'static {
     fn cycle_share_snapshot(&self, _id: &AccountId) -> Option<CycleShareSnapshot> {
         None
     }
+    /// Revision of the persisted cycle-share state. Zero means no change tracking.
+    fn cycle_share_generation(&self) -> u64 {
+        0
+    }
     /// Includes resets awaiting refresh. Persist this map in usage.db kv.
     fn cycle_share_baselines(&self) -> BTreeMap<AccountId, CycleShareBaseline> {
         BTreeMap::new()

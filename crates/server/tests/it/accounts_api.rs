@@ -146,3 +146,171 @@ reset_credits_refresh_mins = 0
     assert_eq!(list["accounts"].as_array().unwrap().len(), 1, "{list}");
     assert_eq!(polls.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn usage_24h_matches_live_id_and_only_admin_sees_it() {
+    use axum::body::{to_bytes, Body};
+    use ciallopa_core::{AccountStore, Config};
+    use ciallopa_forward::AppState;
+    use ciallopa_usage::{QuotaObs, Recorder};
+    use http::Request;
+    use tower::ServiceExt;
+
+    const ADMIN: &str = "sk-quota-admin-0123456789";
+    const USER: &str = "sk-quota-user-0123456789";
+    const ACCOUNT: &str = "codex-private-quota-fixture";
+    const MASKED: &str = "acct_a178af93";
+    const EMAIL: &str = "quota-private@example.invalid";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::parse(&format!(
+        "api_keys = [{{label = \"admin\", key = \"{ADMIN}\", admin = true}}, {{label = \"user\", key = \"{USER}\"}}]"
+    )).unwrap();
+    cfg.auth_dir = dir.path().join("auth");
+    std::fs::create_dir(&cfg.auth_dir).unwrap();
+    std::fs::write(cfg.auth_dir.join(format!("{ACCOUNT}.json")),
+        json!({"type":"codex","email":EMAIL,"access_token":"fake","account_id":"fixture","expired":"2099-01-01T00:00:00Z"}).to_string()).unwrap();
+    let accounts = ciallopa_auth::FileAccountStore::open(cfg.auth_dir.clone())
+        .await
+        .unwrap();
+    assert_eq!(accounts.accounts()[0].id, ACCOUNT);
+    cfg.usage.path = dir.path().join("usage.db");
+    let rec = Recorder::open(&cfg.usage).unwrap();
+    assert!(rec.observe_quota(
+        ACCOUNT,
+        "manual",
+        QuotaObs {
+            p_pct: Some(12.0),
+            p_reset: Some(ciallopa_usage::now_ms() / 1000 + 3600),
+            p_window_min: Some(300),
+            ..Default::default()
+        }
+    ));
+    rec.flush_blocking().unwrap();
+    let epoch = rec.reset_estimate(ACCOUNT, None, None).await.unwrap();
+    // One failed request with an attempt chain.
+    let id = rec.ids.next_at(ciallopa_usage::now_ms() - 1000);
+    let mut row = ciallopa_usage::Record::new(id, ciallopa_usage::Transport::Sse, "responses");
+    row.account = Some(ACCOUNT.into());
+    row.first_account = Some(ACCOUNT.into());
+    row.model = Some("gpt-5.5".into());
+    row.status = 500;
+    row.error = Some("upstream_error_event".into());
+    row.err_source = Some("stream");
+    row.detail = Some(Box::new(ciallopa_usage::ErrorDetail {
+        message: Some("boom".into()),
+        attempts: Some(
+            json!([{"account": ACCOUNT, "t_ms": 1, "kind": "stream", "action": "fail"}]),
+        ),
+        ..Default::default()
+    }));
+    assert!(rec.record(row));
+    rec.refuse(ciallopa_usage::Refusal {
+        ts_ms: ciallopa_usage::now_ms(),
+        account: Some(ACCOUNT.into()),
+        reason: Some(ciallopa_usage::RefusalReason::WsMsg),
+        ws: true,
+        ..Default::default()
+    });
+    rec.flush_blocking().unwrap();
+    let rid = format!("{id:016x}");
+    let app = ciallopa::build_app(AppState {
+        accounts: Arc::new(accounts),
+        upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
+        router: Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone())),
+        config: Arc::new(cfg.into()),
+        usage: Some(rec.clone()),
+        egress: Default::default(),
+    });
+
+    let get = |path: String, key: &'static str, expected: StatusCode| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(&path)
+                        .header("authorization", format!("Bearer {key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            if key == USER {
+                assert!(
+                    !body.contains(ACCOUNT) && !body.contains(EMAIL),
+                    "{path}: {body}"
+                );
+            }
+            serde_json::from_str::<Value>(body).unwrap()
+        }
+    };
+    let list = get("/admin/v1/accounts".into(), ADMIN, StatusCode::OK).await;
+    assert_eq!(list["accounts"][0]["id"], ACCOUNT);
+    assert_eq!(list["accounts"][0]["usage_24h"]["requests"], 1);
+    assert_eq!(list["accounts"][0]["usage_24h"]["errors"], 1);
+    let pick: [(&str, &[&str]); 8] = [
+        (
+            "/usage/v1/quota",
+            &["/accounts/0/account", "/accounts/0/quota/account"],
+        ),
+        ("/usage/v1/quota/history", &["/accounts/0/account"]),
+        ("/usage/v1/reset-credits", &["/accounts/0/account"]),
+        ("/usage/v1/refusals", &["/rows/0/account"]),
+        (
+            "/usage/v1/records",
+            &["/records/0/account", "/records/0/first_account"],
+        ),
+        (
+            "/usage/v1/records/{rid}",
+            &["/record/account", "/record/first_account"],
+        ),
+        ("/usage/v1/records/{rid}/detail", &["/attempts/0/account"]),
+        (
+            "/usage/v1/summary?group=account",
+            &["/summary/groups/0/group/account"],
+        ),
+    ];
+    for (path, fields) in pick {
+        let path = path.replace("{rid}", &rid);
+        for (key, account) in [(ADMIN, ACCOUNT), (USER, MASKED)] {
+            let json = get(path.clone(), key, StatusCode::OK).await;
+            if path == "/usage/v1/quota" {
+                assert_eq!(json["accounts"].as_array().unwrap().len(), 1);
+                let row = &json["accounts"][0];
+                assert_eq!(row["quota"]["primary"]["used_pct"], 12.0);
+                if key == ADMIN {
+                    assert_eq!(row["email"], EMAIL);
+                }
+            } else if path == "/usage/v1/quota/history" {
+                assert_eq!(json["accounts"][0]["epochs"][0]["id"], epoch.epoch_id);
+            }
+            for ptr in fields {
+                assert_eq!(
+                    json.pointer(ptr).unwrap(),
+                    account,
+                    "{path} {ptr} ({key}): {json}"
+                );
+            }
+        }
+    }
+    // Only the public id may be used as a filter by a non-admin.
+    for (path, pointer) in [
+        ("records", "/total"),
+        ("records/counts", "/all"),
+        ("summary", "/summary/total/count"),
+        ("quota/history", "/accounts/0/epochs/0/id"),
+    ] {
+        let url = |id: &str| format!("/usage/v1/{path}?account={id}");
+        let json = get(url(MASKED), USER, StatusCode::OK).await;
+        let expected = if path == "quota/history" {
+            epoch.epoch_id
+        } else {
+            1
+        };
+        assert_eq!(json.pointer(pointer).unwrap(), expected, "{path}: {json}");
+        get(url(ACCOUNT), USER, StatusCode::BAD_REQUEST).await;
+    }
+    rec.shutdown();
+}

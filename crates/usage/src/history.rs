@@ -1276,7 +1276,7 @@ mod tests {
                 let closed: Vec<_> = h[0].cycles.iter().filter(|c| !c.open).collect();
                 assert_eq!(closed.len(), 1);
                 assert_eq!(closed[0].credits_used, Some(10.0));
-                let q = crate::quota::quota(&c, &Default::default(), &prices, base + 4000).unwrap();
+                let q = crate::quota::quota(&c, &prices, base + 4000).unwrap();
                 assert_eq!(q[0].primary.resets_at, Some(new));
                 assert_eq!(q[0].primary.used_pct, Some(1.0));
                 let bounced: (i64, f64, f64) = c

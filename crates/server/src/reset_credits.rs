@@ -606,7 +606,7 @@ async fn list_body(s: &S, admin: bool) -> Value {
                         .await
                         .ok()
                         .and_then(|rows| {
-                            let hist = crate::auto_reset::history(&rows, &rec.alias_account(&a.id));
+                            let hist = crate::auto_reset::history(&rows, &a.id);
                             let pending = rows.iter().find(|r| r.status == ConsumeStatus::Pending);
                             crate::auto_reset::next_account_due(
                                 &e.credits, &hist, pending, lead_ms, now,
@@ -618,9 +618,8 @@ async fn list_body(s: &S, admin: bool) -> Value {
         } else {
             None
         };
-        let alias = ciallopa_core::a(&a.id);
         let mut row = json!({
-            "account": if admin { a.id.clone() } else { alias },
+            "account": if admin { a.id.clone() } else { crate::usage_api::mask_account(&a.id) },
             "disabled": a.disabled,
             "reset_credits": snap.get(&a.id).map(|e| credits_public(e, admin)),
             "auto": auto,

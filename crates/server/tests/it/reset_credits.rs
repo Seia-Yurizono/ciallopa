@@ -261,12 +261,8 @@ async fn env_with_router(
         dir.path().join("u.db").display()
     ))
     .unwrap();
-    let usage = usage_enabled.then(|| {
-        let rec = ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap();
-        // Match the real server's write-time account aliases.
-        rec.load_or_create_aliaser().unwrap();
-        rec
-    });
+    let usage =
+        usage_enabled.then(|| ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap());
     let router = Arc::new(NoRoute::default());
     let state = AppState {
         accounts: Arc::new(Store::with_accounts(
@@ -1120,7 +1116,6 @@ async fn quota_shows_credits_and_estimate_reset_round_trip() {
     assert_eq!(ep["id"], epoch, "{h}");
     assert_eq!(ep["active"], true, "{h}");
     let q = e.get("/usage/v1/quota").await;
-    // The test's per-process alias may differ from the recorder's, so match by observer.
     let a = q["accounts"]
         .as_array()
         .unwrap()
@@ -1207,7 +1202,7 @@ async fn manual_and_automatic_quota_sync_store_the_router_attempt_time() {
             .query_row(
                 "SELECT q.p_pct, q.attempt_at_ms FROM quota_obs q
                  JOIN labels a ON a.id=q.account WHERE a.name=?1",
-                [rec.alias_account(id)],
+                [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
@@ -1276,9 +1271,7 @@ async fn reset_card_invalidates_cycle_when_usage_refresh_fails() {
     let rec = e.st.usage.as_ref().unwrap();
     let saved: Value =
         serde_json::from_str(&rec.kv_get("cycle_share_state_v2").unwrap().unwrap()).unwrap();
-    let alias = rec.alias_account(&id);
-    assert_eq!(saved[&alias]["fresh_reset"], true);
-    assert!(saved.get(&id).is_none());
+    assert_eq!(saved[&id]["fresh_reset"], true);
 
     // A pre-reset request finishes after the card is consumed.
     router.observe_quota(&id, &week(70.0, end), old);
@@ -1306,7 +1299,7 @@ async fn reset_card_invalidates_cycle_when_usage_refresh_fails() {
     assert!(snap.keys.is_empty());
     let saved: Value =
         serde_json::from_str(&rec.kv_get("cycle_share_state_v2").unwrap().unwrap()).unwrap();
-    assert_eq!(saved[&alias]["fresh_reset"], false);
+    assert_eq!(saved[&id]["fresh_reset"], false);
 }
 
 #[tokio::test]
@@ -1406,7 +1399,6 @@ async fn restart_quota(e: &Env) -> AppState {
     rec.flush_blocking().unwrap();
     rec.shutdown();
     let reopened = ciallopa_usage::Recorder::open_as(&e.st.config.load().usage, "inst").unwrap();
-    reopened.load_or_create_aliaser().unwrap();
     let restarted = AppState {
         router: Arc::new(ciallopa_routing::CpaRouter::new(Default::default())),
         usage: Some(reopened),
@@ -1548,7 +1540,7 @@ async fn short_window_only_refresh_preserves_exhaustion_across_restart() {
     let rec = e.st.usage.as_ref().unwrap();
     rec.flush_blocking().unwrap();
     let checkpoint = rec.kv_get("cycle_share_state_v2").unwrap().unwrap();
-    assert!(checkpoint.contains(&rec.alias_account(&id)));
+    assert!(checkpoint.contains(&id));
     let summary = e
         .get("/usage/v1/summary?group=key&error=key_account_cap")
         .await;

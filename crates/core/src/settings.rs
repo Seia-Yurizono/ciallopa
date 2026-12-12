@@ -69,6 +69,14 @@ pub enum Effect {
 pub struct Field {
     pub key: &'static str,
     pub kind: &'static str,
+    pub section: &'static str,
+    /// UI unit token, independent of the localized label.
+    pub unit: Option<&'static str>,
+    /// Inclusive scalar bounds. Cross-field constraints still apply at validation.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub zero_off: bool,
+    pub advanced: bool,
     pub effect: Effect,
     /// May be changed from the management page (`PUT /admin/v1/config`).
     pub editable: bool,
@@ -97,11 +105,31 @@ const fn c(value: &'static str, label: &'static str, help: &'static str) -> Choi
     Choice { value, label, help }
 }
 
+impl Field {
+    const fn number(mut self, unit: Option<&'static str>, min: f64, max: Option<f64>) -> Self {
+        self.unit = unit;
+        self.min = Some(min);
+        self.max = max;
+        self
+    }
+
+    const fn zero_off(mut self) -> Self {
+        self.zero_off = true;
+        self
+    }
+
+    const fn advanced(mut self) -> Self {
+        self.advanced = true;
+        self
+    }
+}
+
 const fn f(
     key: &'static str,
     kind: &'static str,
     effect: Effect,
     editable: bool,
+    section: &'static str,
     desc: &'static str,
     help: &'static str,
 ) -> Field {
@@ -110,6 +138,12 @@ const fn f(
         kind,
         effect,
         editable,
+        section,
+        unit: None,
+        min: None,
+        max: None,
+        zero_off: false,
+        advanced: false,
         secret: false,
         options: &[],
         desc,
@@ -122,70 +156,66 @@ use Effect::{Hot, NewConnection, Restart, WsAfterTurn};
 
 /// Every config key, in file order.
 pub const SCHEMA: &[Field] = &[
-    f("listen", "string", Restart, false, "监听地址", "ciallopa 接收客户端请求的监听地址和端口"),
-    Field { secret: true, ..f("api_keys", "keys", Hot, false, "客户端 API Key", "页面上只能删除已有 API Key 或生成新 API Key") },
-    f("instance_id", "string", Restart, true, "实例名", "写入每条用量记录；多个实例共用一个用量数据库时用于区分"),
-    f("upstream", "string", Restart, true, "上游地址", "ChatGPT 后端地址，通常无需修改"),
-    f("auth_dir", "path", Restart, false, "订阅文件目录", "每个订阅对应一个 JSON 文件；目录变化时自动重新扫描"),
-    Field { secret: true, ..f("proxy_url", "string", WsAfterTurn, true, "出口代理地址", "支持 http://、https://、socks5:// 和 socks5h://（socks5 同样由代理解析域名）；留空 = 直连") },
-    f("proxy_enabled", "bool", WsAfterTurn, true, "启用出口代理", "关闭后保留代理地址，改为直连"),
-    f("ipv6", "bool", WsAfterTurn, true, "允许 IPv6 出口", "开启后 IPv6 与 IPv4 竞速连接，关闭后只用 IPv4；直连和连接代理主机时均适用"),
-    f("max_body_mb", "int", Hot, true, "请求体上限（MiB）", "取值 1–4096 MiB，超过时直接拒绝；对下一个请求生效"),
-    f("max_buffered_body_mb", "int", Hot, true, "请求体缓冲总量（MiB）", "所有转发中的 HTTP 请求体和 WebSocket 消息合计可占用的内存上限；HTTP 请求的进程实际占用约为该值的 2 倍。空间不足时最多等待 1 秒，仍不足则 HTTP 请求返回 503，WebSocket 收到 503 错误帧且连接保持。0 = 不限，否则不能小于请求体上限。"),
-    f("max_inflight_requests", "int", Hot, true, "并发上限", "同时转发的 HTTP 请求与进行中的 WebSocket turn 合计上限：HTTP 请求占用到响应结束；WebSocket 每个 turn 从收到客户端消息占用到结束事件（或取消、关闭），空闲连接不占用。达到上限时立即返回 503，不排队；调低不会中断已有请求；0 = 不限。"),
-    f("ws_compression", "bool", NewConnection, true, "客户端 WebSocket 压缩", "客户端请求 permessage-deflate 时启用（Codex 默认会请求）；对新连接生效"),
-    f("ws_max_connections", "int", NewConnection, true, "WebSocket 连接上限", "同时打开的客户端 WebSocket 连接数上限（含空闲连接）。消息计入请求体缓冲之前，每个连接可能临时占用单条消息上限数倍的内存，因此该值与单条消息上限共同决定 WebSocket 的内存峰值；默认值 24 适用于 2 GB 内存的机器。达到上限时新连接握手返回 503，Codex 重试后改用 HTTP。调低不会断开已有连接，对新连接生效；0 = 不限。"),
-    f("ws_max_message_mb", "int", NewConnection, true, "WebSocket 单条消息上限（MiB）", "客户端单条 WebSocket 消息解压后的大小上限，范围 1–4096，默认 16。超过时以 1009 关闭连接，Codex 重试后改用 HTTP，此时由请求体上限控制。读取达到该上限即停止，不会先完整缓存超大消息。握手时会通过 x-codex-websocket-max-message-bytes 告诉客户端这个上限（上游给的值更小时用上游的），Codex 0.170 起据此直接改走 HTTP。默认 16 是内存边界保护，不是上游上限；广告值不会超过上游 101 给的值，只有上游广告更大且内存充足时调大才有用。对新连接生效。"),
-    f("shutdown_drain_secs", "int", Hot, true, "停止等待（秒）", "收到停止信号后，进行中的 HTTP/SSE 响应和 WebSocket turn 最多再等这么久；空闲连接立即关闭。到时仍未结束的回复会先收到上游已发出的内容，再收到一个可重试的 response.failed，Codex 约 2 秒后在新进程上重发这一轮，已执行的工具调用不会重复。等待期间不接受新连接。范围 0–60，默认 5；调大时同步调大 Docker 的 stop_grace_period 或 systemd 的 TimeoutStopSec（至少等待时间 + 15 秒）。在收到停止信号时读取。"),
-    Field { options: &["round-robin", "weighted-round-robin", "fill-first"], choices: &[c("round-robin", "轮询", "按订阅名顺序轮流分配，每个模型独立轮转；不考虑权重，适合均衡各订阅用量"), c("weighted-round-robin", "加权轮询", "按订阅权重比例分配，权重为 0 的订阅不参与；适合额度不同的订阅按比例分担"), c("fill-first", "依次用满", "始终使用按订阅名排序的第一个可用订阅，该订阅冷却或停用后才使用下一个；不考虑权重，适合集中消耗一个订阅、其余作为备用")], ..f("routing.strategy", "enum", Hot, true, "订阅选择策略", "新会话和无会话标识的请求如何选择订阅：先排除停用和冷却中的订阅，再在优先级最高的一组中按策略选择；已绑定的会话在原订阅可用时继续使用原订阅") },
-    f("routing.session_affinity", "bool", Hot, true, "会话亲和", "同一会话的后续请求固定使用同一订阅（按会话和模型绑定）。关闭后每个请求都重新选择订阅；对话中途换订阅时，上游可能拒绝历史中的加密推理内容。"),
-    f("routing.session_affinity_ttl", "duration", Hot, true, "亲和保持时长", "会话在该时长内没有新请求则解除绑定，每次请求重新计时；格式如 90s、30m、24h"),
-    f("routing.session_affinity_subagents", "bool", Hot, true, "子代理沿用父会话订阅", "Codex 子代理使用父会话绑定的订阅；关闭后子代理按订阅选择策略单独选择订阅"),
-    Field { options: &["quota", "any"], choices: &[c("quota", "仅额度或登录问题", "仅在原订阅额度用尽、登录失效、返回 402 或被停用时换绑；短暂故障（如连续 5xx）期间临时使用其他订阅，恢复后回到原订阅"), c("any", "任何不可用", "原订阅因任何原因不可用时换绑到新订阅，之后保持在新订阅")], ..f("routing.session_affinity_rebind_on", "enum", Hot, true, "何时换绑订阅", "绑定订阅暂时不可用时，本次请求总会改用其他订阅；此项决定是否同时更改会话绑定") },
-    f("routing.quota_avoid_threshold", "float", Hot, true, "额度回避阈值", "取值 0–1，0 = 关闭。新会话跳过最近一次观测的已用比例（任一未重置的额度窗口）达到该值的订阅；所有订阅都达到时不回避。已绑定且可用的会话不受影响。另外不论此项，窗口已满（100%）的订阅只在其他订阅都没有额度时才用，已绑定的会话也会换到还有额度的订阅，因为满额后上游会继续扣点数。"),
-    f("routing.cooldown_wait_secs", "int", Hot, true, "全部冷却时最长等待（秒）", "所有订阅都在冷却、且有订阅会在该时长内恢复时，请求等待其恢复（WebSocket 握手最多等待 10 秒）；最大 120，0 = 不等待，直接返回错误"),
-    f("upstream_opts.stream_idle_timeout_secs", "int", NewConnection, true, "流空闲超时（秒）", "上游流式响应超过该时长没有新数据时断开（记为 idle_timeout）。Codex 自身的流空闲超时默认 300 秒；此处设得更大时 Codex 会先断开，记录为 client_closed。"),
-    f("upstream_opts.response_header_timeout_secs", "int", Hot, true, "响应头等待上限（秒）", "每次 HTTP 尝试从发送请求（含上传请求体）到收到响应头的最长时间；超时按网络错误处理，换订阅且不冷却订阅。仅用于 HTTP，不限制之后的流式生成。取值 1–86400。"),
-    f("upstream_opts.preparation_timeout_secs", "int", NewConnection, true, "准备阶段总预算（秒）", "单个请求在重试和换订阅上累计可用的时间：获取令牌、等待响应头、读取错误响应、冷却等待和重试等待都计入，正常生成不计入；耗尽后不再重试，返回 504。WebSocket 握手和每个 turn 各有独立预算。取值 1–86400。"),
-    f("upstream_opts.max_attempts", "int", Hot, true, "换订阅重试次数", "首字节前遇到网络错误、408 或 5xx 时最多换订阅的次数，不在同一订阅重试；因 401/402/403/404/429 换订阅不占次数；WebSocket 握手另有固定 4 次重试"),
-    f("upstream_opts.transient_cooldown_secs", "int", Hot, true, "5xx 冷却（秒）", "同一订阅连续 3 次 5xx 后按此时长冷却（优先采用上游 Retry-After，最长 60 秒）；最后一个可用订阅不冷却；0 = 不冷却"),
-    f("upstream_opts.overload_streak", "int", Hot, true, "overloaded 冷却阈值（次）", "同一订阅的同一模型连续过载达到该次数后冷却；保留最后一个已知支持该模型的可用订阅；0 = 不冷却"),
-    f("upstream_opts.overload_cooldown_secs", "int", Hot, true, "overloaded 冷却起始（秒）", "首次冷却时长，之后每次翻倍直至上限；出现正常输出后重置"),
-    f("upstream_opts.overload_cooldown_max_secs", "int", Hot, true, "overloaded 冷却上限（秒）", "翻倍后的最长冷却时间"),
-    f("upstream_opts.overload_retry_wait_secs", "int", Hot, true, "overloaded 同订阅重试等待（秒）", "没有其他可用订阅或全部 overloaded 时，等待约该时长后在同一订阅重试 1 次；0 = 不重试"),
-    f("upstream_opts.deactivated_cooldown_secs", "int", Hot, true, "402 工作区停用冷却（秒）", "上游返回 402 deactivated_workspace 时换订阅，并按此时长冷却该订阅；0 = 不冷却"),
-    f("upstream_opts.payment_required_cooldown_secs", "int", Hot, true, "其他 402 冷却（秒）", "付费或账单问题导致的 402：换订阅，并按此时长冷却该订阅；0 = 不冷却"),
-    f("upstream_opts.not_found_cooldown_secs", "int", Hot, true, "404 模型冷却（秒）", "上游返回 404 且未明确说明模型不受支持时，按此时长冷却该订阅的该模型（明确不支持时固定 12 小时）；0 = 只换订阅不冷却"),
-    f("upstream_opts.connect_timeout_secs", "int", NewConnection, true, "连接超时（秒）", "连接上游或出口代理超过此时长视为网络错误"),
-    f("upstream_opts.compress_requests", "bool", Hot, true, "压缩请求体（zstd）", "使用 zstd 压缩发往上游的 /responses 请求体，与官方 Codex 一致；WebSocket 和其他接口不压缩"),
-    f("upstream_opts.gzip_responses", "bool", Hot, true, "上游响应压缩（gzip）", "直接 Responses HTTP 请求向上游协商 gzip，并在本机流式解压后以明文返回；关闭时协商 identity；WebSocket、compact、models、images 和透传接口行为不变"),
-    f("upstream_opts.cloudflare_cookies", "bool", Hot, true, "按订阅保存 Cloudflare cookie", "在内存中按订阅保存上游基础设施 cookie，仅在该订阅的请求中回放，订阅之间不共享"),
-    f("images.enabled", "bool", Hot, true, "图片接口", "开放 /v1/images/generations 和 /v1/images/edits"),
-    f("images.main_model", "string", Hot, true, "图片接口主模型", "非 gpt-image-* 的图片请求使用该模型包装，默认 gpt-6.1-sol"),
-    f("images.default_originator", "string", Hot, true, "默认 originator", "仅用于未发送 originator 的非 Codex 客户端"),
-    f("images.default_user_agent", "string", Hot, true, "默认 User-Agent", "客户端 User-Agent 不以 codex 开头时使用"),
-    Field { options: &["error", "warn", "info", "debug", "trace"], ..f("log.level", "enum", Hot, true, "日志级别", "设置了环境变量 RUST_LOG 时以其为准") },
-    f("log.redact_emails", "bool", Hot, true, "日志隐藏邮箱", "关闭后 stderr 保留邮箱原文；默认开启"),
-    f("usage.enabled", "bool", Restart, true, "用量日志", "记录每个请求的订阅、模型、Token 和状态；概览页数据均来自此日志"),
-    f("usage.path", "path", Restart, false, "用量数据库文件", "SQLite 文件，同目录下还有 -wal 和 -shm 文件"),
-    f("usage.retention_days", "int", Hot, true, "明细保留天数", "更早的请求明细自动清除；0 = 永久保留"),
-    f("usage.queue_size", "int", Restart, true, "写入队列长度", "转发路径与写入线程之间最多缓存的记录数；队列满时丢弃新记录"),
-    f("usage.batch_size", "int", Restart, true, "每批写入行数", "每个数据库事务最多写入的记录数"),
-    f("usage.flush_ms", "int", Restart, true, "写入最长等待（毫秒）", "不满一批时最多等待该时长后写入"),
-    f("usage.quota_weights.input", "float", Hot, true, "额度估算权重：未缓存输入", "估算每 1% 额度对应多少 Token 时，每个未缓存输入 Token 的权重，仅用于旧版 API 字段（兼容保留）"),
-    f("usage.quota_weights.cached", "float", Hot, true, "额度估算权重：缓存输入", "每个缓存命中的输入 Token 的权重，仅用于旧版 API 字段（兼容保留）"),
-    f("usage.quota_weights.output", "float", Hot, true, "额度估算权重：输出", "每个输出 Token（含推理）的权重，仅用于旧版 API 字段（兼容保留）"),
-    f("usage.quota_weights.min_delta_pct", "float", Hot, true, "额度估算最小变化（%）", "当前窗口内已用比例变化小于该值时不给出估算，仅用于旧版 API 字段（兼容保留）"),
-    f("usage.prices", "path", Hot, false, "价格表文件", "用于估算参考费用，内容变化时自动重新加载"),
-    f("usage.prices_source", "string", Hot, true, "价格数据来源", "点击「检查更新」时从该地址下载；留空 = 不检查"),
-    f("ui.enabled", "bool", Restart, false, "管理页", "关闭后管理页面均不可用"),
-    f("ui.allow_reset_consume", "bool", Hot, false, "允许手动使用重置卡", "关闭时页面不显示使用按钮，接口也会拒绝；不影响订阅页按订阅开启的自动使用"),
-    f("ui.reset_credits_auto_lead_mins", "int", Hot, true, "自动使用提前量（分钟）", "订阅页开启「快到期时自动使用」的订阅，在重置卡到期前的该分钟数内自动使用；取值 5–1440"),
-    f("ui.reset_credits_refresh_mins", "int", Hot, true, "重置卡后台刷新间隔（分钟）", "后台定期向上游只读查询各订阅的重置卡；每轮间隔在最短和最长之间随机，两者相同则为固定间隔；0 = 只手动刷新，开启时取值 1–60"),
-    f("ui.reset_credits_refresh_max_mins", "int", Hot, true, "重置卡后台刷新最长间隔（分钟）", "0 = 与最短间隔相同（固定间隔）；否则不小于最短间隔，最大 60"),
-    f("ui.quota_refresh_mins", "int", Hot, true, "额度自动刷新间隔（分钟）", "后台对订阅页开启「自动刷新额度」的订阅执行与手动刷新额度相同的查询；每个订阅在最短和最长间隔之间随机安排下一次，两者相同则为固定间隔；0 = 只手动刷新，开启时取值 1–60"),
-    f("ui.quota_refresh_max_mins", "int", Hot, true, "额度自动刷新最长间隔（分钟）", "0 = 与最短间隔相同（固定间隔）；否则不小于最短间隔，最大 60"),
-    f("ui.allow_config_write", "bool", Hot, false, "允许在管理页修改", "开启后可在管理页修改配置和订阅"),
+    f("listen", "string", Restart, false, "general", "监听地址", "ciallopa 接收客户端请求的监听地址和端口"),
+    Field { secret: true, ..f("api_keys", "keys", Hot, false, "general", "客户端 API Key", "页面上只能删除已有 API Key 或生成新 API Key") },
+    f("instance_id", "string", Restart, true, "general", "实例名", "写入每条用量记录；多个实例共用一个用量数据库时用于区分"),
+    f("upstream", "string", Restart, true, "network", "上游地址", "ChatGPT 后端地址，通常无需修改").advanced(),
+    f("auth_dir", "path", Restart, false, "general", "订阅文件目录", "每个订阅对应一个 JSON 文件；目录变化时自动重新扫描"),
+    Field { secret: true, ..f("proxy_url", "string", WsAfterTurn, true, "network", "出口代理地址", "支持 http://、https://、socks5:// 和 socks5h://（socks5 同样由代理解析域名）；留空 = 直连") },
+    f("proxy_enabled", "bool", WsAfterTurn, true, "network", "启用出口代理", "关闭后保留代理地址，改为直连"),
+    f("ipv6", "bool", WsAfterTurn, true, "network", "允许 IPv6 出口", "开启后 IPv6 与 IPv4 竞速连接，关闭后只用 IPv4；直连和连接代理主机时均适用"),
+    f("max_body_mb", "int", Hot, true, "forward", "请求体上限", "取值 1–4096 MiB，超过时直接拒绝；对下一个请求生效").number(Some("MiB"), 1.0, Some(4096.0)),
+    f("max_buffered_body_mb", "int", Hot, true, "forward", "请求体缓冲总量", "所有转发中的 HTTP 请求体和 WebSocket 消息合计可占用的内存上限；HTTP 请求的进程实际占用约为该值的 2 倍。空间不足时最多等待 1 秒，仍不足则 HTTP 请求返回 503，WebSocket 收到 503 错误帧且连接保持。0 = 不限，否则不能小于请求体上限。").number(Some("MiB"), 0.0, Some(65536.0)).zero_off(),
+    f("max_inflight_requests", "int", Hot, true, "forward", "并发上限", "同时转发的 HTTP 请求与进行中的 WebSocket turn 合计上限：HTTP 请求占用到响应结束；WebSocket 每个 turn 从收到客户端消息占用到结束事件（或取消、关闭），空闲连接不占用。达到上限时立即返回 503，不排队；调低不会中断已有请求；0 = 不限。").number(Some("count"), 0.0, None).zero_off(),
+    f("ws_compression", "bool", NewConnection, true, "network", "客户端 WebSocket 压缩", "客户端请求 permessage-deflate 时启用（Codex 默认会请求）；对新连接生效").advanced(),
+    f("ws_max_connections", "int", NewConnection, true, "forward", "WebSocket 连接上限", "同时打开的客户端 WebSocket 连接数上限（含空闲连接）。消息计入请求体缓冲之前，每个连接可能临时占用单条消息上限数倍的内存，因此该值与单条消息上限共同决定 WebSocket 的内存峰值；默认值 24 适用于 2 GB 内存的机器。达到上限时新连接握手返回 503，Codex 重试后改用 HTTP。调低不会断开已有连接，对新连接生效；0 = 不限。").number(Some("count"), 0.0, None).zero_off(),
+    f("ws_max_message_mb", "int", NewConnection, true, "forward", "WebSocket 单条消息上限", "客户端单条 WebSocket 消息解压后的大小上限，范围 1–4096，默认 16。超过时以 1009 关闭连接，Codex 重试后改用 HTTP，此时由请求体上限控制。读取达到该上限即停止，不会先完整缓存超大消息。握手时会通过 x-codex-websocket-max-message-bytes 告诉客户端这个上限（上游给的值更小时用上游的），Codex 0.170 起据此直接改走 HTTP。默认 16 是内存边界保护，不是上游上限；广告值不会超过上游 101 给的值，只有上游广告更大且内存充足时调大才有用。对新连接生效。").number(Some("MiB"), 1.0, Some(4096.0)),
+    f("shutdown_drain_secs", "int", Hot, true, "forward", "停止等待", "收到停止信号后，进行中的 HTTP/SSE 响应和 WebSocket turn 最多再等这么久；空闲连接立即关闭。到时仍未结束的回复会先收到上游已发出的内容，再收到一个可重试的 response.failed，Codex 约 2 秒后在新进程上重发这一轮，已执行的工具调用不会重复。等待期间不接受新连接。范围 0–60，默认 5；调大时同步调大 Docker 的 stop_grace_period 或 systemd 的 TimeoutStopSec（至少等待时间 + 15 秒）。在收到停止信号时读取。").number(Some("s"), 0.0, Some(60.0)),
+    Field { options: &["round-robin", "weighted-round-robin", "fill-first"], choices: &[c("round-robin", "轮询", "按订阅名顺序轮流分配，每个模型独立轮转；不考虑权重，适合均衡各订阅用量"), c("weighted-round-robin", "加权轮询", "按订阅权重比例分配，权重为 0 的订阅不参与；适合额度不同的订阅按比例分担"), c("fill-first", "依次用满", "始终使用按订阅名排序的第一个可用订阅，该订阅冷却或停用后才使用下一个；不考虑权重，适合集中消耗一个订阅、其余作为备用")], ..f("routing.strategy", "enum", Hot, true, "routing", "订阅选择策略", "新会话和无会话标识的请求如何选择订阅：先排除停用和冷却中的订阅，再在优先级最高的一组中按策略选择；已绑定的会话在原订阅可用时继续使用原订阅") },
+    f("routing.session_affinity", "bool", Hot, true, "routing", "会话亲和", "同一会话的后续请求固定使用同一订阅（按会话和模型绑定）。关闭后每个请求都重新选择订阅；对话中途换订阅时，上游可能拒绝历史中的加密推理内容。"),
+    f("routing.session_affinity_ttl", "duration", Hot, true, "routing", "亲和保持时长", "会话在该时长内没有新请求则解除绑定，每次请求重新计时；格式如 90s、30m、24h"),
+    f("routing.session_affinity_subagents", "bool", Hot, true, "routing", "子代理沿用父会话订阅", "Codex 子代理使用父会话绑定的订阅；关闭后子代理按订阅选择策略单独选择订阅"),
+    Field { options: &["quota", "any"], choices: &[c("quota", "仅额度或登录问题", "仅在原订阅额度用尽、登录失效、返回 402 或被停用时换绑；短暂故障（如连续 5xx）期间临时使用其他订阅，恢复后回到原订阅"), c("any", "任何不可用", "原订阅因任何原因不可用时换绑到新订阅，之后保持在新订阅")], ..f("routing.session_affinity_rebind_on", "enum", Hot, true, "routing", "何时换绑订阅", "绑定订阅暂时不可用时，本次请求总会改用其他订阅；此项决定是否同时更改会话绑定") },
+    f("routing.quota_avoid_threshold", "float", Hot, true, "routing", "额度回避阈值", "取值 0–1，0 = 关闭。新会话跳过最近一次观测的已用比例（任一未重置的额度窗口）达到该值的订阅；所有订阅都达到时不回避。已绑定且可用的会话不受影响。另外不论此项，窗口已满（100%）的订阅只在其他订阅都没有额度时才用，已绑定的会话也会换到还有额度的订阅，因为满额后上游会继续扣点数。").number(None, 0.0, Some(1.0)).zero_off(),
+    f("routing.cooldown_wait_secs", "int", Hot, true, "routing", "全部冷却时最长等待", "所有订阅都在冷却、且有订阅会在该时长内恢复时，请求等待其恢复（WebSocket 握手最多等待 10 秒）；最大 120，0 = 不等待，直接返回错误").number(Some("s"), 0.0, Some(120.0)).zero_off(),
+    f("upstream_opts.stream_idle_timeout_secs", "int", NewConnection, true, "forward", "流空闲超时", "上游流式响应超过该时长没有新数据时断开（记为 idle_timeout）。Codex 自身的流空闲超时默认 300 秒；此处设得更大时 Codex 会先断开，记录为 client_closed。").number(Some("s"), 0.0, None).advanced(),
+    f("upstream_opts.response_header_timeout_secs", "int", Hot, true, "forward", "响应头等待上限", "每次 HTTP 尝试从发送请求（含上传请求体）到收到响应头的最长时间；超时按网络错误处理，换订阅且不冷却订阅。仅用于 HTTP，不限制之后的流式生成。取值 1–86400。").number(Some("s"), 1.0, Some(86400.0)).advanced(),
+    f("upstream_opts.preparation_timeout_secs", "int", NewConnection, true, "forward", "准备阶段总预算", "单个请求在重试和换订阅上累计可用的时间：获取令牌、等待响应头、读取错误响应、冷却等待和重试等待都计入，正常生成不计入；耗尽后不再重试，返回 504。WebSocket 握手和每个 turn 各有独立预算。取值 1–86400。").number(Some("s"), 1.0, Some(86400.0)),
+    f("upstream_opts.max_attempts", "int", Hot, true, "forward", "换订阅重试次数", "首字节前遇到网络错误、408 或 5xx 时最多换订阅的次数，不在同一订阅重试；因 401/402/403/404/429 换订阅不占次数；WebSocket 握手另有固定 4 次重试").number(Some("times"), 1.0, None),
+    f("upstream_opts.transient_cooldown_secs", "int", Hot, true, "forward", "5xx 冷却", "同一订阅连续 3 次 5xx 后按此时长冷却（优先采用上游 Retry-After，最长 60 秒）；最后一个可用订阅不冷却；0 = 不冷却").number(Some("s"), 0.0, None).zero_off(),
+    f("upstream_opts.overload_streak", "int", Hot, true, "forward", "overloaded 冷却阈值", "同一订阅的同一模型连续过载达到该次数后冷却；保留最后一个已知支持该模型的可用订阅；0 = 不冷却").number(Some("times"), 0.0, None).zero_off(),
+    f("upstream_opts.overload_cooldown_secs", "int", Hot, true, "forward", "overloaded 冷却起始", "首次冷却时长，之后每次翻倍直至上限；出现正常输出后重置").number(Some("s"), 0.0, None),
+    f("upstream_opts.overload_cooldown_max_secs", "int", Hot, true, "forward", "overloaded 冷却上限", "翻倍后的最长冷却时间").number(Some("s"), 0.0, None),
+    f("upstream_opts.overload_retry_wait_secs", "int", Hot, true, "forward", "overloaded 同订阅重试等待", "没有其他可用订阅或全部 overloaded 时，等待约该时长后在同一订阅重试 1 次；0 = 不重试").number(Some("s"), 0.0, None).zero_off().advanced(),
+    f("upstream_opts.deactivated_cooldown_secs", "int", Hot, true, "forward", "402 工作区停用冷却", "上游返回 402 deactivated_workspace 时换订阅，并按此时长冷却该订阅；0 = 不冷却").number(Some("s"), 0.0, None).zero_off(),
+    f("upstream_opts.payment_required_cooldown_secs", "int", Hot, true, "forward", "其他 402 冷却", "付费或账单问题导致的 402：换订阅，并按此时长冷却该订阅；0 = 不冷却").number(Some("s"), 0.0, None).zero_off(),
+    f("upstream_opts.not_found_cooldown_secs", "int", Hot, true, "forward", "404 模型冷却", "上游返回 404 且未明确说明模型不受支持时，按此时长冷却该订阅的该模型（明确不支持时固定 12 小时）；0 = 只换订阅不冷却").number(Some("s"), 0.0, None).zero_off(),
+    f("upstream_opts.connect_timeout_secs", "int", NewConnection, true, "network", "连接超时", "连接上游或出口代理超过此时长视为网络错误").number(Some("s"), 0.0, None),
+    f("upstream_opts.compress_requests", "bool", Hot, true, "network", "压缩请求体（zstd）", "使用 zstd 压缩发往上游的 /responses 请求体，与官方 Codex 一致；WebSocket 和其他接口不压缩").advanced(),
+    f("upstream_opts.gzip_responses", "bool", Hot, true, "network", "上游响应压缩（gzip）", "直接 Responses HTTP 请求向上游协商 gzip，并在本机流式解压后以明文返回；关闭时协商 identity；WebSocket、compact、models、images 和透传接口行为不变").advanced(),
+    f("upstream_opts.cloudflare_cookies", "bool", Hot, true, "network", "按订阅保存 Cloudflare cookie", "在内存中按订阅保存上游基础设施 cookie，仅在该订阅的请求中回放，订阅之间不共享").advanced(),
+    f("images.enabled", "bool", Hot, true, "images", "图片接口", "开放 /v1/images/generations 和 /v1/images/edits"),
+    f("images.main_model", "string", Hot, true, "images", "图片接口主模型", "非 gpt-image-* 的图片请求使用该模型包装，默认 gpt-6.1-sol"),
+    f("images.default_originator", "string", Hot, true, "images", "默认 originator", "仅用于未发送 originator 的非 Codex 客户端").advanced(),
+    f("images.default_user_agent", "string", Hot, true, "images", "默认 User-Agent", "客户端 User-Agent 不以 codex 开头时使用").advanced(),
+    Field { options: &["error", "warn", "info", "debug", "trace"], ..f("log.level", "enum", Hot, true, "general", "日志级别", "设置了环境变量 RUST_LOG 时以其为准") },
+    f("log.redact_emails", "bool", Hot, true, "general", "日志隐藏邮箱", "关闭后 stderr 保留邮箱原文；默认开启").advanced(),
+    f("usage.enabled", "bool", Restart, true, "usage", "用量日志", "记录每个请求的订阅、模型、Token 和状态；概览页数据均来自此日志"),
+    f("usage.path", "path", Restart, false, "usage", "用量数据库文件", "SQLite 文件，同目录下还有 -wal 和 -shm 文件"),
+    f("usage.retention_days", "int", Hot, true, "usage", "明细保留天数", "更早的请求明细自动清除；0 = 永久保留").number(Some("days"), 0.0, None).zero_off(),
+    f("usage.queue_size", "int", Restart, true, "usage", "写入队列长度", "转发路径与写入线程之间最多缓存的记录数；队列满时丢弃新记录").number(Some("count"), 1.0, None).advanced(),
+    f("usage.batch_size", "int", Restart, true, "usage", "每批写入行数", "每个数据库事务最多写入的记录数").number(Some("count"), 1.0, None).advanced(),
+    f("usage.flush_ms", "int", Restart, true, "usage", "写入最长等待", "不满一批时最多等待该时长后写入").number(Some("ms"), 0.0, None).advanced(),
+    f("usage.prices", "path", Hot, false, "usage", "价格表文件", "用于估算参考费用，内容变化时自动重新加载"),
+    f("usage.prices_source", "string", Hot, true, "usage", "价格数据来源", "点击「检查更新」时从该地址下载；留空 = 不检查"),
+    f("ui.enabled", "bool", Restart, false, "ui", "管理页", "关闭后管理页面均不可用"),
+    f("ui.allow_reset_consume", "bool", Hot, false, "ui", "允许手动使用重置卡", "关闭时页面不显示使用按钮，接口也会拒绝；不影响订阅页按订阅开启的自动使用"),
+    f("ui.reset_credits_auto_lead_mins", "int", Hot, true, "ui", "自动使用提前量", "订阅页开启「快到期时自动使用」的订阅，在重置卡到期前的该分钟数内自动使用；取值 5–1440").number(Some("min"), 5.0, Some(1440.0)),
+    f("ui.reset_credits_refresh_mins", "int", Hot, true, "ui", "重置卡后台刷新间隔", "后台定期向上游只读查询各订阅的重置卡；每轮间隔在最短和最长之间随机，两者相同则为固定间隔；0 = 只手动刷新，开启时取值 1–60").number(Some("min"), 0.0, Some(60.0)).zero_off(),
+    f("ui.reset_credits_refresh_max_mins", "int", Hot, true, "ui", "重置卡后台刷新最长间隔", "0 = 与最短间隔相同（固定间隔）；否则不小于最短间隔，最大 60").number(Some("min"), 0.0, Some(60.0)),
+    f("ui.quota_refresh_mins", "int", Hot, true, "ui", "额度自动刷新间隔", "后台对订阅页开启「自动刷新额度」的订阅执行与手动刷新额度相同的查询；每个订阅在最短和最长间隔之间随机安排下一次，两者相同则为固定间隔；0 = 只手动刷新，开启时取值 1–60").number(Some("min"), 0.0, Some(60.0)).zero_off(),
+    f("ui.quota_refresh_max_mins", "int", Hot, true, "ui", "额度自动刷新最长间隔", "0 = 与最短间隔相同（固定间隔）；否则不小于最短间隔，最大 60").number(Some("min"), 0.0, Some(60.0)),
+    f("ui.allow_config_write", "bool", Hot, false, "ui", "允许在管理页修改", "开启后可在管理页修改配置和订阅"),
 ];
 
 pub fn field(key: &str) -> Option<&'static Field> {
@@ -325,6 +355,30 @@ mod tests {
             }
             for t in texts {
                 assert!(!t.contains('\u{FFFD}'), "{}: {t}", f.key);
+            }
+        }
+    }
+
+    #[test]
+    fn schema_metadata_matches_defaults() {
+        let values = flatten(&Config::default());
+        for f in SCHEMA {
+            assert!(matches!(
+                f.section,
+                "general" | "network" | "forward" | "routing" | "images" | "usage" | "ui"
+            ));
+            if let Some(value) = values[f.key].as_f64() {
+                assert!(f.min.is_some_and(|min| min <= value), "{}", f.key);
+                assert!(f.max.is_none_or(|max| value <= max), "{}", f.key);
+                if f.zero_off {
+                    assert_eq!(f.min, Some(0.0), "{}", f.key);
+                }
+            } else {
+                assert!(
+                    f.min.is_none() && f.max.is_none() && !f.zero_off,
+                    "{}",
+                    f.key
+                );
             }
         }
     }

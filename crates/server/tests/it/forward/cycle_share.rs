@@ -484,7 +484,6 @@ reset_credits_refresh_mins = 0
         });
         let router = Arc::new(CpaRouter::new(self.config.routing.clone()));
         let usage = ciallopa_usage::Recorder::open(&self.config.usage).unwrap();
-        usage.load_or_create_aliaser().unwrap();
         let state = proxy_state(
             self.config.clone(),
             Arc::new(accounts),
@@ -635,7 +634,7 @@ async fn switched_ws_and_sse_requests_keep_quota_observations_on_their_own_accou
 
     e.flush().await;
     let db = fixture.db();
-    let b = e.usage.alias_account("b");
+    let b = "b";
     let mut sql = db
         .prepare(
             "SELECT q.p_win, q.s_win, r.id FROM quota_obs q JOIN labels a ON a.id=q.account
@@ -677,7 +676,6 @@ async fn ws_redial_baseline_and_http_first_weight_survive_one_millisecond_replay
     e.flush().await;
 
     let id = "b".to_owned();
-    let alias = e.usage.alias_account(&id);
     let baseline = &e.router.cycle_share_baselines()[&id];
     assert_eq!(baseline.baseline_used_pct, 20.0);
     assert!(baseline.interval_weights.is_empty());
@@ -687,7 +685,7 @@ async fn ws_redial_baseline_and_http_first_weight_survive_one_millisecond_replay
             "SELECT q.attempt_at_ms, q.p_win, q.p_pct FROM quota_obs q
              JOIN labels a ON a.id=q.account LEFT JOIN requests r ON r.id=q.id
              WHERE a.name=?1 AND r.id IS NULL",
-            [&alias],
+            [&id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap()
@@ -698,7 +696,7 @@ async fn ws_redial_baseline_and_http_first_weight_survive_one_millisecond_replay
     );
     let ws_sent: i64 = fixture.db().query_row(
         "SELECT r.attempt_at_ms FROM requests r JOIN labels a ON a.id=r.account WHERE a.name=?1",
-        [&alias],
+        [&id],
         |row| row.get(0),
     ).unwrap();
     assert!(ws_sent >= baseline.baseline_started_ms);
@@ -715,7 +713,7 @@ async fn ws_redial_baseline_and_http_first_weight_survive_one_millisecond_replay
         .query_row(
             "SELECT r.id, r.attempt_at_ms, q.attempt_at_ms FROM requests r
          JOIN quota_obs q ON q.id=r.id JOIN labels a ON a.id=r.account WHERE a.name=?1",
-            [&alias],
+            [&id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();

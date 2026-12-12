@@ -8,17 +8,15 @@ use ciallopa_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CHECKPOINTS_KEY: &str = "cycle_share_state_v2";
 const LEGACY_BASELINES_KEY: &str = "cycle_share_baselines_v1";
 type Checkpoints = BTreeMap<AccountId, CycleShareCheckpoint>;
-type Aliaser = Arc<OnceLock<Arc<ciallopa_core::Aliaser>>>;
 
 pub(crate) struct Source {
     router: Arc<dyn Router>,
-    aliaser: Aliaser,
 }
 
 impl Source {
@@ -27,13 +25,7 @@ impl Source {
         conn: &Connection,
         saved: Option<&Checkpoints>,
     ) -> Result<Option<Checkpoints>, UsageError> {
-        let mut checkpoints = self.router.cycle_share_baselines();
-        if let Some(aliaser) = self.aliaser.get() {
-            checkpoints = checkpoints
-                .into_iter()
-                .map(|(id, b)| (aliaser.alias(&id), b))
-                .collect();
-        }
+        let checkpoints = self.router.cycle_share_baselines();
         if saved == Some(&checkpoints) {
             return Ok(None);
         }
@@ -56,10 +48,7 @@ impl Recorder {
         &self,
         accounts: impl IntoIterator<Item = AccountId>,
     ) -> Result<Vec<(AccountId, CycleShareHydration)>, UsageError> {
-        let accounts: Vec<_> = accounts
-            .into_iter()
-            .map(|id| (self.alias_account(&id), id))
-            .collect();
+        let accounts: Vec<_> = accounts.into_iter().collect();
         self.read(move |c| {
             let raw = c
                 .query_row(
@@ -72,14 +61,14 @@ impl Recorder {
             let preds = problem::Preds::new(c)?;
             let now = crate::now_ms();
             let mut result = Vec::new();
-            for (alias, id) in accounts {
-                let account = crate::filter::label_id(c, &alias)?;
-                let Some(mut baseline) = checkpoints.remove(&alias) else {
+            for id in accounts {
+                let account = crate::filter::label_id(c, &id)?;
+                let Some(mut baseline) = checkpoints.remove(&id) else {
                     let Some(account) = account else { continue };
                     let start = c.query_row(
                         "SELECT coalesce(max(finished_ms), 0) FROM reset_consume
                          WHERE account=?1 AND status='done' AND code='reset'",
-                        [&alias], |r| r.get(0),
+                        [&id], |r| r.get(0),
                     )?;
                     if let Some((quota, at)) = latest_quota(c, account, start, now, now)? {
                         if quota.primary.is_some() || quota.secondary.is_some() {
@@ -94,9 +83,9 @@ impl Recorder {
                 if baseline.baseline_started_ms <= 0
                     || baseline.baseline_started_ms > now
                     || !(0.0..=100.0).contains(&baseline.baseline_used_pct)
-                    || (!baseline.fresh_reset && baseline.window_minutes <= 1440)
+                    || (!baseline.fresh_reset && !ciallopa_core::is_long_window(Some(baseline.window_minutes.into())))
                 {
-                    tracing::warn!(account = %alias, "invalid cycle share baseline; awaiting live quota");
+                    tracing::warn!(account = %ciallopa_core::a(&id), "invalid cycle share baseline; awaiting live quota");
                     continue;
                 }
                 let cursor = baseline.checkpoint_at_ms.or(baseline.settled_at_ms);
@@ -141,10 +130,7 @@ impl Recorder {
 
     /// Checkpoint the router with usage batches and on periodic, flush and shutdown ticks.
     pub fn track_cycle_share_baselines(&self, router: Arc<dyn Router>) {
-        let _ = self.cycle_share.set(Source {
-            router,
-            aliaser: self.aliaser.clone(),
-        });
+        let _ = self.cycle_share.set(Source { router });
     }
 }
 
@@ -782,7 +768,6 @@ mod tests {
         let start = crate::now_ms() - 5000;
         let cursor = start + 2;
         let recorder = Recorder::open(&config).unwrap();
-        recorder.load_or_create_aliaser().unwrap();
         let checkpoint = CycleShareCheckpoint {
             window_minutes: 10080,
             resets_at_ms: week(0.0, start).p_reset.unwrap() * 1000,
@@ -870,14 +855,15 @@ mod tests {
             .kv_set(LEGACY_BASELINES_KEY, "invalid legacy checkpoint")
             .unwrap();
         recorder.flush_blocking().unwrap();
-        let account_alias = recorder.alias_account(ACCOUNT);
         let saved: Checkpoints =
             serde_json::from_str(&recorder.kv_get(CHECKPOINTS_KEY).unwrap().unwrap()).unwrap();
-        assert_eq!(saved, BTreeMap::from([(account_alias, checkpoint.clone())]));
+        assert_eq!(
+            saved,
+            BTreeMap::from([(ACCOUNT.into(), checkpoint.clone())])
+        );
         recorder.shutdown();
 
         let reopened = Recorder::open(&config).unwrap();
-        reopened.load_or_create_aliaser().unwrap();
         let hydration = load(&reopened).await;
         assert_eq!(hydration.baseline, checkpoint);
         let (quota, at) = hydration.quota.unwrap();

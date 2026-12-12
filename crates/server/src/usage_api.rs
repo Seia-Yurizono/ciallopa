@@ -75,8 +75,7 @@ struct FiltersQ {
 impl From<FiltersQ> for Filters {
     fn from(q: FiltersQ) -> Self {
         Filters {
-            // UI / callers pass the live account id; DB labels store aliases.
-            account: q.account.map(|a| ciallopa_core::a(&a)),
+            account: q.account,
             model: q.model,
             key: q.key,
             instance: q.instance,
@@ -84,61 +83,36 @@ impl From<FiltersQ> for Filters {
     }
 }
 
-/// Map a stored alias back to the live account id when the process knows it (admin keys only).
-fn reveal(s: &mut Option<String>) {
-    let Some(cur) = s.as_mut() else { return };
-    if let Some(al) = ciallopa_core::current() {
-        if let Some(id) = al.resolve(cur) {
-            *cur = id;
-        }
+/// Presentation only. Never use a masked id as a storage or routing key.
+pub(crate) fn mask_account(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let [a, b, c, d, ..]: [u8; 32] = Sha256::digest(id).into();
+    format!("acct_{a:02x}{b:02x}{c:02x}{d:02x}")
+}
+
+fn mask(id: &mut Option<String>) {
+    if let Some(id) = id {
+        *id = mask_account(id);
     }
 }
 
-fn reveal_row(r: &mut ciallopa_usage::RecordRow) {
-    reveal(&mut r.account);
-    reveal(&mut r.first_account);
+fn mask_row(r: &mut ciallopa_usage::RecordRow) {
+    mask(&mut r.account);
+    mask(&mut r.first_account);
 }
 
-/// History rows carry the stored alias; map each back to the live id (same as the record list),
-/// so a single unfiltered fetch can be matched to accounts by the UI.
-fn reveal_history(rows: &mut [ciallopa_usage::AccountHistory]) {
-    reveal_history_with(rows, ciallopa_core::current().as_deref());
-}
-
-fn reveal_history_with(
-    rows: &mut [ciallopa_usage::AccountHistory],
-    al: Option<&ciallopa_core::Aliaser>,
-) {
-    let Some(al) = al else { return };
-    for h in rows {
-        if let Some(id) = al.resolve(&h.account) {
-            h.account = id;
-        }
+/// Only accept a public id from the configured accounts. Never fall back to a raw lookup.
+fn resolve_account(filter: &mut Option<String>, accounts: &dyn AccountStore, admin: bool) -> bool {
+    if admin {
+        return true;
     }
-}
-
-fn reveal_attempts(v: &mut serde_json::Value) {
-    let Some(list) = v.as_array_mut() else { return };
-    for x in list {
-        if let Some(a) = x
-            .get_mut("account")
-            .and_then(|x| x.as_str().map(str::to_string))
-        {
-            let mut opt = Some(a);
-            reveal(&mut opt);
-            if let Some(id) = opt {
-                x["account"] = serde_json::Value::String(id);
-            }
-        }
-    }
-}
-
-fn reveal_summary(s: &mut ciallopa_usage::Summary) {
-    for g in &mut s.groups {
-        if let Some(v) = g.group.get_mut("account") {
-            reveal(v);
-        }
-    }
+    let Some(id) = filter else { return true };
+    let known = accounts.accounts();
+    let Some(a) = known.iter().find(|a| mask_account(&a.id) == *id) else {
+        return false;
+    };
+    *id = a.id.clone();
+    true
 }
 
 fn err(status: StatusCode, msg: &str) -> Response {
@@ -337,13 +311,16 @@ fn is_admin(key: &Option<axum::Extension<ClientKey>>) -> bool {
 }
 
 async fn records(
-    State(St { rec, .. }): State<St>,
+    State(St { rec, accounts, .. }): State<St>,
     key: Option<axum::Extension<ClientKey>>,
-    Query(q): Query<RecordsQ>,
+    Query(mut q): Query<RecordsQ>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
+    if !resolve_account(&mut q.f.account, accounts.as_ref(), is_admin(&key)) {
+        return err(StatusCode::BAD_REQUEST, "invalid account filter");
+    }
     let RecordsReq {
         mut rq,
         limit,
@@ -365,9 +342,9 @@ async fn records(
     let thread = rq.thread.clone();
     match rec.records_page(rq).await {
         Ok((total, mut rows)) => {
-            if is_admin(&key) {
+            if !is_admin(&key) {
                 for r in &mut rows {
-                    reveal_row(r);
+                    mask_row(r);
                 }
             }
             let more = rows.len() > limit;
@@ -396,10 +373,17 @@ async fn records(
 /// (its `problem`, `cause` and paging ignored). `refused` and its reasons come from the
 /// refusals table over the same range, key and instance; null when an account, model, session or
 /// another request-only filter is set, because a refusal happens before any of those is known.
-async fn record_counts(State(St { rec, .. }): State<St>, Query(q): Query<RecordsQ>) -> Response {
+async fn record_counts(
+    State(St { rec, accounts, .. }): State<St>,
+    key: Option<axum::Extension<ClientKey>>,
+    Query(mut q): Query<RecordsQ>,
+) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
+    if !resolve_account(&mut q.f.account, accounts.as_ref(), is_admin(&key)) {
+        return err(StatusCode::BAD_REQUEST, "invalid account filter");
+    }
     let mut rq = match records_query(q) {
         Ok(r) => r.rq,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m),
@@ -453,8 +437,8 @@ async fn record(
     };
     match rec.record_by_id(id).await {
         Ok(Some(mut record)) => {
-            if is_admin(&key) {
-                reveal_row(&mut record);
+            if !is_admin(&key) {
+                mask_row(&mut record);
             }
             Json(serde_json::json!({"record": record})).into_response()
         }
@@ -480,8 +464,12 @@ async fn detail(
     };
     match rec.detail(id).await {
         Ok(Some(mut d)) => {
-            if is_admin(&key) {
-                reveal_attempts(&mut d.attempts);
+            if !is_admin(&key) {
+                for attempt in d.attempts.as_array_mut().into_iter().flatten() {
+                    if let Some(serde_json::Value::String(id)) = attempt.get_mut("account") {
+                        *id = mask_account(id);
+                    }
+                }
             }
             Json(d).into_response()
         }
@@ -544,13 +532,16 @@ pub fn parse_range(s: &str) -> Option<i64> {
 }
 
 async fn summary(
-    State(St { rec, .. }): State<St>,
+    State(St { rec, accounts, .. }): State<St>,
     key: Option<axum::Extension<ClientKey>>,
-    Query(q): Query<SummaryQ>,
+    Query(mut q): Query<SummaryQ>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
+    if !resolve_account(&mut q.f.account, accounts.as_ref(), is_admin(&key)) {
+        return err(StatusCode::BAD_REQUEST, "invalid account filter");
+    }
     let to = q.to.unwrap_or_else(now_ms);
     let from = match (q.from, q.range.as_deref()) {
         (Some(f), _) => f,
@@ -625,8 +616,12 @@ async fn summary(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let mut s = periods.current.summary;
-    if is_admin(&key) {
-        reveal_summary(&mut s);
+    if !is_admin(&key) {
+        for group in &mut s.groups {
+            if let Some(id) = group.group.get_mut("account") {
+                mask(id);
+            }
+        }
     }
     let refusals = periods.current.refusals;
     let previous = periods.previous.map(|p| {
@@ -655,7 +650,11 @@ struct RefusalsQ {
 }
 
 /// Local-limit refusals aggregated per minute: `{totals, rows}`, newest minute first.
-async fn refusals(State(St { rec, .. }): State<St>, Query(q): Query<RefusalsQ>) -> Response {
+async fn refusals(
+    State(St { rec, .. }): State<St>,
+    key: Option<axum::Extension<ClientKey>>,
+    Query(q): Query<RefusalsQ>,
+) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -697,7 +696,14 @@ async fn refusals(State(St { rec, .. }): State<St>, Query(q): Query<RefusalsQ>) 
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     match rec.refusal_rows(rq).await {
-        Ok(rows) => Json(serde_json::json!({"totals": totals, "rows": rows})).into_response(),
+        Ok(mut rows) => {
+            if !is_admin(&key) {
+                for row in &mut rows {
+                    mask(&mut row.account);
+                }
+            }
+            Json(serde_json::json!({"totals": totals, "rows": rows})).into_response()
+        }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -841,14 +847,25 @@ async fn quota(
     };
     let relogin = accounts.relogin_required().await;
     let mut out: Vec<serde_json::Value> = vec![];
+    let mut egress_block = egress.snapshot();
+    if let (false, Some(block)) = (admin, &mut egress_block) {
+        block.account = mask_account(&block.account);
+    }
     let known = accounts.list().await;
-    let aliases: std::collections::HashSet<_> =
-        known.iter().map(|a| ciallopa_core::a(&a.id)).collect();
+    let mut quotas: std::collections::BTreeMap<_, _> =
+        obs.into_iter().map(|q| (q.account.clone(), q)).collect();
     for a in &known {
-        let alias = ciallopa_core::a(&a.id);
-        let q = obs.iter().find(|q| q.account == alias);
+        let mut q = quotas.remove(&a.id);
+        let account = if admin {
+            a.id.clone()
+        } else {
+            mask_account(&a.id)
+        };
+        if let Some(q) = &mut q {
+            q.account.clone_from(&account);
+        }
         let mut row = serde_json::json!({
-            "account": if admin { a.id.clone() } else { alias.clone() },
+            "account": account,
             "disabled": a.disabled,
             "needs_relogin": relogin.contains(&a.id),
             "quota": q,
@@ -859,26 +876,20 @@ async fn quota(
         out.push(row);
     }
     // Observed in the log but no longer configured.
-    for q in obs.iter().filter(|q| !aliases.contains(&q.account)) {
-        let mut row = serde_json::json!({
+    for mut q in quotas.into_values() {
+        if !admin {
+            q.account = mask_account(&q.account);
+        }
+        out.push(serde_json::json!({
             "account": q.account,
             "configured": false,
             "quota": q,
-        });
-        if admin {
-            // Best-effort reveal for orphaned rows when the process still knows the id.
-            let mut acc = Some(q.account.clone());
-            reveal(&mut acc);
-            if let Some(id) = acc {
-                row["account"] = serde_json::json!(id);
-            }
-        }
-        out.push(row);
+        }));
     }
     Json(serde_json::json!({
         "accounts": out,
         // Last Cloudflare challenge / block page seen instead of the upstream (null if none).
-        "egress_block": egress.snapshot(),
+        "egress_block": egress_block,
         "note": "used_percent comes from upstream and includes usage by other clients and other instances of the same account; capacity_credits is a Theil–Sen estimate from this instance's included-usage credits between snapshots",
     }))
     .into_response()
@@ -896,13 +907,16 @@ struct HistoryQ {
 /// Per-account reset timeline and cycle capacity / API-cost records.
 /// Like [`quota`], live account ids are admin-only; other keys see (and may filter by) the alias.
 async fn quota_history(
-    State(St { rec, .. }): State<St>,
+    State(St { rec, accounts, .. }): State<St>,
     key: Option<axum::Extension<ClientKey>>,
-    Query(q): Query<HistoryQ>,
+    Query(mut q): Query<HistoryQ>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
+    if !resolve_account(&mut q.account, accounts.as_ref(), is_admin(&key)) {
+        return err(StatusCode::BAD_REQUEST, "invalid account filter");
+    }
     let to = q.to.unwrap_or_else(now_ms);
     let from = match q.from {
         Some(f) => f,
@@ -914,11 +928,12 @@ async fn quota_history(
     if from > to {
         return err(StatusCode::BAD_REQUEST, "from must be <= to");
     }
-    let aliased = q.account.as_deref().map(ciallopa_core::a);
-    match rec.quota_history(aliased.as_deref(), from, to).await {
+    match rec.quota_history(q.account.as_deref(), from, to).await {
         Ok(mut rows) => {
-            if is_admin(&key) {
-                reveal_history(&mut rows);
+            if !is_admin(&key) {
+                for row in &mut rows {
+                    row.account = mask_account(&row.account);
+                }
             }
             Json(serde_json::json!({"from_ms": from, "to_ms": to, "accounts": rows}))
                 .into_response()
@@ -1187,7 +1202,17 @@ mod tests {
     async fn query(app: &Router, url: &str) -> (StatusCode, serde_json::Value) {
         let response = app
             .clone()
-            .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(url)
+                    .extension(ClientKey {
+                        label: "admin".into(),
+                        admin: true,
+                        quota_share_percent: None,
+                    })
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let status = response.status();
@@ -1267,27 +1292,6 @@ mod tests {
         let (_, c) = query(&app, "/usage/v1/records/counts").await;
         assert_eq!(c["all"], 3);
         assert!(!c["refused"].is_null());
-    }
-
-    #[test]
-    fn history_rows_reveal_live_account_ids() {
-        // a local aliaser: installing the process-wide one would alias every other test's rows
-        let al = ciallopa_core::Aliaser::from_key([7u8; 32]);
-        let id = "codex-demo-alice@example.com-plus";
-        let alias = al.alias(id);
-        assert_ne!(alias, id);
-        let row = |account: &str| ciallopa_usage::AccountHistory {
-            account: account.into(),
-            from_ms: 0,
-            to_ms: 1,
-            events: vec![],
-            cycles: vec![],
-            epochs: vec![],
-        };
-        let mut rows = vec![row(&alias), row("unknown-label")];
-        reveal_history_with(&mut rows, Some(&al));
-        assert_eq!(rows[0].account, id);
-        assert_eq!(rows[1].account, "unknown-label");
     }
 
     fn urlencoding(s: &str) -> String {

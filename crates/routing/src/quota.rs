@@ -9,6 +9,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
 
+const RESET_TOLERANCE_MS: i64 = ciallopa_core::RESET_TOLERANCE_SECS * 1000;
 const MAX_ADDITIONAL: usize = 8;
 /// CPA `codexMaxHeaderRetryAfter`.
 pub const MAX_HEADER_RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
@@ -66,9 +67,10 @@ pub fn parse_quota_at(headers: &HeaderMap, now: SystemTime) -> Option<QuotaSnaps
 
 /// Only the live long cycle covers included quota for key shares.
 pub fn long_window(q: &QuotaSnapshot, now: SystemTime) -> Option<&QuotaWindow> {
-    q.primary.iter().chain(&q.secondary).find(|w| {
-        w.window_minutes.is_some_and(|m| m > 1440) && w.resets_at.is_some_and(|t| t > now)
-    })
+    q.primary
+        .iter()
+        .chain(&q.secondary)
+        .find(|w| w.is_long() && w.resets_at.is_some_and(|t| t > now))
 }
 
 pub(super) fn ms(t: SystemTime) -> i64 {
@@ -129,7 +131,7 @@ impl CycleShareState {
         let old = &cycle.baseline;
         if !old.fresh_reset
             && window_minutes == old.window_minutes
-            && resets_at_ms.saturating_add(120_000) < old.resets_at_ms
+            && resets_at_ms.saturating_add(RESET_TOLERANCE_MS) < old.resets_at_ms
         {
             return;
         }
@@ -137,7 +139,7 @@ impl CycleShareState {
         // within the same cycle is not a reset unless usage goes all the way to zero.
         if !old.fresh_reset
             && (old.resets_at_ms <= ms(now)
-                || resets_at_ms > old.resets_at_ms + 120_000
+                || resets_at_ms > old.resets_at_ms + RESET_TOLERANCE_MS
                 || cycle.current_used_pct - pct >= 5.0
                 || (cycle.current_used_pct > 0.0 && pct == 0.0))
         {

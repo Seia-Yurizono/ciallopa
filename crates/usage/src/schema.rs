@@ -315,12 +315,7 @@ const STEPS: &[(i64, Migration)] = &[
         tx.execute_batch(MIGRATE_8_TO_9)?;
         tx.execute_batch(MIGRATE_8_TO_9_DETAIL)
     }),
-    (12, |tx| {
-        // Tables introduced without ALTERs are needed by the v12 privacy rewrite.
-        tx.execute_batch(LATEST)?;
-        tx.execute_batch("PRAGMA secure_delete=ON")?;
-        crate::migrate_v12::rewrite(tx)
-    }),
+    (12, |_| Ok(())),
     (13, |tx| {
         tx.execute_batch("CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread) WHERE thread IS NOT NULL")
     }),
@@ -518,23 +513,16 @@ pub(crate) fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
         return Ok(());
     }
     let tx = c.transaction()?;
-    if version == 0 {
-        tx.execute_batch(LATEST)?;
-        crate::migrate_v12::load_or_create_aliaser(&tx)?;
-    } else {
+    if version != 0 {
         for &(to, step) in STEPS {
             if version < to {
                 step(&tx)?;
             }
         }
-        tx.execute_batch(LATEST)?;
     }
+    tx.execute_batch(LATEST)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    tx.commit()?;
-    if (1..12).contains(&version) {
-        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-    }
-    Ok(())
+    tx.commit()
 }
 
 pub(crate) fn open_and_migrate(p: &Path) -> Result<Connection, UsageError> {

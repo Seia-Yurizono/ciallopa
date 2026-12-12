@@ -333,29 +333,6 @@ impl ApiKeyEntry {
     }
 }
 
-/// Weights for estimating "tokens per 1% of quota" (see docs/USAGE.md). `output` covers
-/// reasoning tokens too (they are part of output_tokens upstream).
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct QuotaWeights {
-    /// Uncached input tokens.
-    pub input: f64,
-    pub cached: f64,
-    pub output: f64,
-    /// Minimum used-% increase between two snapshots of one window before estimating.
-    pub min_delta_pct: f64,
-}
-impl Default for QuotaWeights {
-    fn default() -> Self {
-        Self {
-            input: 1.0,
-            cached: 0.1,
-            output: 4.0,
-            min_delta_pct: 5.0,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UsageConfig {
@@ -370,7 +347,6 @@ pub struct UsageConfig {
     pub batch_size: usize,
     /// Max time a record waits in the writer before its batch is committed.
     pub flush_ms: u64,
-    pub quota_weights: QuotaWeights,
     /// Local price table for notional cost. Missing file ⇒ every cost is null (unpriced).
     /// Filled and updated on request from `prices_source` (management page or
     /// `ciallopa prices sync`).
@@ -392,7 +368,6 @@ impl Default for UsageConfig {
             queue_size: 8192,
             batch_size: 256,
             flush_ms: 50,
-            quota_weights: QuotaWeights::default(),
             prices: PathBuf::from("~/.ciallopa/prices.toml"),
             prices_source: DEFAULT_PRICES_SOURCE.into(),
         }
@@ -494,7 +469,16 @@ impl Config {
         Self::parse(&s)
     }
     pub fn parse(s: &str) -> Result<Self, ConfigError> {
-        let mut c: Config = toml::from_str(s)?;
+        // Ignore only the retired table. Keep strict unknown-key checks everywhere else.
+        let mut c: Config = if s.contains("quota_weights") {
+            let mut doc: toml::Table = toml::from_str(s)?;
+            if let Some(usage) = doc.get_mut("usage").and_then(toml::Value::as_table_mut) {
+                usage.remove("quota_weights");
+            }
+            doc.try_into()?
+        } else {
+            toml::from_str(s)?
+        };
         c.auth_dir = expand_tilde(&c.auth_dir);
         c.usage.path = expand_tilde(&c.usage.path);
         c.usage.prices = expand_tilde(&c.usage.prices);
@@ -811,6 +795,21 @@ mod tests {
             .find(|f| f.key == "shutdown_drain_secs")
             .expect("in the settings schema");
         assert!(f.editable && matches!(f.effect, crate::settings::Effect::Hot));
+    }
+
+    #[test]
+    fn retired_quota_weights_do_not_relax_usage_validation() {
+        let config =
+            Config::parse("[usage]\nretention_days = 7\n[usage.quota_weights]\noutput = 3.5")
+                .unwrap();
+        assert_eq!(config.usage.retention_days, 7);
+        assert!(serde_json::json!(config.usage)
+            .get("quota_weights")
+            .is_none());
+        assert!(
+            Config::parse("[usage]\nretenton_days = 7\n[usage.quota_weights]\noutput = 3.5")
+                .is_err()
+        );
     }
 
     #[test]

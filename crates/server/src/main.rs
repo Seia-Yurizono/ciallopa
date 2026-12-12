@@ -299,27 +299,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    // Write-time account aliases: key lives in usage kv when usage is on; otherwise ephemeral.
-    let aliaser = match &usage {
-        Some(u) => match u.load_or_create_aliaser() {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!(error = %e, "alias_key unavailable; using ephemeral aliases");
-                ciallopa_core::Aliaser::ephemeral()
-            }
-        },
-        None => ciallopa_core::Aliaser::ephemeral(),
-    };
-    ciallopa_core::set_current(aliaser.clone());
     let fingerprint = ciallopa::client_fp::install(&cfg, usage.clone());
     let oauth = ciallopa::oauth_client(&cfg)?;
     let oauth_pools = oauth.pools.clone();
     let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
-    let affinity = ciallopa::affinity_store::Store::new(
-        router.clone(),
-        ciallopa::affinity_store::path(&cfg),
-        aliaser.clone(),
-    );
+    let affinity =
+        ciallopa::affinity_store::Store::new(router.clone(), ciallopa::affinity_store::path(&cfg));
     let state = AppState {
         usage: usage.clone(),
         accounts: Arc::new(
@@ -347,8 +332,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let live_config = state.config.clone();
     // Live settings: file watch (debounced) + SIGHUP + admin API share one apply pipeline.
     let settings = ciallopa::settings::Settings::new(state, Some(config_path), oauth_pools);
-    // Historical audit rows may still say account:<raw-id>; rewrite once (no-op if clean).
-    settings.rewrite_audit_aliases();
     let background = ciallopa::spawn_background(settings.clone()).await;
     affinity.load(&|id| known.contains(id));
     let _affinity_writer = affinity.spawn();

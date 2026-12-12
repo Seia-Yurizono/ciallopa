@@ -25,7 +25,6 @@ fn cfg(p: &str, queue: usize, batch: usize, flush_ms: u64) -> UsageConfig {
         queue_size: queue,
         batch_size: batch,
         flush_ms,
-        quota_weights: Default::default(),
         prices: PathBuf::new(),
         prices_source: String::new(),
     }

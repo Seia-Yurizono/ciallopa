@@ -1164,128 +1164,9 @@ impl Drop for Tracker {
     }
 }
 
-/// Default message for an error kind (local errors have no upstream body).
-/// Default detail message per locally recorded code (a recorded message wins).
-pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
-    (
-        "client_closed",
-        "client disconnected before the response completed",
-    ),
-    (
-        "shutdown",
-        "server shutdown interrupted the response before completion",
-    ),
-    (
-        "upstream_ws_close",
-        "upstream websocket sent a close frame before a terminal event",
-    ),
-    (
-        "upstream_ws_eof",
-        "upstream websocket ended without a close frame",
-    ),
-    (
-        "upstream_ws_read_error",
-        "upstream websocket read error before a terminal event",
-    ),
-    (
-        "upstream_ws_send_error",
-        "could not forward the client frame to the upstream websocket",
-    ),
-    (
-        "upstream_ws_too_big",
-        "upstream websocket closed with 1009: the message is over the upstream size limit",
-    ),
-    ("idle_timeout", "upstream stream idle timeout"),
-    ("usage_limit", "upstream usage limit reached"),
-    (
-        "key_account_cap",
-        "API key cycle quota share reached. Review the key limit at /ui/keys.",
-    ),
-    ("no_account", "no account configured"),
-    (
-        "no_usable_account",
-        "no usable account (all disabled, excluded or need relogin)",
-    ),
-    (
-        "all_cooling",
-        "every account is cooling down after upstream errors",
-    ),
-    ("all_quota_exhausted", "every account is out of usage quota"),
-    (
-        "first_quota_reset",
-        "every account is cooling down; the first to recover is out of usage quota",
-    ),
-    (
-        "stream_truncated",
-        "upstream stream ended without a terminal event",
-    ),
-    (
-        "stream_read_error",
-        "upstream stream read error before a terminal event",
-    ),
-    (
-        "response_decode_error",
-        "upstream gzip response is invalid or incomplete",
-    ),
-    (
-        "unsupported_response_encoding",
-        "upstream response used an unsupported content encoding",
-    ),
-    ("connect", "could not connect to upstream"),
-    ("timeout", "upstream timed out"),
-    ("timeout_connect", "upstream timed out"),
-    (
-        "header_timeout",
-        "upstream did not return response headers within the attempt timeout",
-    ),
-    (
-        "preparation_timeout",
-        "preparation budget exhausted across retries/account switches; no further attempt started",
-    ),
-    ("dns", "upstream DNS resolution failed"),
-    ("tls", "TLS handshake with upstream failed"),
-    ("model_cooldown", "the requested model is cooling down"),
-    ("quota_full", "the account's usage window is full"),
-    ("rate_limit_exceeded", "upstream rate limit reached"),
-    ("transport", "upstream transport failed"),
-    (
-        "proxy_connect",
-        "could not connect through the egress proxy",
-    ),
-    ("proxy_timeout", "egress proxy connection timed out"),
-    (
-        "error_body_timeout",
-        "timed out reading the upstream error body",
-    ),
-    (
-        "error_body_too_large",
-        "upstream error body exceeded the size limit",
-    ),
-    ("error_body_read", "could not read the upstream error body"),
-    ("cf_blocked", "Cloudflare blocked the upstream request"),
-    (
-        "challenge",
-        "Cloudflare returned a challenge instead of the upstream response",
-    ),
-    (
-        "upstream_error_event",
-        "upstream sent an error event without a code",
-    ),
-    (
-        "response_failed",
-        "upstream reported a failed response without a code",
-    ),
-    ("image_output_missing", "upstream finished without an image"),
-    (
-        "observation_incomplete",
-        "response observation did not finish",
-    ),
-    ("internal", "internal forwarding error"),
-];
-
 fn describe(kind: &str, status: u16) -> String {
-    match DESCRIPTIONS.iter().find(|(k, _)| *k == kind) {
-        Some((_, d)) => (*d).into(),
+    match ciallopa_core::catalog::lookup(kind) {
+        Some(spec) => spec.en_desc.into(),
         None if status > 0 => format!("HTTP {status} ({kind})"),
         None => kind.to_string(),
     }
@@ -1315,19 +1196,6 @@ pub(crate) fn incomplete_code(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_local_code_has_a_description() {
-        let missing: Vec<_> = crate::codes::LOCAL
-            .iter()
-            .filter(|code| {
-                !DESCRIPTIONS
-                    .iter()
-                    .any(|(key, text)| key == *code && !text.is_empty())
-            })
-            .collect();
-        assert!(missing.is_empty(), "missing descriptions: {missing:?}");
-    }
 
     #[test]
     fn drop_outcome_and_status_table() {

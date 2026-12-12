@@ -6,7 +6,6 @@ mod epoch;
 pub(crate) mod estimate;
 mod filter;
 mod history;
-mod migrate_v12;
 pub mod observation;
 pub mod occupancy;
 mod pool;
@@ -42,7 +41,7 @@ pub use write::{integrity_check, purge_db};
 /// Endpoint label of a Codex WS prewarm turn.
 pub const PREWARM_ENDPOINT: &str = "prewarm";
 
-use ciallopa_core::config::{QuotaWeights, UsageConfig};
+use ciallopa_core::config::UsageConfig;
 use futures::{
     future::{BoxFuture, WeakShared},
     FutureExt,
@@ -338,7 +337,6 @@ pub struct Recorder {
     quota_read: Mutex<Option<WeakShared<QuotaRead>>>,
     cycle_share: Arc<OnceLock<cycle_share::Source>>,
     kv: Mutex<Option<rusqlite::Connection>>,
-    weights: arc_swap::ArcSwap<QuotaWeights>,
     retention_days: Arc<std::sync::atomic::AtomicU32>,
     prices: Arc<arc_swap::ArcSwap<PriceTable>>,
     pub ids: RequestIds,
@@ -346,8 +344,6 @@ pub struct Recorder {
     refusals: Arc<refusals::Aggregator>,
     occupancy: Arc<occupancy::Aggregator>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Installed after open via [`Self::install_aliaser`]; write paths map account ids through it.
-    aliaser: Arc<OnceLock<Arc<ciallopa_core::Aliaser>>>,
 }
 
 impl Recorder {
@@ -392,7 +388,6 @@ impl Recorder {
             quota_read: Mutex::new(None),
             cycle_share,
             kv: Mutex::new(None),
-            weights: arc_swap::ArcSwap::from_pointee(cfg.quota_weights.clone()),
             retention_days,
             ids: RequestIds::default(),
             counters,
@@ -400,13 +395,11 @@ impl Recorder {
             occupancy,
             prices,
             join: Mutex::new(Some(join)),
-            aliaser: Arc::new(OnceLock::new()),
         }))
     }
 
     /// Non-blocking. Returns false if the record was dropped (queue full / writer gone).
-    pub fn record(&self, mut r: Record) -> bool {
-        self.alias_record(&mut r);
+    pub fn record(&self, r: Record) -> bool {
         match self.fast.try_send(Msg::Rec(Box::new(r))) {
             Ok(()) => {
                 self.counters.accepted.fetch_add(1, Ordering::Relaxed);
@@ -423,10 +416,7 @@ impl Recorder {
     }
 
     /// Aggregate refusals in memory; the writer flushes periodically and on shutdown.
-    pub fn refuse(&self, mut r: Refusal) {
-        if let Some(ref mut a) = r.account {
-            *a = self.alias_account(a);
-        }
+    pub fn refuse(&self, r: Refusal) {
         self.refusals.add(r);
     }
 
@@ -476,7 +466,7 @@ impl Recorder {
             .try_send(Msg::Quota(Box::new(QuotaSnapshot {
                 id,
                 attempt_at_ms,
-                account: self.alias_account(account),
+                account: account.to_owned(),
                 observer: by.to_string(),
                 obs: q,
             })))
@@ -484,8 +474,7 @@ impl Recorder {
     }
 
     /// Blocking send (bulk import / benchmarks only — never call from the proxy path).
-    pub fn record_blocking(&self, mut r: Record) -> bool {
-        self.alias_record(&mut r);
+    pub fn record_blocking(&self, r: Record) -> bool {
         let ok = self.fast.send(Msg::Rec(Box::new(r))).is_ok();
         if ok {
             self.counters.accepted.fetch_add(1, Ordering::Relaxed);
@@ -506,35 +495,6 @@ impl Recorder {
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// Persist / reuse the HMAC key in kv and return the shared aliaser (also installs it).
-    pub fn load_or_create_aliaser(&self) -> Result<Arc<ciallopa_core::Aliaser>, UsageError> {
-        let c = schema::open_read(&self.path)?;
-        let al = migrate_v12::load_or_create_aliaser(&c)?;
-        self.install_aliaser(al.clone());
-        Ok(al)
-    }
-
-    /// Attach an aliaser so subsequent writes store `acct_…` instead of raw account ids.
-    fn install_aliaser(&self, aliaser: Arc<ciallopa_core::Aliaser>) {
-        let _ = self.aliaser.set(aliaser);
-    }
-
-    pub fn alias_account(&self, id: &str) -> String {
-        match self.aliaser.get() {
-            Some(a) => a.alias(id),
-            None => id.to_string(),
-        }
-    }
-
-    fn alias_record(&self, r: &mut Record) {
-        if let Some(ref mut a) = r.account {
-            *a = self.alias_account(a);
-        }
-        if let Some(ref mut a) = r.first_account {
-            *a = self.alias_account(a);
-        }
     }
 
     /// Block until everything queued before this call is committed (tests / shutdown).
@@ -565,11 +525,6 @@ impl Recorder {
         self.read(move |c| records::scope_values(c, max_rows)).await
     }
 
-    /// Hot-reload: quota-capacity estimation weights.
-    pub fn set_weights(&self, w: QuotaWeights) {
-        self.weights.store(Arc::new(w));
-        self.invalidate_quota_read();
-    }
     /// Hot-reload: raw-row retention (0 = keep forever); the writer picks it up within a minute.
     pub fn set_retention_days(&self, days: u32) {
         self.retention_days.store(days, Ordering::Relaxed);
@@ -729,10 +684,10 @@ impl Recorder {
             {
                 read
             } else {
-                let (weights, prices) = (self.weights.load_full(), self.prices());
+                let prices = self.prices();
                 let pool = self.reads.clone();
                 let read = async move {
-                    pool.read(move |c| quota::quota(c, &weights, &prices, now_ms()))
+                    pool.read(move |c| quota::quota(c, &prices, now_ms()))
                         .await
                         .map_err(Arc::new)
                 }
@@ -761,7 +716,7 @@ impl Recorder {
     ) -> Result<EpochReset, UsageError> {
         let from_id = self.ids.next();
         let op = epoch::Op::Reset {
-            account: self.alias_account(account),
+            account: account.to_owned(),
             windows: window.map_or(WindowKind::ALL.to_vec(), |w| vec![w]),
             from_id,
             by_key,
@@ -772,7 +727,7 @@ impl Recorder {
     /// Undo a reset (all windows it covered) within [`UNDO_WINDOW_MS`]; returns rows restored.
     pub async fn undo_estimate_reset(&self, account: &str, epoch: i64) -> Result<u64, UsageError> {
         let op = epoch::Op::Undo {
-            account: self.alias_account(account),
+            account: account.to_owned(),
             grp: epoch,
         };
         self.epoch(op).await?.undone()

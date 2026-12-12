@@ -355,7 +355,7 @@ pub async fn sweep_once(
         } else {
             cached.map(|e| e.credits).unwrap_or_default()
         };
-        let hist = history(&rows, &rec.alias_account(&id));
+        let hist = history(&rows, &id);
         let pending = rows.iter().find(|r| {
             r.status == ConsumeStatus::Pending
                 && wall - r.started_ms <= ciallopa_usage::reset::PENDING_REUSE_MS
@@ -412,7 +412,7 @@ async fn attempt(
         Ok(r) => r,
         Err(_) => return Event::Skipped(SkipReason::Db),
     };
-    let hist = history(&rows, &rec.alias_account(id));
+    let hist = history(&rows, id);
     let mut pending = match rec.reset_pending(id).await {
         Ok(p) => p,
         Err(_) => return Event::Skipped(SkipReason::Db),

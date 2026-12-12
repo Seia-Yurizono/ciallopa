@@ -3,7 +3,6 @@ mod admission;
 mod attempt;
 mod budget;
 mod classify;
-pub mod codes;
 pub(crate) mod downstream;
 mod egress;
 mod encrypted;

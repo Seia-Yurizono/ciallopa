@@ -2,41 +2,9 @@
 //! Local refusals are aggregated separately from request rows.
 use crate::filter::label_id;
 use crate::PREWARM_ENDPOINT;
+use ciallopa_core::catalog;
 use rusqlite::Connection;
 use serde::Serialize;
-
-/// Account quota exhaustion, whether reported upstream or locally.
-pub(crate) const QUOTA_ERRORS: &[&str] = &[
-    "usage_limit",
-    "usage_limit_reached",
-    "all_quota_exhausted",
-    "first_quota_reset",
-    "key_account_cap",
-];
-
-/// Rate-limit codes reported in-stream (no HTTP 429 on the row): cool the model only.
-pub(crate) const RATE_LIMIT_ERRORS: &[&str] = &["rate_limit_exceeded", "turn_rate_limit_exceeded"];
-
-/// Upstream codes that blame the request itself (too long, malformed): not an upstream or
-/// account fault.
-pub(crate) const REQUEST_ERRORS: &[&str] = &[
-    "context_length_exceeded",
-    "invalid_request_error",
-    "invalid_prompt",
-    "invalid_value",
-    "unsupported_parameter",
-    "unsupported_value",
-    "string_above_max_length",
-    // WS close 1009 from the upstream (recorded by the relay): the message is over its limit.
-    "upstream_ws_too_big",
-];
-
-/// WebSocket lifecycle codes: Codex reconnects (connection age limit) or resends the full
-/// history (unknown `previous_response_id`). Not failures; counted as cancelled.
-pub(crate) const LIFECYCLE_ERRORS: &[&str] = &[
-    "websocket_connection_limit_reached",
-    "previous_response_not_found",
-];
 
 /// Bucket request failures by quota/rate-limit/request code, then by source.
 pub(crate) fn failure_class(
@@ -45,16 +13,16 @@ pub(crate) fn failure_class(
     source: Option<&str>,
     upstream_status: Option<u16>,
 ) -> &'static str {
-    if error.is_some_and(|e| QUOTA_ERRORS.contains(&e)) {
+    if error.is_some_and(catalog::is_quota_error) {
         return "quota";
     }
     if status == 429
         || (source == Some("upstream") && upstream_status == Some(429))
-        || error.is_some_and(|e| RATE_LIMIT_ERRORS.contains(&e))
+        || error.is_some_and(catalog::is_rate_limit_error)
     {
         return "rate_limit";
     }
-    if error.is_some_and(|e| REQUEST_ERRORS.contains(&e)) {
+    if error.is_some_and(catalog::is_request_error) {
         return "request";
     }
     match source {
@@ -202,10 +170,6 @@ pub const INCOMPLETE_CONTENT_FILTER: &str = "content_filter";
 
 /// Error sources that count as the upstream side for 上游出错.
 const UPSTREAM_SOURCES: &[&str] = &["upstream", "stream", "network"];
-/// Codes that point at this host's egress (proxy or the network in front of the upstream).
-const EGRESS_ERRORS: &[&str] = &["proxy_connect", "proxy_timeout", "cf_blocked", "challenge"];
-/// Local answers that mean no account could take the request.
-const ACCOUNT_ERRORS: &[&str] = &["all_cooling", "no_account", "no_usable_account"];
 
 /// The stored columns the classification reads.
 #[derive(Debug, Clone, Copy, Default)]
@@ -245,7 +209,7 @@ pub fn outcome(f: &Facts) -> Outcome {
     }
     if f.source == Some("client")
         || f.error == Some("client_closed")
-        || f.error.is_some_and(|e| LIFECYCLE_ERRORS.contains(&e))
+        || f.error.is_some_and(catalog::is_lifecycle_error)
     {
         return Outcome::Cancelled;
     }
@@ -281,7 +245,7 @@ pub fn classify(f: &Facts) -> Class {
             let class = failure_class(f.status, f.error, f.source, f.upstream_status);
             (Some("error"), Some(error_cause(class)))
         }
-        Outcome::Cancelled if f.error.is_some_and(|e| LIFECYCLE_ERRORS.contains(&e)) => {
+        Outcome::Cancelled if f.error.is_some_and(catalog::is_lifecycle_error) => {
             (Some("unfinished"), Some("reconnect"))
         }
         Outcome::Cancelled => (Some("unfinished"), Some("client_closed")),
@@ -299,7 +263,7 @@ pub fn classify(f: &Facts) -> Class {
             && f.source.is_some_and(|s| UPSTREAM_SOURCES.contains(&s)));
     let code = f.error.unwrap_or("");
     let auth = |s: Option<u16>| matches!(s, Some(401 | 403));
-    let next: Vec<&'static str> = if EGRESS_ERRORS.contains(&code) {
+    let next: Vec<&'static str> = if catalog::is_egress_error(code) {
         vec!["egress"]
     } else if rescued {
         vec!["attempts"]
@@ -315,7 +279,7 @@ pub fn classify(f: &Facts) -> Class {
             Some("upstream" | "stream") => vec!["attempts"],
             Some("request") => vec!["detail"],
             Some("network") => vec!["egress", "attempts"],
-            Some("gateway") if ACCOUNT_ERRORS.contains(&code) => vec!["accounts"],
+            Some("gateway") if catalog::is_account_error(code) => vec!["accounts"],
             Some("gateway" | "unconfirmed") => vec!["detail"],
             _ => vec![],
         }
@@ -371,10 +335,10 @@ pub(crate) struct Preds {
 impl Preds {
     pub(crate) fn new(c: &Connection) -> rusqlite::Result<Self> {
         let id = |n: &str| label_id(c, n).map(|x| x.unwrap_or(-1));
-        let ids = |list: &[&str]| -> rusqlite::Result<String> {
+        let ids = |matches: fn(&catalog::ErrorSpec) -> bool| -> rusqlite::Result<String> {
             let mut v = vec![];
-            for e in list {
-                v.push(id(e)?.to_string());
+            for spec in catalog::ERROR_CATALOG.iter().filter(|s| matches(s)) {
+                v.push(id(spec.code)?.to_string());
             }
             Ok(v.join(","))
         };
@@ -389,10 +353,10 @@ impl Preds {
             upstream: id("upstream")?,
             network: id("network")?,
             stream: id("stream")?,
-            quota: ids(QUOTA_ERRORS)?,
-            rate_limit: ids(RATE_LIMIT_ERRORS)?,
-            request: ids(REQUEST_ERRORS)?,
-            lifecycle: ids(LIFECYCLE_ERRORS)?,
+            quota: ids(|spec| spec.is_quota)?,
+            rate_limit: ids(|spec| spec.is_rate_limit)?,
+            request: ids(|spec| spec.is_request)?,
+            lifecycle: ids(|spec| spec.is_lifecycle)?,
         })
     }
     fn not_prewarm(&self) -> String {

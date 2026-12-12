@@ -73,7 +73,6 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | `images.*` | Next request. |
 | `log.level` | Immediately, unless `RUST_LOG` is set (it takes precedence; the page says so). |
 | `usage.retention_days` | Picked up by the writer within a minute. |
-| `usage.quota_weights.*` | Next quota estimate. |
 | `usage.prices` (file content) | Reloaded; costs are computed at query time, so history is re-priced. |
 | `usage.prices_source` | Used by the next price check (「检查更新」 / `ciallopa prices sync`). |
 | `ui.allow_reset_consume`, `ui.allow_config_write` | Next request. **File only.** |

@@ -104,11 +104,11 @@ fn quota_code(v: Option<&serde_json::Value>) -> bool {
 
 /// Temporary (per-model) limits, which Codex retries: `rate_limit_exceeded` and the per-turn
 /// capacity limit `turn_rate_limit_exceeded` ("Codex is at capacity").
-const RATE_LIMIT_CODES: [&str; 2] = [crate::errors::RATE_LIMIT_CODE, "turn_rate_limit_exceeded"];
-
 fn rate_limit_code(v: Option<&serde_json::Value>) -> Option<&'static str> {
     let code = v?.get("code")?.as_str()?.trim();
-    RATE_LIMIT_CODES.into_iter().find(|&known| known == code)
+    ciallopa_core::catalog::lookup(code)
+        .filter(|s| s.is_rate_limit)
+        .map(|s| s.code)
 }
 
 /// Return the normalized code for a structured quota or rate-limit error.

@@ -256,7 +256,6 @@ async fn env_with(write: bool, dir: Option<tempfile::TempDir>) -> Env {
     let dir = dir.unwrap_or_else(|| tempfile::tempdir().unwrap());
     let cfg = config(&up, &dir.path().join("u.db"), write, 10);
     let rec = ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap();
-    rec.load_or_create_aliaser().unwrap();
     let usage = Some(rec);
     let router = Arc::new(NoRoute::default());
     let store = Arc::new(Store::with_accounts(
@@ -356,7 +355,7 @@ impl Env {
     fn usage_calls(&self) -> usize {
         *self.mock.usage_calls.lock().unwrap()
     }
-    /// Re-open persisted state, including the production aliaser, without reusing its cache.
+    /// Re-open persisted state, without reusing the recorder.
     /// The process tests below separately exercise the actual shutdown/startup path.
     fn restart_state(&self) -> (AppState, ResetCredits) {
         let old = self.st.usage.as_ref().unwrap();
@@ -366,7 +365,6 @@ impl Env {
         )
         .unwrap();
         let rec = ciallopa_usage::Recorder::open_as(&self.st.config.load().usage, "inst").unwrap();
-        rec.load_or_create_aliaser().unwrap();
         let st = AppState {
             usage: Some(rec),
             ..self.st.clone()
@@ -570,8 +568,7 @@ async fn transport_error_recovery(fault: ConsumeFault) {
     assert_eq!(e.resets().len(), 1);
     let rec = e.st.usage.as_ref().unwrap();
     let rows = rec.reset_attempts(10).await.unwrap();
-    assert!(rows.iter().all(|r| r.account == rec.alias_account("a")));
-    assert_ne!(rows[0].account, "a", "exercise production account aliases");
+    assert!(rows.iter().all(|r| r.account == "a"));
 }
 
 #[tokio::test]
@@ -1205,7 +1202,6 @@ async fn pending_is_retried_with_the_same_id_after_restart() {
     e.rc.flush(e.st.usage.as_ref().unwrap());
     let cfg = config("127.0.0.1:1", &path.join("u.db"), true, 10);
     let rec = ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap();
-    rec.load_or_create_aliaser().unwrap();
     assert_eq!(
         rec.kv_get("reset_credits_auto_accounts")
             .unwrap()
@@ -1546,10 +1542,7 @@ level = "info"
                 .unwrap();
         assert_eq!(rows[0].status, ciallopa_usage::reset::ConsumeStatus::Done);
         assert_eq!(rows[0].key.as_deref(), Some(AUTO_LABEL));
-        assert_eq!(
-            rows[0].account,
-            e.st.usage.as_ref().unwrap().alias_account("a")
-        );
+        assert_eq!(rows[0].account, "a");
     }
 
     #[tokio::test]

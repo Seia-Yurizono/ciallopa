@@ -747,7 +747,7 @@ async fn refusals_are_stored_per_minute_and_served_by_the_usage_api() {
         let h = e.http.clone();
         async move {
             h.get(path)
-                .bearer_auth(KEY)
+                .bearer_auth(USAGE_ADMIN)
                 .send()
                 .await
                 .unwrap()

@@ -136,12 +136,43 @@ pub struct Selection {
     pub from_binding: bool,
 }
 
+/// Upstream reset timestamps can drift by up to two minutes between observations.
+pub const RESET_TOLERANCE_SECS: i64 = 120;
+
+pub fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.abs_diff(b) <= RESET_TOLERANCE_SECS as u64,
+        _ => a == b,
+    }
+}
+
+pub fn is_long_window(window_minutes: Option<i64>) -> bool {
+    window_minutes.is_some_and(|minutes| minutes > 1440)
+}
+
+#[test]
+fn quota_boundaries() {
+    assert!(same_reset(None, None));
+    assert!(!same_reset(None, Some(1)));
+    assert!(same_reset(Some(200), Some(80)));
+    assert!(!same_reset(Some(80), Some(201)));
+    assert!(!is_long_window(None));
+    assert!(!is_long_window(Some(1440)));
+    assert!(is_long_window(Some(1441)));
+}
+
 /// Quota window parsed from `x-codex-*` headers / usage_limit bodies.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub used_percent: f64,
     pub window_minutes: Option<u64>,
     pub resets_at: Option<SystemTime>,
+}
+
+impl QuotaWindow {
+    pub fn is_long(&self) -> bool {
+        is_long_window(self.window_minutes.and_then(|m| i64::try_from(m).ok()))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -160,10 +191,11 @@ impl QuotaSnapshot {
         let primary = newer.primary.filter(live);
         let secondary = newer.secondary.filter(live);
         let changes_kind = |a: &Option<QuotaWindow>, b: &Option<QuotaWindow>| {
-            a.as_ref()
-                .and_then(|w| w.window_minutes)
-                .zip(b.as_ref().and_then(|w| w.window_minutes))
-                .is_some_and(|(a, b)| (a > 1440) != (b > 1440))
+            a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| {
+                a.window_minutes.is_some()
+                    && b.window_minutes.is_some()
+                    && a.is_long() != b.is_long()
+            })
         };
         if (secondary.is_none() && changes_kind(&primary, &self.primary))
             || (primary.is_none() && changes_kind(&secondary, &self.secondary))

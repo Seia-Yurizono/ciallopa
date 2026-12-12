@@ -6,8 +6,7 @@
 //! Card expiry alone never restores quota.
 use serde::Serialize;
 
-/// Same jitter window as `quota_obs` (`RESET_TOLERANCE_S`).
-pub const RESET_TOLERANCE_S: i64 = 120;
+pub use ciallopa_core::{same_reset, RESET_TOLERANCE_SECS as RESET_TOLERANCE_S};
 
 /// Minimum drop in used % counted as a real decrease (integer percent is coarse).
 pub const DROP_PCT: f64 = 5.0;
@@ -152,14 +151,6 @@ pub struct Transition {
     /// Eligible successful local `reset_consume` (`code=reset`) near this observation.
     /// The caller must match its identity and prevent repeated attribution per window.
     pub local_card: Option<CardSource>,
-}
-
-pub fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => (x - y).abs() <= RESET_TOLERANCE_S,
-        (None, None) => true,
-        _ => false,
-    }
 }
 
 fn dropped(prev: Option<f64>, next: Option<f64>) -> bool {

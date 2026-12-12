@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as C;
 
 const KEY: &str = "sk-cpa-0123456789abcdef";
+const USAGE_ADMIN: &str = "sk-usage-admin-0123456789";
 const SOL: &str = "gpt-6.2-sol";
 const ASTRA: &str = "gpt-6.2-astra";
 const TYPO: &str = "gpt-does-not-exist";
@@ -211,7 +212,7 @@ async fn env_with(accounts: Vec<Account>, with_usage: bool) -> Env {
 
     let up_addr = serve(up).await;
     let cfg = Config::parse(&format!(
-        "api_keys = [\"{KEY}\"]\nupstream = \"http://{up_addr}/backend-api\"\n[routing]\nstrategy = \"fill-first\"\n[upstream_opts]\ncompress_requests = false\n"
+        "api_keys = [\"{KEY}\", {{label='diagnostics', key='{USAGE_ADMIN}', admin=true}}]\nupstream = \"http://{up_addr}/backend-api\"\n[routing]\nstrategy = \"fill-first\"\n[upstream_opts]\ncompress_requests = false\n"
     ))
     .unwrap();
     let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
@@ -301,7 +302,7 @@ async fn wait_records(proxy: &str, want: usize) -> Vec<Value> {
     for _ in 0..100 {
         let r: Value = http_client()
             .get(format!("http://{proxy}/usage/v1/records?limit=20"))
-            .bearer_auth(KEY)
+            .bearer_auth(USAGE_ADMIN)
             .send()
             .await
             .unwrap()
@@ -586,7 +587,7 @@ async fn record_detail(e: &Env, row: &Value) -> Value {
     let id = row["request_id"].as_str().unwrap();
     http_client()
         .get(format!("http://{}/usage/v1/records/{id}/detail", e.proxy))
-        .bearer_auth(KEY)
+        .bearer_auth(USAGE_ADMIN)
         .send()
         .await
         .unwrap()

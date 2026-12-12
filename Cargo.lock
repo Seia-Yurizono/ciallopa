@@ -345,10 +345,8 @@ version = "0.8.4"
 dependencies = [
  "arc-swap",
  "async-trait",
- "base64",
  "http",
  "httpdate",
- "rand 0.9.3",
  "regex",
  "serde",
  "serde_json",

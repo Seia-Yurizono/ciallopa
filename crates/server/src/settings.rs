@@ -344,7 +344,6 @@ impl Settings {
             );
         }
         if let (Some(u), Some(p)) = (&self.st.usage, prices) {
-            u.set_weights(eff.usage.quota_weights.clone());
             u.set_retention_days(eff.usage.retention_days);
             u.set_prices(p);
         }
@@ -454,66 +453,6 @@ impl Settings {
         self.audit(actor, action, "admin", &[c]);
     }
 
-    /// One-shot rewrite of historical `account:<raw-id>` keys to aliases. Idempotent:
-    /// skips when every `account:` key already looks like an alias (or file is absent).
-    pub fn rewrite_audit_aliases(&self) {
-        let Some(p) = &self.audit_path else {
-            return;
-        };
-        let Ok(s) = std::fs::read_to_string(p) else {
-            return;
-        };
-        if s.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        let mut out = String::with_capacity(s.len());
-        for (i, line) in s.lines().enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            let Ok(mut v) = serde_json::from_str::<Value>(line) else {
-                out.push_str(line);
-                continue;
-            };
-            let Some(arr) = v.get_mut("changes").and_then(|c| c.as_array_mut()) else {
-                out.push_str(line);
-                continue;
-            };
-            for c in arr.iter_mut() {
-                let Some(key) = c.get("key").and_then(|k| k.as_str()) else {
-                    continue;
-                };
-                let Some(rest) = key.strip_prefix("account:") else {
-                    continue;
-                };
-                if ciallopa_core::Aliaser::looks_like_alias(rest) {
-                    continue;
-                }
-                let alias = ciallopa_core::a(rest);
-                if alias != rest {
-                    c["key"] = Value::String(format!("account:{alias}"));
-                    changed = true;
-                }
-            }
-            out.push_str(&v.to_string());
-        }
-        if !changed {
-            return;
-        }
-        out.push('\n');
-        let tmp = p.with_extension("jsonl.tmp");
-        match std::fs::write(&tmp, &out).and_then(|_| std::fs::rename(&tmp, p)) {
-            Ok(()) => {
-                tracing::info!(path = %p.display(), "audit log rewritten with account aliases")
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, path = %p.display(), "audit alias rewrite failed");
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
-    }
-
     pub fn audit_tail(&self, limit: usize) -> Vec<Value> {
         let Some(p) = &self.audit_path else {
             return vec![];
@@ -600,9 +539,6 @@ impl Settings {
             tracing::info!(account = %ciallopa_core::a(id), "account removed; runtime state dropped");
             self.cleanup_account(id);
         }
-        if let Some(al) = ciallopa_core::current() {
-            al.register_many(&added);
-        }
         *lock(&self.known_accounts) = now;
         Ok((added, gone))
     }
@@ -616,9 +552,6 @@ impl Settings {
             .into_iter()
             .map(|a| a.id)
             .collect();
-        if let Some(al) = ciallopa_core::current() {
-            al.register_many(&ids);
-        }
         *lock(&self.known_accounts) = ids.into_iter().collect();
     }
 
@@ -1965,7 +1898,6 @@ mod tests {
         let src = "# top comment\nlisten = \"127.0.0.1:8317\"\n\n[routing]\n# strategy comment\nstrategy = \"round-robin\"   # inline\nsession_affinity = true\n";
         let mut ch = Map::new();
         ch.insert("routing.strategy".into(), json!("fill-first"));
-        ch.insert("usage.quota_weights.output".into(), json!(3.5));
         let out = patch_document(src, &ch).unwrap();
         assert!(out.contains("# top comment"));
         assert!(out.contains("# strategy comment"));
@@ -1978,7 +1910,6 @@ mod tests {
             c.routing.strategy,
             ciallopa_core::config::Strategy::FillFirst
         );
-        assert_eq!(c.usage.quota_weights.output, 3.5);
         // not editable / wrong type
         let mut bad = Map::new();
         bad.insert("listen".into(), json!("0.0.0.0:1"));

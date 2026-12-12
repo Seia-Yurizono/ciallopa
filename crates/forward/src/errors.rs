@@ -90,7 +90,7 @@ impl Attempts {
 
 pub(crate) fn attempt(account: &str, kind: &'static str) -> Attempt {
     Attempt {
-        account: ciallopa_core::a(account),
+        account: account.to_owned(),
         t_ms: 0,
         kind,
         status: None,

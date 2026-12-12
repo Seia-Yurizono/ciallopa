@@ -2,7 +2,7 @@
 // Settings view text. View strings are [中文, English] pairs (split into the two dictionaries below,
 // so both languages always have the same keys). SCHEMA_EN gives every config key an English title,
 // a one-line summary and, where the server help is long, a longer note behind ⓘ. Chinese uses the
-// server's desc / help (desc without its unit suffix; long help collapses to its first clause).
+// server's desc / help (long help collapses to its first clause).
 const SettingsText = (() => {
   const plural = (one, many) => v => (Number(v.n) === 1 ? one : many).replace("{n}", v.n);
   const PAIRS = {
@@ -521,14 +521,6 @@ const SettingsText = (() => {
     "usage.queue_size": ["Write queue length", "Records buffered for the writer; new records are dropped when full"],
     "usage.batch_size": ["Rows per batch", "Max records per database transaction"],
     "usage.flush_ms": ["Max write wait", "Write a partial batch after at most this long"],
-    "usage.quota_weights.input": ["Quota weight: uncached input",
-      "Weight of an uncached input Token when estimating Tokens per 1% of quota. Legacy API fields only (kept for compatibility)"],
-    "usage.quota_weights.cached": ["Quota weight: cached input",
-      "Weight of a cached input Token. Legacy API fields only (kept for compatibility)"],
-    "usage.quota_weights.output": ["Quota weight: output",
-      "Weight of an output Token (reasoning included). Legacy API fields only (kept for compatibility)"],
-    "usage.quota_weights.min_delta_pct": ["Quota estimate min change",
-      "No estimate while the used ratio changed less than this. Legacy API fields only (kept for compatibility)"],
     "usage.prices": ["Price table file", "Reloaded when its content changes"],
     "usage.prices_source": ["Price data source", "Downloaded from here on Check for updates; empty = never"],
     "ui.enabled": ["Management UI", "Off disables every page under /ui"],
@@ -562,22 +554,13 @@ const SettingsText = (() => {
   };
 
   const en = () => I18n.lang() === "en";
-  const UNIT_SUFFIX = /（(秒|分钟|毫秒|MiB|次|%)）$/;
-  const UNIT_TOKEN = {"秒": "s", "分钟": "min", "毫秒": "ms", "MiB": "MiB", "次": "times", "%": "pct"};
-  const UNIT_KEY = {"usage.retention_days": "days", "max_inflight_requests": "count", "ws_max_connections": "count"};
-
-  // Unit token of a key (s, min, ms, MiB, times, pct, days, count) or "".
-  function unitToken(f) {
-    if (UNIT_KEY[f.key]) return UNIT_KEY[f.key];
-    const m = UNIT_SUFFIX.exec(f.desc || "");
-    return m ? UNIT_TOKEN[m[1]] : "";
-  }
+  const unitToken = f => f.unit || "";
   const unit = f => {
     const u = unitToken(f);
     return u ? I18n.t("settings.unit." + u) : "";
   };
 
-  const title = f => (en() && SCHEMA_EN[f.key] ? SCHEMA_EN[f.key][0] : String(f.desc || f.key).replace(UNIT_SUFFIX, ""));
+  const title = f => (en() && SCHEMA_EN[f.key] ? SCHEMA_EN[f.key][0] : String(f.desc || f.key));
 
   // First clause of a long Chinese help text ("；" or "。"), so the row stays one line.
   function firstClause(s) {

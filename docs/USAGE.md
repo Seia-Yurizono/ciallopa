@@ -133,10 +133,8 @@ A rate limit (`rate_limit_exceeded`, the per-turn capacity limit `turn_rate_limi
 that account; only quota codes cool the whole account. Request-side codes (see `request`
 below) never count against the account.
 
-Every recorded code is listed once in `crates/forward/src/codes.rs` (local codes, upstream
-codes the panel explains, legacy codes). The panel shows the English code as the primary text
-with its Chinese label beside it (row, detail and group lists); a test keeps the labels and that
-list 1:1, so an unknown upstream code is shown verbatim without a label.
+`crates/core/src/catalog.rs` defines the known gateway, upstream and legacy error codes,
+their labels, descriptions and classification flags. Unknown upstream codes pass through verbatim.
 
 ### Failure classes
 Every failure (status ≥ 400 or an error code, except cancellations and unknown outcomes) has
@@ -583,16 +581,19 @@ from the moment of a refusal:
 | client disconnects mid-stream | dropping the downstream Body cancels its producer, including while the upstream is silent; before a terminal event it records `client_closed` (source `client`), after it the completed result is retained |
 
 ## API (behind the same client key)
-Scope filters: `account=`, `model=`, `key=<label>`, `instance=`. `account` remains an exact,
-case-sensitive account match: a live account id or its `acct_…` alias. `model`, key **label**
+Scope filters include `account=`, `model=`, `key=<label>` and `instance=`.
+The account match is exact and case-sensitive. `model`, key **label**
 (not the secret key), and `instance` match literal substrings after Unicode lowercase
 conversion, like the dashboard suggestions (`toLowerCase().includes()`). All supplied conditions are ANDed. Selecting a complete name
 still means contains: `model=gpt-5.6-terra` also matches `gpt-5.6-terra-plus`.
 
-Account ids in usage answers (records, record metadata and detail attempts, summary groups,
-quota and quota history) are revealed to admin keys only: an admin key gets the live account
-id, any other key gets the stored `acct_…` alias (no email), and may pass that alias back as
-`account=`.
+The usage database and session affinity file store account IDs as supplied, which can include
+email addresses. Protect these files and their backups. `log.redact_emails` controls log output.
+Earlier rows and checkpoints stored under aliases stay separate from the current account IDs.
+
+Admin keys see the stored account ID. For other keys, the server returns `acct_` followed by
+the first eight hexadecimal digits of the account ID's SHA-256 digest. Those keys may filter
+by the masked ID of a configured account. Raw or unknown IDs return HTTP 400.
 
 The same scope applies to records/counts, summary totals/groups/trend buckets, and key/instance
 refusal totals/rows/buckets. Occupancy history uses the same instance matching; account/model
@@ -795,9 +796,10 @@ Each account has a separate estimate for each window (primary / secondary).
    span. Report capacity as the larger of `100 × slope` and `U`, with no upper bound.
    If fewer than 5 points or no positive cost remain, show only a positive usage floor
    when available.
-6. The older weighted-token fields (`capacity_tokens`, …) still use
-   `[usage.quota_weights]` for compatibility. A past reset gives `window_reset`
-   and an absent window gives `no_window`.
+6. The older weighted-token fields (`capacity_tokens`, …) use fixed weights of 1 for
+   uncached input, 0.1 for cached input and 4 for output. The minimum change is 5 percentage
+   points. The loader ignores old `[usage.quota_weights]` tables. A past reset gives
+   `window_reset` and an absent window gives `no_window`.
 
 When a window resets, the event and the just-closed cycle's estimate are written in the
 same SQLite transaction as the triggering `quota_obs` row (no extra writes on the hot
@@ -866,9 +868,7 @@ Rows older than the usage retention period (default 90 days) are purged with the
 rest of the log.
 
 `GET /usage/v1/quota/history?days=30` (optional `account=<id>`, or `from`/`to` ms; `days`
-default 30, max 90) returns `{from_ms, to_ms, accounts:[{account, events, cycles}]}`. Account
-ids in the result are the live ids for an admin key (also for history recorded under an older
-alias); other keys get the `acct_…` alias, the same one `/usage/v1/quota` returns them. The
+default 30, max 90) returns `{from_ms, to_ms, accounts:[{account, events, cycles}]}`. The
 accounts page reads it once for all accounts (no `account`, at most once a minute, again after
 a card is used) and draws each row's 30-day sparkline from it (the long window only, 周 on plus and
 pro: step line and a hollow dot per reset). Expanding a row shows 「额度周期 · 30 天」 for one window
@@ -927,9 +927,6 @@ plan with a single window (Pro: weekly only; free: 30 days) sends it as primary.
 groups windows by `window_minutes` (300 → 5h, 10080 → 周), so a Pro account shows only a weekly
 bar and chart (no 周 | 5h toggle), and the overview's pooled 5h bar leaves it out (each bar shows how
 many accounts it covers; accounts with no quota yet stay in as dashed unknowns).
-
-Weights for the legacy token estimate (defaults: input 1, cached 0.1, output 4) remain in
-`[usage.quota_weights]`.
 
 ## Cost (notional)
 **For subscription (ChatGPT plan) traffic the cost is notional**: what the same tokens would
@@ -1076,12 +1073,6 @@ retention_days = 90                 # 0 = keep forever
 queue_size = 8192                   # in-memory records between proxy and writer
 batch_size = 256                    # rows per transaction (≈97% of max throughput)
 flush_ms = 50                       # max wait before committing a partial batch
-
-[usage.quota_weights]
-input = 1.0                         # uncached input
-cached = 0.1
-output = 4.0                        # output incl. reasoning
-min_delta_pct = 5.0                 # below → "insufficient_data"
 ```
 `[usage] prices = "~/.ciallopa/prices.toml"` — price table; `prices_source = "<url>"` — dataset
 for price updates (empty = updates off). Both apply without a restart (see "Cost").
@@ -1216,7 +1207,7 @@ restart, from the consume log). Switches are stored in the usage DB (debounced 2
 shutdown); the row shows 「下次自动使用 HH:MM」. Several instances sharing one account are not
 coordinated. Recovery and race tests: `crates/server/tests/it/auto_reset.rs`.
 
-Recovery reads each account's recent history using its persisted account alias, independently
+Recovery reads each account's recent history using its account ID, independently
 of the page's last-20 / global-500 display limits. Automatic attempts persist the known card
 expiry before sending, and retain it across retries and restarts. If upstream removes the
 card, that saved expiry still schedules cleanup. An automatic pending card whose expiry is

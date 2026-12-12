@@ -96,11 +96,9 @@ fn read_snapshot_keeps_labels_and_rows_together_during_write() {
             .count,
         0
     );
-    assert!(
-        crate::quota::quota(&reader, &QuotaWeights::default(), &prices, now)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(crate::quota::quota(&reader, &prices, now)
+        .unwrap()
+        .is_empty());
     drop(reader);
 
     let fresh = crate::schema::open_ro(r.path()).unwrap();
@@ -116,12 +114,7 @@ fn read_snapshot_keeps_labels_and_rows_together_during_write() {
             .count,
         1
     );
-    assert_eq!(
-        crate::quota::quota(&fresh, &QuotaWeights::default(), &prices, now)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(crate::quota::quota(&fresh, &prices, now).unwrap().len(), 1);
     drop(fresh);
     r.shutdown();
 }
@@ -237,7 +230,7 @@ async fn thread_filter_resolves_fragments_counts_and_uses_index() {
         r.resolve_thread("aaaa%111".into()).await.unwrap(),
         ThreadMatch::None
     );
-    // A label that is not a thread (an account alias) is not a session.
+    // A label that is not a thread (an account id) is not a session.
     let acct = r
         .recent(RecentQuery {
             limit: 1,
@@ -622,7 +615,10 @@ fn stream_error_codes_classify_by_meaning() {
         failure_class(200, Some("invalid_request_error"), Some("stream"), None),
         "request"
     );
-    for e in LIFECYCLE_ERRORS {
+    for e in [
+        "websocket_connection_limit_reached",
+        "previous_response_not_found",
+    ] {
         let l = c(e);
         assert_eq!(
             (l.outcome, l.cause),

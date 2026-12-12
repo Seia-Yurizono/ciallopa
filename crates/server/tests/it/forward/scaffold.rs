@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const KEY: &str = "sk-cpa-0123456789abcdef";
+pub(super) const USAGE_ADMIN: &str = "sk-usage-admin-0123456789";
 
 /// Capture structured diagnostic fields without global subscriber state or new test deps.
 #[derive(Clone, Default)]
@@ -1304,7 +1305,7 @@ pub(super) async fn env_inner(
         *slot = Some(t);
     }
     let cfg = Config::parse(&format!(
-        "api_keys = [\"{KEY}\"]\nupstream = \"http://{up_addr}/backend-api\"\n[upstream_opts]\nstream_idle_timeout_secs = {idle}\n{extra}"
+        "api_keys = [\"{KEY}\", {{label='diagnostics', key='{USAGE_ADMIN}', admin=true}}]\nupstream = \"http://{up_addr}/backend-api\"\n[upstream_opts]\nstream_idle_timeout_secs = {idle}\n{extra}"
     ))
     .unwrap();
     let rec = Arc::new(Rec::default());
@@ -1448,7 +1449,7 @@ pub(super) async fn usage_rows(e: &Env) -> Vec<serde_json::Value> {
         let r = e
             .http
             .get(format!("http://{}/usage/v1/records?limit=50", e.proxy))
-            .bearer_auth(KEY)
+            .bearer_auth(USAGE_ADMIN)
             .send()
             .await
             .unwrap();
@@ -1478,7 +1479,7 @@ pub(super) async fn detail_of(e: &Env, id: &str, auth: bool) -> reqwest::Respons
     let r = e
         .http
         .get(format!("http://{}/usage/v1/records/{id}/detail", e.proxy));
-    let r = if auth { r.bearer_auth(KEY) } else { r };
+    let r = if auth { r.bearer_auth(USAGE_ADMIN) } else { r };
     r.send().await.unwrap()
 }
 

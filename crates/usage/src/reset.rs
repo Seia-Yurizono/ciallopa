@@ -142,7 +142,7 @@ impl Recorder {
     /// Latest recent `pending` attempt of `account` (any credit): while one exists, every
     /// consume on the account must retry exactly that attempt (same id and credit).
     pub async fn reset_pending(&self, account: &str) -> Result<Option<ConsumeAttempt>, UsageError> {
-        let account = self.alias_account(account);
+        let account = account.to_owned();
         self.read(move |conn| Ok(conn.prepare_cached(&format!(
             "SELECT {COLS} FROM reset_consume WHERE account=?1 AND status='pending' AND started_ms>=?2 ORDER BY id DESC LIMIT 1"
         ))?.query_row(params![account, now_ms() - PENDING_REUSE_MS], row).optional()?)).await
@@ -160,7 +160,7 @@ impl Recorder {
     ) -> Result<i64, UsageError> {
         let p = self.path.clone();
         let v = (
-            self.alias_account(account),
+            account.to_owned(),
             credit.map(|c| c.id.to_string()),
             redeem_request_id.to_string(),
             key.map(str::to_string),
@@ -203,12 +203,12 @@ impl Recorder {
 
     /// Account-scoped recovery history, newest first. Automatic use starts at most 24 h
     /// before expiry, so older rows cannot affect an unexpired card's retry budget.
-    /// This is independent of the global page's display limit and keeps stored aliases.
+    /// This is independent of the global page's display limit.
     pub async fn reset_recent_attempts(
         &self,
         account: &str,
     ) -> Result<Vec<ConsumeAttempt>, UsageError> {
-        let a = self.alias_account(account);
+        let a = account.to_owned();
         self.read(move |conn| {
             let mut st = conn.prepare_cached(&format!(
                 "SELECT {COLS} FROM reset_consume WHERE account=?1 AND started_ms>=?2 ORDER BY id DESC"
@@ -247,7 +247,6 @@ mod tests {
         };
         let expires = now_ms() + 600_000;
         let rec = Recorder::open_as(&cfg, "i1").unwrap();
-        rec.load_or_create_aliaser().unwrap();
         rec.reset_begin(
             "a",
             Some(CreditRef {
@@ -264,7 +263,6 @@ mod tests {
         rec.shutdown();
         drop(rec);
         let rec = Recorder::open_as(&cfg, "i1").unwrap();
-        rec.load_or_create_aliaser().unwrap();
         let pending = rec.reset_pending("a").await.unwrap().unwrap();
         assert_eq!(pending.redeem_request_id, "rid");
         assert_eq!(pending.credit_expires_ms, Some(expires));
@@ -280,7 +278,6 @@ mod tests {
             ..Default::default()
         };
         let r = Recorder::open_as(&cfg, "i1").unwrap();
-        r.load_or_create_aliaser().unwrap();
         assert!(r.reset_pending("a").await.unwrap().is_none());
         let id = r
             .reset_begin("a", None, "rid-1", Some("k"), "i1", now_ms())
@@ -288,7 +285,7 @@ mod tests {
             .unwrap();
         let p = r.reset_pending("a").await.unwrap().unwrap();
         assert_eq!(p.redeem_request_id, "rid-1");
-        assert_eq!(p.account, r.alias_account("a"));
+        assert_eq!(p.account, "a");
         // Account-wide: a card-level attempt must see the account-level pending one.
         assert!(r.reset_pending("a").await.unwrap().is_some());
         assert!(r.reset_pending("b").await.unwrap().is_none());

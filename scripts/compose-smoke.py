@@ -282,12 +282,7 @@ class MockProxy(BaseHTTPRequestHandler):
 
 
 def shutdown_records(database, models, reference_request_id, force):
-    """Check persisted rows against the fixture request already verified by the admin API.
-
-    Admin responses reveal live account IDs, but schema v12+ stores aliases. Read the
-    reference row from the same database instead of assuming its account label is raw,
-    accepting any alias, or reimplementing the application's keyed alias algorithm.
-    """
+    """Verify the reference and shutdown rows all use the live fixture account ID."""
     with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
         db.row_factory = sqlite3.Row
         reference = db.execute('''
@@ -296,8 +291,7 @@ def shutdown_records(database, models, reference_request_id, force):
             WHERE printf('%016x', r.id)=?''', (reference_request_id,)).fetchone()
         require(reference is not None, 'fixture reference request missing from usage database')
         account = reference['account']
-        require(isinstance(account, str) and re.fullmatch(r'acct_[0-9a-f]{8}(?:-[0-9]+)?', account),
-                'fixture account was not stored as an alias')
+        require(account == 'fixture', 'fixture account ID was not persisted')
         rows = [dict(row) for row in db.execute('''
             SELECT printf('%016x', r.id) AS request_id, m.name AS model,
                    a.name AS account, r.transport, r.status, e.name AS error,

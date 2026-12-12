@@ -194,11 +194,7 @@ function schemaFromRust() {
   return {keys, choices};
 }
 
-test('English quota weights say they only feed legacy API fields; ui.enabled names the whole /ui', () => {
-  for (const k of ['input', 'cached', 'output', 'min_delta_pct']) {
-    const [label, desc] = T.SCHEMA_EN['usage.quota_weights.' + k];
-    assert.ok(label && /legacy API fields only \(kept for compatibility\)/i.test(desc), k + ': ' + desc);
-  }
+test('ui.enabled names the whole /ui', () => {
   assert.match(T.SCHEMA_EN['ui.enabled'][1], /every page under \/ui/);
 });
 
@@ -240,18 +236,18 @@ test('Chinese summaries collapse long server help to its first clause; English u
   I18n.setLang('zh', {persist: false});
   assert.equal(T.summary(f), '同时转发的 HTTP 请求与进行中的 WebSocket turn 合计上限');
   assert.equal(T.details(f), f.help);
-  assert.equal(T.title({key: 'x', desc: '请求体上限（MiB）'}), '请求体上限');
-  assert.equal(T.unit({key: 'x', desc: '停止等待（秒）'}), '秒');
+  assert.equal(T.title({key: 'x', desc: '请求体上限', unit: 'MiB'}), '请求体上限');
+  assert.equal(T.unit({key: 'x', desc: '停止等待', unit: 's'}), '秒');
   I18n.setLang('en', {persist: false});
   assert.equal(T.title(f), 'Concurrency limit');
-  assert.equal(T.unit({key: 'x', desc: '停止等待（秒）'}), 's');
+  assert.equal(T.unit({key: 'x', desc: '停止等待', unit: 's'}), 's');
   assert.equal(T.title({key: 'not.in.dictionary', desc: '服务端文本'}), '服务端文本', 'falls back to the server text');
   assert.ok(T.searchText(f).includes('concurrency') && T.searchText(f).includes('并发'), 'search matches both languages');
   I18n.setLang('zh', {persist: false});
 });
 
 test('server range errors are localised and mapped to their key', () => {
-  const schema = [{key: 'max_body_mb', desc: '请求体上限（MiB）'}];
+  const schema = [{key: 'max_body_mb', desc: '请求体上限', unit: 'MiB'}];
   const [e] = M.parseErrors([{message: 'invalid: max_body_mb must be in 1..=4096'}], schema);
   assert.equal(e.key, 'max_body_mb');
   assert.equal(e.message, '需要在 1 到 4096 之间');
@@ -293,7 +289,7 @@ function harness() {
   h.count = type => h.events.filter(e => e[0] === type).length;
   return h;
 }
-const intField = {key: 'timeout', kind: 'int', desc: '超时（秒）'};
+const intField = {key: 'timeout', kind: 'int', desc: '超时', unit: 's'};
 
 test('raw invalid drafts survive refreshes; an external change makes every value a draft', async () => {
   const h = harness();
@@ -372,7 +368,7 @@ test('validation errors are reported per key without opening the review', async 
   h.draft.edits = {max_body_mb: 99999};
   h.draft.changed();
   h.handler = async () => ({j: {ok: false, version: 'v1', errors: [{message: 'invalid: max_body_mb must be in 1..=4096'}], diff: []}});
-  h.draft.base.schema = [{key: 'max_body_mb', desc: '请求体上限（MiB）'}];
+  h.draft.base.schema = [{key: 'max_body_mb', desc: '请求体上限', unit: 'MiB'}];
   await h.ctl.review();
   assert.equal(h.count('review'), 0);
   assert.equal(h.last('errors')[1][0].key, 'max_body_mb');
@@ -508,8 +504,8 @@ test('immediate switches write one key against the newest version, then re-read'
 // ---------- controls ----------
 test('refresh ranges: on fills 5–10, min > max and 1–60 are errors, off writes 0 to the shortest only', () => {
   const draft = M.createDraft({identity: () => 'x'});
-  const F = {key: 'ui.quota_refresh_mins', kind: 'int', desc: '额度自动刷新间隔（分钟）'};
-  const FX = {key: 'ui.quota_refresh_max_mins', kind: 'int', desc: '额度自动刷新最长间隔（分钟）'};
+  const F = {key: 'ui.quota_refresh_mins', kind: 'int', desc: '额度自动刷新间隔', unit: 'min'};
+  const FX = {key: 'ui.quota_refresh_max_mins', kind: 'int', desc: '额度自动刷新最长间隔', unit: 'min'};
   let rz, sw, a, b, st, fe;
   const mk = (v, vx) => {
     draft.edits = {};

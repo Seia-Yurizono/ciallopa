@@ -601,7 +601,7 @@ async fn usage_key_label_instance_and_quota_api() {
         let h = e.http.clone();
         async move {
             h.get(path)
-                .bearer_auth(KEY)
+                .bearer_auth(USAGE_ADMIN)
                 .send()
                 .await
                 .unwrap()
