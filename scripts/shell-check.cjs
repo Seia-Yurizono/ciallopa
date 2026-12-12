@@ -559,6 +559,72 @@ test('API Keys is a first-class view: sidebar link, g k, active state, old setti
   assert.deepEqual(c.mounts, ['keys'], 'settings never mounts for #keys; the keys view stays mounted');
 });
 
+test('Core.matchTokens & highlight: ranking, multi-token AND, fuzzy subsequence, CSP-safe <mark>', () => {
+  const c = sandbox();
+  const {matchTokens, highlight} = c.Core;
+  const score = (q, f) => {
+    const m = matchTokens(q, f);
+    return m ? m.score : Infinity;
+  };
+  assert.ok(score('gpt-5', 'gpt-5') < score('gpt-5', 'gpt-5-mini'), 'exact beats prefix');
+  assert.ok(score('mini', 'gpt-5-mini') < score('mini', 'administer'), 'boundary beats mid-word');
+  assert.ok(score('g5m', 'gpt-5-mini') < Infinity, 'ordered subsequence matches short id');
+  assert.equal(matchTokens('g5m', [{text: 'gpt-5-mini', fuzzy: false}]), null, 'fuzzy:false disables subsequence');
+  assert.ok(matchTokens('alice corp', ['acc-1', 'alice@corp.test']), 'multi-token AND across fields');
+  assert.equal(matchTokens('alice missing', ['acc-1', 'alice@corp.test']), null, 'missing token fails');
+  // highlight builds text + <mark> nodes (never innerHTML)
+  const m = matchTokens('mini', 'gpt-5-mini');
+  const d = makeDom();
+  const c2 = loadScripts({document: d, localStorage: storage(), sessionStorage: storage(), navigator: {language: 'zh-CN'}, Intl});
+  const nodes = c2.Core.highlight('gpt-5-mini', m.ranges[0]);
+  assert.equal(nodes[0], 'gpt-5-');
+  assert.equal(nodes[1].tagName, 'MARK');
+  assert.equal(nodes[1].textContent, 'mini');
+});
+
+test('UI.combobox: ARIA, keyboard, IME guard, Esc layering, strict mode and scope filter sheet', async () => {
+  const c = started('/ui/requests');
+  c.fetch = async url => {
+    if (String(url).includes('/usage/v1/scope-values')) {
+      return json(200, {model: [{value: 'gpt-5-mini', count: 42}, {value: 'claude-opus', count: 5}], key: [], instance: []});
+    }
+    if (String(url).includes('/usage/v1/quota')) {
+      return json(200, {accounts: [{account: 'acc-1', email: 'alice@example.com'}, {account: 'acc-2', email: 'bob@example.com'}]});
+    }
+    return json(200, {});
+  };
+  await c.Shell.refreshStatus();
+  const picked = [];
+  const cb = c.UI.combobox({
+    strict: false,
+    items: [{value: 'gpt-5-mini', label: 'gpt-5-mini'}, {value: 'gpt-5', label: 'gpt-5'}],
+    onPick: it => picked.push(it.value),
+  });
+  c.doc.body.appendChild(cb.el);
+  assert.equal(cb.input.getAttribute('role'), 'combobox');
+  assert.equal(cb.input.getAttribute('aria-expanded'), 'false');
+  cb.input.dispatch('focus');
+  assert.equal(cb.input.getAttribute('aria-expanded'), 'true');
+  cb.input.value = 'g5m';
+  cb.input.dispatch('input');
+  assert.equal(cb.list.querySelectorAll('[role="option"]').length, 1, 'fuzzy matches gpt-5-mini');
+  // IME composing ignores Enter
+  cb.input.dispatch('keydown', {key: 'ArrowDown'});
+  assert.ok(cb.input.getAttribute('aria-activedescendant'));
+  cb.input.dispatch('keydown', {key: 'Enter', isComposing: true});
+  assert.deepEqual(picked, [], 'IME Enter does not commit');
+  cb.input.dispatch('keydown', {key: 'Enter'});
+  assert.deepEqual(picked, ['gpt-5-mini'], 'Enter picks highlighted option');
+  assert.equal(cb.isOpen(), false, 'list closes after pick');
+  // Esc closes open list first without bubbling
+  cb.open();
+  const esc = cb.input.dispatch('keydown', {key: 'Escape'});
+  assert.equal(cb.isOpen(), false);
+  assert.equal(esc.stopped, true, 'Esc consumed by open combobox');
+  // scope filter sheet uses comboboxes (no datalist, no native select)
+  assert.equal(read('ui/js/shell.js').includes('datalist'), false, 'no native datalist in shell.js');
+});
+
 (async () => {
   let failed = 0;
   for (const {name, fn} of tests) {

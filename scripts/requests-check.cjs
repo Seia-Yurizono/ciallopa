@@ -204,6 +204,11 @@ test('filter coupling: groups, outcome, failure class and session', () => {
   assert.equal(prefixed.kind, 'record');
   assert.equal(prefixed.id, '1a1e540ee3300001');
   assert.equal(m.parseSearch('cp-1a1e540ee33000').kind, 'thread');
+  assert.deepEqual(JSON.parse(JSON.stringify(m.parseSearch('…ffff0001'))), {kind: 'thread', value: 'ffff0001'}, 'short tail prefix accepted');
+  assert.deepEqual(JSON.parse(JSON.stringify(m.parseSearch('...ffff0001'))), {kind: 'thread', value: 'ffff0001'});
+  const errs = m.errorCodes([{group: {error: 'usage_limit'}, count: 5}, {group: {error: 'rate_limit'}, count: 12}],
+    [{error: 'proxy_timeout', outcome: 'failed', status: 502}]);
+  assert.deepEqual(Array.from(errs, e => e.value), ['rate_limit', 'usage_limit', 'proxy_timeout']);
 });
 
 test('row classification, next steps and conclusions come from backend fields only', () => {
@@ -542,6 +547,30 @@ test('an API Keys blocked-count link lists prewarm key_account_cap rows without 
   assert.match(chip.textContent, /含预热/);
   assert.equal(new URLSearchParams(c.loc.search).get('fprewarm'), '1', 'the URL keeps it');
   assert.equal(c.Shell.scope.get().prewarm, false);
+});
+
+test('histogram requests group=error and toolbar search resolves models / error codes before session fallback', async () => {
+  const c = sandbox();
+  const ctx = mountView(c);
+  await tick();
+  const sum = ctx.open('/usage/v1/summary');
+  assert.equal(sum.url.searchParams.get('group'), 'error', 'histogram reuses summary with group=error');
+  sum.ok({summary: {buckets: [], groups: [{group: {error: 'usage_limit'}, count: 7}, {group: {error: 'proxy_timeout'}, count: 2}]}});
+  ctx.open('/usage/v1/records?').ok({records: [rec('0000000000000001')], total: 1, next_before_id: null});
+  ctx.open('/usage/v1/records/counts').ok({all: 1, error: 0, upstream: 0, unfinished: 0, refused: 0, causes: {}});
+  await tick();
+  // typing an error code (>= 8 chars) filters by error code instead of misclassifying as session
+  const input = c.document.body.querySelector('[data-search]');
+  input.value = 'usage_limit';
+  input.closest('form').dispatch('submit');
+  await tick();
+  assert.equal(S(c).st.f.fcode, 'usage_limit', 'known error code applies fcode');
+  assert.equal(S(c).st.f.fthread, '', 'not misclassified as session');
+  // pasting short session tail with leading ellipsis still filters session
+  input.value = '…ffff0001';
+  input.closest('form').dispatch('submit');
+  await tick();
+  assert.equal(S(c).st.f.fthread, 'ffff0001');
 });
 
 test('view sources follow the CSP rules', () => {

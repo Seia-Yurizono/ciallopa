@@ -367,6 +367,106 @@ const Core = (() => {
 
   const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
+  // ---------- search matching & highlighting ----------
+  // Multi-token (whitespace AND) matcher over one or more fields (string or {text, fuzzy?}).
+  // Ranking per token: exact (0) < prefix (10) < boundary substring (20) < substring (30) <
+  // ordered subsequence on short identifiers (50). Returns {score, ranges} or null.
+  const SEP_RE = /[-_./@ :()]/;
+  function mergeSpans(spans) {
+    if (spans.length <= 1) return spans;
+    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const out = [spans[0].slice()];
+    for (let i = 1; i < spans.length; i++) {
+      const prev = out[out.length - 1], cur = spans[i];
+      if (cur[0] <= prev[1]) prev[1] = Math.max(prev[1], cur[1]);
+      else out.push(cur.slice());
+    }
+    return out;
+  }
+
+  function matchField(lc, tok, allowFuzzy) {
+    if (!lc) return null;
+    if (lc === tok) return {score: 0, spans: [[0, lc.length]]};
+    if (lc.startsWith(tok)) return {score: 10, spans: [[0, tok.length]]};
+    let idx = lc.indexOf(tok), bestBoundary = -1;
+    while (idx >= 0) {
+      if (idx === 0 || SEP_RE.test(lc[idx - 1])) {
+        bestBoundary = idx;
+        break;
+      }
+      idx = lc.indexOf(tok, idx + 1);
+    }
+    if (bestBoundary >= 0) return {score: 20 + bestBoundary * 0.01, spans: [[bestBoundary, bestBoundary + tok.length]]};
+    const sub = lc.indexOf(tok);
+    if (sub >= 0) return {score: 30 + sub * 0.01, spans: [[sub, sub + tok.length]]};
+    if (!allowFuzzy || tok.length < 2 || lc.length > 96) return null;
+    const pos = [];
+    let from = 0;
+    for (let i = 0; i < tok.length; i++) {
+      const ch = tok[i];
+      let found = -1, p = lc.indexOf(ch, from);
+      while (p >= 0) {
+        if (found < 0) found = p;
+        if (p === from || p === 0 || SEP_RE.test(lc[p - 1])) {
+          found = p;
+          break;
+        }
+        p = lc.indexOf(ch, p + 1);
+      }
+      if (found < 0) return null;
+      pos.push(found);
+      from = found + 1;
+    }
+    const spanLen = pos[pos.length - 1] - pos[0] + 1;
+    if (spanLen > Math.max(tok.length * 4, 24)) return null;
+    const spans = mergeSpans(pos.map(p => [p, p + 1]));
+    return {score: 50 + (spanLen - tok.length) * 0.25 + pos[0] * 0.01, spans};
+  }
+
+  function matchTokens(query, fields) {
+    const tokens = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const list = (Array.isArray(fields) ? fields : [fields]).map(f => {
+      if (f && typeof f === "object") {
+        const s = String(f.text ?? "");
+        return {lc: s.toLowerCase(), fuzzy: f.fuzzy !== false};
+      }
+      const s = String(f ?? "");
+      return {lc: s.toLowerCase(), fuzzy: true};
+    });
+    if (!tokens.length) return {score: 0, ranges: list.map(() => [])};
+    const ranges = list.map(() => []);
+    let score = 0;
+    for (const tok of tokens) {
+      let best = null, bestFi = -1, bestScore = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const m = matchField(list[i].lc, tok, list[i].fuzzy);
+        if (m && m.score + i * 2 < bestScore) {
+          best = m;
+          bestFi = i;
+          bestScore = m.score + i * 2;
+        }
+      }
+      if (!best) return null;
+      score += bestScore;
+      ranges[bestFi].push(...best.spans);
+    }
+    return {score, ranges: ranges.map(mergeSpans)};
+  }
+
+  function highlight(text, ranges) {
+    const s = String(text ?? "");
+    if (!ranges || !ranges.length) return [s];
+    const out = [];
+    let at = 0;
+    for (const [a, b] of ranges) {
+      if (a > at) out.push(s.slice(at, a));
+      if (b > a) out.push(h("mark", "hl-mark", s.slice(a, b)));
+      at = Math.max(at, b);
+    }
+    if (at < s.length) out.push(s.slice(at));
+    return out;
+  }
+
   function init() {
     document.addEventListener("focusin", e => {
       const t = e.target.closest && e.target.closest("[data-fk]");
@@ -389,5 +489,5 @@ const Core = (() => {
   }
 
   return {$, $$, byId, h, svg, add, clear, fill, local, session, fmt, nf, isNum, keyed, steady, refocus, debounce, copy,
-    clamp, tickCountdowns, init};
+    clamp, matchTokens, highlight, tickCountdowns, init};
 })();

@@ -11,8 +11,12 @@ const KeysText = (() => {
     "apikeys.adminTip": ["admin = true：可使用管理接口", "admin = true: can use the management API"],
     "apikeys.current": ["当前", "This session"],
     "apikeys.currentTip": ["本页正在使用的 Key", "The key this page is signed in with"],
+    "apikeys.keys.find": ["筛选 API Key 列表", "Filter the key list"],
     "apikeys.keys.move": ["在 Key 列表中下移 / 上移一行", "Move down / up the key list"],
     "apikeys.keys.open": ["打开当前行的 Key 详情", "Open the current key's details"],
+    "apikeys.find.label": ["筛选 API Key", "Filter API Keys"],
+    "apikeys.find.ph": ["按标签筛选", "Filter by label"],
+    "apikeys.find.none": ["没有匹配的 API Key。", "No matching API Keys."],
 
     // read state
     "apikeys.err.read": ["读取 API Key 失败", "Could not read API Keys"],

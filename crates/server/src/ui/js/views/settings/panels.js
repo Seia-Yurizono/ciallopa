@@ -17,17 +17,30 @@ const SettingsPanels = (() => {
   // ---------- prices ----------
   function prices(env) {
     const {ctx} = env;
-    let st = null, filter = "all";
+    let st = null, filter = "all", query = "";
     const info = h("div", "st-pr-info");
     const note = h("div", "st-pr-note");
     const check = UI.button(t("settings.pr.check"), {kind: "primary", attrs: {"data-fk": "pcheck"}});
     const status = h("div", "card st-pr-status", h("div", "st-pr-line", info, check), note);
     const seg = h("div", "st-pr-filter");
+    const find = UI.searchField({
+      dataSearch: false,
+      className: "st-pr-find-box",
+      placeholder: t("settings.pr.findPh"),
+      ariaLabel: t("settings.pr.findPh"),
+      onInput: v => {
+        query = v.trim();
+        if (st) renderModels(st);
+      },
+    });
+    const findCount = h("span", "small muted num hide");
+    const findBar = h("div", "st-pr-find hide", find.el, findCount);
     const list = h("div", {class: "st-pr-list", role: "list"});
+    const none = h("div", "st-pr-none muted hide", t("settings.pr.findNone"));
     const models = h("div", "st-sub st-pr-models hide",
       h("div", "st-sub-head", h("h3", "st-sub-title", t("settings.pr.models")),
         UI.info(t("settings.pr.legend"), t("settings.pr.models")), h("span", "grow"), seg),
-      h("div", "card", list));
+      h("div", "card", findBar, list, none));
     const el = h("div", "st-pr", status, models);
 
     async function load() {
@@ -69,7 +82,8 @@ const SettingsPanels = (() => {
 
     function renderModels(p) {
       const un = p.unpriced || [], ig = p.ignored || [], cu = p.custom || [];
-      const kinds = [["all", un.length + cu.length + ig.length], ["un", un.length], ["cu", cu.length], ["ig", ig.length]];
+      const totalAll = un.length + cu.length + ig.length;
+      const kinds = [["all", totalAll], ["un", un.length], ["cu", cu.length], ["ig", ig.length]];
       if (!kinds.find(k => k[0] === filter && k[1])) filter = "all";
       Core.clear(seg);
       const shown = kinds.filter(k => k[0] === "all" || k[1]);
@@ -81,33 +95,47 @@ const SettingsPanels = (() => {
             renderModels(st);
           }}));
       }
-      const rows = [];
+      find.setLabels(t("settings.pr.findPh"), t("settings.pr.findPh"));
+      none.textContent = t("settings.pr.findNone");
+      findBar.classList.toggle("hide", totalAll <= 4 && !query);
+      const items = [];
       const btn = (m, act, kind) => {
         const b = UI.button(t("settings.pr." + act), {size: "sm", kind, attrs: {"data-fk": "pm|" + m + "|" + act}});
         b.addEventListener("click", () => onAction(m, act, b));
         return b;
       };
       if (filter === "all" || filter === "un") {
-        for (const m of un) rows.push(row(m, UI.tag(t("settings.pr.un"), "warn"), t("settings.pr.usedRecently"),
-          [btn(m, "set"), btn(m, "ignore", "ghost")]));
+        for (const m of un) items.push({m, tag: UI.tag(t("settings.pr.un"), "warn"), detail: t("settings.pr.usedRecently"),
+          actions: [btn(m, "set"), btn(m, "ignore", "ghost")]});
       }
       if (filter === "all" || filter === "cu") {
         for (const c of cu) {
-          rows.push(row(c.model, UI.tag(t("settings.pr.cu"), "accent"), t("settings.pr.customLine",
+          items.push({m: c.model, tag: UI.tag(t("settings.pr.cu"), "accent"), detail: t("settings.pr.customLine",
             {i: c.in, c: c.cache === null || c.cache === undefined ? t("settings.pr.sameAsInput") : c.cache, o: c.out}),
-          [btn(c.model, "edit"), btn(c.model, "unset", "ghost")]));
+          actions: [btn(c.model, "edit"), btn(c.model, "unset", "ghost")]});
         }
       }
       if (filter === "all" || filter === "ig") {
-        for (const m of ig) rows.push(row(m, UI.tag(t("settings.pr.ig")), t("settings.pr.ignoredLine"), [btn(m, "unignore", "ghost")]));
+        for (const m of ig) items.push({m, tag: UI.tag(t("settings.pr.ig")), detail: t("settings.pr.ignoredLine"),
+          actions: [btn(m, "unignore", "ghost")]});
       }
-      Core.fill(list, rows);
-      models.classList.toggle("hide", !(un.length || ig.length || cu.length));
+      const hits = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const match = query ? Core.matchTokens(query, [{text: it.m, fuzzy: true}]) : {score: 0, ranges: [[]]};
+        if (match) hits.push({it, score: match.score, idx: i, ranges: match.ranges[0] || []});
+      }
+      if (query) hits.sort((a, b) => a.score - b.score || a.idx - b.idx);
+      findCount.textContent = query ? t("ui.matchCount", {n: hits.length, total: items.length}) : "";
+      findCount.classList.toggle("hide", !query);
+      none.classList.toggle("hide", !query || hits.length > 0);
+      Core.fill(list, hits.map(x => row(x.it.m, x.it.tag, x.it.detail, x.it.actions, x.ranges)));
+      models.classList.toggle("hide", !totalAll);
       Core.refocus();
     }
 
-    const row = (model, tag, detail, actions) => h("div", {class: "st-pr-row", role: "listitem"},
-      h("span", "st-pr-model mono", model), h("span", "st-pr-state", tag, h("span", "st-pr-detail", detail)),
+    const row = (model, tag, detail, actions, ranges) => h("div", {class: "st-pr-row", role: "listitem"},
+      h("span", "st-pr-model mono", Core.highlight(model, ranges)), h("span", "st-pr-state", tag, h("span", "st-pr-detail", detail)),
       h("span", "st-pr-actions", actions));
 
     // Writes go through here; the change log is re-read afterwards either way.

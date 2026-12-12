@@ -84,7 +84,8 @@ data on screen while refreshing; show skeletons only for the first load.
 `Intl.NumberFormat`; `isNum`; `keyed(container, items, keyOf, create, update)` keyed reconciliation (nodes of kept
 keys survive, focus moves to the neighbour of a removed row); `steady(boxes, fn)` re-render keeping the focused /
 anchored row (`data-fk`, `data-anchor`, `data-key`) at its viewport position and restoring `data-fk` focus;
-`refocus()`; `debounce`; `copy(text)`; `clamp`. Elements with `data-until="<ms>"` (and optional `data-pre`)
+`Core.refocus()`; `Core.debounce`; `Core.copy(text)`; `Core.clamp`; `Core.matchTokens(query, fields)` / `Core.highlight(text, ranges)`
+(multi-token + short-identifier subsequence matcher and CSP-safe `<mark>` highlighter). Elements with `data-until="<ms>"` (and optional `data-pre`)
 show a live countdown.
 
 `Core.fmt` (unknown → `—`): `n` 1.2k / 3.40M · `exact` grouped · `ms` 320ms / 1.24s / 4m 12s · `usd` $0.00 / <$0.01 ·
@@ -115,7 +116,8 @@ value, onChange})` → `.setValue`; `tabs({items: [{id, label, count, countKind}
 kind})`, `errorState({error, retry})`, `banner({kind, title, body, actions, tip})`; `badge`, `tag(text, kind,
 {dot, href})`, `dot`, `chip({label, value, onRemove, onClick, pressed})`, `kv(pairs)`, `field({label, hint, control,
 error})`, `saveBar({text, onSave, onDiscard})`, `table({columns, keyOf, onRowClick, compact})` → `{el, setRows,
-setSelected, rowOf}`, `needAdmin()`; `isPhone()`. Any element with `data-tip` gets a hover/focus tooltip.
+setSelected, rowOf}`, `searchField(...)` (unified local search box with icon, clear button and Esc), `combobox(...)` (WAI-ARIA editable
+combobox with fuzzy match, keyboard/IME support and inline or floating list), `needAdmin()`; `isPhone()`. Any element with `data-tip` gets a hover/focus tooltip.
 
 **Charts** — colours are keys: `s1..s4` (categorical, fixed order — colour follows the entity), `other`,
 `neutral`, `accent`, `ok`, `warn`, `err` (status only). Failures are always `err`.

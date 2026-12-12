@@ -42,6 +42,11 @@ I18n.add("zh", {
   "ui.more": "更多",
   "ui.loading": "正在读取…",
   "ui.none": "无",
+  "ui.searchClear": "清除搜索",
+  "ui.noMatches": "没有匹配项",
+  "ui.noSuggestions": "暂无候选项",
+  "ui.suggestionsFailed": "候选读取失败",
+  "ui.matchCount": "显示 {n} / {total}",
   "chart.empty": "该时间段没有数据",
 
   // navigation
@@ -89,6 +94,11 @@ I18n.add("zh", {
   "scope.remove": "移除筛选 {name}：{value}",
   "scope.contains": "包含…",
   "scope.containsHint": "包含匹配，不区分大小写",
+  "scope.searchAccount": "搜索账号或邮箱…",
+  "scope.accountHint": "精确匹配已选账号",
+  "scope.sheetHint": "账号精确匹配；模型、API Key、实例支持选候选或包含匹配（不区分大小写）",
+  "scope.useContains": "按包含「{q}」筛选",
+  "scope.recentUse": "近期使用",
   "scope.suggestions": "候选",
   "scope.configured": "已配置",
   "scope.fix": "固定当前时间范围",

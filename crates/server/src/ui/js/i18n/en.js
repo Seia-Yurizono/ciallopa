@@ -42,6 +42,11 @@ I18n.add("en", {
   "ui.more": "More",
   "ui.loading": "Loading…",
   "ui.none": "None",
+  "ui.searchClear": "Clear search",
+  "ui.noMatches": "No matches",
+  "ui.noSuggestions": "No suggestions yet",
+  "ui.suggestionsFailed": "Could not load suggestions",
+  "ui.matchCount": "Showing {n} of {total}",
   "chart.empty": "No data in this range",
 
   // navigation
@@ -89,6 +94,11 @@ I18n.add("en", {
   "scope.remove": "Remove filter {name}: {value}",
   "scope.contains": "Contains…",
   "scope.containsHint": "Substring match, case-insensitive",
+  "scope.searchAccount": "Search account or email…",
+  "scope.accountHint": "Matches the selected account exactly",
+  "scope.sheetHint": "Account matches exactly; model, API Key and instance pick a suggestion or match substring (case-insensitive)",
+  "scope.useContains": "Filter containing “{q}”",
+  "scope.recentUse": "recent",
   "scope.suggestions": "Suggestions",
   "scope.configured": "configured",
   "scope.fix": "Pin the current time range",

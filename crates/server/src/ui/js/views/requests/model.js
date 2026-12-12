@@ -143,15 +143,36 @@ const RequestsModel = (() => {
   }
   const clearRequestFilters = () => emptyFilters();
 
-  // 16 hex (optionally as the gateway's `cp-` request id) → record id; 8+ characters → session
-  // (full id or fragment); anything else is invalid.
+  // 16 hex (optionally as the gateway's `cp-` request id) → record id; 8+ characters (leading
+  // `…` / `...` short-form prefix stripped, matching backend resolve_thread) → session; else invalid.
   function parseSearch(text) {
-    const s = String(text || "").trim();
-    if (!s) return {kind: "empty"};
+    const raw = String(text || "").trim();
+    if (!raw) return {kind: "empty"};
+    const s = raw.replace(/^(?:…|\.\.\.)/, "").trim();
+    if (!s) return {kind: "invalid"};
     const id = s.toLowerCase().replace(/^cp-/, "");
     if (RECORD_ID.test(id)) return {kind: "record", id};
     if (s.length >= 8 && s.length <= 140 && /^[\w.:-]+$/.test(s)) return {kind: "thread", value: s};
     return {kind: "invalid"};
+  }
+
+  // Distinct error codes from /usage/v1/summary?group=error merged with loaded rows (used when
+  // a session filter skips the summary scan). Sorted by count descending, then code name.
+  function errorCodes(groups, rows) {
+    const map = new Map();
+    for (const g of groups || []) {
+      const code = g && g.group && typeof g.group.error === "string" ? g.group.error.trim() : "";
+      if (!code || code === "observation_incomplete") continue;
+      const n = Number(g.count) || 0;
+      map.set(code, (map.get(code) || 0) + n);
+    }
+    for (const r of rows || []) {
+      const code = labelledError(r);
+      if (code && !map.has(code)) map.set(code, 0);
+    }
+    return Array.from(map.entries())
+      .map(([value, count]) => ({value, count}))
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
   }
 
   // ---------- rows ----------
@@ -313,6 +334,6 @@ const RequestsModel = (() => {
 
   return {PAGE, FILTERS, MORE, FLAGS, PROBLEMS, CAUSES, OUTCOMES, CLASSES, SOURCES, TIERS, RECORD_ID, emptyFilters, parse, toParams,
     refusedMode, threadAll, anyFilter, moreCount, recordQuery, countQuery, refusalQuery, scopedOut, qs, pickProblem, setFilter,
-    clearRequestFilters, parseSearch, shortId, normTier, outcomeOf, tone, srcOf, labelledError, incompleteCode, isStream, ttftOf,
-    nextSteps, nextTarget, conclusion, sameRecord, attemptBars, chartBucket, histogram, windowOf};
+    clearRequestFilters, parseSearch, errorCodes, shortId, normTier, outcomeOf, tone, srcOf, labelledError, incompleteCode, isStream,
+    ttftOf, nextSteps, nextTarget, conclusion, sameRecord, attemptBars, chartBucket, histogram, windowOf};
 })();

@@ -9,6 +9,8 @@ const SettingsText = (() => {
     "settings.title": ["设置", "Settings"],
     "settings.search": ["搜索全部设置", "Search all settings"],
     "settings.searchLabel": ["搜索全部设置（名称、说明或键名）", "Search all settings (name, description or key)"],
+    "settings.pr.findPh": ["筛选模型名…", "Filter models…"],
+    "settings.pr.findNone": ["没有匹配的模型。", "No matching models."],
     "settings.onlyModified": ["只看已修改", "Modified only"],
     "settings.onlyModifiedTip": ["列出与默认值不同或未保存的设置项", "List settings that differ from the default or are unsaved"],
     "settings.sections": ["设置分区", "Settings sections"],

@@ -42,29 +42,29 @@ Views.accounts = (() => {
       body: h("div", "acc-body"),
     };
     // Local filter over the loaded accounts (no request, nothing in the URL): "/" focuses it.
-    els.search = h("input", {type: "search", class: "input acc-search-input", "data-search": "", autocomplete: "off",
-      autocapitalize: "off", spellcheck: "false", "aria-label": t("accounts.find.label"), placeholder: t("accounts.find.ph")});
-    const apply = () => {
-      env.query = els.search.value.trim().toLowerCase();
-      if (env.store.state.data) renderList();
-    };
-    els.search.addEventListener("input", apply);
-    els.search.addEventListener("keydown", e => {
-      if (e.key === "Escape" && els.search.value) {
-        e.preventDefault();
-        e.stopPropagation();
-        els.search.value = "";
-        apply();
-      } else if (e.key === "ArrowDown" || e.key === "Enter") {
-        const row = els.list.querySelector('[tabindex="0"]') || els.list.firstElementChild;
-        if (row) {
-          e.preventDefault();
-          setCurrent(row, true);
+    const sf = UI.searchField({
+      inputClass: "acc-search-input",
+      ariaLabel: t("accounts.find.label"),
+      placeholder: t("accounts.find.ph"),
+      onInput: v => {
+        env.query = v.trim();
+        if (env.store.state.data) renderList();
+      },
+      onKeyDown: e => {
+        if (e.key === "ArrowDown" || e.key === "Enter") {
+          const row = els.list.querySelector('[tabindex="0"]') || els.list.firstElementChild;
+          if (row) {
+            e.preventDefault();
+            setCurrent(row, true);
+          }
         }
-      }
+      },
     });
+    els.searchField = sf;
+    els.search = sf.input;
+    els.findCount = h("span", "acc-find-count small muted num hide");
     els.none = h("div", "acc-find-none muted hide", t("accounts.find.none"));
-    els.find = h("div", "acc-find", els.search);
+    els.find = h("div", "acc-find", sf.el, els.findCount);
     els.sumCard = h("div", "card acc-summary", els.summary, els.toolbar);
     els.card = h("div", "card card-flush acc-card", els.find, els.head, els.list, els.none);
     els.list.addEventListener("keydown", onListKey);
@@ -289,12 +289,13 @@ Views.accounts = (() => {
     return cell;
   }
 
-  function fillRow(row, a) {
+  function fillRow(row, a, hl) {
     const s = env.store.state, q = s.quota[a.id], qq = q && q.quota, ws = M.wslots(qq), kind = M.statusKind(a.status);
+    const labelText = M.nameOf(a);
     const name = h("button", {type: "button", class: "acc-name trunc", "data-fk": a.id + "|open", "aria-haspopup": "dialog",
-      title: a.email ? a.email + " (" + a.id + ")" : a.id}, M.nameOf(a));
+      title: a.email ? a.email + " (" + a.id + ")" : a.id}, Core.highlight(labelText, hl && hl[0]));
     name.addEventListener("click", () => openDetail(a.id, name));
-    const sub = h("div", "c-sub acc-who-sub", h("span", "trunc", a.id + (a.plan ? " · " + a.plan : "")));
+    const sub = h("div", "c-sub acc-who-sub", h("span", "trunc", Core.highlight(a.id, hl && hl[1]), a.plan ? " · " + a.plan : ""));
     if (a.status !== "normal") sub.appendChild(h("span", "acc-st " + kind, AccDetail.statusLabel(a.status)));
     if (a.status === "cooling" && a.cooling_until_ms) {
       sub.appendChild(h("span", {class: "num c-warn", "data-until": a.cooling_until_ms, title: t("accounts.d.coolUntil",
@@ -413,17 +414,37 @@ Views.accounts = (() => {
     if (!env.els.card.isConnected) Core.fill(env.els.body, env.els.card, env.els.notes);
     headRow();
     const q = env.query;
-    const has = a => [a.id, a.email, a.name, a.alias].some(v => v && String(v).toLowerCase().includes(q));
-    const shown = q ? j.accounts.filter(has) : j.accounts;
+    const hits = [];
+    for (let i = 0; i < j.accounts.length; i++) {
+      const a = j.accounts[i];
+      if (!q) {
+        hits.push({a, hl: null, score: 0, idx: i});
+        continue;
+      }
+      const m = Core.matchTokens(q, [
+        {text: M.nameOf(a), fuzzy: true},
+        {text: a.id || "", fuzzy: true},
+        {text: a.email || "", fuzzy: true},
+        {text: a.name || "", fuzzy: true},
+        {text: a.alias || "", fuzzy: true},
+        {text: a.plan || "", fuzzy: false},
+      ]);
+      if (m) hits.push({a, hl: m.ranges, score: m.score, idx: i});
+    }
+    if (q) hits.sort((x, y) => x.score - y.score || x.idx - y.idx);
+    const shown = hits.map(x => x.a);
+    const hlBy = new Map(hits.map(x => [x.a.id, x.hl]));
+    env.els.findCount.textContent = q ? t("ui.matchCount", {n: shown.length, total: j.accounts.length}) : "";
+    env.els.findCount.classList.toggle("hide", !q);
     // The current row stays put while it is listed, else the first one takes over (roving tabindex).
     if (!shown.some(a => a.id === env.cur)) env.cur = shown.length ? shown[0].id : null;
     env.els.none.classList.toggle("hide", !!shown.length);
     env.els.head.classList.toggle("hide", !shown.length);
     Core.keyed(env.els.list, shown, a => a.id, a => {
       const r = createRow(a);
-      fillRow(r, a);
+      fillRow(r, a, hlBy.get(a.id));
       return r;
-    }, (r, a) => fillRow(r, a));
+    }, (r, a) => fillRow(r, a, hlBy.get(a.id)));
     const af = j.auth_files, other = af ? (af.skipped || []).filter(f => f.reason === "unsupported_type") : [];
     Core.fill(env.els.notes, other.length ? h("p", "small muted", t("accounts.af.ignored", {n: other.length,
       types: Array.from(new Set(other.map(f => f.detail || t("accounts.af.unknownType")))).join(t("accounts.listSep"))})) : null);
@@ -443,8 +464,7 @@ Views.accounts = (() => {
       banners();
       renderToolbar(true);
       env.els.sumCard.classList.toggle("hide", !s.data);
-      env.els.search.setAttribute("aria-label", t("accounts.find.label"));
-      env.els.search.setAttribute("placeholder", t("accounts.find.ph"));
+      env.els.searchField.setLabels(t("accounts.find.ph"), t("accounts.find.label"));
       env.els.none.textContent = t("accounts.find.none");
       if (!s.data) {
         if (s.error) Core.fill(env.els.body, UI.errorState({error: s.error, retry: () => reload(true).catch(() => {})}));

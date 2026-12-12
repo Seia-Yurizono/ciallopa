@@ -1863,3 +1863,281 @@ a.tag:hover {
   display: flex;
   gap: 4px;
 }
+
+/* ---------- match highlight, unified search field & combobox ---------- */
+.hl-mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: var(--accent-bg);
+  color: inherit;
+  font-weight: 600;
+}
+
+.search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.search-field-icon {
+  position: absolute;
+  left: 10px;
+  display: inline-flex;
+  color: var(--fg-3);
+  pointer-events: none;
+}
+
+.search-field-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.search-field-input {
+  padding-left: 30px;
+  padding-right: 30px;
+}
+
+.search-field-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.search-field-clear,
+.cb-clear,
+.cb-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r1);
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+  transition: color var(--t-fast) ease-out, background-color var(--t-fast) ease-out;
+}
+
+.search-field-clear {
+  position: absolute;
+  right: 5px;
+}
+
+.search-field-clear:hover,
+.cb-clear:hover,
+.cb-toggle:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+.search-field-clear svg,
+.cb-clear svg,
+.cb-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+
+.cb {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cb-control {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.cb-icon {
+  position: absolute;
+  left: 10px;
+  display: inline-flex;
+  color: var(--fg-3);
+  pointer-events: none;
+}
+
+.cb-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.cb-control.has-icon .cb-input {
+  padding-left: 30px;
+}
+
+.cb-input {
+  padding-right: 54px;
+}
+
+.cb.is-floating .cb-input {
+  padding-right: 30px;
+}
+
+.cb-actions {
+  position: absolute;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.cb.is-open .cb-toggle svg {
+  transform: rotate(180deg);
+}
+
+.cb-panel {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.cb-panel.static {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  margin-top: 4px;
+}
+
+.cb-panel.floating {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 45;
+  margin-top: 0;
+  min-width: 280px;
+  box-shadow: var(--shadow-pop);
+  animation: pop-in var(--t-med) var(--ease-out);
+}
+
+.cb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 232px;
+  padding: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cb-panel.static .cb-list {
+  padding: 0;
+  max-height: 248px;
+}
+
+.cb-group {
+  padding: 6px var(--s2) 3px;
+  color: var(--fg-3);
+  font-size: var(--fs-11);
+  font-weight: 500;
+}
+
+.cb-opt {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  min-height: 32px;
+  padding: 4px var(--s2);
+  border: 0;
+  border-radius: var(--r1);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.cb-opt:hover,
+.cb-opt.is-active {
+  background: var(--surface-3);
+}
+
+.cb-opt[aria-selected="true"] {
+  font-weight: 600;
+}
+
+.cb-opt.is-free {
+  color: var(--accent);
+}
+
+.cb-opt-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cb-opt-label {
+  min-width: 0;
+}
+
+.cb-opt-sub {
+  min-width: 0;
+  color: var(--fg-2);
+  font-size: var(--fs-11);
+  font-weight: 400;
+}
+
+.cb-opt-meta {
+  flex: none;
+  margin-left: auto;
+  color: var(--fg-3);
+  font-size: var(--fs-11);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cb-check {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+
+.cb-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s2) var(--s2);
+  color: var(--fg-2);
+  font-size: var(--fs-12);
+}
+
+.cb-state.err {
+  color: var(--err);
+}
+
+@media (pointer: coarse) {
+  .search-field-clear::after,
+  .cb-clear::after,
+  .cb-toggle::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) and (max-height: 500px) {
+  .cb-opt {
+    min-height: 44px;
+    font-size: var(--fs-14);
+  }
+
+  .cb-panel.floating {
+    min-width: 0;
+  }
+}

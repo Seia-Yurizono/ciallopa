@@ -84,6 +84,33 @@
   overflow: hidden;
 }
 
+.ky-find {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2) var(--s3);
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line);
+}
+
+.ky-find > .search-field {
+  flex: 1 1 220px;
+  max-width: 360px;
+}
+
+.ky-search-input {
+  width: 100%;
+}
+
+.ky-find-count {
+  white-space: nowrap;
+}
+
+.ky-find-none {
+  padding: var(--s5) var(--s4);
+  text-align: center;
+}
+
 .ky-row {
   display: grid;
   grid-template-columns: minmax(170px, 1.5fr) 96px minmax(130px, 1.1fr) 88px minmax(104px, 0.9fr) 80px 64px 64px;

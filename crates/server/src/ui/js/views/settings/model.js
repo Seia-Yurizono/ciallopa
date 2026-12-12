@@ -346,12 +346,25 @@ const SettingsModel = (() => {
     };
   }
 
-  // Search: "" = off; the special query "@modified" lists changed rows.
+  // Search: "" = off; "@modified" (alone or combined with keywords) lists changed rows;
+  // multiple space-separated terms match with AND across the row's search corpus.
   const MOD_Q = "@modified";
+  function parseQuery(q) {
+    const tokens = String(q || "").trim().split(/\s+/).filter(Boolean);
+    let mod = false;
+    const rest = [];
+    for (const tok of tokens) {
+      if (tok.toLowerCase() === MOD_Q) mod = true;
+      else rest.push(tok);
+    }
+    return {mod, text: rest.join(" ")};
+  }
   function matches(q, text, modified) {
-    if (!q) return true;
-    if (q === MOD_Q) return !!modified;
-    return String(text).includes(q.toLowerCase());
+    const p = parseQuery(q);
+    if (!p.mod && !p.text) return true;
+    if (p.mod && !modified) return false;
+    if (!p.text) return true;
+    return !!Core.matchTokens(p.text, [{text: String(text || ""), fuzzy: false}]);
   }
 
   // Keys placed nowhere in SECTIONS land in General › Advanced.
@@ -400,6 +413,6 @@ const SettingsModel = (() => {
   }
 
   return {failure, SECTIONS, GROUPS, ALIAS, DOCS, COOL, ZO, RZ, RZ_ON, IMM, MOD_Q, zoOff, rzRange, rzText, fmtValue, same, choiceOf,
-    display, defaultText, parseErrors, createDraft, createController, createPoller, matches, unplaced, sectionOf, groupByEffect,
+    display, defaultText, parseErrors, createDraft, createController, createPoller, parseQuery, matches, unplaced, sectionOf, groupByEffect,
     auditAction};
 })();

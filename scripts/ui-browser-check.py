@@ -192,7 +192,7 @@ async def check_account_filter_with_late_reply(run, fault=None):
             await page.get_by_role("button", name="立即刷新", exact=True).click()
         run.step("choose bob while that reply is held")
         await page.get_by_role("button", name="账号 全部", exact=True).click()
-        await page.get_by_role("option", name="bob", exact=True).click()
+        await page.get_by_role("option", name="bob").first.click()
         only_bob = """([col]) => {
           const t = [...document.querySelectorAll('main table')].find(t => t.offsetParent);
           const rows = t ? [...t.tBodies[0].rows].filter(r => r.dataset.key) : [];
@@ -254,35 +254,40 @@ FOCUS_LOST = """document.addEventListener('keydown', e => { if (e.key === 'Escap
 
 
 async def check_more_filters_escape(run, fault=None):
-    """"More filters": a click outside applies the typed error code; Esc closes and discards what was typed."""
+    """"More filters": Apply commits the draft; Esc closes and discards what was typed."""
     page = await run.open(init_script=ESC_UNSEEN if fault == "esc-unseen" else None)
     await login(run)
     await wait_rows(run)
     more = requests_section(page).get_by_role("button", name="更多筛选")
-    code = page.get_by_role("dialog").get_by_placeholder("例如 usage_limit")
+    dialog = page.get_by_role("dialog")
+    code = dialog.get_by_label("错误码", exact=True)
     fcode = lambda: dict(parse_qsl(urlsplit(page.url).query)).get("fcode")
-    run.step("type, then click outside")
+    run.step("type, then Apply")
     await more.click()
     await code.fill("usage_limit")
-    await page.mouse.click(5, 895)
+    await dialog.get_by_role("button", name="应用", exact=True).click()
     await code.wait_for(state="detached")
     await page.wait_for_function("() => new URLSearchParams(location.search).get('fcode') === 'usage_limit'")
     run.step("type, then Escape")
     await more.click()
     await code.fill("should_discard")
+    # First Esc closes the combobox list if open; second Esc closes the popover.
     await page.keyboard.press("Escape")
+    if await dialog.is_visible():
+        await page.keyboard.press("Escape")
     await code.wait_for(state="detached")
     await page.evaluate("() => new Promise(r => setTimeout(r, 0))")  # a filter change writes the URL synchronously
     run.check(fcode() == "usage_limit", f"Escape applied the typed code: fcode={fcode()!r}")
     run.assert_clean()
 
 
-# The input never sees Esc (the popover still closes): Chromium's change on focus loss then applies the text.
-ESC_UNSEEN = """(() => { const add = EventTarget.prototype.addEventListener;
-  EventTarget.prototype.addEventListener = function (type, fn, o) {
-    if (type === 'keydown' && this instanceof HTMLInputElement) {
-      const inner = fn; fn = e => { if (e.key !== 'Escape') inner.call(this, e); }; }
-    return add.call(this, type, fn, o); }; })();"""
+# Fault injection: force the draft Apply button to click on Escape so Esc commits instead of discarding.
+ESC_UNSEEN = """document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const b = document.querySelector('.rq-more-foot .btn-primary');
+    if (b) b.click();
+  }
+}, true);"""
 
 
 async def check_pages_render_names_as_text(run, fault=None):

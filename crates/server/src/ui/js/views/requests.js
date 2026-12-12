@@ -173,47 +173,74 @@ Views.requests = (() => {
   }
 
   // ---------- 更多筛选 ----------
+  function knownErrorCodes() {
+    return M.errorCodes(S ? S.errorGroups : [], S ? S.list.rows : []);
+  }
+
   function openMore() {
-    const f = () => S.st.f;
+    let draft = Object.assign({}, S.st.f);
+    let draftPrewarm = prewarmOn();
+    let layer = null;
     const sel = (k, values, allKey, label) => {
       const s = h("select", {class: "select", "data-k": k}, h("option", {value: ""}, t(allKey)),
         values.map(v => h("option", {value: v}, label(v))));
-      s.addEventListener("change", () => change(M.setFilter(f(), k, s.value)));
-      return s;
-    };
-    // Closing by a click outside removes the focused input before its "change" fires: apply what was
-    // typed (as Enter would). Esc discards it, including the "change" a browser fires when closing moves
-    // focus away. An empty box never clears the filter that is already applied.
-    let discard = false;
-    const text = (k, ph, max) => {
-      const i = h("input", {class: "input", type: "text", "data-k": k, placeholder: ph, maxlength: max || 140, spellcheck: "false",
-        autocomplete: "off", autocapitalize: "off", enterkeyhint: "done"});
-      const apply = () => {
-        if (!discard && i.value.trim() !== f()[k]) change(M.setFilter(f(), k, i.value));
-      };
-      i.addEventListener("keydown", e => {
-        if (e.key === "Escape") discard = true;
-        else if (e.key === "Enter") {
-          e.preventDefault();
-          apply();
-        }
+      s.addEventListener("change", () => {
+        draft = M.setFilter(draft, k, s.value);
+        sync();
       });
-      i.addEventListener("change", apply);
-      return i;
+      return s;
     };
     const check = (k, label, tip, onChange) => {
       const c = h("input", {type: "checkbox", class: "switch", "data-k": k});
-      c.addEventListener("change", onChange || (() => change(M.setFilter(f(), k, c.checked))));
+      c.addEventListener("change", onChange || (() => {
+        draft = M.setFilter(draft, k, c.checked);
+        sync();
+      }));
       return h("label", {class: "check", title: tip || null}, c, h("span", "grow", label));
     };
     const outcome = sel("foutcome", M.OUTCOMES, "requests.o.all", v => X.outcomeLabel(v));
     const cls = sel("fclass", M.CLASSES, "requests.fc.all", v => t("requests.fc." + v));
     const src = sel("fsrc", M.SOURCES, "requests.src.all", v => (v.includes(",") ? t("requests.src.noClient") : X.sourceLabel(v)));
     const tier = sel("ftier", M.TIERS, "requests.tier.all", v => t("requests.tier." + v));
-    const code = text("fcode", t("requests.f.codePh"), 80);
-    const thread = text("fthread", t("requests.f.threadPh"), 140);
+    const codeCb = UI.combobox({
+      value: draft.fcode,
+      strict: false,
+      placeholder: t("requests.f.codePh"),
+      ariaLabel: t("requests.f.code"),
+      listLabel: t("requests.f.code"),
+      inputAttrs: {"data-k": "fcode", maxlength: "80", enterkeyhint: "done"},
+      getItems: () => {
+        const list = knownErrorCodes().map(c => ({
+          value: c.value,
+          label: c.value,
+          sub: X.errLabel(c.value) || "",
+          meta: c.count ? fmt.n(c.count) : "",
+        }));
+        if (draft.fcode && !list.some(x => x.value === draft.fcode)) {
+          list.unshift({value: draft.fcode, label: draft.fcode, sub: X.errLabel(draft.fcode) || ""});
+        }
+        return list;
+      },
+      freeOption: q => ({value: q, label: t("requests.f.useCode", {q})}),
+      onPick: it => {
+        draft = M.setFilter(draft, "fcode", it.value);
+        sync();
+      },
+      onInput: v => {
+        draft = M.setFilter(draft, "fcode", v);
+        clearBtn.disabled = !M.moreCount(draft);
+      },
+    });
+    const thread = h("input", {class: "input", type: "text", "data-k": "fthread", placeholder: t("requests.f.threadPh"),
+      maxlength: "140", spellcheck: "false", autocomplete: "off", autocapitalize: "off", enterkeyhint: "done"});
+    thread.addEventListener("input", () => {
+      draft = M.setFilter(draft, "fthread", thread.value);
+      clearBtn.disabled = !M.moreCount(draft);
+    });
     const retry = check("fretry", t("requests.f.retry"));
-    const pw = check("prewarm", t("requests.f.prewarm"), null, e => Shell.scope.set({prewarm: e.target.checked}));
+    const pw = check("prewarm", t("requests.f.prewarm"), null, e => {
+      draftPrewarm = e.target.checked;
+    });
     const legacy = check("ferr", t("requests.f.legacy"));
     const refusedNote = h("p", "rq-more-note", t("requests.f.hiddenInRefused"));
     const fields = {
@@ -221,83 +248,174 @@ Views.requests = (() => {
       cls: UI.field({label: t("requests.f.class"), control: cls}),
       src: UI.field({label: t("requests.f.source"), control: src}),
       tier: UI.field({label: t("requests.f.tier"), control: tier}),
-      code: UI.field({label: t("requests.f.code"), control: code, hint: t("requests.f.enter")}),
+      code: UI.field({label: t("requests.f.code"), control: codeCb.el, hint: t("requests.f.codeTip")}),
       thread: UI.field({label: t("requests.f.thread"), control: thread, hint: t("requests.f.threadTip")}),
     };
     const pwRow = h("div", "rq-more-row", pw, UI.info(t("requests.f.prewarmTip")));
     const body = h("div", "rq-more",
       h("div", "rq-more-grid", fields.outcome, fields.cls, fields.src, fields.tier, fields.code, fields.thread),
       refusedNote, h("div", "rq-more-checks", retry, pwRow, legacy));
-    const clearBtn = UI.button(t("requests.f.clear"), {size: "sm", kind: "ghost", onClick: () => {
-      const keep = S.st.f;
-      change(Object.assign(M.clearRequestFilters(), {fproblem: keep.fproblem, fcause: keep.fcause}));
-    }});
-    // Controls mirror the state after every change (one change can reset another field).
+    const clearBtn = UI.button(t("requests.f.clear"), {size: UI.isPhone() ? null : "sm", kind: UI.isPhone() ? null : "ghost",
+      className: UI.isPhone() ? "alt" : "", onClick: () => {
+        draft = Object.assign(M.clearRequestFilters(), {fproblem: draft.fproblem, fcause: draft.fcause});
+        codeCb.setValue("");
+        thread.value = "";
+        sync();
+      }});
     const sync = () => {
-      const st = f(), refused = M.refusedMode(st);
+      const st = draft, refused = M.refusedMode(st);
       for (const el of body.querySelectorAll("[data-k]")) {
         const k = el.dataset.k;
-        if (k === "prewarm") el.checked = prewarmOn();
+        if (k === "prewarm") el.checked = draftPrewarm;
         else if (el.type === "checkbox") el.checked = !!st[k];
-        else if (document.activeElement !== el || el.tagName === "SELECT") el.value = st[k] || "";
+        else if (k === "fcode") {
+          if (document.activeElement !== codeCb.input) codeCb.setValue(st.fcode || "");
+        } else if (document.activeElement !== el || el.tagName === "SELECT") el.value = st[k] || "";
       }
       for (const key of ["cls", "src", "tier", "code", "thread"]) fields[key].classList.toggle("hide", refused);
       refusedNote.classList.toggle("hide", !refused);
       legacy.classList.toggle("hide", !st.ferr);
       clearBtn.disabled = !M.moreCount(st);
     };
-    S.syncMore = sync;
-    sync();
-    const commit = () => {
-      if (discard) return;
-      // read both boxes first: applying one syncs every control back to the state
-      const typed = [code, thread].map(el => [el.dataset.k, el.value.trim()]);
-      for (const [k, v] of typed) if (v && v !== f()[k]) change(M.setFilter(f(), k, v));
+    const applyDraft = () => {
+      draft = M.setFilter(draft, "fcode", codeCb.value());
+      draft = M.setFilter(draft, "fthread", thread.value);
+      const next = draft, nextPw = draftPrewarm;
+      if (layer) layer.close();
+      const pwChanged = nextPw !== prewarmOn();
+      const fChanged = M.FILTERS.some(k => next[k] !== S.st.f[k]);
+      if (pwChanged) Shell.scope.set({prewarm: nextPw}, {silent: true});
+      if (fChanged || pwChanged) change(next);
     };
-    const done = () => {
-      if (S.moreLayer) S.moreLayer.close();
+    const applyBtn = UI.button(t("ui.apply"), {size: UI.isPhone() ? null : "sm", kind: "primary", onClick: applyDraft});
+    body.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT") {
+        e.preventDefault();
+        applyDraft();
+      }
+    });
+    S.moreErrorCb = codeCb;
+    sync();
+    const cleanup = () => {
+      if (!S) return;
+      S.moreErrorCb = null;
+      S.moreLayer = null;
     };
     if (UI.isPhone()) {
-      S.moreLayer = UI.sheet({title: t("requests.f.more"), body, foot: [clearBtn, UI.button(t("requests.f.done"), {kind: "primary",
-        onClick: done})],
-        onClose: () => {
-          if (!S) return;
-          commit();
-          S.syncMore = null;
-          S.moreLayer = null;
-          // A phone sheet owns a history entry; URL writes made while it was open landed on that
-          // entry, so write the state again once the sheet's entry is gone.
-          persist();
-        }});
+      layer = UI.sheet({title: t("requests.f.more"), body, foot: [clearBtn, applyBtn], focus: l => l.panel, onClose: cleanup});
+      S.moreLayer = layer;
     } else {
-      const foot = h("div", "rq-more-foot", clearBtn);
+      const foot = h("div", "rq-more-foot", clearBtn, h("span", "grow"), applyBtn);
       const p = UI.popover(S.el.moreBtn, h("div", null, body, foot), {placement: "bottom-end", className: "rq-more-pop",
-        onClose: () => {
-          if (!S) return;
-          commit();
-          S.syncMore = null;
-        }});
-      if (!p) S.syncMore = null;
+        onClose: cleanup});
+      if (!p) {
+        cleanup();
+        return;
+      }
+      layer = p;
     }
   }
 
-  // ---------- search: record id → detail, session id → filter ----------
-  function onSearch(e) {
-    e.preventDefault();
-    const input = S.el.search;
-    const v = M.parseSearch(input.value);
-    if (v.kind === "empty") return;
-    if (v.kind === "invalid") {
-      setLookup(t("requests.search.short"), "err");
-      return;
+  // ---------- search: record id → detail, structured filter → scope/code, session id → filter ----------
+  function searchSuggestions(raw) {
+    const q = String(raw || "").trim();
+    const out = [];
+    const sv = Shell.scopeValues ? Shell.scopeValues() : null;
+    const errs = knownErrorCodes();
+    const accounts = (Shell.status && Shell.status.quota && Array.isArray(Shell.status.quota.accounts)) ?
+      Shell.status.quota.accounts : [];
+    const pushScored = (src, limit, mapItem) => {
+      const hits = [];
+      for (let i = 0; i < src.length; i++) {
+        const spec = mapItem(src[i]);
+        if (!spec) continue;
+        if (!q) {
+          hits.push({spec, score: 0, idx: i, ranges: [[], []]});
+          continue;
+        }
+        const fields = [{text: spec.label, fuzzy: true}];
+        if (spec.sub) fields.push({text: spec.sub, fuzzy: true});
+        const m = Core.matchTokens(q, fields);
+        if (m) hits.push({spec, score: m.score, idx: i, ranges: m.ranges});
+      }
+      if (q) hits.sort((a, b) => a.score - b.score || a.idx - b.idx);
+      for (const x of hits.slice(0, limit)) {
+        out.push(Object.assign({}, x.spec, {
+          _labelRanges: x.ranges[0] || [],
+          _subRanges: x.ranges[1] || [],
+          _exact: !!q && x.score === 0,
+        }));
+      }
+    };
+    if (!q) {
+      pushScored((sv && sv.model) || [], 4, v => ({kind: "scope", field: "model", value: v.value, label: v.value,
+        meta: fmt.n(v.count), group: t("requests.search.grpModel")}));
+      pushScored(errs, 4, c => ({kind: "fcode", value: c.value, label: c.value, sub: X.errLabel(c.value) || "",
+        meta: c.count ? fmt.n(c.count) : "", group: t("requests.search.grpError")}));
+      return out;
     }
-    if (v.kind === "record") {
-      lookup(v.id, input);
-      return;
+    const parsed = M.parseSearch(q);
+    if (parsed.kind === "record") {
+      out.push({kind: "record", value: parsed.id, label: t("requests.search.openRecord", {id: parsed.id}),
+        group: t("requests.search.grpRecord"), _exact: true});
     }
-    input.value = "";
+    const entityStart = out.length;
+    pushScored((sv && sv.model) || [], 4, v => ({kind: "scope", field: "model", value: v.value, label: v.value,
+      meta: v.configured ? t("scope.configured") : fmt.n(v.count), group: t("requests.search.grpModel")}));
+    pushScored(errs, 4, c => ({kind: "fcode", value: c.value, label: c.value, sub: X.errLabel(c.value) || "",
+      meta: c.count ? fmt.n(c.count) : "", group: t("requests.search.grpError")}));
+    pushScored(accounts, 4, a => (a && a.account ? {kind: "scope", field: "account", value: a.account, label: a.account,
+      sub: a.email && a.email !== a.account ? a.email : "", group: t("requests.search.grpAccount")} : null));
+    pushScored((sv && sv.key) || [], 3, v => ({kind: "scope", field: "key", value: v.value, label: v.value,
+      meta: v.configured ? t("scope.configured") : fmt.n(v.count), group: t("requests.search.grpKey")}));
+    pushScored((sv && sv.instance) || [], 3, v => ({kind: "scope", field: "instance", value: v.value, label: v.value,
+      meta: v.configured ? t("scope.configured") : fmt.n(v.count), group: t("requests.search.grpInstance")}));
+    if (parsed.kind === "thread") {
+      const threadItem = {kind: "thread", value: parsed.value, label: t("requests.search.byThread", {id: parsed.value}),
+        group: t("requests.search.grpThread")};
+      const hasExactEntity = out.slice(entityStart).some(x => x._exact);
+      const looksSession = /^(?:…|\.\.\.)/.test(q) || (!hasExactEntity && /^[0-9a-f-]+$/i.test(parsed.value));
+      if (looksSession || out.length === entityStart) out.splice(entityStart, 0, threadItem);
+      else out.push(threadItem);
+    }
+    return out;
+  }
+
+  function applySearchItem(it) {
+    if (!it) return;
+    if (S.searchCb) S.searchCb.setValue("");
+    else S.el.search.value = "";
     setLookup("");
-    change(M.setFilter(S.st.f, "fthread", v.value));
+    if (it.kind === "record") {
+      lookup(it.value, S.el.search);
+    } else if (it.kind === "thread") {
+      change(M.setFilter(S.st.f, "fthread", it.value));
+    } else if (it.kind === "fcode") {
+      change(M.setFilter(S.st.f, "fcode", it.value));
+    } else if (it.kind === "scope" && it.field) {
+      Shell.scope.set({[it.field]: it.value});
+    }
+  }
+
+  function onSearch(e) {
+    if (e) e.preventDefault();
+    const raw = S.el.search.value.trim();
+    if (!raw) return;
+    const hits = searchSuggestions(raw);
+    if (hits.length) {
+      applySearchItem(hits[0]);
+      return;
+    }
+    const v = M.parseSearch(raw);
+    if (v.kind === "record") {
+      lookup(v.id, S.el.search);
+      return;
+    }
+    if (v.kind === "thread") {
+      applySearchItem({kind: "thread", value: v.value});
+      return;
+    }
+    setLookup(t("requests.search.short"), "err");
   }
 
   function setLookup(text, kind) {
@@ -562,13 +680,16 @@ Views.requests = (() => {
     }
     const bucket = M.chartBucket(w.from, w.to);
     const scope = scopeParams();
-    const q = M.qs(Object.assign({}, scope, {from: w.from, to: w.to, bucket, tz: -new Date(w.to).getTimezoneOffset()}));
+    const q = M.qs(Object.assign({}, scope, {from: w.from, to: w.to, bucket, group: "error", tz: -new Date(w.to).getTimezoneOffset()}));
     if (S.chartView) S.chartView.setLoading(true);
     try {
       const d = await S.ctx.get("/usage/v1/summary?" + q, {current});
       if (!current()) return;
+      S.errorGroups = (d.summary && d.summary.groups) || [];
       S.chart = {buckets: (d.summary && d.summary.buckets) || [], bucket, window: {from: w.from, to: w.to},
         tz: -new Date(w.to).getTimezoneOffset()};
+      if (S.moreErrorCb) S.moreErrorCb.refresh();
+      if (S.searchCb) S.searchCb.refresh();
     } catch (e) {
       if (!current()) return;
       if (!S.chart) S.chart = {failed: true};
@@ -1136,11 +1257,30 @@ Views.requests = (() => {
   function build(root) {
     const el = {};
     el.groups = h("div", {class: "rq-groups", role: "group", "aria-label": t("requests.p.label")});
-    el.search = h("input", {class: "input rq-search-input", type: "search", placeholder: t("requests.search.ph"),
-      "aria-label": t("requests.search.label"),
-      title: t("requests.search.tip"), maxlength: "140", spellcheck: "false", autocomplete: "off", autocapitalize: "off", "data-search": "",
-      enterkeyhint: "search"});
-    const searchForm = h("form", {class: "rq-search", role: "search"}, UI.icon("search"), el.search);
+    const searchCb = UI.combobox({
+      floating: true,
+      filter: false,
+      icon: "search",
+      keepInputEmpty: true,
+      placeholder: t("requests.search.ph"),
+      ariaLabel: t("requests.search.label"),
+      title: t("requests.search.tip"),
+      listLabel: t("requests.search.label"),
+      emptyText: t("requests.search.empty"),
+      noMatchText: t("requests.search.short"),
+      inputClass: "rq-search-input",
+      inputAttrs: {type: "search", maxlength: "140", "data-search": "", enterkeyhint: "search"},
+      getItems: q => searchSuggestions(q),
+      autoHighlight: (q, items) => !!q && items.length > 0,
+      onOpen: () => {
+        if (Shell.loadScopeValues) Shell.loadScopeValues().then(() => S && S.searchCb && S.searchCb.refresh());
+      },
+      onPick: it => applySearchItem(it),
+      onSubmit: () => onSearch(),
+    });
+    S.searchCb = searchCb;
+    el.search = searchCb.input;
+    const searchForm = h("form", {class: "rq-search", role: "search"}, searchCb.el);
     searchForm.addEventListener("submit", onSearch);
     el.moreBadge = UI.badge("", "accent");
     el.moreBtn = h("button", {type: "button", class: "btn rq-more-btn", "aria-haspopup": "dialog", "aria-expanded": "false"},
@@ -1195,8 +1335,8 @@ Views.requests = (() => {
   // ---------- view contract ----------
   function mount(root, ctx) {
     S = {ctx, st: M.parse(ctx.route.query, Shell.scope.window()), list: {rows: [], loaded: false, mode: "records"}, counts: null,
-      chart: null, chartView: null, pending: null, pendingCount: 0, listSeq: 0, countSeq: 0, chartSeq: 0, lookupSeq: 0,
-      layer: null, cursor: null, syncMore: null, held: false};
+      chart: null, chartView: null, errorGroups: [], moreErrorCb: null, searchCb: null, pending: null, pendingCount: 0, listSeq: 0,
+      countSeq: 0, chartSeq: 0, lookupSeq: 0, layer: null, cursor: null, syncMore: null, held: false};
     S.el = build(root);
     S.detail = makeDetail();
     // The old URL could carry `rid`; normalise to `record` without a history entry.
