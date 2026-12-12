@@ -117,8 +117,10 @@ fn image_limit_preserves_text_affinity_and_only_blocks_image_routes() {
     r.report(&text, a, &Outcome::Success { quota: None });
     assert!(r.usable_other(&text, b, &accounts));
     assert!(!r.usable_other(&images, b, &accounts));
+    let before = r.affinity_generation();
     assert_eq!(pick(&r, &images, &accounts), "b");
     r.report(&images, b, &Outcome::Success { quota: None });
+    assert_eq!(r.affinity_generation(), before);
     assert_eq!(
         pick(&r, &text, &accounts),
         "a",
@@ -139,6 +141,37 @@ fn image_limit_preserves_text_affinity_and_only_blocks_image_routes() {
     );
     assert!(r.clear_cooldown(a));
     assert_eq!(pick(&r, &images, &accounts), "a");
+}
+
+#[test]
+fn native_image_failover_preserves_handshake_and_text_affinity() {
+    for rebind in [RebindOn::Any, RebindOn::Quota] {
+        let (r, _) = router(aff(rebind, true));
+        let accounts = [acct("a"), acct("b")];
+        let handshake = rq_s("", "session");
+        let text = rq_s("gpt-6.1-sol", "session");
+        let images = RouteRequest {
+            images: true,
+            ..rq_s("gpt-image-2", "session")
+        };
+        assert_eq!(pick(&r, &handshake, &accounts), "a");
+        assert_eq!(pick(&r, &text, &accounts), "a");
+        let before = r.affinity_generation();
+        r.report(
+            &images,
+            &accounts[0].id,
+            &Outcome::ImageRateLimited {
+                retry_after: Some(Duration::from_secs(90)),
+            },
+        );
+        let image = pick(&r, &images, &accounts);
+        assert_eq!(image, "b");
+        r.report(&images, &image, &Outcome::Success { quota: None });
+        let after = r.affinity_generation();
+        assert_eq!(pick(&r, &handshake, &accounts), "a", "{rebind:?}");
+        assert_eq!(pick(&r, &text, &accounts), "a", "{rebind:?}");
+        assert_eq!(after, before, "{rebind:?}");
+    }
 }
 
 #[test]

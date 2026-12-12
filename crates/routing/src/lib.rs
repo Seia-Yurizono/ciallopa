@@ -1106,15 +1106,15 @@ impl Router for CpaRouter {
                 .unwrap_or(Err(RouteError::NoAccounts));
         };
         let preserve_quota = cfg.session_affinity_rebind_on == RebindOn::Quota;
-        let bind = |st: &mut State, id: &str| keys.bind(&mut st.cache, id, now);
+        // Images may follow existing affinity, but a new model binding would
+        // also steer the session's next empty-model WS handshake.
+        let bind = |st: &mut State, id: &str| {
+            if !req.images {
+                keys.bind(&mut st.cache, id, now);
+            }
+        };
         let preserve = |st: &State, id: &str| {
-            // Image failover may share a session and model with text requests.
-            let image_cooling = req.images
-                && st
-                    .accounts
-                    .get(id)
-                    .is_some_and(|a| a.images.live_until(now).is_some());
-            (preserve_quota || image_cooling)
+            preserve_quota
                 && !share_exhausted(st, req, id, now)
                 && by_id
                     .get(id)
@@ -1140,7 +1140,12 @@ impl Router for CpaRouter {
                 });
             }
         }
-        if let Some(cached) = st.cache.get_and_refresh(&keys.primary, now) {
+        let primary = if req.images {
+            st.cache.get(&keys.primary, now)
+        } else {
+            st.cache.get_and_refresh(&keys.primary, now)
+        };
+        if let Some(cached) = primary {
             let leave = in_avail(&cached) && moving(&st, &cached);
             if in_avail(&cached) && !leave {
                 bind(&mut st, &cached);
@@ -1189,7 +1194,11 @@ impl Router for CpaRouter {
         let now = (self.clock)();
         let cfg = self.cfg.load_full();
         let model = canonical_model_key(&req.model);
-        let keys = BindingKeys::new(req, &model, &cfg);
+        let keys = if req.images {
+            None
+        } else {
+            BindingKeys::new(req, &model, &cfg)
+        };
         // These failures never cool credentials or change bindings.
         if matches!(
             outcome,
