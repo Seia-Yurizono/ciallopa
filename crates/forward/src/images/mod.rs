@@ -62,25 +62,40 @@ async fn tracked(
         t.headers(&h);
     }
     // The rest of ReqBody holds the budget reservation through forwarding.
-    let mut r = run(st, h, b.bytes, kind, &key, &mut trk).await;
-    let Some(mut t) = trk else { return r };
-    errors::stamp_request_id(&mut r, &t.record_id());
-    t.rec.status = r.status().as_u16();
-    t.rec.transport = ciallopa_usage::Transport::Http;
-    if let Some(meta) = r.extensions().get::<errors::ErrMeta>() {
-        t.meta_err(meta);
+    let r = run(st, h, b.bytes, kind, &key, &mut trk).await;
+    recorded(r, trk, None)
+}
+
+fn recorded(
+    mut r: Response,
+    mut trk: Option<Tracker>,
+    pending: Option<(wrapper::ImageAttempt, ciallopa_usage::ImageUsage)>,
+) -> Response {
+    if trk.is_none() && pending.is_none() {
+        return r;
+    }
+    if let Some(t) = trk.as_mut() {
+        errors::stamp_request_id(&mut r, &t.record_id());
+        t.rec.status = r.status().as_u16();
+        t.rec.transport = ciallopa_usage::Transport::Http;
+        if let Some(meta) = r.extensions().get::<errors::ErrMeta>() {
+            t.meta_err(meta);
+        }
     }
     let capture_error = r.status().as_u16() >= 400;
     let (parts, body) = r.into_parts();
     if body.is_end_stream() {
-        t.finish(End::Completed);
+        if let Some(t) = trk {
+            t.finish(End::Completed);
+        }
         return Response::from_parts(parts, body);
     }
     Response::from_parts(
         parts,
         Body::new(RecordedBody {
             body,
-            tracker: Some(t),
+            tracker: trk,
+            pending,
             capture_error,
         }),
     )
@@ -90,6 +105,7 @@ async fn tracked(
 struct RecordedBody {
     body: Body,
     tracker: Option<Tracker>,
+    pending: Option<(wrapper::ImageAttempt, ciallopa_usage::ImageUsage)>,
     capture_error: bool,
 }
 
@@ -102,11 +118,13 @@ impl HttpBody for RecordedBody {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = &mut *self;
         let frame = Pin::new(&mut this.body).poll_frame(cx);
-        if let Some(tracker) = this.tracker.as_mut() {
+        if this.tracker.is_some() || this.pending.is_some() {
             let end = match &frame {
                 Poll::Ready(Some(Ok(frame))) => {
                     if this.capture_error {
-                        if let Some(data) = frame.data_ref() {
+                        if let (Some(data), Some(tracker)) =
+                            (frame.data_ref(), this.tracker.as_mut())
+                        {
                             tracker.error_body(data);
                         }
                     }
@@ -121,13 +139,18 @@ impl HttpBody for RecordedBody {
                 Poll::Pending => None,
             };
             if let Some(end) = end {
-                this.tracker.take().expect("active tracker").finish(end);
+                if let (End::Completed, Some((attempt, usage))) = (&end, this.pending.take()) {
+                    attempt.attribution().settle_image(&usage);
+                }
+                if let Some(t) = this.tracker.take() {
+                    t.finish(end);
+                }
             }
         }
         frame
     }
     fn is_end_stream(&self) -> bool {
-        self.tracker.is_none() && self.body.is_end_stream()
+        self.pending.is_none() && self.tracker.is_none() && self.body.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()

@@ -119,10 +119,29 @@ async fn upstream(
         )
             .into_response();
     }
+    if mode == "image-json" {
+        return Json(json!({"data":[{"b64_json":"YQ=="}],"usage":usage})).into_response();
+    }
     if mode == "json" {
         return Json(json!({"usage":usage})).into_response();
     }
+    let final_image = json!({"type":"image_edit.completed","b64_json":"YQ==","usage":{"input_tokens":0,"output_tokens":100}});
     let data = scenario(mode, id).unwrap_or_else(|| match mode {
+        "partial" => vec![json!({"type":"image_generation.partial_image","usage":usage,"b64_json":"YQ=="})],
+        "empty" => vec![json!({"type":"image_generation.completed","usage":usage,"b64_json":" "})],
+        "multi" => vec![final_image.clone(),final_image],
+        "late-error" => vec![final_image,json!({"type":"error","error":{"message":"late"}})],
+        "dual" | "null" | "wrapped-interrupted" | "wrapped-filter" => {
+            let mut response = json!({"model":"gpt-6.2-astra","usage":null,
+                "tool_usage":{"image_gen":{"input_tokens":100,"output_tokens":25}},
+                "output":[{"type":"image_generation_call","result":"YQ=="}]});
+            if mode == "dual" { response["usage"] = usage; }
+            let ty = if mode.starts_with("wrapped-") {
+                response["incomplete_details"] = json!({"reason":if mode == "wrapped-filter" {"content_filter"} else {"interrupted"}});
+                "response.incomplete"
+            } else { "response.completed" };
+            vec![json!({"type":ty,"response":response})]
+        }
         "image" => {
             vec![json!({"type":"image_generation.completed","usage":usage,"b64_json":"YQ=="})]
         }
@@ -368,7 +387,7 @@ async fn http_and_image_routes_filter_and_attribute_without_recorder() {
     for (path, model, mode) in [
         ("/v1/responses", "m", "sse"),
         ("/v1/responses/compact", "m", "json"),
-        ("/v1/images/generations", "gpt-image-2", "json"),
+        ("/v1/images/generations", "gpt-image-2", "image-json"),
         ("/v1/images/generations", "gpt-image-2", "image"),
         ("/v1/images/generations", "wrapper", "sse"),
     ] {
@@ -814,8 +833,12 @@ async fn created_model_and_tier_apply_without_recorder() {
 #[tokio::test]
 async fn wrapped_image_uses_request_model_and_exact_send_time() {
     let env = Env::configured(&["a"], Some(50), true).await;
+    // No served model is present. Price the driver using its actual request model.
+    let mut cfg = (*env.state.config.load()).clone();
+    cfg.images.main_model = "gpt-6.2-astra".into();
+    env.state.config.store(cfg);
     let response = env
-        .post("/v1/images/generations", "gpt-6.2-astra", "wrapped")
+        .post("/v1/images/generations", "custom-image", "wrapped")
         .await;
     assert_eq!(response.status(), 200);
     response.bytes().await.expect("response body");
@@ -836,4 +859,50 @@ async fn wrapped_image_uses_request_model_and_exact_send_time() {
         env.state.router.cycle_share_baselines()["a"].checkpoint_at_ms,
         Some(unix_ms(*sent_at))
     );
+}
+
+#[tokio::test]
+async fn image_delivery_weights_match_sql_replay() {
+    // 100 raster output at 750/M = .075. Custom tool fallback = .010,
+    // plus .045 when the separate Astra usage is also present.
+    for (model, mode, expected) in [
+        ("gpt-image-2", "json", None),
+        ("gpt-image-2", "partial", None),
+        ("gpt-image-2", "empty", None),
+        ("gpt-image-2", "late-error", None),
+        ("gpt-image-2", "multi", Some(0.075)),
+        ("wrapper", "dual", Some(0.055)),
+        ("wrapper", "null", Some(0.01)),
+        ("wrapper", "wrapped-interrupted", Some(0.01)),
+        ("wrapper", "wrapped-filter", None),
+    ] {
+        for record in [false, true] {
+            let env = Env::configured(&["a"], Some(50), record).await;
+            let res = env.post("/v1/images/generations", model, mode).await;
+            assert_eq!(res.status(), 200);
+            let body = res.text().await.expect("body");
+            if mode == "multi" {
+                assert_eq!(body.matches("image_edit.completed").count(), 2);
+            }
+            if mode == "late-error" {
+                assert!(body.contains("late"));
+            }
+            let live = env.state.router.cycle_share_baselines()["a"]
+                .interval_weights
+                .get("rin")
+                .copied();
+            assert_eq!(live, expected, "{mode}, record={record}");
+            if record {
+                let events = env.replay("a").await;
+                let weights: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        CycleShareEvent::Usage { weight, .. } => Some(*weight),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(weights, expected.into_iter().collect::<Vec<_>>(), "{mode}");
+            }
+        }
+    }
 }

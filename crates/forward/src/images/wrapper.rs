@@ -13,6 +13,7 @@ use crate::{
 use crate::{session_route, AppState};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use ciallopa_usage::ImageUsage;
 use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde_json::{json, Value};
@@ -132,16 +133,13 @@ pub(super) async fn run(
         Err(r) => return r,
     };
     let events = sse_events(c.resp, c.idle);
-    // The router needed the internal text model for selection. Usage rows fall
-    // back to the requested image model and tier when the response omits them.
-    let mut route = c.route;
-    route.model = tool_model;
     let reducer = Collector {
         attempt: Some(ImageAttempt {
             router: st.router.clone(),
             account: c.account,
-            route,
-            tier,
+            route: c.route,
+            tier: c.tier,
+            tool_model,
         }),
         ..Default::default()
     };
@@ -251,7 +249,8 @@ fn validate_reference(value: &mut Value, param: &str) -> Result<(), InvalidReque
     Ok(())
 }
 
-struct ImageAttempt {
+pub(super) struct ImageAttempt {
+    tool_model: String,
     router: std::sync::Arc<dyn ciallopa_core::Router>,
     account: ciallopa_core::AccountId,
     route: ciallopa_core::RouteRequest,
@@ -259,7 +258,7 @@ struct ImageAttempt {
 }
 
 impl ImageAttempt {
-    fn attribution(&self) -> Attribution<'_> {
+    pub(super) fn attribution(&self) -> Attribution<'_> {
         Attribution {
             router: self.router.as_ref(),
             account: &self.account,
@@ -398,11 +397,27 @@ impl Collector {
             }
             return Ok(ImageStep::NoImage);
         }
-        if let Some(attempt) = attempt {
-            attempt.attribution().terminal(&event, provisional.as_ref());
+        let response = &event["response"];
+        if let Some(t) = trk.as_mut() {
+            t.response_meta(response);
         }
-        if let (Some(t), Some(response)) = (trk.as_mut(), event.get("response")) {
-            t.response_usage(response);
+        if let Some(attempt) = attempt {
+            if let Some(usage) = attempt.attribution().wrapped_usage(
+                response,
+                provisional.as_ref(),
+                &attempt.tool_model,
+            ) {
+                if let Some(t) = trk.as_mut() {
+                    t.image_usage(&usage);
+                }
+                if !incomplete
+                    || crate::usage::incomplete_reason(&event)
+                        == ciallopa_usage::problem::INCOMPLETE_INTERRUPTED
+                {
+                    self.pending = Some(usage);
+                    self.attempt = Some(attempt);
+                }
+            }
         }
         let created = event
             .pointer("/response/created_at")
@@ -606,6 +621,12 @@ async fn send_images(
                         return Ok(End::ClientGone);
                     }
                 }
+                if let (Some(attempt), Some(usage)) = (reducer.attempt, reducer.pending) {
+                    if !tx.delivered().await {
+                        return Ok(End::ClientGone);
+                    }
+                    attempt.attribution().settle_image(&usage);
+                }
                 return Ok(End::Completed);
             }
             step => {
@@ -680,12 +701,15 @@ async fn buffered_images(
             .map(|bytes| (StatusCode::BAD_GATEWAY, bytes)),
     });
     match result {
-        Ok((status, bytes)) => (
-            status,
-            [(http::header::CONTENT_TYPE, "application/json")],
-            bytes,
-        )
-            .into_response(),
+        Ok((status, bytes)) => {
+            let response = (
+                status,
+                [(http::header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response();
+            super::recorded(response, trk.take(), reducer.attempt.zip(reducer.pending))
+        }
         Err(error) => {
             fail(trk, error.code, error.source, &error.message);
             let status = if error.code == "idle_timeout" {
@@ -777,6 +801,7 @@ impl ImageResult {
 #[derive(Default)]
 struct Collector {
     attempt: Option<ImageAttempt>,
+    pending: Option<ImageUsage>,
     created: Option<Created>,
     by_index: BTreeMap<i64, ImageResult>,
     fallback: Vec<ImageResult>,

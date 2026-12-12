@@ -252,6 +252,10 @@ async fn env_with_router(
             "/backend-api/codex/responses",
             post(up_response).get(up_ws_response),
         )
+        .route("/backend-api/codex/images/generations", post(||async {
+            ([("x-codex-primary-used-percent","20"),("x-codex-primary-window-minutes","10080"),("x-codex-primary-reset-after-seconds","604800")],
+            Json(json!({"data":[{"url":"https://example.invalid/result.png"}],"usage":{"input_tokens":0,"output_tokens":100}})))
+        }))
         .with_state(mock.clone());
     let up = serve(up).await;
     let dir = tempfile::tempdir().unwrap();
@@ -1694,13 +1698,22 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
 
 #[tokio::test]
 async fn restart_replays_wrapped_image_usage_and_quota_events() {
+    restart_image(json!({"prompt":"A circle","model":"custom-image"}), 3.).await;
+}
+
+#[tokio::test]
+async fn restart_replays_direct_image_usage_and_quota_headers() {
+    restart_image(json!({"prompt":"A circle"}), 0.075).await;
+}
+
+async fn restart_image(body: Value, expected: f64) {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
     let e = env_with_router(false, false, true, Some(router.clone())).await;
     let reply = e
         .http
         .post(format!("{}/v1/images/generations", e.base))
         .bearer_auth(RIN_KEY)
-        .json(&json!({"prompt":"A circle"}))
+        .json(&body)
         .send()
         .await
         .unwrap();
@@ -1710,6 +1723,10 @@ async fn restart_replays_wrapped_image_usage_and_quota_events() {
     let before = router.cycle_share_snapshot(&id).unwrap();
     assert_eq!(before.baseline_used_pct, 20.0);
     assert_eq!(before.keys[0].label, "rin");
+    assert_eq!(
+        router.cycle_share_baselines()["a"].interval_weights["rin"],
+        expected
+    );
     let store = e.st.usage.as_ref().unwrap();
     store.flush_blocking().unwrap();
     let r = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
@@ -1721,4 +1738,8 @@ async fn restart_replays_wrapped_image_usage_and_quota_events() {
     let restored = r.cycle_share_snapshot(&id).unwrap();
     assert_eq!(restored.current_used_pct, 20.0);
     assert_eq!(restored.keys, before.keys);
+    assert_eq!(
+        r.cycle_share_baselines()["a"].interval_weights["rin"],
+        expected
+    );
 }

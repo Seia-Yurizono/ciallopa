@@ -191,6 +191,12 @@ pub(crate) struct ObsTx {
 }
 
 impl ObsTx {
+    /// A successful send only queues a frame. With one producer, recovering all
+    /// permits proves the body has yielded every queued frame to hyper.
+    pub(crate) async fn delivered(&self) -> bool {
+        self.tx.reserve_many(self.tx.max_capacity()).await.is_ok()
+    }
+
     pub(crate) async fn send(&self, v: Item) -> Result<(), ()> {
         self.send_chunk(v, false).await
     }

@@ -22,6 +22,8 @@ const MODEL: &str = "gpt-6.3-astra";
 const CAP: &str = "api_key_spend_limit_exceeded";
 
 struct Env {
+    app: Router,
+    drain: Arc<ciallopa_upstream::drain::Drain>,
     base: String,
     router: Arc<CpaRouter>,
     calls: Arc<Mutex<Vec<String>>>,
@@ -57,6 +59,12 @@ async fn env(ids: &[&str]) -> Env {
             }});
             let output = json!({"type": "response.output_text.delta", "delta": "hello"});
             match (account, mode) {
+                (_, Some("raster")) => Json(json!({"data":[{"b64_json":"YQ=="}],"usage":{"input_tokens":0,"output_tokens":100}})).into_response(),
+                (_, Some("dual")) => sse(&[json!({"type":"response.completed","response":{
+                    "model":"gpt-6.2-astra","usage":{"input_tokens":100,"output_tokens":25},
+                    "tool_usage":{"image_gen":{"input_tokens":100,"output_tokens":25}},
+                    "output":[{"type":"image_generation_call","result":"YQ=="},{"type":"image_generation_call","result":"Yg=="}]
+                }})]),
                 (_, Some("sharing-limit")) => (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(json!({"error": {
@@ -126,8 +134,12 @@ reset_credits_refresh_mins = 0
     });
     let router = Arc::new(CpaRouter::new(cfg.routing.clone()));
     let state = proxy_state(cfg, Arc::new(accounts), router.clone(), Some(usage.clone()));
-    let base = format!("http://{}", serve(ciallopa::build_app(state)).await);
+    let drain = state.upstream.drain.clone();
+    let app = ciallopa::build_app(state);
+    let base = format!("http://{}", serve(app.clone()).await);
     Env {
+        app,
+        drain,
         base,
         router,
         calls,
@@ -193,6 +205,98 @@ async fn assert_cap(r: reqwest::Response) {
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["error"]["code"], CAP);
     assert_eq!(body["error"]["type"], CAP);
+}
+
+#[tokio::test]
+async fn two_keys_split_image_quota_by_driver_and_raster_weights() {
+    let e = env(&["a"]).await;
+    e.quota("a", 0.);
+    for (key, model, mode) in [
+        (KEY, "gpt-image-2", "raster"),
+        (LIMITED_KEY, "custom-image", "dual"),
+    ] {
+        let r = e.post("/v1/images/generations", key, model, mode).await;
+        assert_eq!(r.status(), 200);
+        let body = r.text().await.unwrap();
+        if mode == "dual" {
+            assert_eq!(body.matches("event: image_generation.completed").count(), 2);
+        }
+    }
+    // Raster output = .075, driver + custom tool = .045 + .010.
+    // Of 26 percentage points the two keys get 15 and 11.
+    e.quota("a", 26.);
+    let snapshot = e.router.cycle_share_snapshot(&"a".into()).unwrap();
+    for (label, expected) in [("admin", 15.), ("rin", 11.)] {
+        let share = snapshot.keys.iter().find(|k| k.label == label).unwrap();
+        assert!((share.used_pct - expected).abs() < 1e-9, "{share:?}");
+    }
+    e.usage.flush_blocking().unwrap();
+    let db = rusqlite::Connection::open(e.usage.path()).unwrap();
+    let (input, cached, output, usage): (i64, i64, i64, String) = db
+        .query_row(
+            "SELECT in_tok,cached_tok,out_tok,image_usage FROM requests ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((input, cached, output), (200, 0, 50));
+    let usage: Value = serde_json::from_str(&usage).unwrap();
+    assert_eq!(usage["driver"]["model"], "gpt-6.2-astra");
+    assert_eq!(usage["image"]["output"], 25);
+    e.usage.shutdown();
+}
+
+#[tokio::test]
+async fn dropped_or_forced_image_bodies_do_not_settle() {
+    use tower::ServiceExt;
+    for force in [false, true] {
+        for (model, mode, stream) in [
+            ("custom-image", "dual", false),
+            ("custom-image", "dual", true),
+            ("gpt-image-2", "raster", false),
+        ] {
+            let e = env(&["a"]).await;
+            e.quota("a", 0.);
+            let req = http::Request::post("/v1/images/generations")
+                .header("authorization", format!("Bearer {LIMITED_KEY}"))
+                .header("x-test-mode", mode)
+                .body(axum::body::Body::from(
+                    json!({"model":model,"prompt":"cat","stream":stream}).to_string(),
+                ))
+                .unwrap();
+            let r = e.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(r.status(), 200);
+            let mut body = r.into_body().into_data_stream();
+            if stream {
+                let first = body.next().await.unwrap().unwrap();
+                assert!(std::str::from_utf8(&first).unwrap().contains("YQ=="));
+            }
+            if force {
+                e.drain.force();
+                assert!(body.next().await.unwrap().is_err());
+            }
+            drop(body);
+            assert_eq!(e.drain.wait_idle(Duration::from_secs(3)).await, 0);
+            assert!(e.router.cycle_share_baselines()["a"]
+                .interval_weights
+                .is_empty());
+            e.usage.flush_blocking().unwrap();
+            let rows = e
+                .usage
+                .recent(ciallopa_usage::RecentQuery {
+                    limit: 5,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].error.as_deref(),
+                Some(if force { "shutdown" } else { "client_closed" })
+            );
+            e.usage.shutdown();
+        }
+    }
 }
 
 #[tokio::test]

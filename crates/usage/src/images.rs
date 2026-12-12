@@ -53,6 +53,9 @@ fn is_zero(n: &i64) -> bool {
 /// breakdown is different from an explicitly text-only input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageTokens {
+    /// Conflicting request snapshots can supply a weight, but no exact charge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicting: bool,
     pub input: i64,
     pub output: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -163,6 +166,7 @@ impl Counts {
             }
         }
         Some(ImageTokens {
+            conflicting: false,
             input,
             output,
             cached,
@@ -272,6 +276,11 @@ impl ImageUsage {
     pub(crate) fn credits_with(&self, table: &CreditTable, at_ms: i64) -> ImageCredits {
         let mut result = ImageCredits::default();
         if let Some(tokens) = self.image {
+            if tokens.conflicting {
+                result.weight =
+                    credits::credits_or_weighted_with(table, None, Tier::Standard, tokens.usage());
+                return result;
+            }
             let exact = table
                 .image_override(&self.image_model, tokens.usage())
                 .or_else(
@@ -315,7 +324,7 @@ impl ImageUsage {
         if prices.is_empty() {
             return None;
         }
-        let tokens = self.image?;
+        let tokens = self.image.filter(|t| !t.conflicting)?;
         let mut usd = if prices.is_ignored(&self.image_model) {
             0.
         } else if let Some(custom) = prices.custom_cost(&self.image_model, at_ms, tokens.usage()) {

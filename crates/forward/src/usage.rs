@@ -6,6 +6,7 @@ use ciallopa_usage::{
     detail::keep_header, observation::clean_id, ErrorDetail, Observation, QuotaObs, Record,
     Recorder, Transport,
 };
+use ciallopa_usage::{DriverUsage, ImageSource, ImageTokens, ImageUsage};
 use http::HeaderMap;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -67,6 +68,14 @@ fn served(response: &Value) -> (Option<&str>, Option<&str>) {
     )
 }
 
+fn response_tokens(response: &Value) -> Option<&Value> {
+    response.get("usage").filter(|v| v.is_object()).or_else(|| {
+        response
+            .pointer("/tool_usage/image_gen")
+            .filter(|v| v.is_object())
+    })
+}
+
 /// Attempt-local attribution also runs without a database recorder.
 pub(crate) struct Attribution<'a> {
     pub router: &'a dyn Router,
@@ -97,16 +106,53 @@ impl Attribution<'_> {
             _ => return,
         }
         let response = &event["response"];
-        if let Some(u) = response
-            .get("usage")
-            .or_else(|| response.pointer("/tool_usage/image_gen"))
-        {
+        if let Some(u) = response_tokens(response) {
             let (model, tier) = served(response);
             self.record(
                 u,
                 model.or_else(|| created?.model.as_deref()),
                 tier.or_else(|| created?.tier.as_deref()),
             );
+        }
+    }
+
+    pub fn wrapped_usage(
+        &self,
+        response: &Value,
+        created: Option<&Created>,
+        image_model: &str,
+    ) -> Option<ImageUsage> {
+        let (model, tier) = served(response);
+        let model = model
+            .or_else(|| created?.model.as_deref())
+            .unwrap_or(&self.route.model);
+        let tier = tier
+            .or_else(|| created?.tier.as_deref())
+            .map_or(self.tier, |s| Tier::from_service_tier(Some(s)));
+        let driver = response
+            .get("usage")
+            .and_then(|u| DriverUsage::from_usage(model, tier, u));
+        let image = response
+            .pointer("/tool_usage/image_gen")
+            .and_then(ImageTokens::from_usage);
+        (driver.is_some() || image.is_some()).then(|| ImageUsage {
+            image_model: image_model.into(),
+            source: ImageSource::Responses,
+            driver,
+            image,
+        })
+    }
+
+    pub fn settle_image(&self, usage: &ImageUsage) {
+        let (Some(label), Some(at)) = (&self.route.client_key_label, self.route.attempt_at) else {
+            return;
+        };
+        let id = self.route.usage_request_id;
+        let ms = id.map_or_else(|| unix_ms(at), |id| id >> ciallopa_usage::SEQ_BITS);
+        let weight = usage.credits(ms).weight;
+        if weight > 0. && weight.is_finite() {
+            self.router
+                .record_key_usage_with_id(self.account, label, weight, at, id);
         }
     }
 
@@ -777,7 +823,7 @@ impl Tracker {
     }
 
     /// Terminal fields override response.created independently. Missing fields retain it.
-    fn response_meta(&mut self, r: &Value) {
+    pub(crate) fn response_meta(&mut self, r: &Value) {
         self.obs_response_id(r);
         let (model, tier) = served(r);
         if let Some(m) = model {
@@ -810,6 +856,16 @@ impl Tracker {
         self.outcome = Outcome::Settled;
     }
 
+    pub(crate) fn image_usage(&mut self, usage: &ImageUsage) {
+        if let Some(total) = usage.totals() {
+            self.rec.input_tokens = Some(total.input);
+            self.rec.output_tokens = Some(total.output);
+            self.rec.cached_tokens = Some(total.cached);
+            self.rec.cache_write_tokens = Some(total.cache_write);
+        }
+        self.rec.image_usage = Some(Box::new(usage.clone()));
+    }
+
     fn tokens(&mut self, u: &Value) {
         let n = |v: Option<&Value>| v.and_then(|x| x.as_i64());
         self.rec.input_tokens = n(u.get("input_tokens"));
@@ -821,10 +877,7 @@ impl Tracker {
 
     /// Keep the terminal usage and model together for startup cycle-share replay.
     pub(crate) fn response_usage(&mut self, response: &Value) {
-        if let Some(u) = response
-            .get("usage")
-            .or_else(|| response.pointer("/tool_usage/image_gen"))
-        {
+        if let Some(u) = response_tokens(response) {
             self.tokens(u);
         }
         self.response_meta(response);

@@ -285,7 +285,7 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             let image = "A".repeat(11 << 20);
             let usage = "u".repeat(10 << 20);
             let item = format!(r#"data: {{"type":"response.output_item.done","item":{{"type":"image_generation_call","result":"{image}"}}}}"#);
-            let terminal = format!(r#"data: {{"type":"response.completed","response":{{"tool_usage":{{"image_gen":{{"detail":"{usage}"}}}}}}}}"#);
+            let terminal = format!(r#"data: {{"type":"response.completed","response":{{"tool_usage":{{"image_gen":{{"input_tokens":100,"output_tokens":25,"detail":"{usage}"}}}}}}}}"#);
             return Response::builder().header("content-type", "text/event-stream")
                 .body(Body::from(format!("{item}\n\n{terminal}\n\n"))).unwrap();
         }
@@ -797,16 +797,26 @@ pub(super) async fn up_images(
             m.ready.notify_one();
             m.release.notified().await;
         }
-        "image_body_late_error" => {
-            let stream = futures::stream::once(async {
-                Ok::<_, std::io::Error>(Bytes::from_static(b"{\"data\":["))
+        mode @ ("image_body_late_error" | "image_sse_late_error") => {
+            let sse = mode == "image_sse_late_error";
+            let stream = futures::stream::once(async move {
+                Ok::<_, std::io::Error>(Bytes::from_static(if sse {
+                    b"data: {\"type\":\"image_edit.completed\",\"b64_json\":\"YQ==\",\"usage\":{\"input_tokens\":0,\"output_tokens\":100}}\n\n"
+                } else { b"{\"data\":[" }))
             })
             .chain(futures::stream::once(async move {
                 m.release.notified().await;
                 Err(std::io::Error::other("delayed image body failure"))
             }));
             return Response::builder()
-                .header("content-type", "application/json")
+                .header(
+                    "content-type",
+                    if sse {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                )
                 .body(Body::from_stream(stream))
                 .unwrap();
         }

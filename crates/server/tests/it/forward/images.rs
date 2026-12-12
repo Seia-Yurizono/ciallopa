@@ -874,10 +874,50 @@ async fn image_non_stream_truncation_is_bad_gateway() {
     }
 }
 
+async fn image_ledger(dir: &std::path::Path) -> Env {
+    use ciallopa_core::Router as _;
+    let mut e = env_usage(300, Some(usage_recorder(dir))).await;
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    for id in ["a", "b"] {
+        router.reset_account_quota(&id.to_string(), std::time::SystemTime::now());
+    }
+    e.state.router = router;
+    e.proxy = serve(ciallopa::build_app(e.state.clone())).await;
+    e
+}
+
+fn assert_no_image_weight(e: &Env) {
+    let ledgers = e.state.router.cycle_share_baselines();
+    for id in ["a", "b"] {
+        assert!(ledgers[id].interval_weights.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn direct_image_read_failure_after_completed_discards_usage() {
+    let d = tempfile::tempdir().unwrap();
+    let e = image_ledger(d.path()).await;
+    let mut response = e
+        .post("/v1/images/generations")
+        .header("x-test-mode", "image_sse_late_error")
+        .json(&json!({"prompt":"cat","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    let first = response.chunk().await.unwrap().unwrap();
+    assert!(std::str::from_utf8(&first)
+        .unwrap()
+        .contains("image_edit.completed"));
+    e.mock.release.notify_one();
+    assert!(response.bytes().await.is_err());
+    assert_eq!(wait_rows(&e, 1).await[0]["error"], "stream_read_error");
+    assert_no_image_weight(&e);
+}
+
 #[tokio::test]
 async fn image_wrapper_reports_limit_once_and_records_it() {
     let d = tempfile::tempdir().unwrap();
-    let e = env_usage(300, Some(usage_recorder(d.path()))).await;
+    let e = image_ledger(d.path()).await;
     for (mode, limit) in [
         ("image_many_items", "item count"),
         ("image_large_output", "serialized output bytes"),
@@ -907,6 +947,7 @@ async fn image_wrapper_reports_limit_once_and_records_it() {
         }
     }
     let rows = wait_rows(&e, 4).await;
+    assert_no_image_weight(&e);
     assert_eq!(rows.len(), 4);
     for row in rows {
         assert_eq!(row["error"], "image_output_too_large");
