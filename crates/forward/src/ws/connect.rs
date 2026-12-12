@@ -117,7 +117,13 @@ impl Transport for WsTransport<'_> {
                     if let Some(quota) = quota_obs(response.headers()) {
                         // A handshake can establish a cycle, but successful 101s are not request rows.
                         let cfg = self.st.config.load();
-                        rec.observe_quota_with_id(quota_id, id, &cfg.instance_id, quota);
+                        rec.observe_quota_with_id_at(
+                            quota_id,
+                            id,
+                            &cfg.instance_id,
+                            quota,
+                            route.attempt_at.map(crate::usage::unix_ms),
+                        );
                     }
                 }
                 if policy.note_successful_attempt {

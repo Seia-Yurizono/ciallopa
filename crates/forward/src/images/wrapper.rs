@@ -8,12 +8,12 @@ use crate::downstream::observed;
 use crate::errors::json_error;
 use crate::{
     errors,
-    usage::{End, Tracker},
+    usage::{Attribution, Created, End, Tracker},
 };
 use crate::{session_route, AppState};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -204,34 +204,42 @@ pub(super) async fn run(
         Ok(c) => return crate::http::pump::stream_back_tracked(&st, c, trk.take(), false, true),
         Err(r) => return r,
     };
-    let router = st.router.clone();
-    let events = sse_events(c.resp, c.idle).inspect_ok(move |event| {
-        let attribution = crate::usage::Attribution {
-            router: router.as_ref(),
-            account: &c.account,
-            route: &c.route,
-            tier: c.tier,
-        };
-        match event.get("type").and_then(Value::as_str) {
-            Some("response.completed" | "response.incomplete") => {
-                if let Some(response) = event.get("response") {
-                    attribution.response(response);
-                }
-            }
-            Some("codex.rate_limits") => {
-                if let Some(h) =
-                    ciallopa_routing::parse_quota_event_headers(event.to_string().as_bytes())
-                {
-                    attribution.quota(&h);
-                }
-            }
-            _ => {}
-        }
-    });
+    let events = sse_events(c.resp, c.idle);
+    // The router needed the internal text model for selection. Usage rows fall
+    // back to the requested image model and tier when the response omits them.
+    let mut route = c.route;
+    route.model = tool_model;
+    let reducer = Collector {
+        attempt: Some(ImageAttempt {
+            router: st.router.clone(),
+            account: c.account,
+            route,
+            tier: crate::usage::request_tier(json_body.as_ref()),
+        }),
+        ..Default::default()
+    };
     if stream {
-        stream_images(&st, events, kind, response_format, trk.take())
+        stream_images(&st, events, reducer, kind, response_format, trk.take())
     } else {
-        buffered_images(events, response_format, trk).await
+        buffered_images(events, reducer, response_format, trk).await
+    }
+}
+
+struct ImageAttempt {
+    router: std::sync::Arc<dyn ciallopa_core::Router>,
+    account: ciallopa_core::AccountId,
+    route: ciallopa_core::RouteRequest,
+    tier: ciallopa_usage::Tier,
+}
+
+impl ImageAttempt {
+    fn attribution(&self) -> Attribution<'_> {
+        Attribution {
+            router: self.router.as_ref(),
+            account: &self.account,
+            route: &self.route,
+            tier: self.tier,
+        }
     }
 }
 
@@ -283,11 +291,18 @@ impl Collector {
                 let incomplete = ty == "response.incomplete";
                 Some(self.complete(event, incomplete, trk)?)
             }
+            Some("response.created") => {
+                Created::observe(&mut self.created, &event, trk.as_mut());
+                None
+            }
             Some("codex.rate_limits") => {
-                if let Some(tracker) = trk.as_mut() {
-                    if let Some(headers) =
-                        ciallopa_routing::parse_quota_event_headers(event.to_string().as_bytes())
-                    {
+                if let Some(headers) =
+                    ciallopa_routing::parse_quota_event_headers(event.to_string().as_bytes())
+                {
+                    if let Some(attempt) = &self.attempt {
+                        attempt.attribution().quota(&headers);
+                    }
+                    if let Some(tracker) = trk.as_mut() {
                         tracker.quota(&headers);
                     }
                 }
@@ -313,6 +328,8 @@ impl Collector {
         incomplete: bool,
         trk: &mut Option<Tracker>,
     ) -> Result<ImageStep, ImageError> {
+        let attempt = self.attempt.take();
+        let provisional = self.created.take();
         if let Some(output) = event
             .pointer_mut("/response/output")
             .and_then(Value::as_array_mut)
@@ -354,6 +371,9 @@ impl Collector {
                 );
             }
             return Ok(ImageStep::NoImage);
+        }
+        if let Some(attempt) = attempt {
+            attempt.attribution().terminal(&event, provisional.as_ref());
         }
         if let (Some(t), Some(response)) = (trk.as_mut(), event.get("response")) {
             t.response_usage(response);
@@ -482,6 +502,7 @@ fn encode(data: &Value, event: Option<&str>, limit: usize) -> Result<Bytes, Imag
 fn stream_images(
     st: &AppState,
     events: impl futures::Stream<Item = Result<Value, ImageError>> + Send + 'static,
+    reducer: Collector,
     kind: Kind,
     response_format: &'static str,
     mut trk: Option<Tracker>,
@@ -496,7 +517,7 @@ fn stream_images(
         t.rec.transport = ciallopa_usage::Transport::Sse;
     }
     let body = observed(st.upstream.drain.clone(), None, move |tx| async move {
-        let result = send_images(&tx, events, prefix, response_format, &mut trk).await;
+        let result = send_images(&tx, events, reducer, prefix, response_format, &mut trk).await;
         let end = match result {
             Ok(end) => end,
             Err(error) => {
@@ -528,12 +549,12 @@ fn stream_images(
 async fn send_images(
     tx: &crate::downstream::ObsTx,
     events: impl futures::Stream<Item = Result<Value, ImageError>>,
+    mut reducer: Collector,
     prefix: &str,
     response_format: &str,
     trk: &mut Option<Tracker>,
 ) -> Result<End, ImageError> {
     let mut events = Box::pin(events);
-    let mut reducer = Collector::default();
     loop {
         match reducer.next(&mut events, trk).await? {
             ImageStep::Partial { index, format, b64 } => {
@@ -607,11 +628,11 @@ fn buffered_output(
 
 async fn buffered_images(
     events: impl futures::Stream<Item = Result<Value, ImageError>>,
+    mut reducer: Collector,
     response_format: &'static str,
     trk: &mut Option<Tracker>,
 ) -> Response {
     let mut events = Box::pin(events);
-    let mut reducer = Collector::default();
     let step = loop {
         match reducer.next(&mut events, trk).await {
             Ok(ImageStep::Partial { .. }) => continue,
@@ -727,6 +748,8 @@ impl ImageResult {
 
 #[derive(Default)]
 struct Collector {
+    attempt: Option<ImageAttempt>,
+    created: Option<Created>,
     by_index: BTreeMap<i64, ImageResult>,
     fallback: Vec<ImageResult>,
     bytes: usize,
@@ -951,7 +974,7 @@ mod tests {
     async fn buffered(wire: String, rf: &'static str) -> (StatusCode, Value) {
         let response = http::Response::new(reqwest::Body::from(wire)).into();
         let events = sse_events(response, std::time::Duration::from_secs(1));
-        let res = buffered_images(events, rf, &mut None).await;
+        let res = buffered_images(events, Collector::default(), rf, &mut None).await;
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), OUTPUT_BYTES)
             .await

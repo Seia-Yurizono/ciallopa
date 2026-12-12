@@ -61,7 +61,7 @@ Views.keys = (() => {
     const s = env.store.state, limited = rows.filter(r => r.share !== null).length;
     const blocked = s.blocked?.total?.count ?? rows.reduce((n, r) => n + (r.blocked || 0), 0);
     const meta = [t("apikeys.sum.limited", {n: limited}), t("apikeys.sum.open", {n: rows.length - limited})];
-    const blk = s.usageOff ? null : blocked ? h("a", {class: "c-err", href: Shell.href("requests", {fcode: M.CAP})},
+    const blk = s.usageOff ? null : blocked ? h("a", {class: "c-err", href: Shell.href("requests", M.drill("", M.CAP))},
       t("apikeys.sum.blocked", {n: fmt.exact(blocked)})) : h("span", null, t("apikeys.sum.blocked", {n: 0}));
     Core.fill(env.els.summary,
       h("div", "ky-sum-num", h("span", "ky-sum-big num", String(rows.length)),
@@ -271,17 +271,19 @@ Views.keys = (() => {
     const s = x.s, a = x.a;
     const state = x.cooling ? ["", "apikeys.st.cooling"] : {open: ["", "apikeys.st.open"],
       unlimited: ["ok", "apikeys.st.ok"], ok: ["ok", "apikeys.st.ok"],
-      out: ["warn", "apikeys.st.out"]}[s.state];
+      out: ["warn", s.full ? "apikeys.st.full" : "apikeys.st.out"]}[s.state];
     const head = h("div", "ky-acc-head", h("a", {class: "ky-acc-name trunc", href: accHref(a), title: a.id}, nameOf(a)),
       UI.tag(t(state[1]), state[0], {dot: true}));
+    const full = s.full && !x.cooling ? h("p", "small muted", t("apikeys.acc.full")) : null;
     if (s.state === "open") return h("div", "ky-acc", head, h("span", "small muted", t("apikeys.acc.open")));
+    if (s.used === null) return h("div", "ky-acc is-out", head, full);
     const u = fmt.pct100(s.used), b = s.budget === null ? null : fmt.pct100(s.budget), left = fmt.pct100(s.dist, 0);
     const text = b === null ? t("apikeys.acc.usedOnly", {u}) : s.baseline > 0 ? t("apikeys.acc.usedBase", {u, b, d: left}) :
       t("apikeys.acc.used", {u, b});
     const reset = s.resetsAt ? h("span", {class: "num", title: fmt.time(s.resetsAt)},
       t("apikeys.acc.reset", {time: fmt.time(s.resetsAt, true), d: fmt.dur((s.resetsAt - Date.now()) / 1000)})) : null;
     return h("div", "ky-acc" + (s.state === "out" ? " is-out" : ""), head, useMeter(s),
-      h("div", "ky-acc-line small muted", h("span", "num", text), reset ? [" · ", reset] : null));
+      h("div", "ky-acc-line small muted", h("span", "num", text), reset ? [" · ", reset] : null), full);
   }
 
   function accountsSection(r) {
@@ -349,7 +351,7 @@ Views.keys = (() => {
       save.disabled = !p.ok || p.value === prev;
       unl.setAttribute("aria-pressed", String(p.ok && p.value === null));
       if (!p.ok) return;
-      const pool = M.pool(env.store.state.accounts, label, p.value);
+      const pool = M.pool(env.store.state.accounts, label, p.value, env.store.state.strategy);
       const out = pool.rows.filter(x => !x.cooling && x.s.state === "out").map(x => nameOf(x.a));
       Core.fill(preview, pool.n ? [poolSegments(pool),
         h("div", "small", h("b", "num", t("apikeys.pool.of", {x: pool.ok, y: pool.n})),

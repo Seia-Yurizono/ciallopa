@@ -73,14 +73,15 @@ pub struct SummaryQuery {
     /// Default: account, model.
     pub group_by: Vec<Dim>,
     pub filters: Filters,
-    /// Exact stored error code.
+    /// Exact stored error code. A `key_account_cap` query counts prewarm rejections
+    /// in `count` and `failures` unless `exclude_prewarm` is set.
     pub error: Option<String>,
     /// `Some(tz_offset_minutes)` ⇒ also return per-day buckets (local day = UTC + offset).
     pub bucket_day: Option<i32>,
     /// With `bucket_day`: hourly instead of daily buckets (`day` = `YYYY-MM-DD HH`).
     pub bucket_hour: bool,
     /// Leave out `endpoint=prewarm` rows entirely: their tokens, cost and `prewarm_count`
-    /// (request counts and latency never include them). Same rows as the records filter.
+    /// (ordinary request counts and latency already exclude them). Same rows as the records filter.
     pub exclude_prewarm: bool,
     /// Only the total: no groups (cheaper; used for the previous-period comparison).
     pub total_only: bool,
@@ -112,7 +113,7 @@ pub struct SummaryGroup {
     pub count: u64,
     pub errors: u64,
     pub error_rate: f64,
-    /// Outcome counts exclude prewarm. Unlike legacy `errors`, failures exclude cancellations.
+    /// Failures exclude cancellations. Prewarm rejections count in `key_account_cap` summaries.
     pub failures: u64,
     /// `failures` by [`failure_class`] (classes with no failure are omitted).
     pub failure_classes: std::collections::BTreeMap<&'static str, u64>,
@@ -319,6 +320,7 @@ struct Acc {
 #[derive(Clone, Copy)]
 struct RowFacts {
     counted: bool,
+    prewarm: bool,
     err: bool,
     /// Set for failures.
     class: Option<&'static str>,
@@ -340,6 +342,7 @@ impl Acc {
     fn add(&mut self, o: RowFacts) {
         let RowFacts {
             counted,
+            prewarm,
             err,
             class,
             upstream,
@@ -371,8 +374,8 @@ impl Acc {
             (None, "unknown_price") => self.unknown += 1,
             _ => {}
         }
+        self.prewarm += u64::from(prewarm);
         if !counted {
-            self.prewarm += 1;
             return;
         }
         self.count += 1;
@@ -537,6 +540,7 @@ pub(crate) fn summary(
         out.buckets = q.bucket_day.map(|_| vec![]);
         return Ok(out);
     };
+    let count_prewarm_blocks = q.error.as_deref() == Some("key_account_cap");
     if let Some(error) = &q.error {
         fsql.push_str(" AND error = ?");
         fparams.push(label_id(c, error)?.unwrap_or(-1).into());
@@ -623,8 +627,7 @@ pub(crate) fn summary(
                 price.status(),
             )
         };
-        // Codex WS prewarm (`generate:false`): billed tokens count, the request itself does not.
-        let counted = lbl(r.get(12)?) != Some(PREWARM_ENDPOINT);
+        let prewarm = lbl(r.get(12)?) == Some(PREWARM_ENDPOINT);
         let (src, up): (Option<i64>, Option<u16>) = (r.get(13)?, r.get(16)?);
         // Same outcome rules as the request list ([`crate::problem::outcome`]).
         let o = crate::problem::outcome(&crate::problem::Facts {
@@ -664,7 +667,8 @@ pub(crate) fn summary(
             unknown_models.insert(k);
         }
         let facts = RowFacts {
-            counted,
+            counted: !prewarm || count_prewarm_blocks,
+            prewarm,
             err: err.is_some() || status >= 400,
             class,
             upstream,

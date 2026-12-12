@@ -114,6 +114,7 @@ enum Seen {
 }
 
 struct ResponsesObserver {
+    created: Option<crate::usage::Created>,
     framer: Framer,
     // Only events larger than the forwarding window need a separate observation copy.
     large: bytes::BytesMut,
@@ -126,6 +127,7 @@ struct ResponsesObserver {
 impl ResponsesObserver {
     fn new(progress: StreamObservation, account_reported: bool) -> Self {
         Self {
+            created: None,
             framer: Framer::new(crate::sse::BOOTSTRAP_MAX),
             large: bytes::BytesMut::new(),
             window: Window::Tracking,
@@ -164,7 +166,7 @@ impl ResponsesObserver {
                 }
             }
             if self.seen == Seen::Open {
-                Tracker::sse_event(trk, &data, ty, attribution);
+                Tracker::sse_event(trk, &data, ty, attribution, &mut self.created);
                 if crate::usage::is_terminal_type(ty) {
                     self.seen = Seen::Terminal;
                 }

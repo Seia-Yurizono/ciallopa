@@ -2679,6 +2679,7 @@ fn cycle_share_exact_boundary_fresh_and_partial_then_expired() {
         r.record_key_usage(id, "rin", 10., t0());
         r.observe_quota(id, &cycle(cap - 0.1), t0());
         assert_eq!(pick(&r, &req, &accounts), "a");
+        r.record_key_usage(id, "rin", 1., t0());
         r.observe_quota(id, &cycle(cap), t0());
         let snap = r.cycle_share_snapshot(id).unwrap();
         assert_eq!(snap.baseline_used_pct, base);
@@ -2744,7 +2745,7 @@ fn weighted_keys_are_independent_and_survive_hydration() {
         CycleShareHydration {
             baseline: r.cycle_share_baselines().remove(id).unwrap(),
             quota: Some((cycle(60.), t0())),
-            key_weights: BTreeMap::from([("illya".into(), 1000.), ("rin".into(), 3000.)]),
+            ..Default::default()
         },
     );
     assert_eq!(restored.cycle_share_snapshot(id), Some(snap));
@@ -2753,7 +2754,12 @@ fn weighted_keys_are_independent_and_survive_hydration() {
     assert!(!restored.key_share_exhausted(&limited("illya", 30), id));
     restored.record_key_usage(id, "bot2", 4000., t0());
     restored.observe_quota(id, &cycle(80.), t0());
-    assert!(restored.key_share_exhausted(&limited("bot2", 30), id));
+    let snap = restored.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.keys[0].used_pct, 20.);
+    assert_eq!(snap.keys[1].used_pct, 10.);
+    assert_eq!(snap.keys[2].used_pct, 30.);
+    assert!(!restored.key_share_exhausted(&limited("bot2", 30), id));
+    assert!(restored.key_share_exhausted(&limited("rin", 30), id));
     assert!(!restored.key_share_exhausted(&limited("rin", 40), id));
 }
 
@@ -2929,6 +2935,7 @@ fn pending_reset_hydration_does_not_restore_the_old_window() {
             baseline: baselines.remove(id).unwrap(),
             quota: Some((cycle(100.), t0())),
             key_weights: BTreeMap::from([("rin".into(), 200.)]),
+            ..Default::default()
         },
     );
     assert!(restored.cycle_share_snapshot(id).is_none());
@@ -2952,4 +2959,412 @@ fn model_unsupported_does_not_cool_the_account() {
     assert_eq!(r.cooling_until(&id), None);
     assert_eq!(r.cooling_reason(&id), None);
     assert!(r.model_cooling_until(&id, "gpt-6.3-astra").is_some());
+}
+
+#[test]
+fn exhausted_share_stays_settled_while_another_key_accumulates_weight() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let req = limited("rin", 50);
+    r.observe_quota(id, &cycle(4.), t0());
+    r.record_key_usage(id, "rin", 1., t0());
+    r.observe_quota(id, &cycle(52.), t0());
+    assert!(r.key_share_exhausted(&req, id));
+    for pct in [52., 51., 53.] {
+        r.record_key_usage(id, "illya", 10., t0());
+        r.observe_quota(id, &cycle(pct), t0());
+        assert!(r.key_share_exhausted(&req, id));
+        assert!(!r.key_share_exhausted(&limited("illya", 50), id));
+    }
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.keys[0].used_pct, 1.);
+    assert_eq!(snap.keys[1].used_pct, 48.);
+}
+
+#[test]
+fn pending_sync_keeps_completion_weight_for_the_next_prelude() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let at = |n| t0() + Duration::from_millis(n);
+    r.observe_quota(id, &cycle(0.), at(0));
+    r.observe_quota(id, &cycle(1.), at(1)); // External usage sync.
+    r.record_key_usage(id, "rin", 100., at(2));
+    assert_eq!(r.cycle_share_baselines()[id].settled_pct["rin"], 1.);
+    r.observe_quota(id, &cycle(4.), at(3)); // R2 sees R1's work.
+    assert_eq!(r.cycle_share_baselines()[id].settled_pct["rin"], 4.);
+    r.record_key_usage(id, "illya", 1., at(3));
+    r.observe_quota(id, &cycle(5.), at(4));
+    assert_eq!(
+        r.cycle_share_baselines()[id].settled_pct,
+        [("rin".into(), 4.), ("illya".into(), 1.)].into()
+    );
+}
+
+#[test]
+fn quota_before_completion_settles_once_to_next_valid_key() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(0.), t0());
+    r.observe_quota(id, &cycle(60.), t0());
+    r.record_key_usage(id, "bad", 0., t0());
+    r.record_key_usage(id, "rin", 50., t0());
+    assert_eq!(r.cycle_share_baselines()[id].settled_pct["rin"], 60.);
+    assert!(r.key_share_exhausted(&limited("rin", 50), id));
+    r.record_key_usage(id, "illya", 50., t0());
+    assert!(r.key_share_exhausted(&limited("rin", 50), id));
+    r.observe_quota(id, &cycle(61.), t0());
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.keys[0].used_pct, 0.5);
+    assert_eq!(snap.keys[1].used_pct, 60.5);
+}
+
+#[test]
+fn seven_percent_budget_is_exhausted_at_exactly_seven_points() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    burn(&r, id, 7.);
+    assert!(r.key_share_exhausted(&limited("rin", 7), id));
+    assert!(!r.key_share_exhausted(&limited("rin", 8), id));
+}
+
+fn short_window(pct: f64) -> QuotaSnapshot {
+    QuotaSnapshot {
+        plan: Some("plus".into()),
+        primary: Some(ciallopa_core::QuotaWindow {
+            used_percent: pct,
+            window_minutes: Some(300),
+            resets_at: Some(t0() + Duration::from_secs(60)),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn full_short_window_blocks_only_capped_keys_until_expiry() {
+    let (r, clk) = router(aff(RebindOn::Quota, true));
+    let accounts = [acct_p("a", 5), acct("b")];
+    let id = &accounts[0].id;
+    assert_eq!(pick(&r, &limited("rin", 50), &accounts), "a");
+    let mut quota = short_window(100.);
+    quota.secondary = cycle(30.).primary;
+    r.observe_quota(id, &quota, t0());
+    assert!(r.has_full_window(id));
+    for share in [50, 100] {
+        let req = limited("rin", share);
+        assert!(r.key_share_exhausted(&req, id));
+        assert!(!r.usable_other(&req, &accounts[1].id, &accounts));
+        assert_eq!(pick(&r, &req, &accounts), "b");
+        assert_eq!(
+            r.select(&req, &accounts[..1]),
+            Err(RouteError::KeyQuotaShareExhausted)
+        );
+    }
+    assert!(r.cooling_until(id).is_none());
+    assert_eq!(pick(&r, &rq("m"), &accounts[..1]), "a");
+    clk.advance(Duration::from_secs(60));
+    assert!(!r.has_full_window(id));
+    assert_eq!(pick(&r, &limited("rin", 50), &accounts[..1]), "a");
+}
+
+#[test]
+fn partial_same_plan_quota_preserves_each_live_window_and_settled_share() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let mut q = short_window(10.);
+    q.secondary = cycle(0.).primary;
+    r.observe_quota(id, &q, t0());
+    r.record_key_usage(id, "rin", 1., t0());
+    q.primary = None;
+    q.secondary = cycle(60.).primary;
+    r.observe_quota(id, &q, t0() + Duration::from_secs(1));
+    assert_eq!(
+        r.quota_snapshot(id).unwrap().primary,
+        short_window(10.).primary
+    );
+    let before = r.cycle_share_snapshot(id).unwrap();
+    r.observe_quota(id, &short_window(20.), t0() + Duration::from_secs(2));
+    assert_eq!(r.cycle_share_snapshot(id), Some(before));
+    assert!(r.key_share_exhausted(&limited("rin", 50), id));
+    assert!(!r.key_share_exhausted(&limited("rin", 100), id));
+    r.observe_plan(id, "pro");
+    assert!(r.quota_snapshot(id).is_none());
+    assert!(r.cycle_share_snapshot(id).is_none());
+}
+
+#[test]
+fn handshake_prefers_recent_model_binding_over_empty_and_inherits_if_enabled() {
+    let (r, _) = router(aff(RebindOn::Any, false));
+    let accounts = [acct_p("plus", 5), acct_p("pro", 3)];
+    let handshake = rq_s("", "s");
+    assert_eq!(pick(&r, &handshake, &accounts), "plus");
+    assert_eq!(pick(&r, &rq_s("sol", "s"), &accounts[1..]), "pro");
+    assert!(!r
+        .affinity_export()
+        .iter()
+        .any(|b| b.account == "plus" && b.aliases.contains(&"codex::s::".to_owned())));
+    assert_eq!(pick(&r, &rq_s("luna", "s"), &accounts), "plus");
+    r.report(
+        &rq_s("sol", "s"),
+        &accounts[1].id,
+        &Outcome::Success { quota: None },
+    );
+    // Simulate a stale binding restored from a previous release.
+    r.lock().cache.set("codex::s::", "plus", t0());
+    let selected = r.select(&handshake, &accounts).unwrap();
+    assert!(selected.from_binding);
+    assert_eq!(selected.account, "pro");
+    let mut child = rq_s("", "child");
+    child.session.parent_key = Some("s".into());
+    child.session.is_subagent = true;
+    assert_eq!(pick(&r, &child, &accounts), "plus");
+    child.session.is_subagent = false;
+    child.session.is_fork = true;
+    assert_eq!(pick(&r, &child, &accounts), "pro");
+}
+
+#[test]
+fn handshake_hint_is_per_key_soft_and_preserves_priority() {
+    let (r, clk) = router(aff(RebindOn::Any, true));
+    let accounts = [acct_p("plus", 5), acct_p("pro", 3), acct_p("other", 1)];
+    let request = |key: &str, model: &str, session: &str| RouteRequest {
+        client_key_label: Some(key.into()),
+        ..rq_s(model, session)
+    };
+    let turn = request("rin", "sol(high)", "first");
+    let unsupported = Outcome::ModelUnsupported {
+        retry_after: Some(Duration::from_secs(10)),
+    };
+    assert_eq!(pick(&r, &request("rin", "", "first"), &accounts), "plus");
+    assert_eq!(pick(&r, &turn, &accounts[1..]), "pro");
+    r.report(&turn, &accounts[0].id, &unsupported);
+    assert_eq!(pick(&r, &request("rin", "", "new"), &accounts), "pro");
+    assert_eq!(
+        pick(&r, &request("illya", "luna", "second"), &accounts),
+        "plus"
+    );
+    assert_eq!(
+        pick(&r, &request("illya", "", "another"), &accounts),
+        "plus"
+    );
+    for a in &accounts[1..] {
+        r.report(&turn, &a.id, &unsupported);
+    }
+    assert_eq!(pick(&r, &request("rin", "", "fallback"), &accounts), "plus");
+    clk.advance(Duration::from_secs(10));
+    assert_eq!(pick(&r, &request("rin", "", "expired"), &accounts), "plus");
+}
+
+#[test]
+fn hydrate_legacy_baseline_then_replay_each_interval_in_order() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let baseline = serde_json::from_value(json!({
+        "window_minutes": 10080,
+        "resets_at_ms": ms(t0()) + 3_600_000,
+        "baseline_used_pct": 20.,
+        "baseline_started_ms": ms(t0()),
+        "fresh_reset": false
+    }))
+    .unwrap();
+    let at = t0() + Duration::from_millis(1);
+    r.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline,
+            events: vec![
+                CycleShareEvent::Quota {
+                    quota: cycle(20.),
+                    at: t0(),
+                },
+                CycleShareEvent::Usage {
+                    request_id: None,
+                    label: "rin".into(),
+                    weight: 3.,
+                    sent_at: t0(),
+                },
+                CycleShareEvent::Quota {
+                    quota: cycle(60.),
+                    at,
+                },
+                CycleShareEvent::Usage {
+                    request_id: None,
+                    label: "illya".into(),
+                    weight: 1.,
+                    sent_at: at,
+                },
+                CycleShareEvent::Quota {
+                    quota: cycle(61.),
+                    at: at + Duration::from_millis(1),
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.keys[0].used_pct, 1.);
+    assert_eq!(snap.keys[1].used_pct, 40.);
+    assert!(r.key_share_exhausted(&limited("rin", 50), id));
+}
+
+#[test]
+fn checkpoint_between_headers_and_completion_accepts_same_attempt_once() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let at = t0() + Duration::from_millis(1);
+    r.observe_quota(id, &cycle(0.), t0());
+    r.observe_quota(id, &cycle(60.), at);
+    let completion = || CycleShareEvent::Usage {
+        request_id: None,
+        label: "rin".into(),
+        weight: 50.,
+        sent_at: at,
+    };
+    let restore = |source: &CpaRouter, events| {
+        let (restored, _) = router(RoutingConfig::default());
+        let wire = serde_json::to_string(&source.cycle_share_baselines()[id]).unwrap();
+        restored.hydrate_cycle_share(
+            id,
+            CycleShareHydration {
+                baseline: serde_json::from_str(&wire).unwrap(),
+                quota: Some((cycle(60.), at)),
+                events,
+                ..Default::default()
+            },
+        );
+        restored
+    };
+    assert_eq!(r.cycle_share_baselines()[id].pending_pct, 60.);
+    let settled = restore(&r, vec![completion()]);
+    assert!(settled.key_share_exhausted(&limited("rin", 50), id));
+    assert_eq!(
+        settled.cycle_share_baselines()[id].settled_at_ms,
+        Some(ms(at))
+    );
+    settled.record_key_usage(id, "illya", 10., at);
+    let restored = restore(
+        &settled,
+        vec![
+            completion(),
+            CycleShareEvent::Usage {
+                request_id: None,
+                label: "illya".into(),
+                weight: 10.,
+                sent_at: at,
+            },
+            CycleShareEvent::Usage {
+                request_id: None,
+                label: "other".into(),
+                weight: 10.,
+                sent_at: at + Duration::from_millis(1),
+            },
+            CycleShareEvent::Quota {
+                quota: cycle(62.),
+                at: at + Duration::from_millis(2),
+            },
+        ],
+    );
+    let snap = restored.cycle_share_snapshot(id).unwrap();
+    // The next two points are split 10:10:50 across both sides of the checkpoint.
+    assert_eq!(snap.keys[0].used_pct, 2. / 7.);
+    assert_eq!(snap.keys[1].used_pct, 2. / 7.);
+    assert_eq!(snap.keys[2].used_pct, 60. + 10. / 7.);
+}
+
+#[test]
+fn checkpoint_with_known_ids_accepts_remaining_same_ms_completion_once() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(0.), t0());
+    r.record_key_usage_with_id(id, "b", 50., t0(), Some(2));
+    let (restored, _) = router(RoutingConfig::default());
+    restored.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: r.cycle_share_baselines().remove(id).unwrap(),
+            quota: Some((cycle(0.), t0())),
+            // The loader already omitted the stored completion for B.
+            events: vec![CycleShareEvent::Usage {
+                request_id: Some(1),
+                label: "a".into(),
+                weight: 100.,
+                sent_at: t0(),
+            }],
+            ..Default::default()
+        },
+    );
+    let checkpoint = &restored.cycle_share_baselines()[id];
+    assert_eq!(checkpoint.checkpoint_usage_ids, [2, 1]);
+    assert_eq!(checkpoint.checkpoint_usage_count, 2);
+    restored.observe_quota(id, &cycle(3.), t0() + Duration::from_millis(1));
+    let next = &restored.cycle_share_baselines()[id];
+    assert!(next.checkpoint_usage_ids.is_empty());
+    assert_eq!(
+        next.settled_pct,
+        [("a".into(), 2.), ("b".into(), 1.)].into()
+    );
+}
+
+#[test]
+fn short_only_update_cannot_displace_a_long_primary_cycle() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    burn(&r, id, 60.);
+    r.observe_quota(id, &short_window(10.), t0() + Duration::from_secs(1));
+    assert!(r.key_share_exhausted(&limited("rin", 50), id));
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().current_used_pct, 60.);
+}
+
+#[test]
+fn successful_named_turn_without_a_new_dial_updates_empty_affinity() {
+    let (r, _) = router(aff(RebindOn::Any, true));
+    let accounts = [acct_p("plus", 5), acct_p("pro", 3)];
+    let handshake = rq_s("", "session");
+    assert_eq!(pick(&r, &handshake, &accounts), "plus");
+    r.report(
+        &rq_s("sol", "session"),
+        &accounts[1].id,
+        &Outcome::Success { quota: None },
+    );
+    assert_eq!(pick(&r, &handshake, &accounts), "pro");
+}
+
+#[test]
+fn unchanged_or_corrected_quota_keeps_the_whole_open_interval() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(20.), t0());
+    r.record_key_usage(id, "rin", 3., t0());
+    r.observe_quota(id, &cycle(20.), t0());
+    r.observe_quota(id, &cycle(19.), t0());
+    r.record_key_usage(id, "illya", 1., t0());
+    r.observe_quota(id, &cycle(24.), t0());
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.keys[0].used_pct, 1.);
+    assert_eq!(snap.keys[1].used_pct, 3.);
+}
+
+#[test]
+fn handshake_hint_from_unsupported_report_is_bounded_and_expires_with_cooldown() {
+    let (r, clk) = router(cfg(Strategy::FillFirst));
+    let accounts = [acct_p("plus", 5), acct_p("pro", 3)];
+    let turn = limited("rin", 100);
+    for i in 0..MAX_KEYS {
+        let ephemeral = limited(&i.to_string(), 100);
+        r.select(&ephemeral, &accounts).unwrap();
+    }
+    r.report(
+        &turn,
+        &accounts[0].id,
+        &Outcome::ModelUnsupported {
+            retry_after: Some(Duration::from_secs(10)),
+        },
+    );
+    let handshake = RouteRequest {
+        model: String::new(),
+        ..turn
+    };
+    assert_eq!(pick(&r, &handshake, &accounts), "pro");
+    assert!(r.lock().last_models.len() <= MAX_KEYS);
+    clk.advance(Duration::from_secs(10));
+    assert_eq!(pick(&r, &handshake, &accounts), "plus");
 }

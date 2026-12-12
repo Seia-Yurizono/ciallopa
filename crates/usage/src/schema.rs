@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
 /// Schema version this binary migrates to (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 pub(crate) const LATEST: &str = r#"
 CREATE TABLE IF NOT EXISTS labels(
@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS requests(
   incomplete    INTEGER,               -- labels.id, response.incomplete reason (NULL = not incomplete)
   -- v9
   err_source    INTEGER,               -- labels.id: client | local | network | upstream | stream
-  up_status     INTEGER                -- last upstream HTTP status (may differ from status)
+  up_status     INTEGER,               -- last upstream HTTP status (may differ from status)
+  -- v24
+  attempt_at_ms INTEGER                -- exact upstream send time (unix ms)
 );
 -- v13: session view (`thread` filter); partial, so rows without a thread cost nothing.
 CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread) WHERE thread IS NOT NULL;
@@ -65,7 +67,9 @@ CREATE TABLE IF NOT EXISTS quota_obs(
   s_pct    REAL, s_reset INTEGER, s_win INTEGER, cards INTEGER,
   -- v19: purchased credits (点数). cr_flags bits: 1 has_credits, 2 unlimited,
   -- 4 overage_limit_reached, 8 spend_control_reached. NULL = never reported.
-  cr_flags INTEGER, cr_balance REAL
+  cr_flags INTEGER, cr_balance REAL,
+  -- v24
+  attempt_at_ms INTEGER                -- upstream request/turn or management query start (unix ms)
 );
 CREATE INDEX IF NOT EXISTS quota_obs_account ON quota_obs(account, id);
 -- v4: failed requests only (id = requests.id); body redacted + capped at 16 KiB.
@@ -377,7 +381,24 @@ const STEPS: &[(i64, Migration)] = &[
         Ok(())
     }),
     (23, crate::history::migrate_v23),
+    (24, migrate_v24),
 ];
+
+fn migrate_v24(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    for table in ["requests", "quota_obs"] {
+        let has: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='attempt_at_ms')",
+            [table],
+            |r| r.get(0),
+        )?;
+        if !has {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN attempt_at_ms INTEGER"
+            ))?;
+        }
+    }
+    Ok(())
+}
 
 fn migrate_v21(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     // v12/v16 may already have created this table using LATEST.

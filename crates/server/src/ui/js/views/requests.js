@@ -4,7 +4,7 @@
 // with ID-cursor paging and keyed rows, local refusal groups, and the request detail (side by side
 // from 1280px, a drawer below, a full-screen page on phones). Request filters live in the URL under
 // their old names (fproblem, fcause, foutcome, fclass, ftier, fsrc, fcode, fthread, ferr, fretry,
-// rfrom, rto, record), so Overview drill-downs and old links open the same investigation.
+// fprewarm, rfrom, rto, record), so Overview drill-downs and old links open the same investigation.
 // Logic lives in requests/model.js, words in requests/text.js, the detail panel in requests/detail.js.
 Views.requests = (() => {
   const {h, fmt, clear} = Core;
@@ -128,7 +128,8 @@ Views.requests = (() => {
     return v;
   }
   const FILTER_NAME = {foutcome: "requests.f.outcome", fclass: "requests.f.class", fsrc: "requests.f.source", ftier: "requests.f.tier",
-    fcode: "requests.f.code", fthread: "requests.f.thread", ferr: "requests.f.legacy", fretry: "requests.f.retryShort"};
+    fcode: "requests.f.code", fthread: "requests.f.thread", ferr: "requests.f.legacy", fretry: "requests.f.retryShort",
+    fprewarm: "requests.f.prewarm"};
 
   // Removable chips for 「更多筛选」 conditions and a chart-picked period.
   function renderActive() {
@@ -139,7 +140,7 @@ Views.requests = (() => {
     for (const k of M.MORE) {
       if (!f[k]) continue;
       const name = t(FILTER_NAME[k]);
-      const flag = k === "ferr" || k === "fretry";
+      const flag = M.FLAGS.includes(k);
       const c = UI.chip({label: flag ? null : name, value: flag ? name : filterValueText(k, f[k]), title: k === "fthread" ? f[k] : null,
         ariaLabel: t("requests.f.remove", {name: name + (flag ? "" : " " + f[k])}),
         onRemove: () => change(Object.assign({}, S.st.f, {[k]: ""}))});

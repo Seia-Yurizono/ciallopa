@@ -56,11 +56,11 @@ acknowledgment. Buffered wrapped JSON retains its tracker in the response Body. 
 non-stream Responses likewise become complete only after upstream body EOF.
 
 Images records keep the requested/default image model, chosen account, retries and attempt
-chain. `transport` follows the actual client reply: SSE or HTTP. Their token fields and TTFT
-are deliberately null: the wrapper's internal text-model usage, `tool_usage.image_gen` image
-counts and image payload sizes are not interchangeable with priced text tokens or text first
-output. Existing `usage` objects are still returned to the client unchanged when available;
-they are not converted into token cost or generation speed in the log.
+chain. `transport` follows the actual client reply (SSE or HTTP). The Responses wrapper records
+reported token fields and resolved response model/tier once image output is confirmed. The same
+completion can then contribute to live key quota shares and startup replay. Missing image output
+leaves a failure with no attributed usage. Image counts and payload sizes do not supply token
+values, and the wrapper leaves TTFT unset.
 
 Direct `/codex/images/*` replies are byte passthrough with HTTP status, idle-timeout and body
 transport-error accounting. Their successful SSE payload is **not** parsed as Responses:
@@ -87,10 +87,11 @@ gets 502 (504 only for `idle_timeout`).
 | column | meaning |
 |---|---|
 | `id` | request id = `start_ms << 20 \| seq` — unique, time-ordered, the rowid. API shows it as 16 hex chars. Duplicate ids are ignored (`INSERT OR IGNORE`). |
+| `attempt_at_ms` | v24, exact upstream attempt start (Unix ms) for cycle-share replay. A replayed WS turn uses the start of the frame send on the new connection. NULL on legacy rows and requests with no recorded attempt. |
 | `account` / `first_account` | final selected account; first selected account only when failover changed it. HTTP and initial WS handshake cancellation before headers retain the selected candidate, even if credential acquisition or the network attempt has not completed; null when none was selected. Successful WS handshakes add no separate business row |
 | `model`, `effort` | from body / `response.create` (`reasoning.effort`) |
 | `transport` | 1 sse, 2 ws, 3 http (ordinary JSON/non-stream; Images follows its actual reply) |
-| `endpoint` | `responses`, `compact`, `images`, `prewarm` (Codex WS `response.create` with `generate:false`: tokens and cost count unless `exclude_prewarm=1` (the built-in UI default); excluded from request counts, error rate and TTFT/duration percentiles; shown greyed with a 预热 badge in the panel) |
+| `endpoint` | `responses`, `compact`, `images`, `prewarm` (Codex WS `response.create` with `generate:false`). The panel shows prewarm greyed with a 预热 badge. For prewarm summary filters, see [API](#api-behind-the-same-client-key). |
 | `status` | recorded HTTP response status (WS turn: 200 or handshake status); 0 when no status was recorded, such as cancellation before response headers. UI shows “–” / “未记录 HTTP 状态” for 0 |
 | `error` | error code, NULL = ok. Upstream HTTP errors keep the upstream's own `error.code` / `error.type` (e.g. `server_is_overloaded`, `invalid_prompt`, `usage_limit_reached`), else `http_<status>`. Local / network / stream codes: see [Error sources](#error-sources). |
 | `err_source` | v9: `client`, `local`, `network`, `upstream` or `stream` (NULL = ok) |
@@ -99,7 +100,7 @@ gets 502 (504 only for `idle_timeout`).
 | `switches` | account switches (401/402/403/404/429 failover, quota-before-output replay) |
 | `ttft_ms` | Tracker start → first event carrying model output: any `*.delta` (output text, reasoning summary/text, tool-call arguments) or `response.output_item.done`. `response.created`, `in_progress`, `output_item.added`, `codex.*` / `responsesapi.*` metadata and rate-limit frames are not output. Same event rule for SSE and WS. Non-stream: → response headers |
 | `duration_ms` | Tracker start → end of body / stream / turn |
-| `in_tok`, `out_tok`, `cached_tok`, `reasoning_tok` | from `response.usage` |
+| `in_tok`, `out_tok`, `cached_tok`, `reasoning_tok` | from `response.usage` or `response.tool_usage.image_gen` when the token fields are supplied |
 | `cw_tok` | `input_tokens_details.cache_write_tokens` (part of `in_tok`) |
 | `tier` | `service_tier` actually served: terminal event's `response.service_tier` (wins), else `response.created`'s, else the request body's; `auto` from a response is ignored (`priority` = Fast mode, `flex`, `default`/`auto` = standard). Pricing uses this. |
 | `req_tier` | v5: request body's `service_tier` (`fast` stored as `priority`), kept even when downgraded |
@@ -108,7 +109,7 @@ gets 502 (504 only for `idle_timeout`).
 | `thread`, `turn` | Codex thread / turn id from the `thread-id` header, `x-codex-turn-metadata` (JSON `thread_id`, `turn_id`) or body `client_metadata` (WS `response.create`). Stored for a future authoritative cost lookup; nothing queries upstream yet. Values > 128 chars are ignored. |
 | `key` | **label** of the client key that made the request (`[[api_keys]] label`, or `key-<sha256[..8]>` for plain keys). The raw key is never stored. |
 | `instance` | `instance_id` of the ciallopa that wrote the row (default: hostname) |
-| `plan`, `p_pct`, `p_reset`, `s_pct`, `s_reset` | upstream quota snapshot seen on this response: `x-codex-plan-type`, primary/secondary `used-percent` and `reset-at` (unix s). SSE: response headers; WS: handshake headers, updated by `codex.rate_limits` frames. A window without `window-minutes` whose reset is "now" (free plan's empty secondary) is treated as absent. |
+| `plan`, `p_pct`, `p_reset`, `s_pct`, `s_reset` | upstream quota snapshot for the recorded attempt. HTTP uses response headers and can update them from SSE `codex.rate_limits` events. WS turns use `codex.rate_limits` frames. Successful WS handshakes can write a separate `quota_obs` row. A window without `window-minutes` whose reset is "now" (free plan's empty secondary) is treated as absent. |
 Timing starts at different points: Responses excludes Body reading and the initial JSON
 inspection; Images excludes Body extraction but includes subsequent parsing; WS starts at
 the turn, while a failed WS handshake includes its credential/connect/retry wait. These
@@ -153,10 +154,11 @@ exhaustion is counted as a failure yet charted apart from real faults:
 `group=error` and `group=err_source` give the codes and origin behind each class (a local
 `all_quota_exhausted` is `quota` with source `local`).
 
-Key share exhaustion is recorded as `local / key_account_cap`. The client sees 429
-`api_key_spend_limit_exceeded` without retry advice. The request detail links to
+Key share or full-window rejections are recorded as `local / key_account_cap`. The client
+sees 429 `api_key_spend_limit_exceeded` without retry advice. The request detail links to
 `/ui/keys`, where admins can inspect or change the share. Query
-`/usage/v1/summary?group=key&error=key_account_cap` for per-key counts.
+`/usage/v1/summary?group=key&error=key_account_cap&exclude_prewarm=false` for per-key block
+counts including WS prewarm.
 
 Panel labels: `quota` 额度用尽, `rate_limit` 限流, `request` 请求内容, `upstream` 上游错误, `network` 网络,
 `stream` 流中断, `local` 本地, `other` 其他. `first_quota_reset` is shown as 额度用尽 like the
@@ -434,14 +436,16 @@ CREATE TABLE requests(
   tier INTEGER, cw_tok INTEGER, thread INTEGER, turn TEXT,    -- v3
   req_tier INTEGER, resp_model INTEGER, resp_effort INTEGER,  -- v5
   incomplete INTEGER,                                         -- v7
-  err_source INTEGER, up_status INTEGER);                     -- v9
+  err_source INTEGER, up_status INTEGER,                      -- v9
+  attempt_at_ms INTEGER);                                     -- v24
 CREATE INDEX requests_thread ON requests(thread) WHERE thread IS NOT NULL;
 CREATE INDEX requests_account ON requests(account); -- v17; rowid already carries id
--- one row per *change* of an account's quota (id = observing request id)
+-- quota changes from requests, plus standalone observations
 CREATE TABLE quota_obs(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, instance INTEGER,
   plan INTEGER, p_pct REAL, p_reset INTEGER, p_win INTEGER, s_pct REAL, s_reset INTEGER, s_win INTEGER,
   cards INTEGER,                                  -- v15, available reset-card count when known
-  cr_flags INTEGER, cr_balance REAL);             -- v19, 点数: 1 has, 2 unlimited, 4 overage reached, 8 spend control
+  cr_flags INTEGER, cr_balance REAL,              -- v19, 点数: 1 has, 2 unlimited, 4 overage reached, 8 spend control
+  attempt_at_ms INTEGER);                        -- v24
 CREATE INDEX quota_obs_account ON quota_obs(account, id);
 -- v15: reset events and per-cycle capacity / API-cost estimates
 CREATE TABLE quota_reset_events (
@@ -484,17 +488,19 @@ CREATE TABLE occupancy(minute INTEGER NOT NULL, instance INTEGER NOT NULL, sampl
   lim_inflight INTEGER NOT NULL, lim_ws INTEGER NOT NULL, lim_buffered INTEGER NOT NULL,
   PRIMARY KEY(minute, instance));
 ```
-- Schema is at `user_version = 18` (v13 adds the `requests_thread` index; v14 adds the
-  `request_obs` table, see *Gateway downstream observation*; v15 adds `quota_obs.cards` and the
-  `quota_reset_events` / `quota_cycle_estimates` tables; v16 moves sessions into `threads`,
-  preserving ids, adds `requests_account`, and normalizes reset-result codes; v17 narrows
-  that index to `account`, since SQLite already stores the request id as its rowid); v18 persists reset-card expiry in `reset_consume.credit_expires_ms`.
-  Opening an older file upgrades it in place (`ALTER TABLE` /
-  new tables); columns that did not exist yet stay NULL on old rows.
-- `quota_obs` gets a row only when used % / plan changes or a reset time moves by > 120 s
-  (upstream reset times jitter by a few seconds). Purge keeps each account's latest row.
-  A successful reset-card consume also writes the fetched `/wham/usage` snapshot (via the
-  existing writer queue, not a synchronous extra write).
+- Schema is at `user_version = 24`. Opening an older file upgrades it in place. v24 adds
+  nullable `attempt_at_ms` to `requests` and `quota_obs` for HTTP, Images and WS attempts,
+  WS upgrade observations and manual or automatic `/wham/usage` syncs. For legacy NULL
+  rows, cycle-share replay estimates send time from the id's start time plus the recorded
+  send offset or preparation time when available. Standalone legacy observations use the
+  time in their id.
+- Request-linked `quota_obs` rows are written when quota changes (for example, used %, window
+  length or plan changes, or a reset time moves by more than 120 s). WS upgrade observations
+  and `/wham/usage` snapshots have their own rows. Within an attempt, partial quota updates
+  for the same plan preserve live windows from earlier observations. On an account switch,
+  including a WS redial or an HTTP SSE prelude switch, the tracker clears the old quota
+  snapshot and provisional model/tier so they cannot be written under the replacement account.
+  Purge keeps each account's latest row.
 - `requests_thread(thread) WHERE thread IS NOT NULL` serves session views; the
   `requests_account(account)` index keeps quota/cycle scans proportional to one account,
   including request-id ranges and ordering through the implicit rowid.
@@ -595,11 +601,13 @@ not an SQL UDF). Matching ids are bound as JSON arrays for SQL membership tests,
 bind-variable limit even for broad fragments. This is read-only: no schema change, index
 backfill, dependency addition or per-request disk writes.
 See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucket contracts.
-- `GET /usage/v1/summary?…&exclude_prewarm=1` drops prewarm rows from every aggregate in the
-  answer (total, groups, buckets, tokens and estimated cost). Default: tokens and cost include
-  prewarm (request counts, failures and latency never do). The dashboard sends `1` unless 「含预热」
-  is ticked. `GET /admin/v1/accounts` reports `usage_24h` without prewarm; `?include_prewarm=1`
-  counts it. Nothing is deleted; the rows stay in the database.
+- `GET /usage/v1/summary?…&exclude_prewarm=1` (`true` also works) drops prewarm rows from
+  every aggregate. Omitted, empty, `0` or `false` includes them in token and cost totals.
+  Ordinary request counts, failures and latency still exclude prewarm. With
+  `error=key_account_cap`, including prewarm also counts those rejections in the filtered
+  summary's `count` and `failures`. The dashboard sends `1` unless 「含预热」 is ticked.
+  `GET /admin/v1/accounts` excludes prewarm rows from `usage_24h` by default.
+  Pass `?include_prewarm=1` to include their tokens and cost.
 - `GET /usage/v1/scope-values` → `{"model":[…],"key":[…],"instance":[…],"rows_scanned_max":200000,"cache_secs":60}`;
   each entry is `{"value","count","last_ms"}`, most used first, then most recent, at most 50 per
   field. Computed from the newest 200 000 rows (within retention) and cached 60 s; configured key
@@ -985,12 +993,29 @@ including config reload, settings writes, account management and reset-credit co
 at least one admin key; if none is configured those routes answer 403 for every key.
 When both `X-Api-Key` and `Authorization: Bearer` are sent, `X-Api-Key` wins — send only one.
 
-The usage writer checkpoints account cycle baselines and reset markers under
-`cycle_share_baselines_v1` in the existing `usage.db` `kv` table. No schema migration
-is required. At startup the router restores each live quota window and replays weights
-from completed requests sent since that account's `baseline_started_ms`. With
-`usage.enabled = false`, enforcement and the Accounts drawer still use live in-memory
-quota and weights. After restart, the first live quota observation anchors a new baseline.
+The usage writer saves cycle baselines, reset markers, settled usage, pending increases
+and interval weights under `cycle_share_state_v2` in `usage.db` (`kv`). At startup, the
+router merges quota observations per window through the checkpoint, so a newer same-plan
+5h-only snapshot preserves a still-live long window. It restores the ledger and replays
+the remaining quota observations and eligible completions in attempt-time order. At the
+checkpoint millisecond, stored request IDs identify completions the ledger already includes.
+If the v2 entry is absent, startup reads `cycle_share_baselines_v1` and reconstructs
+attribution from the retained observations and completions since each baseline. For accounts
+without a checkpoint, startup still restores live windows from `quota_obs`, including
+accounts with only a 5h window. Observations from before a successful quota reset or from
+a prior plan do not carry forward.
+
+Both live attribution and replay exclude WS prewarm (`generate:false`) from key usage.
+HTTP SSE and WS `response.incomplete` contribute only for `reason == "interrupted"` with
+valid usage. The Images wrapper also requires confirmed image output. Model and tier use
+the terminal response, then `response.created`, then the request as a fallback. With
+`usage.enabled = false`, enforcement and the Accounts drawer still use the in-memory ledger.
+After restart, the first live long-window observation anchors a new baseline.
+
+Live and replay attribution share `credits_or_weighted`. Unknown models and models on the
+standard fallback such as `gpt-6.3-astra` use 50/5/200 credits per million uncached input,
+cached input and output tokens at Standard, ×2.0 at `PriorityFast` and ×6.0 at `Ultrafast`.
+`StandardOnly` models such as `gpt-6.2-astra-law` keep their own Standard rates at every speed.
 
 ## Config
 ```toml

@@ -279,3 +279,106 @@ async fn ws_incremental_turn_on_a_cooling_account_closes_for_replay() {
     assert_eq!(first, "close 1012");
     assert!(turns(&log, 0).is_empty());
 }
+
+#[tokio::test]
+async fn ws_reconnects_use_the_learned_session_binding_and_key_model_hint() {
+    const RIN: &str = "sk-rin-0123456789abcdef";
+    const SOL: &str = "gpt-6.2-sol";
+    const LUNA: &str = "gpt-6-luna";
+    let log: Log = Default::default();
+    let upstream_log = log.clone();
+    let up = serve(Router::new().route(
+        "/backend-api/codex/responses",
+        axum::routing::get(move |h: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+            let log = upstream_log.clone();
+            async move {
+                let account = acct(&h);
+                log.lock().unwrap().push((account.clone(), "ws-handshake", Duration::ZERO));
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        log.lock().unwrap().push((account.clone(), "ws-turn", Duration::ZERO));
+                        let event = if account == "acct-plus#2" && body["model"] == SOL {
+                            serde_json::json!({"type": "error", "status": 400, "error": {
+                                "code": "model_not_found", "subreason": "model_not_in_accessible_catalog",
+                                "message": "model is not supported for this account"
+                            }})
+                        } else {
+                            serde_json::json!({"type": "response.completed", "response": {"id": account}})
+                        };
+                        socket.send(Message::text(event.to_string())).await.unwrap();
+                    }
+                })
+            }
+        }),
+    )).await;
+    let store = Store::new(&["plus#2", "pro#1"]);
+    store.update(|accounts| {
+        for account in accounts {
+            let (plan, priority) = if account.id == "plus#2" {
+                ("plus", 5)
+            } else {
+                ("pro", 3)
+            };
+            account.plan_type = Some(plan.into());
+            account.priority = priority;
+        }
+    });
+    let cfg = Config::parse(&format!(
+        r#"
+upstream = "http://{up}/backend-api"
+api_keys = [{{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="illya", key="{KEY}"}}]
+"#
+    ))
+    .unwrap();
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
+    let state = proxy_state(cfg, Arc::new(store), router.clone(), None);
+    let proxy = serve(ciallopa::build_app(state)).await;
+    let turn = |key: &str, session: &str, model: &str, expected: &[(&str, &'static str)]| {
+        let mut request = format!("ws://{proxy}/v1/responses")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {key}").parse().unwrap());
+        request
+            .headers_mut()
+            .insert("session_id", session.parse().unwrap());
+        let event = serde_json::json!({"type": "response.create", "model": model, "input": []});
+        let expected = expected
+            .iter()
+            .map(|(id, event)| (id.to_string(), *event))
+            .collect::<Vec<_>>();
+        let log = log.clone();
+        async move {
+            let start = log.lock().unwrap().len();
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    event.to_string(),
+                ))
+                .await
+                .unwrap();
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let done: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(done["type"], "response.completed", "{done}");
+            let actual = log.lock().unwrap()[start..]
+                .iter()
+                .map(|(id, event, _)| (id.clone(), *event))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            assert_eq!(done["response"]["id"], expected.last().unwrap().0);
+        }
+    };
+    let plus = [("acct-plus#2", "ws-handshake"), ("acct-plus#2", "ws-turn")];
+    let pro = [("acct-pro#1", "ws-handshake"), ("acct-pro#1", "ws-turn")];
+    turn(RIN, "original", SOL, &[plus, pro].concat()).await;
+    assert!(router.model_cooling_until(&"plus#2".into(), SOL).is_some());
+    turn(RIN, "original", SOL, &pro).await;
+    turn(RIN, "fresh", SOL, &pro).await;
+    turn(KEY, "other", LUNA, &plus).await;
+}

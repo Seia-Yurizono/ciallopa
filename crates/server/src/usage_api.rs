@@ -49,6 +49,7 @@ pub fn routes(
         .route("/usage/v1/records/{id}/detail", get(detail))
         .route("/usage/v1/records/{id}/observation", get(observation))
         .route("/usage/v1/summary", get(summary))
+        .route("/admin/v1/usage/summary", get(summary))
         .route("/usage/v1/quota", get(quota))
         .route("/usage/v1/quota/history", get(quota_history))
         .route("/usage/v1/refusals", get(refusals))
@@ -517,10 +518,8 @@ struct SummaryQ {
     bucket: Option<String>,
     /// Minutes east of UTC for day boundaries (e.g. 480). String: `flatten` breaks numbers.
     tz: Option<String>,
-    /// `1` ⇒ leave prewarm rows out of every figure (tokens, cost, buckets, groups).
-    /// String for the same `flatten` reason.
-    #[serde(default, deserialize_with = "flag")]
-    exclude_prewarm: bool,
+    /// `1` / `true` excludes prewarm rows. `0` / `false` includes them.
+    exclude_prewarm: Option<String>,
     /// `1` ⇒ also return `previous`: the total (and buckets, with `bucket`) and refusal
     /// totals of the equal-length window right before `from`.
     #[serde(default, deserialize_with = "flag")]
@@ -605,7 +604,11 @@ async fn summary(
         filters: q.f.into(),
         bucket_day,
         bucket_hour: q.bucket.as_deref() == Some("hour"),
-        exclude_prewarm: q.exclude_prewarm,
+        exclude_prewarm: q
+            .exclude_prewarm
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")),
         total_only: false,
         bucket_refusals: true,
     };

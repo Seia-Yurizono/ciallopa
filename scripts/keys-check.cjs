@@ -3,7 +3,9 @@
 // keys/model.js (share input, the per-account share rule for fresh / mid-cycle / 100% / unlimited /
 // no-cycle accounts, merging usage and key_account_cap counts, the usage-log-off 404, current-key
 // delete protection, the 412 conflict re-read, drill-down URLs), keys/text.js (zh / en parity), the
-// view rendering on fixtures, and the Accounts drawer's read-only per-key split.
+// view rendering on fixtures, and the Accounts drawer's read-only per-key split. TC-FIX-11: exact
+// whole-percent budgets, weighted-round-robin weight <= 0 exclusion, quota_full (5h window) blocking
+// capped keys, and blocked counts that include WS prewarm key_account_cap rejections.
 const assert = require('node:assert/strict');
 const {manifest, read, vm} = require('./lib/page.cjs');
 const {makeDom, storage, makeNav, MutationObserverStub} = require('./lib/dom.cjs');
@@ -111,7 +113,12 @@ test('share rule: fresh cycle, mid-cycle baseline, 100% boundary, unlimited, no 
   assert.equal(s.budget, 50);
   assert.equal(s.used, 30);
   assert.equal(M.accountShare(cs(0, 50, 50), 'rin', 50).state, 'out', 'used reaches the budget');
-  assert.equal(M.accountShare(cs(0, 7, 7), 'rin', 7).state, 'ok', 'Rust computes 100 × (7 / 100) just above 7');
+  assert.equal(M.accountShare(cs(0, 7, 7), 'rin', 7).budget, 7, '(100 × 7) / 100, the router order, is exactly 7');
+  assert.equal(M.accountShare(cs(0, 7, 7), 'rin', 7).state, 'out', 'used 7 reaches the exact 7 budget');
+  assert.equal(M.accountShare(cs(0, 6.99, 6.99), 'rin', 7).state, 'ok');
+  for (let share = 1; share <= 100; share++) {
+    assert.equal(M.accountShare(cs(0, share, share), 'rin', share).state, 'out', share + '% budget is exact');
+  }
   // mid-cycle: enabled at 20% used → 80 distributable, 50% share = 40 this cycle
   s = M.accountShare(cs(20, 48, 28), 'rin', 50);
   assert.equal(s.state, 'ok');
@@ -125,6 +132,14 @@ test('share rule: fresh cycle, mid-cycle baseline, 100% boundary, unlimited, no 
   assert.equal(M.accountShare(cs(0, 99, 99), 'rin', 100).state, 'ok');
   assert.equal(M.accountShare(cs(0, 100, 60), 'rin', 100).state, 'out');
   assert.equal(M.accountShare(cs(100, 100, 0), 'rin', 100).state, 'out', 'nothing left to share');
+  // a full long window is not the key's share used up: 0% used of a 50% budget (P2 #2)
+  for (const qf of [true, undefined]) {
+    s = M.accountShare(cs(0, 100, 0), 'rin', 50, qf);
+    assert.deepEqual([s.state, s.full, s.used, s.budget], ['out', true, 0, 50], 'quota_full ' + qf + ': window full, share left');
+  }
+  assert.deepEqual(['state', 'full'].map(k => M.accountShare(cs(0, 100, 50), 'rin', 50, true)[k]), ['out', false],
+    'used reaches the budget: share used up, even with the window full');
+  assert.equal(M.accountShare(cs(100, 100, 0), 'rin', 50, true).full, true, 'no share to give because the window is full');
   // unlimited never blocks, whatever the account's use
   s = M.accountShare(cs(0, 100, 100), 'rin', null);
   assert.equal(s.state, 'unlimited');
@@ -179,7 +194,111 @@ test('usage log off (summary 404): usage and blocked hide, cycle shares keep wor
   assert.equal(rows[0].pool.ok, 2, 'live cycle_share still drives the pool');
   const sums = f.calls.filter(c => c.path.startsWith('/usage/v1/summary')).map(c => c.path);
   assert.deepEqual(sums, ['/usage/v1/summary?from=1&to=2&exclude_prewarm=1&group=key',
-    '/usage/v1/summary?from=1&to=2&exclude_prewarm=1&group=key&error=key_account_cap']);
+    '/usage/v1/summary?from=1&to=2&exclude_prewarm=false&group=key&error=key_account_cap']);
+});
+
+test('TC-FIX-11 weighted-round-robin: weight <= 0 accounts leave the pool; other strategies keep them', async () => {
+  const {KeysModel: M} = sandbox();
+  const accs = plain(ACCOUNTS.accounts);
+  accs[0].weight = 0; // a1: rin still has room there, but WRR never routes to it
+  accs[1].weight = 1;
+  accs[2].weight = -3;
+  assert.equal(M.WRR, 'weighted-round-robin', 'routing.strategy as accounts_api serializes it (kebab-case)');
+  let p = M.pool(accs, 'rin', 50, 'weighted-round-robin');
+  assert.deepEqual(p.rows.map(r => r.a.id), ['a2']);
+  assert.deepEqual([p.n, p.ok, p.out], [1, 0, 1]);
+  assert.equal(M.pool(accs, 'illya', null, 'weighted-round-robin').n, 1, 'unlimited keys cannot use them either');
+  for (const strategy of ['round-robin', 'fill-first', null, undefined]) {
+    p = M.pool(accs, 'rin', 50, strategy);
+    assert.deepEqual(p.rows.map(r => r.a.id), ['a1', 'a2', 'a3'], String(strategy));
+    assert.equal(p.ok, 2);
+  }
+  // no weight in the answer = the default weight 1
+  assert.equal(M.pool(ACCOUNTS.accounts, 'rin', 50, 'weighted-round-robin').n, 3);
+  // wiring: the store keeps the accounts response strategy, rows use it
+  const answer = Object.assign(plain(ACCOUNTS), {strategy: 'weighted-round-robin', accounts: accs});
+  const f = fakeReq(okRoutes([['GET', /^\/admin\/v1\/accounts$/, () => ({j: plain(answer), r: hdrs(null)})]]));
+  const store = M.createStore({req: f.req, onChange() {}});
+  await store.load({});
+  assert.equal(store.state.strategy, 'weighted-round-robin');
+  assert.deepEqual(M.rows(store.state, '').map(r => r.pool.n), [1, 1, 1]);
+});
+
+test('TC-FIX-11 quota_full (e.g. 5h window full) marks capped keys out, never unlimited keys', () => {
+  const {KeysModel: M} = sandbox();
+  // long 7d cycle only 30% used: the share alone would allow both capped keys
+  const cs = {baseline_used_pct: 0, current_used_pct: 30, distributable_pct: 100, resets_at_ms: NOW + 1000,
+    keys: [{label: 'rin', weight_share: 1, used_pct: 10}]};
+  for (const share of [50, 100]) {
+    const s = M.accountShare(cs, 'rin', share, true);
+    assert.equal(s.state, 'out', share + '%: purchased credits are never spent');
+    assert.equal(s.full, true);
+    assert.equal(s.budget, share);
+    assert.equal(M.accountShare(cs, 'rin', share, false).state, 'ok');
+    assert.equal(M.accountShare(cs, 'rin', share).state, 'ok', 'missing quota_full = not full');
+  }
+  assert.equal(M.accountShare(cs, 'rin', null, true).state, 'unlimited', 'unlimited keys still route there');
+  // share used up and full: reported as the share
+  const spent = Object.assign({}, cs, {keys: [{label: 'rin', weight_share: 1, used_pct: 60}]});
+  assert.deepEqual([M.accountShare(spent, 'rin', 50, true).state, M.accountShare(spent, 'rin', 50, true).full], ['out', false]);
+  // no long cycle on the account: open for the share, still out while a window is full
+  assert.deepEqual(plain(M.accountShare(null, 'rin', 50, true)), {state: 'out', full: true, used: null, budget: null});
+  assert.equal(M.accountShare(null, 'rin', null, true).state, 'open');
+  assert.equal(M.accountShare(null, 'rin', 50, false).state, 'open');
+  // the pool reads accounts[].quota_full
+  const accs = plain(ACCOUNTS.accounts);
+  accs[0].quota_full = true;
+  accs[2].quota_full = true;
+  for (const share of [50, 100]) {
+    const p = M.pool(accs, 'rin', share);
+    assert.deepEqual(p.rows.map(r => r.s.state).filter((x, i) => i !== 1), ['out', 'out'], share + '%');
+  }
+  assert.deepEqual(M.pool(accs, 'rin', 50).ok, 0);
+  const u = M.pool(accs, 'illya', null);
+  assert.deepEqual([u.ok, u.out], [3, 0]);
+});
+
+test('TC-FIX-11 blocked counts include WS prewarm key_account_cap rejections, usage stays business-only', async () => {
+  const {KeysModel: M} = sandbox();
+  // server: prewarm rows are dropped only when exclude_prewarm is truthy (usage_api summary)
+  const prewarmOn = path => !/[?&]exclude_prewarm=(1|true)(&|$)/.test(path);
+  const blocked = path => {
+    const b = plain(BLOCKED);
+    if (prewarmOn(path)) {
+      b.summary.total.count = 10;
+      b.summary.groups = [group('rin', 9), group('ops', 1)];
+    }
+    return {j: b, r: hdrs(null)};
+  };
+  const usage = path => {
+    const u = plain(USAGE);
+    // server (usage summary.rs): ordinary counts never include prewarm; only prewarm_count and tokens change
+    if (prewarmOn(path)) Object.assign(u.summary.total, {prewarm_count: 40, input_tokens: 99999});
+    return {j: u, r: hdrs(null)};
+  };
+  const routes = () => okRoutes([['GET', /error=key_account_cap/, blocked], ['GET', /^\/usage\/v1\/summary\?/, usage]]);
+  for (const params of [{from: 1, to: 2, exclude_prewarm: 1}, {from: 1, to: 2}]) {
+    const f = fakeReq(routes());
+    const store = M.createStore({req: f.req, onChange() {}});
+    await store.load(params);
+    const sums = f.calls.filter(c => c.path.startsWith('/usage/v1/summary')).map(c => new URLSearchParams(c.path.split('?')[1]));
+    assert.equal(sums[0].get('exclude_prewarm'), params.exclude_prewarm ? '1' : null, 'business usage follows the scope');
+    assert.equal(sums[1].get('exclude_prewarm'), 'false', 'blocked counts always include prewarm');
+    assert.equal(sums[1].get('error'), 'key_account_cap');
+    assert.equal(sums[1].get('group'), 'key');
+    const rows = M.rows(store.state, '');
+    assert.deepEqual(rows.map(r => r.blocked), [9, 0, 1]);
+    assert.equal(store.state.blocked.total.count, 10);
+    assert.equal(rows[0].usage.count, 150, 'business count is the same in both modes');
+    assert.equal(rows[0].usage.siteShare, 0.75, 'business share is the same in both modes');
+  }
+  // the view: header and row show the prewarm-inclusive figures
+  const c = sandbox({lang: 'en'});
+  const {root} = mountKeys(c, routes());
+  await tick();
+  assert.match(texts(root.querySelector('.ky-summary')), /10 blocked by shares in this window \(prewarm included\)/);
+  assert.equal(root.querySelector('.ky-summary a').getAttribute('href'), '/ui/requests?fcode=key_account_cap&fprewarm=1');
+  assert.equal(texts(root.querySelector('.c-blk a')), '9');
 });
 
 test('reads: admin_required ends in needAdmin; a failed refresh keeps the last snapshot', async () => {
@@ -280,13 +399,22 @@ test('create and delete are config writes with If-Match; create omits the share 
 });
 
 test('drill-downs: the request list filtered by key, and by key + key_account_cap', () => {
-  const {KeysModel: M, Shell} = sandbox();
+  const c = sandbox();
+  const {KeysModel: M, Shell} = c;
   assert.equal(Shell.href('requests', M.drill('rin')), '/ui/requests?fkey=rin');
-  assert.equal(Shell.href('requests', M.drill('rin', M.CAP)), '/ui/requests?fkey=rin&fcode=key_account_cap');
-  assert.equal(Shell.href('requests', M.drill('a b&c', M.CAP)), '/ui/requests?fkey=a+b%26c&fcode=key_account_cap');
+  // blocked counts include WS prewarm, so their links ask the list for prewarm too (request-local fprewarm)
+  assert.equal(Shell.href('requests', M.drill('rin', M.CAP)), '/ui/requests?fkey=rin&fcode=key_account_cap&fprewarm=1');
+  assert.equal(Shell.href('requests', M.drill('a b&c', M.CAP)), '/ui/requests?fkey=a+b%26c&fcode=key_account_cap&fprewarm=1');
+  assert.equal(Shell.href('requests', M.drill('', M.CAP)), '/ui/requests?fcode=key_account_cap&fprewarm=1');
   // the request list reads exactly these parameters
   assert.equal(Shell.scopeFromQuery(new URLSearchParams('fkey=rin'), null).key, 'rin');
   assert.match(read('ui/js/views/requests/model.js'), /error: f\.fcode/);
+  // …and with the 含预热 switch off, the list still includes the prewarm rows the count included
+  const R = vm.runInContext('RequestsModel', c);
+  const st = R.parse(new URLSearchParams('fkey=rin&fcode=key_account_cap&fprewarm=1'), null);
+  const q = R.recordQuery(st, {from: 1, to: 2, key: 'rin', exclude_prewarm: 1}, false);
+  assert.deepEqual([q.error, q.exclude_prewarm], ['key_account_cap', '']);
+  assert.equal(R.countQuery(st, {from: 1, to: 2}, false).exclude_prewarm, '');
 });
 
 test('keys text: zh / en parity, every literal key exists, English figures read well', () => {
@@ -446,7 +574,7 @@ test('view renders rows, pool status, blocked links and the drawer with share ca
   assert.match(texts(rows[0]), /50%.*2 \/ 3 available.*150/);
   assert.match(texts(rows[1]), /Unlimited.*This session|This session.*Unlimited/);
   const blocked = rows[0].querySelector('.c-blk a');
-  assert.equal(blocked.getAttribute('href'), '/ui/requests?fkey=rin&fcode=key_account_cap');
+  assert.equal(blocked.getAttribute('href'), '/ui/requests?fkey=rin&fcode=key_account_cap&fprewarm=1');
   assert.equal(rows[0].querySelectorAll('.ky-share').length, 1, 'share is editable when the config is writable');
   // drawer: per-account meters with the cap marker, mid-cycle note, account deep link, drill links
   rows[0].querySelector('.ky-name').click();
@@ -460,8 +588,54 @@ test('view renders rows, pool status, blocked links and the drawer with share ca
   assert.match(texts(accs[2]), /No live long-cycle data/);
   assert.equal(accs[0].querySelector('a.ky-acc-name').getAttribute('href'), '/ui/accounts#acc=a1');
   const links = layer.querySelectorAll('.ky-links a').map(a => a.getAttribute('href'));
-  assert.deepEqual(links, ['/ui/requests?fkey=rin', '/ui/requests?fkey=rin&fcode=key_account_cap']);
+  assert.deepEqual(links, ['/ui/requests?fkey=rin', '/ui/requests?fkey=rin&fcode=key_account_cap&fprewarm=1']);
   assert.equal(layer.querySelector('[data-fk="rin|del"]').disabled, false);
+});
+
+test('a full long window with the share untouched reads "Quota window full", not "Share used up"', async () => {
+  const c = sandbox({lang: 'en'});
+  const accounts = plain(ACCOUNTS);
+  Object.assign(accounts.accounts[0], {quota_full: true});
+  Object.assign(accounts.accounts[0].cycle_share, {current_used_pct: 100, keys: [{label: 'illya', weight_share: 1, used_pct: 100}]});
+  const {root} = mountKeys(c, okRoutes([['GET', /accounts$/, () => ({j: accounts})]]));
+  await tick();
+  root.querySelectorAll('.ky-list .ky-row')[0].querySelector('.ky-name').click();
+  const line = c.doc.getElementById('layers').querySelectorAll('.ky-acc')[0];
+  assert.match(texts(line), /Quota window full.*Used 0% \/ 50%/);
+  assert.doesNotMatch(texts(line), /Share used up/);
+});
+
+test('TC-FIX-11 view: quota_full and WRR weight 0 show in the row, drawer and preview', async () => {
+  const c = sandbox({lang: 'en'});
+  const accounts = Object.assign(plain(ACCOUNTS), {strategy: 'weighted-round-robin'});
+  accounts.accounts[0].quota_full = true; // a1: 5h window full, long cycle fine
+  accounts.accounts[2].quota_full = true; // a3: no long cycle, 5h window full
+  accounts.accounts.push({id: 'w0', email: 'w0@x', status: 'normal', weight: 0, cycle_share: null});
+  const {root} = mountKeys(c, okRoutes([['GET', /accounts$/, () => ({j: accounts})]]));
+  await tick();
+  const rows = root.querySelectorAll('.ky-list .ky-row');
+  assert.match(texts(rows[0]), /0 \/ 3 available/, 'rin: a1 full, a2 share used up, a3 full; w0 not routable');
+  assert.match(texts(rows[1]), /3 \/ 3 available/, 'illya (unlimited) still uses full accounts');
+  rows[0].querySelector('.ky-name').click();
+  const layers = c.doc.getElementById('layers');
+  const lines = layers.querySelectorAll('.ky-acc');
+  assert.equal(lines.length, 3);
+  assert.match(texts(lines[0]), /Quota window full.*Used 45% \/ 50%.*5h included/);
+  assert.match(texts(lines[1]), /Share used up/);
+  assert.doesNotMatch(texts(lines[1]), /Quota window full/);
+  assert.match(texts(lines[2]), /Quota window full.*never spend purchased credits/);
+  assert.doesNotMatch(texts(lines[2]), /No live long-cycle data/);
+  assert.doesNotMatch(texts(layers), /w0@x/);
+  const btn = layers.querySelector('.ky-share');
+  Object.getPrototypeOf(btn).select = function () {};
+  btn.click();
+  const input = layers.querySelector('.ky-share-in');
+  input.value = '';
+  input.dispatch('input');
+  assert.match(texts(layers.querySelector('.ky-prev')), /3 \/ 3 available/);
+  input.value = '100';
+  input.dispatch('input');
+  assert.match(texts(layers.querySelector('.ky-prev')), /1 \/ 3 available.*share used up or quota full: a1@x, a3@x/);
 });
 
 test('view: current key cannot be deleted, read-only hides edits, usage off hides usage, non-admin', async () => {
@@ -511,7 +685,7 @@ test('share popover previews the pool as you type; 100 and empty explain themsel
     input.value = v;
     input.dispatch('input');
   };
-  assert.match(texts(pop.querySelector('.ky-prev')), /2 \/ 3 available.*used up: a2@x/);
+  assert.match(texts(pop.querySelector('.ky-prev')), /2 \/ 3 available.*share used up or quota full: a2@x/);
   type('60');
   assert.match(texts(pop.querySelector('.ky-prev')), /3 \/ 3 available/, 'a2: 40 < 48');
   type('100');

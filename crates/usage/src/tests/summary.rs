@@ -767,16 +767,22 @@ async fn key_account_cap_filter_counts_only_exact_block_codes_per_key() {
     let d = tempfile::tempdir().unwrap();
     let r = Recorder::open(&cfg(d.path())).unwrap();
     let t = now_ms() - 1000;
-    for (key, code, status) in [
-        ("rin", Some("key_account_cap"), 429),
-        ("rin", Some("key_account_cap"), 429),
-        ("rin", Some("rate_limit_exceeded"), 429),
-        ("rin", Some("usage_limit"), 429),
-        ("bot", Some("key_account_cap"), 429),
-        ("bot", None, 200),
-        ("other", Some("rate_limit_exceeded"), 429),
+    for (key, code, status, endpoint) in [
+        ("rin", Some("key_account_cap"), 429, "responses"),
+        ("rin", Some("key_account_cap"), 429, "responses"),
+        ("rin", Some("key_account_cap"), 429, PREWARM_ENDPOINT),
+        ("rin", Some("rate_limit_exceeded"), 429, "responses"),
+        ("rin", Some("usage_limit"), 429, "responses"),
+        ("bot", Some("key_account_cap"), 429, "responses"),
+        ("bot", None, 200, "responses"),
+        ("other", Some("rate_limit_exceeded"), 429, PREWARM_ENDPOINT),
     ] {
-        let mut row = Record::new(r.ids.next_at(t), Transport::Http, "responses");
+        let transport = if endpoint == PREWARM_ENDPOINT {
+            Transport::Ws
+        } else {
+            Transport::Http
+        };
+        let mut row = Record::new(r.ids.next_at(t), transport, endpoint);
         row.status = status;
         row.key = Some(key.to_string());
         row.error = code.map(str::to_string);
@@ -790,20 +796,28 @@ async fn key_account_cap_filter_counts_only_exact_block_codes_per_key() {
         assert!(r.record(row));
     }
     r.flush_blocking().unwrap();
-    let s = r
-        .summary(SummaryQuery {
-            from_ms: t - 1,
-            to_ms: t + 1,
-            group_by: vec![Dim::Key],
-            error: Some("key_account_cap".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(s.total.count, 3);
+    let q = SummaryQuery {
+        from_ms: t - 1,
+        to_ms: t + 1,
+        group_by: vec![Dim::Key],
+        bucket_day: Some(0),
+        ..Default::default()
+    };
+    let normal = r.summary(q.clone()).await.unwrap();
+    assert_eq!(normal.total.count, 6);
+    assert_eq!(normal.total.prewarm_count, 2);
+    assert_eq!(normal.total.failures, 5);
+    let blocked = SummaryQuery {
+        error: Some("key_account_cap".into()),
+        ..q
+    };
+    let s = r.summary(blocked.clone()).await.unwrap();
+    assert_eq!(s.total.count, 4);
+    assert_eq!(s.total.prewarm_count, 1);
+    assert_eq!(s.buckets.as_ref().unwrap()[0].count, 4);
     assert_eq!(
         s.total.failure_classes,
-        std::collections::BTreeMap::from([("quota", 3)])
+        std::collections::BTreeMap::from([("quota", 4)])
     );
     assert_eq!(s.total.upstream_failures, 0);
     let counts: std::collections::BTreeMap<_, _> = s
@@ -813,7 +827,16 @@ async fn key_account_cap_filter_counts_only_exact_block_codes_per_key() {
         .collect();
     assert_eq!(
         counts,
-        std::collections::BTreeMap::from([("bot", 1), ("rin", 2)])
+        std::collections::BTreeMap::from([("bot", 1), ("rin", 3)])
     );
+    let business_only = r
+        .summary(SummaryQuery {
+            exclude_prewarm: true,
+            ..blocked
+        })
+        .await
+        .unwrap();
+    assert_eq!(business_only.total.count, 3);
+    assert_eq!(business_only.total.prewarm_count, 0);
     r.shutdown();
 }

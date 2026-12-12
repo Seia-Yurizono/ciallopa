@@ -22,9 +22,9 @@ pub use cache::AffinityBinding;
 use cache::SessionCache;
 use ciallopa_core::config::{RebindOn, RoutingConfig, Strategy};
 use ciallopa_core::{
-    Account, AccountId, CooldownReason as ErrKind, CycleShareBaseline, CycleShareHydration,
-    CycleShareSnapshot, ModelCooldown, Outcome, QuotaSnapshot, RouteError, RouteRequest, Router,
-    Selection,
+    Account, AccountId, CooldownReason as ErrKind, CycleShareBaseline, CycleShareEvent,
+    CycleShareHydration, CycleShareSnapshot, ModelCooldown, Outcome, QuotaSnapshot, RouteError,
+    RouteRequest, Router, Selection,
 };
 use quota::{ms, CycleShareState};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -225,12 +225,35 @@ impl AccountState {
             if let Some(window) = long_window(q, now) {
                 CycleShareState::observe(&mut self.cycle, window, at, now);
             }
-            self.quota = Some(q.clone());
+            self.quota
+                .get_or_insert_default()
+                .merge_same_plan(q.clone(), now);
             self.quota_at = Some(at);
         } else if changed {
             self.quota_at = Some(at);
         }
         changed
+    }
+
+    fn record_usage(
+        &mut self,
+        label: &str,
+        weight: f64,
+        sent_at: SystemTime,
+        request_id: Option<i64>,
+    ) {
+        if self.quota_reset_at.is_some_and(|reset| sent_at < reset) {
+            return;
+        }
+        if let Some(cycle) = &mut self.cycle {
+            cycle.record(label, weight, sent_at, request_id);
+        }
+    }
+
+    fn used_fraction(&self, now: SystemTime) -> f64 {
+        self.quota
+            .as_ref()
+            .map_or(0.0, |q| quota::max_used_fraction(q, now))
     }
 
     fn live_cycle(&self, now: SystemTime) -> Option<&CycleShareState> {
@@ -291,8 +314,34 @@ struct State {
     rr_last: HashMap<String, String>,
     wrr: HashMap<String, SwState>,
     cache: SessionCache,
+    last_models: HashMap<Arc<str>, String>,
     accounts: HashMap<AccountId, AccountState>,
     plan_generation: u64,
+}
+
+impl State {
+    fn remember_model(&mut self, req: &RouteRequest, model: &str) {
+        let Some(label) = &req.client_key_label else {
+            return;
+        };
+        if model.is_empty() || self.last_models.get(label).is_some_and(|m| m == model) {
+            return;
+        }
+        if self.last_models.len() >= MAX_KEYS && !self.last_models.contains_key(label) {
+            self.last_models.clear();
+        }
+        self.last_models.insert(label.clone(), model.to_owned());
+    }
+
+    fn unsupported(&self, id: &AccountId, model: &str, now: SystemTime) -> bool {
+        self.accounts
+            .get(id)
+            .and_then(|a| a.models.get(model))
+            .is_some_and(|m| {
+                m.live_until(now).is_some()
+                    && matches!(m.failure(), Some(Failure::ModelUnsupported))
+            })
+    }
 }
 
 /// Both result reporting and selection use the same alias/fork policy.
@@ -301,6 +350,7 @@ struct BindingKeys {
     fallback: Option<String>,
     aliased: bool,
     inherits_parent: bool,
+    model_len: usize,
 }
 impl BindingKeys {
     fn new(req: &RouteRequest, model: &str, cfg: &RoutingConfig) -> Option<Self> {
@@ -316,6 +366,7 @@ impl BindingKeys {
             .map(|k| format!("{PROVIDER}::{k}::{model}"));
         Some(Self {
             primary: format!("{PROVIDER}::{primary}::{model}"),
+            model_len: model.len(),
             fallback,
             aliased: !session.is_subagent && !session.is_fork,
             inherits_parent: session.is_fork
@@ -324,12 +375,33 @@ impl BindingKeys {
         })
     }
     fn bind(&self, cache: &mut SessionCache, id: &str, now: SystemTime) {
+        if self.model_len > 0 {
+            for key in self.reported_keys() {
+                cache.remove_conflict(&key[..key.len() - self.model_len], id);
+            }
+        }
         if let Some(fallback) = self.fallback.as_ref().filter(|_| self.aliased) {
             cache.set_aliases(id, &[self.primary.clone(), fallback.clone()], now);
         } else {
             cache.set(&self.primary, id, now);
         }
     }
+    fn success(&self, cache: &mut SessionCache, account: &str, now: SystemTime) {
+        for key in self.reported_keys() {
+            let touched = cache.touch(key, account, now);
+            if self.model_len == 0 {
+                continue;
+            }
+            let empty = &key[..key.len() - self.model_len];
+            // A WS turn can succeed without a named select. Preserve any
+            // different named binding intentionally retained on failover.
+            if !touched && cache.get(key, now).is_none() && cache.get(empty, now).is_some() {
+                cache.set(key, account, now);
+            }
+            cache.remove_conflict(empty, account);
+        }
+    }
+
     fn reported_keys(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.primary.as_str())
             .chain(self.fallback.as_deref().filter(|_| self.aliased))
@@ -402,6 +474,7 @@ impl CpaRouter {
                 rr_last: HashMap::new(),
                 wrr: HashMap::new(),
                 cache: SessionCache::new(ttl, cache::DEFAULT_MAX_ENTRIES),
+                last_models: HashMap::new(),
                 accounts: HashMap::new(),
                 plan_generation: 0,
             }),
@@ -542,10 +615,14 @@ impl CpaRouter {
 }
 
 fn share_exhausted(st: &State, req: &RouteRequest, id: &str, now: SystemTime) -> bool {
-    st.accounts
-        .get(id)
-        .and_then(|a| a.live_cycle(now))
-        .is_some_and(|cycle| cycle.exhausted(req))
+    let Some(share) = req.quota_share_percent else {
+        return false;
+    };
+    st.accounts.get(id).is_some_and(|a| {
+        a.used_fraction(now) >= quota::FULL_FRACTION
+            || a.live_cycle(now)
+                .is_some_and(|cycle| cycle.exhausted(req.client_key_label.as_deref(), share))
+    })
 }
 
 /// Error kind of the state that blocks the account the longest.
@@ -560,10 +637,7 @@ fn blocked_kind(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Opt
 
 /// Last observed used fraction of the account's fullest live window (0 = unknown).
 fn used(st: &State, id: &str, now: SystemTime) -> f64 {
-    st.accounts
-        .get(id)
-        .and_then(|a| a.quota.as_ref())
-        .map_or(0.0, |q| quota::max_used_fraction(q, now))
+    st.accounts.get(id).map_or(0.0, |a| a.used_fraction(now))
 }
 
 fn blocked(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Option<SystemTime> {
@@ -751,43 +825,80 @@ impl Router for CpaRouter {
     }
 
     fn record_key_usage(&self, id: &AccountId, key_label: &str, weight: f64, sent_at: SystemTime) {
-        let mut st = self.lock();
-        let Some(a) = st.accounts.get_mut(id) else {
-            return;
-        };
-        if a.quota_reset_at.is_some_and(|reset| sent_at < reset) {
-            return;
-        }
-        // Before the initial observation there is no distributable delta to attribute.
-        if let Some(cycle) = &mut a.cycle {
-            if ms(sent_at) >= cycle.baseline.baseline_started_ms {
-                cycle.record(key_label, weight);
-            }
+        self.record_key_usage_with_id(id, key_label, weight, sent_at, None);
+    }
+
+    fn record_key_usage_with_id(
+        &self,
+        id: &AccountId,
+        key_label: &str,
+        weight: f64,
+        sent_at: SystemTime,
+        request_id: Option<i64>,
+    ) {
+        if let Some(a) = self.lock().accounts.get_mut(id) {
+            a.record_usage(key_label, weight, sent_at, request_id);
         }
     }
 
     fn hydrate_cycle_share(&self, id: &AccountId, data: CycleShareHydration) {
+        // A short-only observation has no ledger. Let a live long window anchor its own.
+        if data.baseline.baseline_started_ms == 0 {
+            if let Some((quota, at)) = data.quota {
+                self.observe_quota(id, &quota, at);
+            }
+            return;
+        }
         let now = (self.clock)();
         let mut st = self.lock();
         let a = st.accounts.entry(id.clone()).or_default();
-        let baseline = data.baseline;
+        let mut baseline = data.baseline;
         let start =
             SystemTime::UNIX_EPOCH + Duration::from_millis(baseline.baseline_started_ms as u64);
         a.quota_at = Some(start);
         if baseline.fresh_reset {
             a.quota_reset_at = Some(start);
         }
-        let mut cycle = CycleShareState::reset(start);
-        cycle.current_used_pct = baseline.baseline_used_pct;
-        cycle.baseline = baseline;
-        for (label, weight) in data.key_weights {
-            cycle.record(&label, weight);
-        }
-        a.cycle = Some(cycle);
-        if let Some((q, at)) = data.quota {
-            if a.apply_quota(&q, at, now) {
-                st.plan_generation += 1;
+        let cursor = baseline.checkpoint_at_ms.or(baseline.settled_at_ms);
+        // The loader already excluded rows with known IDs. Only legacy rows need a count.
+        let mut included = baseline
+            .checkpoint_usage_count
+            .saturating_sub(baseline.checkpoint_usage_ids.len());
+        baseline.high_water_pct = baseline.high_water_pct.max(baseline.baseline_used_pct);
+        a.cycle = Some(CycleShareState {
+            current_used_pct: baseline.baseline_used_pct,
+            baseline,
+        });
+        if cursor.is_none() && data.events.is_empty() {
+            for (label, weight) in data.key_weights {
+                a.record_usage(&label, weight, start, None);
             }
+        }
+        let mut changed = data.quota.is_some_and(|(q, at)| a.apply_quota(&q, at, now));
+        // Compare against the original cursor throughout, including when a
+        // quota and completion in the tail share the same millisecond.
+        for event in data.events {
+            match event {
+                CycleShareEvent::Quota { quota, at } if cursor.is_none_or(|last| ms(at) > last) => {
+                    changed |= a.apply_quota(&quota, at, now);
+                }
+                CycleShareEvent::Usage {
+                    request_id,
+                    label,
+                    weight,
+                    sent_at,
+                } if weight > 0.0 && weight.is_finite() => {
+                    if cursor == Some(ms(sent_at)) && included > 0 {
+                        included -= 1;
+                    } else if cursor.is_none_or(|last| ms(sent_at) >= last) {
+                        a.record_usage(&label, weight, sent_at, request_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            st.plan_generation += 1;
         }
     }
 
@@ -802,6 +913,11 @@ impl Router for CpaRouter {
             .iter()
             .filter_map(|(id, a)| Some((id.clone(), a.cycle.as_ref()?.baseline.clone())))
             .collect()
+    }
+
+    fn has_full_window(&self, id: &AccountId) -> bool {
+        let now = (self.clock)();
+        used(&self.lock(), id, now) >= quota::FULL_FRACTION
     }
 
     fn key_share_exhausted(&self, req: &RouteRequest, id: &AccountId) -> bool {
@@ -859,17 +975,7 @@ impl Router for CpaRouter {
         let before = cands.len();
         cands.retain(|a| !share_exhausted(&st, req, &a.id, now));
         // Confirmed model incompatibility cannot be fixed by waiting for quota.
-        if cands.len() < before
-            && cands.iter().all(|a| {
-                st.accounts
-                    .get(&a.id)
-                    .and_then(|a| a.models.get(&model))
-                    .is_some_and(|m| {
-                        m.live_until(now).is_some()
-                            && matches!(m.failure(), Some(Failure::ModelUnsupported))
-                    })
-            })
-        {
+        if cands.len() < before && cands.iter().all(|a| st.unsupported(&a.id, &model, now)) {
             return Err(RouteError::KeyQuotaShareExhausted);
         }
         let mut earliest: Option<(SystemTime, &AccountId)> = None;
@@ -901,6 +1007,7 @@ impl Router for CpaRouter {
             });
         }
 
+        st.remember_model(req, &model);
         // Cold pick: prefer observed model support when available, then avoid accounts over
         // the quota threshold, then full ones, then pick from the highest priority tier.
         let thr = cfg.quota_avoid_threshold;
@@ -911,10 +1018,23 @@ impl Router for CpaRouter {
         let cold = |st: &mut State| -> Option<AccountId> {
             let filtered: Vec<&Account>;
             let mut pool = available.as_slice();
-            let supported: Vec<_>;
-            if !model.is_empty() {
-                supported = pool
-                    .iter()
+            let supported: Vec<_> = if model.is_empty() {
+                // A handshake has no model yet. Only confirmed incompatibility
+                // is a reason to prefer a different account for the hinted model.
+                if let Some(hint) = req
+                    .client_key_label
+                    .as_ref()
+                    .and_then(|k| st.last_models.get(k))
+                {
+                    pool.iter()
+                        .copied()
+                        .filter(|a| !st.unsupported(&a.id, hint, now))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                pool.iter()
                     .copied()
                     .filter(|a| {
                         st.accounts
@@ -922,10 +1042,10 @@ impl Router for CpaRouter {
                             .and_then(|state| state.observed_models.as_ref())
                             .is_some_and(|models| models.contains(&model))
                     })
-                    .collect();
-                if !supported.is_empty() {
-                    pool = &supported;
-                }
+                    .collect()
+            };
+            if !supported.is_empty() {
+                pool = &supported;
             }
             if let Some(below) = limits
                 .iter()
@@ -982,6 +1102,20 @@ impl Router for CpaRouter {
                 .is_ok()
         };
 
+        if model.is_empty() {
+            let prefixes = std::iter::once(keys.primary.as_str())
+                .chain(keys.fallback.as_deref().filter(|_| keys.inherits_parent));
+            if let Some(account) = st
+                .cache
+                .latest_model(prefixes, now, |id| in_avail(id) && !moving(&st, id))
+            {
+                bind(&mut st, &account);
+                return Ok(Selection {
+                    account,
+                    from_binding: true,
+                });
+            }
+        }
         if let Some(cached) = st.cache.get_and_refresh(&keys.primary, now) {
             let leave = in_avail(&cached) && moving(&st, &cached);
             if in_avail(&cached) && !leave {
@@ -1040,6 +1174,12 @@ impl Router for CpaRouter {
             return;
         }
         let mut st = self.lock();
+        if matches!(
+            outcome,
+            Outcome::Success { .. } | Outcome::ModelUnsupported { .. }
+        ) {
+            st.remember_model(req, &model);
+        }
         let State {
             accounts,
             plan_generation,
@@ -1200,10 +1340,10 @@ impl Router for CpaRouter {
         }) {
             return;
         }
-        for key in keys.reported_keys() {
-            if kind.is_none() {
-                st.cache.touch(key, account, now);
-            } else {
+        if kind.is_none() {
+            keys.success(&mut st.cache, account, now);
+        } else {
+            for key in keys.reported_keys() {
                 st.cache.compare_and_delete(key, account);
             }
         }

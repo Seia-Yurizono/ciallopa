@@ -3,15 +3,17 @@ use crate::{
     credits::credits_or_weighted, prices::Usage, problem, QuotaObs, Recorder, Tier, UsageError,
 };
 use ciallopa_core::{
-    AccountId, CycleShareBaseline, CycleShareHydration, QuotaSnapshot, QuotaWindow, Router,
+    AccountId, CycleShareCheckpoint, CycleShareEvent, CycleShareHydration, QuotaSnapshot,
+    QuotaWindow, Router,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const BASELINES_KEY: &str = "cycle_share_baselines_v1";
-type Baselines = BTreeMap<AccountId, CycleShareBaseline>;
+const CHECKPOINTS_KEY: &str = "cycle_share_state_v2";
+const LEGACY_BASELINES_KEY: &str = "cycle_share_baselines_v1";
+type Checkpoints = BTreeMap<AccountId, CycleShareCheckpoint>;
 type Aliaser = Arc<OnceLock<Arc<ciallopa_core::Aliaser>>>;
 
 pub(crate) struct Source {
@@ -20,30 +22,29 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub(crate) fn persist(&self, conn: &Connection, saved: &mut Option<Baselines>) {
-        let mut baselines = self.router.cycle_share_baselines();
+    pub(crate) fn persist(&self, conn: &Connection, saved: &mut Option<Checkpoints>) {
+        let mut checkpoints = self.router.cycle_share_baselines();
         if let Some(aliaser) = self.aliaser.get() {
-            baselines = baselines
+            checkpoints = checkpoints
                 .into_iter()
                 .map(|(id, b)| (aliaser.alias(&id), b))
                 .collect();
         }
-        if saved.as_ref() == Some(&baselines) {
+        if saved.as_ref() == Some(&checkpoints) {
             return;
         }
-        let result = serde_json::to_string(&baselines)
+        let result = serde_json::to_string(&checkpoints)
             .map_err(UsageError::from)
-            .and_then(|value| crate::reset::write_kv(conn, BASELINES_KEY, &value));
+            .and_then(|value| crate::reset::write_kv(conn, CHECKPOINTS_KEY, &value));
         match result {
-            Ok(()) => *saved = Some(baselines),
+            Ok(()) => *saved = Some(checkpoints),
             Err(error) => tracing::warn!(%error, "cycle share checkpoint write failed"),
         }
     }
 }
 
 impl Recorder {
-    /// Read a restart checkpoint for the configured accounts. With no checkpoint the
-    /// router starts empty and anchors each baseline on its first live observation.
+    /// Restore live quota even when the account never opened a long cycle.
     pub async fn load_cycle_shares(
         &self,
         accounts: impl IntoIterator<Item = AccountId>,
@@ -53,21 +54,34 @@ impl Recorder {
             .map(|id| (self.alias_account(&id), id))
             .collect();
         self.read(move |c| {
-            let Some(raw) = c
-                .query_row("SELECT v FROM kv WHERE k=?1", [BASELINES_KEY], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()?
-            else {
-                tracing::debug!("cycle share checkpoint missing; awaiting live quota");
-                return Ok(vec![]);
-            };
-            let mut baselines: Baselines = serde_json::from_str(&raw)?;
+            let raw = c
+                .query_row(
+                    "SELECT v FROM kv WHERE k IN (?1, ?2) ORDER BY (k=?1) DESC LIMIT 1",
+                    [CHECKPOINTS_KEY, LEGACY_BASELINES_KEY],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            let mut checkpoints: Checkpoints = raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
             let preds = problem::Preds::new(c)?;
             let now = crate::now_ms();
             let mut result = Vec::new();
             for (alias, id) in accounts {
-                let Some(baseline) = baselines.remove(&alias) else {
+                let account = crate::filter::label_id(c, &alias)?;
+                let Some(baseline) = checkpoints.remove(&alias) else {
+                    let Some(account) = account else { continue };
+                    let start = c.query_row(
+                        "SELECT coalesce(max(finished_ms), 0) FROM reset_consume
+                         WHERE account=?1 AND status='done' AND code='reset'",
+                        [&alias], |r| r.get(0),
+                    )?;
+                    if let Some((quota, at)) = latest_quota(c, account, start, now, now)? {
+                        if quota.primary.is_some() || quota.secondary.is_some() {
+                            result.push((id, CycleShareHydration {
+                                quota: Some((quota, at)),
+                                ..Default::default()
+                            }));
+                        }
+                    }
                     continue;
                 };
                 if baseline.baseline_started_ms <= 0
@@ -78,30 +92,34 @@ impl Recorder {
                     tracing::warn!(account = %alias, "invalid cycle share baseline; awaiting live quota");
                     continue;
                 }
-                let (quota, key_weights) = match crate::filter::label_id(c, &alias)? {
-                    Some(account) => {
-                        // A checkpoint awaiting refresh records the reset itself, so a
-                        // snapshot from the previous cycle cannot revive it on restart.
-                        let quota = if baseline.fresh_reset {
-                            None
-                        } else {
-                            latest_quota(c, account, baseline.baseline_started_ms, now)?
-                        };
-                        let key_weights = if baseline.fresh_reset || baseline.resets_at_ms > now {
-                            request_weights(c, &preds, account, baseline.baseline_started_ms)?
-                        } else {
-                            BTreeMap::new()
-                        };
-                        (quota, key_weights)
+                let cursor = baseline.checkpoint_at_ms.or(baseline.settled_at_ms);
+                let start = baseline.baseline_started_ms;
+                let mut quota = None;
+                let mut events = Vec::new();
+                if let Some(account) = account {
+                    if let Some(cursor) = cursor {
+                        quota = latest_quota(c, account, start, cursor, now)?;
                     }
-                    None => (None, BTreeMap::new()),
-                };
+                    events.extend(
+                        quota_rows(c, account, cursor.unwrap_or(start - 1), i64::MAX)?
+                            .into_iter()
+                            .map(|(quota, at)| CycleShareEvent::Quota { quota, at }),
+                    );
+                    events.extend(usage_events(c, &preds, account, cursor.unwrap_or(start), &baseline.checkpoint_usage_ids)?);
+                    // Stable ordering keeps quota before usage within the same millisecond,
+                    // and preserves each query's row-id order for equal timestamps.
+                    events.sort_by_key(|event| match event {
+                        CycleShareEvent::Quota { at, .. } => *at,
+                        CycleShareEvent::Usage { sent_at, .. } => *sent_at,
+                    });
+                }
                 result.push((
                     id,
                     CycleShareHydration {
                         baseline,
                         quota,
-                        key_weights,
+                        events,
+                        ..Default::default()
                     },
                 ));
             }
@@ -142,36 +160,39 @@ impl QuotaObs {
     }
 }
 
-/// A quota_obs row from a request uses its ingress id. Use the observed final
-/// upstream send when available, or the first send for turns without HTTP headers.
-/// Management observations reserve a quota_obs id at the start of their query.
-fn sent_ms(id: &str) -> String {
+/// Legacy request-linked rows estimate send time from ingress and request_obs.
+/// Standalone quota rows have no request_obs and fall back to the time in their id.
+fn sent_ms(row: &str) -> String {
     format!(
-        "(({id} >> {}) + coalesce(max(0, o.headers_at_ms - o.send_to_headers_ms), o.prep_ms, 0))",
+        "coalesce({row}.attempt_at_ms, ({row}.id >> {}) +
+         coalesce(max(0, o.headers_at_ms - o.send_to_headers_ms), o.prep_ms, 0))",
         crate::SEQ_BITS
     )
 }
 
-fn latest_quota(
+fn quota_rows(
     c: &Connection,
     account: i64,
-    since_ms: i64,
-    now_ms: i64,
-) -> rusqlite::Result<Option<(QuotaSnapshot, SystemTime)>> {
+    after_ms: i64,
+    through_ms: i64,
+) -> rusqlite::Result<Vec<(QuotaSnapshot, SystemTime)>> {
     let sql = format!(
         "SELECT plan.name, q.p_pct, q.p_reset, q.p_win, q.s_pct, q.s_reset, q.s_win, {} AS sent_ms
          FROM quota_obs q
          LEFT JOIN labels plan ON plan.id=q.plan
          LEFT JOIN request_obs o ON o.id=q.id
-         WHERE q.account=?1 AND sent_ms>=?2
-         ORDER BY sent_ms DESC, q.id DESC",
-        sent_ms("q.id")
+         WHERE q.account=?1 AND sent_ms>?2 AND sent_ms<=?3
+         ORDER BY sent_ms, q.id",
+        sent_ms("q")
     );
     let mut stmt = c.prepare_cached(&sql)?;
-    let mut rows = stmt.query(params![account, since_ms])?;
-    let mut plan_only: Option<String> = None;
+    let mut rows = stmt.query(params![account, after_ms, through_ms])?;
+    let mut observations = Vec::new();
     while let Some(r) = rows.next()? {
-        let mut quota = QuotaObs {
+        let Some(at) = unix_time(r.get(7)?, Duration::from_millis) else {
+            continue;
+        };
+        let quota = QuotaObs {
             plan: r.get(0)?,
             p_pct: r.get(1)?,
             p_reset: r.get(2)?,
@@ -182,43 +203,52 @@ fn latest_quota(
             ..Default::default()
         }
         .routing_snapshot();
-        // A plan-only observation preserves windows only within the same plan.
-        // Stop at the first window row even if it has already expired.
-        if let Some(plan) = &plan_only {
-            if !quota
-                .plan
-                .as_ref()
-                .is_some_and(|p| p.trim().eq_ignore_ascii_case(plan.trim()))
-            {
-                return Ok(None);
-            }
-        }
-        if quota.primary.is_none() && quota.secondary.is_none() && quota.plan.is_some() {
-            plan_only = quota.plan;
-            continue;
-        }
-        let now = unix_time(now_ms, Duration::from_millis).unwrap_or(UNIX_EPOCH);
-        let live = |w: &QuotaWindow| w.resets_at.is_some_and(|t| t > now);
-        quota.primary = quota.primary.filter(live);
-        quota.secondary = quota.secondary.filter(live);
-        return Ok(unix_time(r.get(7)?, Duration::from_millis)
-            .filter(|_| quota.primary.is_some() || quota.secondary.is_some())
-            .map(|at| (quota, at)));
+        observations.push((quota, at));
     }
-    Ok(None)
+    Ok(observations)
 }
 
-fn request_weights(
+fn latest_quota(
+    c: &Connection,
+    account: i64,
+    since_ms: i64,
+    through_ms: i64,
+    now_ms: i64,
+) -> rusqlite::Result<Option<(QuotaSnapshot, SystemTime)>> {
+    let mut quota = QuotaSnapshot::default();
+    let mut last = None;
+    for (mut newer, at) in quota_rows(c, account, since_ms - 1, through_ms)? {
+        newer.plan = newer.plan.filter(|p| !p.trim().is_empty());
+        if quota
+            .plan
+            .as_ref()
+            .zip(newer.plan.as_ref())
+            .is_some_and(|(a, b)| !a.trim().eq_ignore_ascii_case(b.trim()))
+        {
+            quota = QuotaSnapshot::default();
+        }
+        // Merge at observation time so that a superseded window cannot come back
+        // after its replacement expires. Drop expired windows from the result at startup.
+        quota.merge_same_plan(newer, at);
+        last = Some(at);
+    }
+    let now = unix_time(now_ms, Duration::from_millis).unwrap_or(UNIX_EPOCH);
+    quota.merge_same_plan(QuotaSnapshot::default(), now);
+    Ok(last.map(|at| (quota, at)))
+}
+
+fn usage_events(
     c: &Connection,
     preds: &problem::Preds,
     account: i64,
     since_ms: i64,
-) -> rusqlite::Result<BTreeMap<String, f64>> {
+    included_ids: &[i64],
+) -> rusqlite::Result<Vec<CycleShareEvent>> {
     let sql = format!(
         "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
-                coalesce(nullif(tier.name,'auto'), req_tier.name),
+                coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
                 coalesce(r.in_tok,0), coalesce(r.cached_tok,0),
-                coalesce(r.cw_tok,0), coalesce(r.out_tok,0)
+                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id
          FROM requests r
          LEFT JOIN request_obs o ON o.id=r.id
          JOIN labels key ON key.id=r.key
@@ -226,15 +256,21 @@ fn request_weights(
          LEFT JOIN labels model ON model.id=r.model
          LEFT JOIN labels tier ON tier.id=r.tier
          LEFT JOIN labels req_tier ON req_tier.id=r.req_tier
-         WHERE r.account=?1 AND {}>=?2 AND {}
-           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)",
-        sent_ms("r.id"),
+         WHERE r.account=?1 AND sent_ms>=?2 AND {}
+           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)
+         ORDER BY sent_ms, r.id",
+        sent_ms("r"),
         preds.outcome(problem::Outcome::Completed),
     );
     let mut st = c.prepare_cached(&sql)?;
     let mut rows = st.query(params![account, since_ms])?;
-    let mut weights = BTreeMap::new();
+    let mut events = Vec::new();
     while let Some(r) = rows.next()? {
+        let sent_ms = r.get(7)?;
+        let id = r.get(8)?;
+        if sent_ms == since_ms && included_ids.contains(&id) {
+            continue;
+        }
         let model: Option<String> = r.get(1)?;
         let tier: Option<String> = r.get(2)?;
         let usage = Usage {
@@ -248,7 +284,481 @@ fn request_weights(
             Tier::from_service_tier(tier.as_deref()),
             usage,
         );
-        *weights.entry(r.get(0)?).or_default() += weight;
+        if weight > 0.0 && weight.is_finite() {
+            if let Some(sent_at) = unix_time(sent_ms, Duration::from_millis) {
+                events.push(CycleShareEvent::Usage {
+                    request_id: Some(id),
+                    label: r.get(0)?,
+                    weight,
+                    sent_at,
+                });
+            }
+        }
     }
-    Ok(weights)
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{Observation, Record, Transport, SEQ_BITS};
+    use ciallopa_core::{Account, Outcome, RouteError, RouteRequest, Selection};
+
+    const ACCOUNT: &str = "quota-account";
+
+    fn time(ms: i64) -> SystemTime {
+        unix_time(ms, Duration::from_millis).unwrap()
+    }
+
+    fn week(pct: f64, start: i64) -> QuotaObs {
+        QuotaObs {
+            plan: Some("pro".into()),
+            p_pct: Some(pct),
+            p_reset: Some(start / 1000 + 604_800),
+            p_window_min: Some(10080),
+            ..Default::default()
+        }
+    }
+
+    fn completion(id: i64, label: &str, at: i64) -> Record {
+        let mut row = Record::new(id, Transport::Sse, "responses");
+        row.attempt_at_ms = Some(at);
+        row.account = Some(ACCOUNT.into());
+        row.key = Some(label.into());
+        row.model = Some("gpt-6.2-sol".into());
+        row.input_tokens = Some(1_000_000);
+        row.status = 200;
+        row
+    }
+
+    fn assert_usage(event: &CycleShareEvent, key: &str, expected_weight: f64, ms: i64) {
+        assert!(
+            matches!(
+                event,
+                CycleShareEvent::Usage { label, weight, sent_at, .. }
+                    if label == key && *weight == expected_weight && *sent_at == time(ms)
+            ),
+            "{event:?}"
+        );
+    }
+
+    fn assert_quota(event: &CycleShareEvent, pct: f64, ms: i64) {
+        assert!(
+            matches!(
+                event,
+                CycleShareEvent::Quota { quota, at }
+                    if quota.primary.as_ref().is_some_and(|w| w.used_percent == pct) && *at == time(ms)
+            ),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn latest_quota_keeps_the_live_long_window() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::schema::LATEST).unwrap();
+        c.execute_batch("INSERT INTO labels VALUES (1, 'account'), (2, 'pro');")
+            .unwrap();
+        for (sent, pct, reset, minutes) in [(1000, 60.0, 100, 10080), (1001, 100.0, 10, 300)] {
+            c.execute(
+                "INSERT INTO quota_obs(id, account, plan, p_pct, p_reset, p_win)
+                 VALUES (?1, 1, 2, ?2, ?3, ?4)",
+                params![sent << crate::SEQ_BITS, pct, reset, minutes],
+            )
+            .unwrap();
+        }
+
+        let latest = |now| latest_quota(&c, 1, 1000, 2000, now).unwrap().unwrap().0;
+        let quota = latest(2000);
+        assert_eq!(quota.primary.unwrap().used_percent, 100.0);
+        assert_eq!(quota.secondary.unwrap().used_percent, 60.0);
+        let quota = latest(10_000);
+        assert!(quota.primary.is_none());
+        assert_eq!(quota.secondary.unwrap().used_percent, 60.0);
+
+        // Even a plan-only change and subsequent return create a boundary.
+        c.execute("INSERT INTO labels VALUES (3, 'free')", [])
+            .unwrap();
+        for (sent, plan) in [(1002, 3), (1003, 2)] {
+            c.execute(
+                "INSERT INTO quota_obs (id, account, plan) VALUES (?1, 1, ?2)",
+                params![sent << SEQ_BITS, plan],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            latest(2000),
+            QuotaSnapshot {
+                plan: Some("pro".into()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn migrated_v23_replays_legacy_and_exact_milliseconds_from_v1_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tests::cfg(dir.path());
+        let start = crate::now_ms() - 5000;
+        let legacy_id = (start - 12) << SEQ_BITS;
+        let legacy_quota_id = (start + 2) << SEQ_BITS;
+        let exact_id = (start - 50) << SEQ_BITS;
+        let exact_quota_id = (start - 49) << SEQ_BITS;
+        let reset = week(0.0, start).p_reset.unwrap();
+        {
+            let c = Connection::open(&config.path).unwrap();
+            c.execute_batch(crate::schema::LATEST).unwrap();
+            c.execute_batch(
+                "ALTER TABLE requests DROP COLUMN attempt_at_ms;
+                 ALTER TABLE quota_obs DROP COLUMN attempt_at_ms;
+                 PRAGMA user_version=23;
+                 INSERT INTO labels VALUES (1, 'quota-account'), (2, 'legacy'),
+                                           (3, 'interrupted'), (4, 'pro');",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO requests (id, account, key, status, transport, retries, switches,
+                                       duration_ms, in_tok, incomplete)
+                 VALUES (?1, 1, 2, 200, 1, 0, 0, 30, 1000000, 3)",
+                [legacy_id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO request_obs (id, headers_at_ms, send_to_headers_ms, prep_ms)
+                 VALUES (?1, 15, 3, 2)",
+                [legacy_id],
+            )
+            .unwrap();
+            for (id, pct) in [(legacy_id, 0.0), (legacy_quota_id, 30.0)] {
+                c.execute(
+                    "INSERT INTO quota_obs (id, account, plan, p_pct, p_reset, p_win)
+                     VALUES (?1, 1, 4, ?2, ?3, 10080)",
+                    params![id, pct, reset],
+                )
+                .unwrap();
+            }
+        }
+        let recorder = Recorder::open(&config).unwrap();
+        // A v0.8.0 checkpoint has no ledger or replay cursor.
+        recorder
+            .kv_set(
+                LEGACY_BASELINES_KEY,
+                &serde_json::json!({ ACCOUNT: {
+                "window_minutes": 10080,
+                "resets_at_ms": reset * 1000,
+                "baseline_used_pct": 0.0,
+                "baseline_started_ms": start,
+                "fresh_reset": false
+            } })
+                .to_string(),
+            )
+            .unwrap();
+        let mut exact = completion(exact_id, "exact", start + 1);
+        exact.quota = Some(week(20.0, start));
+        exact.obs = Some(Box::new(Observation {
+            prep_ms: Some(3),
+            ..Default::default()
+        }));
+        assert!(recorder.record(exact));
+        assert!(recorder.observe_quota_with_id_at(
+            exact_quota_id,
+            ACCOUNT,
+            "manual",
+            week(40.0, start),
+            Some(start + 3),
+        ));
+        recorder.shutdown();
+
+        // Reapply v24 with both columns already present and populated.
+        Connection::open(&config.path)
+            .unwrap()
+            .pragma_update(None, "user_version", 23)
+            .unwrap();
+        let recorder = Recorder::open(&config).unwrap();
+        let (_, hydration) = recorder
+            .load_cycle_shares([ACCOUNT.into()])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(hydration.baseline.checkpoint_at_ms, None);
+        assert!(hydration.quota.is_none());
+        assert!(hydration.key_weights.is_empty());
+        let events = &hydration.events;
+        assert_eq!(events.len(), 6);
+        assert_quota(&events[0], 0.0, start);
+        assert_usage(&events[1], "legacy", 50.0, start);
+        assert_quota(&events[2], 20.0, start + 1);
+        assert_usage(&events[3], "exact", 50.0, start + 1);
+        assert_quota(&events[4], 30.0, start + 2);
+        assert_quota(&events[5], 40.0, start + 3);
+        let c = Connection::open(&config.path).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            24
+        );
+        for (table, id, expected) in [
+            ("requests", legacy_id, None),
+            ("quota_obs", legacy_id, None),
+            ("quota_obs", legacy_quota_id, None),
+            ("requests", exact_id, Some(start + 1)),
+            ("quota_obs", exact_id, Some(start + 1)),
+            ("quota_obs", exact_quota_id, Some(start + 3)),
+        ] {
+            let stored: Option<i64> = c
+                .query_row(
+                    &format!("SELECT attempt_at_ms FROM {table} WHERE id=?1"),
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, expected, "{table} id={id}");
+        }
+        recorder.shutdown();
+    }
+
+    struct CheckpointRouter(CycleShareCheckpoint);
+
+    impl Router for CheckpointRouter {
+        fn cycle_share_baselines(&self) -> Checkpoints {
+            BTreeMap::from([(ACCOUNT.into(), self.0.clone())])
+        }
+        fn select(&self, _: &RouteRequest, _: &[Account]) -> Result<Selection, RouteError> {
+            unreachable!()
+        }
+        fn report(&self, _: &RouteRequest, _: &AccountId, _: &Outcome) {
+            unreachable!()
+        }
+        fn cooling_until(&self, _: &AccountId) -> Option<SystemTime> {
+            unreachable!()
+        }
+        fn model_cooling_until(&self, _: &AccountId, _: &str) -> Option<SystemTime> {
+            unreachable!()
+        }
+        fn note_attempt(&self, _: &AccountId) {
+            unreachable!()
+        }
+        fn content_ok(&self, _: &AccountId) {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn no_checkpoint_respects_plan_and_explicit_reset_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::open(&crate::tests::cfg(dir.path())).unwrap();
+        let at = crate::now_ms() - 5000;
+        let short = QuotaObs {
+            plan: Some("pro".into()),
+            p_pct: Some(100.),
+            p_window_min: Some(300),
+            p_reset: Some(at / 1000 + 18000),
+            ..Default::default()
+        };
+        for id in ["live", "changed", "reset"] {
+            assert!(recorder.observe_quota_with_id_at(
+                recorder.ids.next_at(at),
+                id,
+                "manual",
+                short.clone(),
+                Some(at)
+            ));
+        }
+        assert!(recorder.observe_quota_with_id_at(
+            recorder.ids.next_at(at + 1),
+            "changed",
+            "manual",
+            QuotaObs {
+                plan: Some("free".into()),
+                ..Default::default()
+            },
+            Some(at + 1)
+        ));
+        let row = recorder
+            .reset_begin("reset", None, "rid", None, "test", at + 1)
+            .await
+            .unwrap();
+        recorder
+            .reset_finish(
+                row,
+                crate::reset::ConsumeOutcome {
+                    status: crate::reset::ConsumeStatus::Done,
+                    code: Some("reset".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        recorder.flush_blocking().unwrap();
+        let data = recorder
+            .load_cycle_shares(["live".into(), "changed".into(), "reset".into()])
+            .await
+            .unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].0, "live");
+        assert_eq!(data[0].1.quota, Some((short.routing_snapshot(), time(at))));
+        recorder.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reverse_completion_at_checkpoint_replays_only_the_earlier_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tests::cfg(dir.path());
+        let recorder = Recorder::open(&config).unwrap();
+        let at = crate::now_ms() - 1000;
+        let mut a = completion(recorder.ids.next_at(at), "a", at);
+        a.input_tokens = Some(2_000_000);
+        let b = completion(recorder.ids.next_at(at), "b", at);
+        assert!(a.id < b.id);
+        let checkpoint = serde_json::json!({ ACCOUNT: {
+            "window_minutes": 10080, "resets_at_ms": at + 604_800_000,
+            "baseline_started_ms": at, "baseline_used_pct": 0., "fresh_reset": false,
+            "checkpoint_at_ms": at, "checkpoint_usage_count": 1,
+            "checkpoint_usage_ids": [b.id], "interval_weights": {"b": 50.}
+        }});
+        assert!(recorder.record(b));
+        recorder.flush_blocking().unwrap();
+        recorder
+            .kv_set(CHECKPOINTS_KEY, &checkpoint.to_string())
+            .unwrap();
+        // A commits after the last checkpoint, as in an unclean shutdown.
+        assert!(recorder.record(a));
+        recorder.shutdown();
+        let reopened = Recorder::open(&config).unwrap();
+        let (_, data) = reopened
+            .load_cycle_shares([ACCOUNT.into()])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(data.baseline.interval_weights["b"], 50.);
+        assert_eq!(data.events.len(), 1, "{:?}", data.events);
+        assert_usage(&data.events[0], "a", 100., at);
+        reopened.shutdown();
+    }
+
+    #[tokio::test]
+    async fn v2_checkpoint_restores_windows_and_replays_only_the_ordered_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tests::cfg(dir.path());
+        let start = crate::now_ms() - 5000;
+        let cursor = start + 2;
+        let recorder = Recorder::open(&config).unwrap();
+        recorder.load_or_create_aliaser().unwrap();
+        let checkpoint = CycleShareCheckpoint {
+            window_minutes: 10080,
+            resets_at_ms: week(0.0, start).p_reset.unwrap() * 1000,
+            baseline_used_pct: 0.0,
+            baseline_started_ms: start,
+            fresh_reset: false,
+            high_water_pct: 60.0,
+            settled_pct: BTreeMap::from([("old".into(), 60.0), ("already-included".into(), 0.0)]),
+            pending_pct: 0.0,
+            interval_weights: BTreeMap::from([("already-included".into(), 50.0)]),
+            settled_at_ms: Some(start + 1),
+            checkpoint_at_ms: Some(cursor),
+            checkpoint_usage_count: 1,
+            checkpoint_usage_ids: vec![],
+        };
+        recorder.track_cycle_share_baselines(Arc::new(CheckpointRouter(checkpoint.clone())));
+        assert!(recorder.observe_quota_with_id_at(
+            recorder.ids.next_at(start),
+            ACCOUNT,
+            "manual",
+            week(0.0, start),
+            Some(start),
+        ));
+        assert!(recorder.observe_quota_with_id_at(
+            recorder.ids.next_at(start),
+            ACCOUNT,
+            "manual",
+            week(60.0, start),
+            Some(start + 1),
+        ));
+        let short = QuotaObs {
+            p_pct: Some(100.0),
+            p_reset: Some(start / 1000 + 18_000),
+            p_window_min: Some(300),
+            ..Default::default()
+        };
+        assert!(recorder.observe_quota_with_id_at(
+            recorder.ids.next_at(start),
+            ACCOUNT,
+            "manual",
+            short,
+            Some(cursor),
+        ));
+        let record = |label, at| completion(recorder.ids.next_at(start), label, at);
+        assert!(recorder.record(record("old", start)));
+        let mut prewarm = record("prewarm", cursor);
+        prewarm.endpoint = crate::PREWARM_ENDPOINT;
+        assert!(recorder.record(prewarm));
+        let mut zero = record("zero", cursor);
+        zero.input_tokens = Some(0);
+        assert!(recorder.record(zero));
+        assert!(recorder.record(record("already-included", cursor)));
+        let mut interrupted = record("interrupted", cursor);
+        interrupted.incomplete = Some("interrupted".into());
+        interrupted.resp_model = Some("gpt-6.3-astra".into());
+        interrupted.service_tier = Some("Auto".into());
+        interrupted.req_tier = Some("priority".into());
+        assert!(recorder.record(interrupted));
+        for (label, reason) in [
+            ("truncated", "max_output_tokens"),
+            ("filtered", "content_filter"),
+        ] {
+            let mut incomplete = record(label, cursor + 1);
+            incomplete.incomplete = Some(reason.into());
+            assert!(recorder.record(incomplete));
+        }
+        let mut failed = record("failed", cursor + 1);
+        failed.error = Some("broken_stream".into());
+        assert!(recorder.record(failed));
+        assert!(recorder.record(record("after-observation", cursor + 1)));
+        assert!(recorder.record(record("before-next-observation", cursor + 2)));
+        for (at, pct) in [(cursor + 1, 62.0), (cursor + 3, 64.0)] {
+            assert!(recorder.observe_quota_with_id_at(
+                recorder.ids.next_at(start),
+                ACCOUNT,
+                "manual",
+                week(pct, start),
+                Some(at),
+            ));
+        }
+        recorder
+            .kv_set(LEGACY_BASELINES_KEY, "invalid legacy checkpoint")
+            .unwrap();
+        recorder.flush_blocking().unwrap();
+        let account_alias = recorder.alias_account(ACCOUNT);
+        let saved: Checkpoints =
+            serde_json::from_str(&recorder.kv_get(CHECKPOINTS_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(saved, BTreeMap::from([(account_alias, checkpoint.clone())]));
+        recorder.shutdown();
+
+        let reopened = Recorder::open(&config).unwrap();
+        reopened.load_or_create_aliaser().unwrap();
+        let (_, hydration) = reopened
+            .load_cycle_shares([ACCOUNT.into()])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(hydration.baseline, checkpoint);
+        let (quota, at) = hydration.quota.unwrap();
+        assert_eq!(at, time(cursor));
+        assert_eq!(quota.primary.unwrap().used_percent, 100.0);
+        assert_eq!(quota.secondary.unwrap().used_percent, 60.0);
+        // Routing skips the first positive completion at the boundary using the saved count.
+        let events = &hydration.events;
+        assert_eq!(events.len(), 6);
+        assert_usage(&events[0], "already-included", 50.0, cursor);
+        assert_usage(&events[1], "interrupted", 100.0, cursor);
+        assert_quota(&events[2], 62.0, cursor + 1);
+        assert_usage(&events[3], "after-observation", 50.0, cursor + 1);
+        assert_usage(&events[4], "before-next-observation", 50.0, cursor + 2);
+        assert_quota(&events[5], 64.0, cursor + 3);
+        reopened.shutdown();
+    }
 }

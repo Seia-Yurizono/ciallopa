@@ -391,6 +391,9 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         match verdict {
             PreludeVerdict::Replay(replay) => {
                 drop(prelude);
+                if let Some(t) = trk.as_mut() {
+                    t.reset_attempt();
+                }
                 ob.route = route;
                 match replay {
                     Replay::SwitchAfterQuota | Replay::SwitchAfterModelUnsupported => {

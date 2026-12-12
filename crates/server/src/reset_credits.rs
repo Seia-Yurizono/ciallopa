@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
 const LIST_PATH: &str = "/wham/rate-limit-reset-credits";
@@ -1221,7 +1221,12 @@ impl UsageQuery {
             st.router
                 .observe_quota(&account.to_string(), &q.routing_snapshot(), self.started_at);
             if let (Some(rec), Some(id)) = (&st.usage, self.record_id) {
-                if !rec.observe_quota_with_id(id, account, by, q) {
+                let attempt_at_ms = self
+                    .started_at
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                if !rec.observe_quota_with_id_at(id, account, by, q, Some(attempt_at_ms)) {
                     tracing::warn!(%account, "quota snapshot dropped (usage queue full)");
                 }
             }

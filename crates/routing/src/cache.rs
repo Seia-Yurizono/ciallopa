@@ -1,6 +1,7 @@
 //! Port of CPA `sdk/cliproxy/auth/session_cache.go`: alias groups sharing one binding,
 //! sliding TTL, at most one `pck:` alias + 64 stable aliases per group, bounded size.
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, SystemTime};
 
 const MAX_STABLE_ALIASES: usize = 64;
@@ -17,7 +18,7 @@ struct Group {
 pub(crate) struct SessionCache {
     ttl: Duration,
     max_entries: usize,
-    entries: HashMap<String, u64>, // alias -> stable group id
+    entries: BTreeMap<String, u64>, // ordered for session-prefix lookups
     groups: HashMap<u64, Group>,
     lru: BTreeMap<u64, u64>, // refresh sequence -> group id
     next: u64,
@@ -87,7 +88,7 @@ impl SessionCache {
         Self {
             ttl,
             max_entries: max_entries.max(1),
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             groups: HashMap::new(),
             lru: BTreeMap::new(),
             next: 0,
@@ -184,6 +185,36 @@ impl SessionCache {
     pub fn get(&mut self, key: &str, now: SystemTime) -> Option<String> {
         let id = self.live(key, now)?;
         Some(self.groups[&id].auth.clone())
+    }
+
+    /// An empty-model alias ends in "::". Search only that session's model
+    /// suffixes, including bindings restored from an older affinity file.
+    pub fn latest_model<'a>(
+        &self,
+        prefixes: impl Iterator<Item = &'a str>,
+        now: SystemTime,
+        usable: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        prefixes
+            .flat_map(|prefix| {
+                self.entries
+                    .range::<str, _>((Excluded(prefix), Unbounded))
+                    .take_while(move |(key, _)| key.starts_with(prefix))
+                    .filter(move |(key, _)| !key[prefix.len()..].contains("::"))
+            })
+            .map(|(_, id)| &self.groups[id])
+            .filter(|group| group.expires > now && usable(&group.auth))
+            .max_by_key(|group| group.seq)
+            .map(|group| group.auth.clone())
+    }
+
+    pub fn remove_conflict(&mut self, key: &str, auth: &str) {
+        if let Some(id) = self.entries.get(key) {
+            let old = &self.groups[id].auth;
+            if old != auth {
+                self.compare_and_delete(key, &old.clone());
+            }
+        }
     }
 
     pub fn get_and_refresh(&mut self, key: &str, now: SystemTime) -> Option<String> {

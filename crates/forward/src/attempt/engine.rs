@@ -214,7 +214,21 @@ impl<T: Transport> Loop<'_, T> {
             };
             let mut refreshed = false;
             loop {
-                self.route.attempt_at = Some(SystemTime::now());
+                // Credentials, a refresh or an overload wait may have outlived the key's budget.
+                if self.st.router.key_share_exhausted(self.route, &id) {
+                    if others_usable(self.st, &self.st.accounts.accounts(), self.route, &id) {
+                        self.route.exclude.push(id);
+                    }
+                    continue 'select;
+                }
+                // A redial is a separate handshake. The active WS row belongs to the
+                // turn and gets its timestamp only when the frame is actually sent.
+                crate::usage::start_attempt(
+                    self.route,
+                    self.tracker.as_deref_mut().filter(|t| {
+                        t.rec.transport != ciallopa_usage::Transport::Ws || t.rec.status == 0
+                    }),
+                );
                 self.info.phase = Phase::Dialing {
                     account: id.clone(),
                 };
@@ -252,6 +266,19 @@ impl<T: Transport> Loop<'_, T> {
                     no_more_retry: false,
                 };
                 if let Dialed::Refused { headers, .. } = &dialed {
+                    // RateLimited already carries its snapshot into report under the cooldown lock.
+                    if !matches!(
+                        seen,
+                        Seen::Refused(Refusal::Account(Outcome::RateLimited { .. }))
+                    ) {
+                        if let Some(quota) = ciallopa_routing::parse_quota(headers) {
+                            self.st.router.observe_quota(
+                                &id,
+                                &quota,
+                                self.route.attempt_at.expect("dial started"),
+                            );
+                        }
+                    }
                     ctx.no_more_retry = matches!(seen, Seen::Refused(Refusal::Server { .. }))
                         && no_more_retry(headers);
                     if matches!(seen, Seen::Refused(Refusal::Overloaded { .. })) {
@@ -399,19 +426,6 @@ impl<T: Transport> Loop<'_, T> {
                         headers,
                         body,
                     } => {
-                        // RateLimited already carries its snapshot into report under the cooldown lock.
-                        if !matches!(
-                            seen,
-                            Seen::Refused(Refusal::Account(Outcome::RateLimited { .. }))
-                        ) {
-                            if let Some(quota) = ciallopa_routing::parse_quota(&headers) {
-                                self.st.router.observe_quota(
-                                    &id,
-                                    &quota,
-                                    self.route.attempt_at.expect("dial started"),
-                                );
-                            }
-                        }
                         let cooled = self.report(&id, status, &headers, &seen, others);
                         self.record(&id, "http", |a| {
                             a.status = Some(status);

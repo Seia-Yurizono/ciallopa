@@ -27,13 +27,14 @@ const KeysText = (() => {
 
     // summary
     "apikeys.sum.keys": ["个 API Key", plural("API Key", "API Keys")],
-    "apikeys.sum.info": ["份额（quota_share_percent）限制一个 Key 在每个账号长重置周期（周 / 月）里最多能用的额度，5h 窗口不计。" +
-      "不限的 Key 不受此限制。",
+    "apikeys.sum.info": ["份额（quota_share_percent）限制一个 Key 在每个账号长重置周期（周 / 月）里最多能用的额度，5h 窗口不计入份额；" +
+      "但账号任一额度窗口（含 5h）用满时，设有份额的 Key 不再使用该账号，不会动用点数。不限的 Key 不受这些限制。",
     "A share (quota_share_percent) caps how much of each account's long reset cycle (week / month) one key may use; the 5h " +
-      "window does not count. Unlimited keys are not capped."],
+      "window does not count toward it. While any quota window of an account (5h included) is full, keys with a share skip " +
+      "that account, so they never spend purchased credits. Unlimited keys are not limited by either."],
     "apikeys.sum.limited": ["设有份额 {n} 个", "{n} with a share"],
     "apikeys.sum.open": ["不限 {n} 个", "{n} unlimited"],
-    "apikeys.sum.blocked": ["窗口内被份额拦截 {n} 次", "{n} blocked by shares in this window"],
+    "apikeys.sum.blocked": ["窗口内被份额拦截 {n} 次（含预热）", "{n} blocked by shares in this window (prewarm included)"],
     "apikeys.sum.updated": ["更新于 {time}", "updated {time}"],
     "apikeys.none": ["没有 API Key", "No API Keys"],
     "apikeys.noneBody": ["所有转发请求都会被拒绝。", "Every forwarded request is refused."],
@@ -43,11 +44,12 @@ const KeysText = (() => {
     "apikeys.col.pool": ["可用账号", "Accounts available"],
     "apikeys.col.blocked": ["被拦截", "Blocked"],
     "apikeys.pool.ok": ["可用", "available"],
-    "apikeys.pool.out": ["份额已用尽", "share used up"],
+    "apikeys.pool.out": ["份额用尽或额度已满", "share used up or quota full"],
     "apikeys.pool.of": ["{x} / {y} 可用", "{x} / {y} available"],
     "apikeys.siteShare": ["占 {p}", "{p} of all"],
-    "apikeys.blockedTip": ["因份额用尽被拒绝的请求（key_account_cap），点击查看", "Requests refused because the share was used up " +
-      "(key_account_cap); click to list them"],
+    "apikeys.blockedTip": ["因份额用尽或账号额度窗口已满被拒绝的请求（key_account_cap，含 WS 预热），点击查看",
+      "Requests refused because the share was used up or an account's quota window was full (key_account_cap, WS prewarm " +
+      "included); click to list them"],
 
     // drawer: policy
     "apikeys.pol.title": ["份额规则", "Share policy"],
@@ -58,10 +60,12 @@ const KeysText = (() => {
     "apikeys.pol.full": ["100% 表示最多用完账号包含的长周期额度，不会因此动用点数。",
       "100% means up to all of the account's included long-cycle quota, never purchased credits."],
     "apikeys.pol.info": ["首次观测账号的长周期（周 / 月）时，以已用比例为起点。若当时已用 20%，50% 份额可用本周期总额度的 40%。" +
-      "之后修改份额会保留起点，该 Key 本周期已归属的用量计入新上限。没有周期数据的账号不受限制。份额允许约 5% 的超出。",
+      "之后修改份额会保留起点，该 Key 本周期已归属的用量计入新上限。没有周期数据的账号不受限制。份额允许约 5% 的超出。" +
+      "另外，账号任一额度窗口（含 5h）用满时，设有份额的 Key 也不使用该账号，不会动用点数。",
     "The first observation of each account’s weekly or monthly cycle sets the baseline. At 20% used, a 50% share allows 40% " +
       "of the full quota. Editing a share keeps that baseline and counts the key’s usage in this cycle against the new limit. " +
-      "Accounts without cycle data are unlimited. Shares may overshoot by about 5%."],
+      "Accounts without cycle data are unlimited. Shares may overshoot by about 5%. Separately, while any quota window of an " +
+      "account (5h included) is full, keys with a share skip it, so they never spend purchased credits."],
 
     // drawer: accounts
     "apikeys.acc.title": ["各账号本周期", "This cycle per account"],
@@ -74,11 +78,15 @@ const KeysText = (() => {
     "apikeys.acc.usedOnly": ["已用 {u}", "Used {u}"],
     "apikeys.acc.reset": ["{time} 重置（{d} 后）", "resets {time} (in {d})"],
     "apikeys.acc.open": ["没有进行中的长周期数据，不受份额限制。", "No live long-cycle data; the share does not limit it."],
+    "apikeys.acc.full": ["账号有额度窗口（含 5h）已用满：设有份额的 Key 在重置前不使用此账号，不会动用点数。",
+      "A quota window of this account (5h included) is full: keys with a share skip it until it resets, so they never " +
+      "spend purchased credits."],
     "apikeys.acc.noRead": ["账号列表读取失败。", "Could not read the accounts."],
     "apikeys.acc.none": ["没有可用的账号。", "No usable accounts."],
     "apikeys.st.cooling": ["账号冷却中", "Cooling down"],
     "apikeys.st.ok": ["可用", "Available"],
     "apikeys.st.out": ["份额已用尽", "Share used up"],
+    "apikeys.st.full": ["额度窗口已满", "Quota window full"],
     "apikeys.st.open": ["不受限", "Not limited"],
 
     // drawer: usage
@@ -95,7 +103,7 @@ const KeysText = (() => {
     "apikeys.edit.tip": ["修改 {l} 的份额", "Change the share of {l}"],
     "apikeys.edit.err": ["请输入 1–100 的整数，或留空表示不限", "Enter a whole number 1–100, or leave it empty for unlimited"],
     "apikeys.edit.cooling": ["冷却中 {n} 个", "{n} cooling down"],
-    "apikeys.edit.outList": ["已用尽：{names}", "used up: {names}"],
+    "apikeys.edit.outList": ["份额用尽或额度已满：{names}", "share used up or quota full: {names}"],
     "apikeys.saving": ["保存中…", "Saving…"],
     "apikeys.saved": ["{l} 的份额已改为 {v}", "Share of {l} set to {v}"],
     "apikeys.restored": ["{l} 的份额已恢复为 {v}", "Share of {l} restored to {v}"],

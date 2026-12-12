@@ -650,8 +650,8 @@ fn v17_does_not_rebuild_an_existing_target_index() {
         c.pragma_query_value::<i64, _>(None, "schema_version", |r| r.get(0))
             .unwrap(),
         // v18 adds the expiry column, v19 four credit columns plus the epoch table and its
-        // index, v21 two attribution columns, and v22 six timing columns.
-        before + 1 + 6 + 2 + 6
+        // index, v21 two attribution columns, v22 six timing columns, and v24 two timestamps.
+        before + 1 + 6 + 2 + 6 + 2
     );
     assert_account_index(&c);
 

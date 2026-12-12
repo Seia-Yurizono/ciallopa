@@ -10,10 +10,61 @@ use http::HeaderMap;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) fn request_tier(body: Option<&Value>) -> Tier {
     Tier::from_service_tier(body.and_then(|v| v.get("service_tier")?.as_str()))
+}
+
+pub(crate) fn unix_ms(at: SystemTime) -> i64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub(crate) fn start_attempt(route: &mut RouteRequest, tracker: Option<&mut Tracker>) {
+    let at = SystemTime::now();
+    route.attempt_at = Some(at);
+    route.usage_request_id = tracker.as_ref().map(|t| t.rec.id);
+    if let Some(t) = tracker {
+        t.rec.attempt_at_ms = Some(unix_ms(at));
+    }
+}
+
+/// Keep the first response.created pricing hints even without a recorder.
+pub(crate) struct Created {
+    model: Option<String>,
+    tier: Option<String>,
+}
+
+impl Created {
+    pub(crate) fn observe(slot: &mut Option<Self>, event: &Value, tracker: Option<&mut Tracker>) {
+        if slot.is_some() {
+            return;
+        }
+        let r = &event["response"];
+        let (model, tier) = served(r);
+        *slot = Some(Self {
+            model: model.map(str::to_owned),
+            tier: tier.map(str::to_owned),
+        });
+        if let Some(t) = tracker {
+            t.response_meta(r);
+        }
+    }
+}
+
+fn served(response: &Value) -> (Option<&str>, Option<&str>) {
+    let field = |k: &str| {
+        response
+            .get(k)
+            .and_then(Value::as_str)
+            .and_then(short_token)
+    };
+    (
+        field("model"),
+        field("service_tier").filter(|s| !s.eq_ignore_ascii_case("auto")),
+    )
 }
 
 /// Attempt-local attribution also runs without a database recorder.
@@ -34,15 +85,27 @@ impl Attribution<'_> {
         }
     }
 
-    pub fn response(&self, response: &Value) {
+    /// Match the completed rows selected by usage::cycle_share, including interruptions.
+    pub fn terminal(&self, event: &Value, created: Option<&Created>) {
+        match event.get("type").and_then(Value::as_str) {
+            Some("response.completed" | "response.done") => {}
+            Some("response.incomplete")
+                if event
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    == Some(ciallopa_usage::problem::INCOMPLETE_INTERRUPTED) => {}
+            _ => return,
+        }
+        let response = &event["response"];
         if let Some(u) = response
             .get("usage")
             .or_else(|| response.pointer("/tool_usage/image_gen"))
         {
+            let (model, tier) = served(response);
             self.record(
                 u,
-                response.get("model").and_then(Value::as_str),
-                response.get("service_tier").and_then(Value::as_str),
+                model.or_else(|| created?.model.as_deref()),
+                tier.or_else(|| created?.tier.as_deref()),
             );
         }
     }
@@ -51,22 +114,28 @@ impl Attribution<'_> {
         let (Some(label), Some(at)) = (&self.route.client_key_label, self.route.attempt_at) else {
             return;
         };
+        let input = u.get("input_tokens").and_then(Value::as_i64);
+        let output = u.get("output_tokens").and_then(Value::as_i64);
+        if input.is_none() && output.is_none() {
+            return;
+        }
         let n = |v: Option<&Value>| v.and_then(Value::as_i64).unwrap_or_default();
         let usage = Usage {
-            input: n(u.get("input_tokens")),
+            input: input.unwrap_or_default(),
             cached: n(u.pointer("/input_tokens_details/cached_tokens")),
             cache_write: n(u.pointer("/input_tokens_details/cache_write_tokens")),
-            output: n(u.get("output_tokens")),
+            output: output.unwrap_or_default(),
         };
         let model = model.filter(|m| !m.is_empty()).unwrap_or(&self.route.model);
         let tier = tier
             .filter(|s| !s.eq_ignore_ascii_case("auto"))
             .map_or(self.tier, |s| Tier::from_service_tier(Some(s)));
-        self.router.record_key_usage(
+        self.router.record_key_usage_with_id(
             self.account,
             label,
             credits_or_weighted(Some(model), tier, usage),
             at,
+            self.route.usage_request_id,
         );
     }
 
@@ -103,7 +172,6 @@ pub(crate) struct Tracker {
     sink: Arc<Recorder>,
     pub(crate) start: Instant,
     outcome: Outcome,
-    response_meta: ResponseMeta,
     drain: Arc<ciallopa_upstream::drain::Drain>,
     emit: Emit,
     /// WS turn replays (switch / wait+retry); allocated on the first replay only, so a turn
@@ -129,13 +197,6 @@ enum Emit {
     OnDrop,
     ViaBody(Arc<crate::downstream::DownLink>),
     Never,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResponseMeta {
-    None,
-    Provisional,
-    Final,
 }
 
 #[derive(Clone)]
@@ -294,7 +355,6 @@ impl Tracker {
             sink,
             start: started.at,
             outcome: Outcome::Open,
-            response_meta: ResponseMeta::None,
             drain: st.upstream.drain.clone(),
             emit: Emit::OnDrop,
             replays: None,
@@ -399,14 +459,38 @@ impl Tracker {
     pub(crate) fn accounts(&mut self, tried: &[AccountId], fin: Option<&AccountId>) {
         self.rec.switches = tried.len() as u32;
         let first = tried.first().or(fin);
-        self.rec.account = fin.cloned().or_else(|| tried.last().cloned());
+        let account = fin.or_else(|| tried.last());
+        if self.rec.account.as_ref() != account {
+            self.reset_attempt();
+        }
+        self.rec.account = account.cloned();
         if first != self.rec.account.as_ref() {
             self.rec.first_account = first.cloned();
         }
     }
 
+    /// Discard attempt-local observations, retaining the original request metadata.
+    pub(crate) fn reset_attempt(&mut self) {
+        self.rec.attempt_at_ms = None;
+        self.rec.quota = None;
+        self.rec.resp_model = None;
+        self.rec.resp_effort = None;
+        self.rec.service_tier.clone_from(&self.rec.req_tier);
+    }
+
     /// Record pre-output replay; reset observations for the final attempt.
-    pub(crate) fn replay(&mut self, account: &str, code: &str, action: crate::attempt::Next) {
+    pub(crate) fn replay(&mut self, account: &AccountId, replacement: &AccountId, code: &str) {
+        self.reset_attempt();
+        let action = if account == replacement {
+            crate::attempt::Next::WaitRetry
+        } else {
+            self.rec.switches += 1;
+            self.rec
+                .first_account
+                .get_or_insert_with(|| account.clone());
+            self.rec.account = Some(replacement.clone());
+            crate::attempt::Next::Switch
+        };
         let chain = self.replays.get_or_insert_with(|| crate::errors::Attempts {
             start: self.start,
             ..Default::default()
@@ -510,17 +594,9 @@ impl Tracker {
         self.emit = Emit::ViaBody(link);
     }
 
-    pub(crate) fn switch_to(&mut self, acct: &AccountId) {
-        self.rec.switches += 1;
-        if self.rec.first_account.is_none() {
-            self.rec.first_account = self.rec.account.clone();
-        }
-        self.rec.account = Some(acct.clone());
-    }
-
-    /// Latest upstream quota snapshot for this request/turn (headers or `codex.rate_limits`).
+    /// Merge partial headers and rate-limit events until the attempt is reset.
     pub(crate) fn quota(&mut self, h: &HeaderMap) {
-        if let Some(q) = quota_obs(h) {
+        if let Some(q) = quota_obs_after(h, self.rec.quota.as_ref()) {
             self.rec.quota = Some(q);
         }
     }
@@ -700,39 +776,22 @@ impl Tracker {
         self.detail().set_body(b);
     }
 
-    /// `response.created`: provisional response model / effort / tier (terminal events win).
-    pub(crate) fn created_event(&mut self, v: &Value) {
-        if self.response_meta != ResponseMeta::None || self.outcome != Outcome::Open {
-            return;
-        }
-        self.response_meta = ResponseMeta::Provisional;
-        if let Some(r) = v.get("response") {
-            self.obs_response_id(r);
-            self.response_meta(r, ResponseMeta::Provisional);
-        }
-    }
-
-    fn response_meta(&mut self, r: &Value, stage: ResponseMeta) {
-        let s = |k: &str| r.get(k).and_then(|v| v.as_str()).and_then(short);
-        if let Some(m) = s("model") {
-            if stage == ResponseMeta::Final || self.rec.resp_model.is_none() {
-                self.rec.resp_model = Some(m);
-            }
+    /// Terminal fields override response.created independently. Missing fields retain it.
+    fn response_meta(&mut self, r: &Value) {
+        self.obs_response_id(r);
+        let (model, tier) = served(r);
+        if let Some(m) = model {
+            self.rec.resp_model = Some(m.to_owned());
         }
         if let Some(e) = r
             .pointer("/reasoning/effort")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .and_then(short)
         {
-            if stage == ResponseMeta::Final || self.rec.resp_effort.is_none() {
-                self.rec.resp_effort = Some(e);
-            }
+            self.rec.resp_effort = Some(e);
         }
-        // `auto` is a request-side alias, never the served tier.
-        if let Some(t) = s("service_tier").filter(|t| !t.eq_ignore_ascii_case("auto")) {
-            if stage == ResponseMeta::Final || self.response_meta != ResponseMeta::Final {
-                self.rec.service_tier = Some(t);
-            }
+        if let Some(t) = tier {
+            self.rec.service_tier = Some(t.to_owned());
         }
     }
 
@@ -749,7 +808,6 @@ impl Tracker {
         }
         self.terminal_outcome(v);
         self.outcome = Outcome::Settled;
-        self.response_meta = ResponseMeta::Final;
     }
 
     fn tokens(&mut self, u: &Value) {
@@ -769,8 +827,7 @@ impl Tracker {
         {
             self.tokens(u);
         }
-        self.obs_response_id(response);
-        self.response_meta(response, ResponseMeta::Final);
+        self.response_meta(response);
     }
 
     fn terminal_outcome(&mut self, v: &Value) {
@@ -819,29 +876,21 @@ impl Tracker {
         text: &str,
         ty: &str,
         attribution: &Attribution<'_>,
+        created: &mut Option<Created>,
     ) {
         if let Some(t) = trk.as_mut() {
             t.obs_event(ty);
         }
         if is_terminal_type(ty) {
             if let Ok(v) = serde_json::from_str::<Value>(text) {
-                if matches!(
-                    ty,
-                    "response.completed" | "response.done" | "response.incomplete"
-                ) {
-                    if let Some(response) = v.get("response") {
-                        attribution.response(response);
-                    }
-                }
+                attribution.terminal(&v, created.as_ref());
                 if let Some(t) = trk.as_mut() {
                     t.terminal_event(&v);
                 }
             }
         } else if ty == "response.created" {
-            if let Some(t) = trk.as_mut() {
-                if let Ok(v) = serde_json::from_str(text) {
-                    t.created_event(&v);
-                }
+            if let Ok(v) = serde_json::from_str(text) {
+                Created::observe(created, &v, trk.as_mut());
             }
         }
     }
@@ -889,33 +938,49 @@ pub(crate) fn is_terminal_type(ty: &str) -> bool {
 /// `x-codex-*` headers → snapshot. A window without `window-minutes` whose reset is "now"
 /// (free plans send `secondary-window-minutes: 0`, `reset-after-seconds: 0`) is treated as absent.
 pub(crate) fn quota_obs(h: &HeaderMap) -> Option<QuotaObs> {
-    let now = std::time::SystemTime::now();
-    let snap = ciallopa_routing::parse_quota_at(h, now)?;
+    quota_obs_after(h, None)
+}
+
+fn quota_obs_after(h: &HeaderMap, previous: Option<&QuotaObs>) -> Option<QuotaObs> {
+    let now = SystemTime::now();
+    let mut snap = ciallopa_routing::parse_quota_at(h, now)?;
     let secs = |t: std::time::SystemTime| {
         t.duration_since(std::time::UNIX_EPOCH)
             .ok()
             .map(|d| d.as_secs() as i64)
     };
-    let real = |w: &Option<ciallopa_core::QuotaWindow>| {
-        w.clone().filter(|w| {
-            w.window_minutes.is_some()
-                || w.resets_at
-                    .is_some_and(|r| r > now + std::time::Duration::from_secs(1))
-        })
+    let real = |w: &ciallopa_core::QuotaWindow| {
+        w.window_minutes.is_some()
+            || w.resets_at
+                .is_some_and(|r| r > now + Duration::from_secs(1))
     };
-    let (p, s) = (real(&snap.primary), real(&snap.secondary));
-    if p.is_none() && s.is_none() && snap.plan.is_none() {
+    snap.primary = snap.primary.filter(real);
+    snap.secondary = snap.secondary.filter(real);
+    if snap.primary.is_none() && snap.secondary.is_none() && snap.plan.is_none() {
         return None;
     }
-    let plan = snap.plan;
+    let previous = previous.filter(|old| {
+        old.plan
+            .as_ref()
+            .zip(snap.plan.as_ref())
+            .is_none_or(|(a, b)| a == b)
+    });
+    if let Some(old) = previous {
+        let mut merged = old.routing_snapshot();
+        merged.merge_same_plan(snap, now);
+        snap = merged;
+    }
+    let (p, s) = (snap.primary, snap.secondary);
     let mut q = QuotaObs {
-        plan,
+        plan: snap.plan,
         p_pct: p.as_ref().map(|w| w.used_percent),
         p_reset: p.as_ref().and_then(|w| w.resets_at).and_then(secs),
         p_window_min: p.as_ref().and_then(|w| w.window_minutes).map(|m| m as i64),
         s_pct: s.as_ref().map(|w| w.used_percent),
         s_reset: s.as_ref().and_then(|w| w.resets_at).and_then(secs),
         s_window_min: s.as_ref().and_then(|w| w.window_minutes).map(|m| m as i64),
+        cr_flags: previous.and_then(|q| q.cr_flags),
+        cr_balance: previous.and_then(|q| q.cr_balance),
         ..Default::default()
     };
     if let Some(c) = ciallopa_routing::parse_credits(h) {
@@ -931,9 +996,13 @@ pub(crate) fn quota_obs(h: &HeaderMap) -> Option<QuotaObs> {
 }
 
 /// Ids / tiers are short tokens; refuse junk so a client can't bloat the label table.
-fn short(s: &str) -> Option<String> {
+fn short_token(s: &str) -> Option<&str> {
     let s = s.trim();
-    (!s.is_empty() && s.len() <= 128).then(|| s.to_string())
+    (!s.is_empty() && s.len() <= 128).then_some(s)
+}
+
+fn short(s: &str) -> Option<String> {
+    short_token(s).map(str::to_owned)
 }
 
 fn elapsed_ms(t: Instant) -> u32 {

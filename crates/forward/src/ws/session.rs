@@ -7,7 +7,7 @@ use crate::budget::PreparationBudget;
 use crate::classify::classify_observed;
 use crate::classify::{classify, Class, Terminal};
 use crate::timing;
-use crate::usage::{endpoint_of, End, StreamObservation, Tracker};
+use crate::usage::{endpoint_of, start_attempt, Created, End, StreamObservation, Tracker};
 use crate::ws_upgrade::DownWs;
 use crate::AppState;
 use ciallopa_core::{AccountId, Outcome, RouteRequest};
@@ -19,7 +19,7 @@ use ciallopa_upstream::{UpstreamWs, WsMessage};
 use ciallopa_usage::Transport;
 use futures::{SinkExt, StreamExt};
 use http::HeaderMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Codex retries 1012 by reconnecting and replaying full input after an unreplayable quota failure.
 const CLOSE_REPLAY: u16 = 1012;
@@ -169,6 +169,8 @@ impl Conn {
 }
 
 struct Turn {
+    is_prewarm: bool,
+    created: Option<Created>,
     tier: ciallopa_usage::Tier,
     _slot: ciallopa_upstream::drain::Lease,
     tracker: Option<Tracker>,
@@ -250,12 +252,16 @@ enum Flow {
     Close(Close),
 }
 
-fn refresh_share(config: &ciallopa_core::settings::SharedConfig, route: &mut RouteRequest) {
-    if let Some(label) = route.client_key_label.as_deref() {
-        if let Some(key) = config.keys().iter().find(|k| k.label == label) {
-            route.quota_share_percent = key.quota_share_percent;
-        }
-    }
+fn refresh_share(config: &ciallopa_core::settings::SharedConfig, route: &mut RouteRequest) -> bool {
+    let Some(label) = route.client_key_label.as_deref() else {
+        return true;
+    };
+    let keys = config.keys();
+    let Some(key) = keys.iter().find(|k| k.label == label) else {
+        return false;
+    };
+    route.quota_share_percent = key.quota_share_percent;
+    true
 }
 
 struct Session {
@@ -499,6 +505,7 @@ impl Session {
             .map_err(|_| RedialFailed::Budget)?
             .map_err(RedialFailed::Refused)?;
         let replacement = UpLink::new(ws, headers, account, gen);
+        turn.created = None;
         if self.initial_account.as_ref() != Some(&replacement.account) {
             self.initial_account = None;
         }
@@ -515,18 +522,7 @@ impl Session {
             tracker.obs_upstream_request_id(replacement.request_id.as_deref());
             tracker.obs_ws_negotiation(self.ctx.ws_ext_down.as_deref(), replacement.ext.as_deref());
             if !matches!(why, Redial::ModelCooldown) || replacement.account != self.up.account {
-                tracker.replay(
-                    &self.up.account,
-                    code,
-                    if replacement.account == self.up.account {
-                        Next::WaitRetry
-                    } else {
-                        Next::Switch
-                    },
-                );
-            }
-            if replacement.account != self.up.account {
-                tracker.switch_to(&replacement.account);
+                tracker.replay(&self.up.account, &replacement.account, code);
             }
         }
         let old = std::mem::replace(&mut self.up, replacement);
@@ -552,7 +548,7 @@ impl Session {
         }
         let turn = self.state.turn_mut().expect("replay needs a running turn");
         turn.held();
-        self.route.attempt_at = Some(SystemTime::now());
+        start_attempt(&mut self.route, turn.tracker.as_mut());
         let result = write_replay(
             send_message(&mut self.up.tx, WsMessage::Text(request)),
             &mut self.down.rx,
@@ -739,7 +735,11 @@ impl Session {
                     _ => None,
                 };
                 let value = head.as_ref().map(Head::to_value);
-                refresh_share(&self.st.config, &mut self.route);
+                let is_prewarm = value
+                    .as_ref()
+                    .and_then(|v| v.get("generate"))
+                    .and_then(|g| g.as_bool())
+                    == Some(false);
                 let tracker = if create {
                     if let Some(model) = head
                         .as_ref()
@@ -762,12 +762,7 @@ impl Session {
                         .map(|mut tr| {
                             tr.headers(&self.ctx.headers);
                             tr.meta(value.as_ref());
-                            if value
-                                .as_ref()
-                                .and_then(|v| v.get("generate"))
-                                .and_then(|g| g.as_bool())
-                                == Some(false)
-                            {
+                            if is_prewarm {
                                 tr.rec.endpoint = ciallopa_usage::PREWARM_ENDPOINT;
                             }
                             tr.accounts(&[], Some(&self.up.account));
@@ -786,6 +781,8 @@ impl Session {
                 // history in `initial_account`).
                 self.route.exclude.clear();
                 self.state = Conn::Turn(Turn {
+                    is_prewarm,
+                    created: None,
                     tier: crate::usage::request_tier(value.as_ref()),
                     _slot: slot,
                     tracker,
@@ -801,6 +798,13 @@ impl Session {
                     },
                 });
                 self.reset_idle();
+                if !refresh_share(&self.st.config, &mut self.route) {
+                    let response = crate::errors::with_json(
+                        http::StatusCode::UNAUTHORIZED,
+                        serde_json::json!({"error":{"type":"authentication_error","code":"invalid_api_key","message":"Invalid API key."}}),
+                    );
+                    return self.refuse_turn(response).await;
+                }
                 if let Err(flow) = self.admit_turn(create).await {
                     return flow;
                 }
@@ -809,8 +813,10 @@ impl Session {
                 }
                 // A handshake can predate a reset by many turns. From here onward
                 // all reports and token attribution belong to this send.
-                let turn_sent_at = SystemTime::now();
-                self.route.attempt_at = Some(turn_sent_at);
+                start_attempt(
+                    &mut self.route,
+                    self.state.turn_mut().and_then(|t| t.tracker.as_mut()),
+                );
             }
         }
         if let Some(message) = to_up(message) {
@@ -1143,12 +1149,12 @@ impl Session {
                 )
         );
         let encrypted = matches!(class, Class::Terminal(Terminal::Encrypted(_)));
-        if let (Some(tracker), Some(classified), Message::Text(text)) =
-            (self.tracker_mut(), classified.as_mut(), &message)
+        if let (Some(turn), Some(classified), Message::Text(text)) =
+            (self.state.turn_mut(), classified.as_mut(), &message)
         {
             if !done && classified.class == Class::Created {
                 if let Some(value) = classified.value(text.as_str()) {
-                    tracker.created_event(value);
+                    Created::observe(&mut turn.created, value, turn.tracker.as_mut());
                 }
             }
         }
@@ -1194,21 +1200,15 @@ impl Session {
             if let (Some(turn), Some(classified), Message::Text(text)) =
                 (self.state.turn_mut(), classified.as_mut(), &message)
             {
-                let completed = matches!(
-                    classified.class,
-                    Class::Terminal(Terminal::Completed | Terminal::Incomplete)
-                );
                 if let Some(value) = classified.value(text.as_str()) {
-                    if completed {
-                        if let Some(response) = value.get("response") {
-                            crate::usage::Attribution {
-                                router: self.st.router.as_ref(),
-                                account: &self.up.account,
-                                route: &self.route,
-                                tier: turn.tier,
-                            }
-                            .response(response);
+                    if !turn.is_prewarm {
+                        crate::usage::Attribution {
+                            router: self.st.router.as_ref(),
+                            account: &self.up.account,
+                            route: &self.route,
+                            tier: turn.tier,
                         }
+                        .terminal(value, turn.created.as_ref());
                     }
                     if let Some(tracker) = turn.tracker.as_mut() {
                         tracker.terminal_event(value);

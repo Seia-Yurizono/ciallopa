@@ -20,8 +20,17 @@ const CAP: &str = "api_key_spend_limit_exceeded";
 type Log = Arc<Mutex<Vec<(String, &'static str)>>>;
 
 async fn env(ids: Vec<&'static str>) -> (String, Arc<ciallopa_routing::CpaRouter>, Log) {
+    env_with(&ids, &format!("[\"{KEY}\"]"), None).await
+}
+
+async fn env_with(
+    ids: &[&str],
+    keys: &str,
+    usage: Option<Arc<ciallopa_usage::Recorder>>,
+) -> (String, Arc<ciallopa_routing::CpaRouter>, Log) {
     let log: Log = Default::default();
     let l = log.clone();
+    let http_log = log.clone();
     let up = Router::new().route(
         "/backend-api/codex/responses",
         get(
@@ -44,15 +53,20 @@ async fn env(ids: Vec<&'static str>) -> (String, Arc<ciallopa_routing::CpaRouter
                     }
                 })
             },
-        ),
+        )
+        .post(move |h: axum::http::HeaderMap| async move {
+            let account = h["chatgpt-account-id"].to_str().unwrap().to_owned();
+            http_log.lock().unwrap().push((account, "http"));
+            axum::Json(json!({"usage": {"output_tokens": 1}}))
+        }),
     );
     let up_addr = serve(up).await;
     let cfg = Config::parse(&format!(
-        "api_keys = [\"{KEY}\"]\nupstream = \"http://{up_addr}/backend-api\"\n"
+        "api_keys = {keys}\nupstream = \"http://{up_addr}/backend-api\"\n"
     ))
     .unwrap();
     let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
-    let state = proxy_state(cfg, Arc::new(Store::new(&ids)), router.clone(), None);
+    let state = proxy_state(cfg, Arc::new(Store::new(ids)), router.clone(), usage);
     (serve(ciallopa::build_app(state)).await, router, log)
 }
 
@@ -90,11 +104,15 @@ async fn connect(proxy: &str) -> Ws {
 }
 
 async fn dial(proxy: &str) -> Result<Ws, WsError> {
+    dial_as(proxy, KEY).await
+}
+
+async fn dial_as(proxy: &str, key: &str) -> Result<Ws, WsError> {
     let mut req = format!("ws://{proxy}/v1/responses")
         .into_client_request()
         .unwrap();
     req.headers_mut()
-        .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
+        .insert("authorization", format!("Bearer {key}").parse().unwrap());
     tokio_tungstenite::connect_async(req)
         .await
         .map(|(ws, _)| ws)
@@ -321,4 +339,150 @@ reset_credits_refresh_mins = 0
         2
     );
     assert_eq!(turns(&log).len(), 4);
+}
+
+#[tokio::test]
+async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
+    const RIN: &str = "sk-rin-0123456789abcdef";
+    const FULL_SHARE: &str = "sk-full-share-0123456789";
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ciallopa_usage::Recorder::open(&ciallopa_core::config::UsageConfig {
+        path: dir.path().join("usage.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let keys = format!(
+        r#"[{{label="illya", key="{KEY}", admin=true}}, {{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="full", key="{FULL_SHARE}", quota_share_percent=100}}]"#
+    );
+    let (proxy, router, log) = env_with(&["a"], &keys, Some(rec.clone())).await;
+    let admin_summary = format!("http://{proxy}/admin/v1/usage/summary");
+    let forbidden = http_client()
+        .get(admin_summary)
+        .bearer_auth(RIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+    let mut rin = dial_as(&proxy, RIN).await.unwrap();
+    let mut full_share = dial_as(&proxy, FULL_SHARE).await.unwrap();
+    let id = "a".to_string();
+    let now = SystemTime::now();
+    router.observe_quota(
+        &id,
+        &QuotaSnapshot {
+            primary: Some(QuotaWindow {
+                used_percent: 100.0,
+                window_minutes: Some(300),
+                resets_at: Some(now + Duration::from_secs(3600)),
+            }),
+            secondary: week(30.0).primary,
+            plan: Some("pro".into()),
+        },
+        now,
+    );
+    let http = |key: &str| {
+        http_client()
+            .post(format!("http://{proxy}/v1/responses"))
+            .bearer_auth(key)
+            .json(&json!({"model": MODEL}))
+            .send()
+    };
+    for (socket, key) in [(&mut rin, RIN), (&mut full_share, FULL_SHARE)] {
+        let blocked: Value = serde_json::from_str(&turn(socket, "").await).unwrap();
+        assert_eq!(blocked["status"], 429, "{blocked}");
+        assert_eq!(blocked["error"]["code"], CAP);
+        assert!(blocked["headers"]["retry-after"].is_null(), "{blocked}");
+        assert!(blocked["headers"]["retry-after-ms"].is_null(), "{blocked}");
+        let rejected = http(key).await.unwrap();
+        assert_eq!(rejected.status(), 429);
+        assert!(!rejected.headers().contains_key("retry-after"));
+        assert!(!rejected.headers().contains_key("retry-after-ms"));
+        assert_eq!(
+            rejected.json::<Value>().await.unwrap()["error"]["code"],
+            CAP
+        );
+    }
+    let prewarm: Value =
+        serde_json::from_str(&turn(&mut rin, r#","generate":false"#).await).unwrap();
+    assert_eq!(prewarm["status"], 429);
+    assert_eq!(prewarm["error"]["code"], CAP);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            ("acct-a".into(), "handshake"),
+            ("acct-a".into(), "handshake")
+        ]
+    );
+
+    let get = |path: &str| {
+        http_client()
+            .get(format!("http://{proxy}{path}"))
+            .bearer_auth(KEY)
+    };
+    let account: Value = get("/admin/v1/accounts")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(account["accounts"][0]["quota_full"], true);
+    assert_eq!(
+        account["accounts"][0]["cycle_share"]["current_used_pct"],
+        30.0
+    );
+    assert_eq!(account["accounts"][0]["status"], "normal");
+    assert!(router.cooling_until(&id).is_none());
+    assert!(router.model_cooling_until(&id, MODEL).is_none());
+
+    rec.flush_blocking().unwrap();
+    for (path, expected) in [
+        (
+            "/usage/v1/summary?group=key&key=rin&error=key_account_cap&exclude_prewarm=false",
+            3,
+        ),
+        (
+            "/admin/v1/usage/summary?group=key&key=rin&error=key_account_cap&exclude_prewarm=false",
+            3,
+        ),
+        (
+            "/admin/v1/usage/summary?group=key&key=rin&error=key_account_cap&exclude_prewarm=1",
+            2,
+        ),
+        (
+            "/admin/v1/usage/summary?group=key&key=rin&exclude_prewarm=false",
+            2,
+        ),
+    ] {
+        let data: Value = get(path)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let groups = data["summary"]["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{data}");
+        assert_eq!(groups[0]["group"], json!({"key": "rin"}));
+        assert_eq!(groups[0]["count"], expected, "{path}: {data}");
+    }
+    for key in [RIN, FULL_SHARE] {
+        let Err(WsError::Http(rejected)) = dial_as(&proxy, key).await else {
+            panic!("capped key must fail the handshake");
+        };
+        assert_eq!(rejected.status(), 429);
+        assert!(!rejected.headers().contains_key("retry-after"));
+        assert!(!rejected.headers().contains_key("retry-after-ms"));
+        let body: Value = serde_json::from_slice(rejected.body().as_ref().unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], CAP);
+    }
+    assert_eq!(http(KEY).await.unwrap().status(), 200);
+    let mut unlimited = dial_as(&proxy, KEY).await.unwrap();
+    assert!(turn(&mut unlimited, "")
+        .await
+        .contains("response.completed"));
+    assert_eq!(turns(&log), ["acct-a"]);
+    rec.shutdown();
 }

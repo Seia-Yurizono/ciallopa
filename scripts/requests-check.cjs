@@ -125,10 +125,11 @@ test('URL parsing keeps the old names, rejects unknown values and needs a fixed 
   const c = sandbox();
   const m = M(c);
   const q = new URLSearchParams('fproblem=error&fcause=quota&foutcome=nope&fclass=network&ftier=dg&fsrc=upstream,stream,network,local' +
-    '&fcode=usage_limit&fthread=%20abc%20&ferr=1&fretry=yes&rid=1A1E540EE3300001&rfrom=100&rto=200');
+    '&fcode=usage_limit&fthread=%20abc%20&ferr=1&fretry=yes&fprewarm=1&rid=1A1E540EE3300001&rfrom=100&rto=200');
   let st = m.parse(q, {from: 0, to: 1000, fixed: true});
   assert.deepEqual(JSON.parse(JSON.stringify(st.f)), {fproblem: 'error', fcause: 'quota', foutcome: '', fclass: 'network', ftier: 'dg',
-    fsrc: 'upstream,stream,network,local', fcode: 'usage_limit', fthread: 'abc', ferr: '1', fretry: ''});
+    fsrc: 'upstream,stream,network,local', fcode: 'usage_limit', fthread: 'abc', ferr: '1', fretry: '', fprewarm: '1'});
+  assert.equal(m.parse(new URLSearchParams('fprewarm=true'), null).f.fprewarm, '', 'fprewarm is a 1 / absent flag');
   assert.deepEqual(JSON.parse(JSON.stringify(st.win)), {from: 100, to: 200});
   assert.equal(st.record, '1a1e540ee3300001', 'rid is an alias of record, lower-cased');
   assert.equal(m.parse(q, {from: 0, to: 1000, fixed: false}).win, null, 'a rolling window drops rfrom/rto');
@@ -154,6 +155,10 @@ test('records query: prewarm, business, tier, session and cause rules', () => {
   assert.equal(q({foutcome: 'business'}, true).get('exclude_prewarm'), '1', 'business always excludes prewarm');
   assert.equal(q({foutcome: 'business'}).has('outcome'), false);
   assert.equal(q({foutcome: 'prewarm'}).has('exclude_prewarm'), false, 'the prewarm outcome is never self-excluded');
+  assert.equal(q({fprewarm: '1'}).has('exclude_prewarm'), false, 'fprewarm includes prewarm with the switch off');
+  assert.equal(q({fprewarm: '1', foutcome: 'business'}).get('exclude_prewarm'), '1', 'business still excludes prewarm');
+  const cpw = new URLSearchParams(m.qs(m.countQuery(st({fprewarm: '1', fcode: 'key_account_cap'}), scope, false)));
+  assert.equal(cpw.has('exclude_prewarm'), false, 'group counts follow fprewarm too');
   assert.equal(q({ftier: 'dg'}).get('downgraded'), '1');
   assert.equal(q({ftier: 'dg'}).has('tier'), false);
   assert.equal(q({fcause: 'quota'}).has('cause'), false, 'a cause needs its problem group');
@@ -521,6 +526,22 @@ test('只看这个会话 clears request filters and the shared account / model /
   assert.equal(q.get('fthread'), '0199aaaa-bbbb-cccc-dddd-eeeeffff0001');
   assert.equal(q.has('fproblem'), false);
   assert.equal(S(c).detail.record(), null, 'the detail closes');
+});
+
+test('an API Keys blocked-count link lists prewarm key_account_cap rows without touching the 含预热 switch', async () => {
+  const c = sandbox({url: '/ui/requests?fkey=rin&fcode=key_account_cap&fprewarm=1'});
+  const ctx = mountView(c);
+  await tick();
+  assert.equal(c.Shell.scope.get().prewarm, false, 'the shared switch stays off');
+  const list = ctx.open('/usage/v1/records?').url.searchParams;
+  assert.deepEqual([list.get('key'), list.get('error'), list.has('exclude_prewarm')], ['rin', 'key_account_cap', false]);
+  assert.equal(ctx.open('/usage/v1/records/counts').url.searchParams.has('exclude_prewarm'), false);
+  await answerInitial(ctx, [rec('00000000000000b1', {endpoint: 'prewarm', outcome: 'failed', status: 429, error: 'key_account_cap'})]);
+  const chip = c.document.body.querySelector('[data-k="fprewarm"]');
+  assert.ok(chip, 'a removable 含预热 chip shows the request-local filter');
+  assert.match(chip.textContent, /含预热/);
+  assert.equal(new URLSearchParams(c.loc.search).get('fprewarm'), '1', 'the URL keeps it');
+  assert.equal(c.Shell.scope.get().prewarm, false);
 });
 
 test('view sources follow the CSP rules', () => {

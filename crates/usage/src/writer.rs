@@ -70,7 +70,7 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub fn run(mut self) {
-        let mut saved_baselines = None;
+        let mut saved_checkpoints = None;
         let mut purge = PurgeState::Idle(Instant::now());
         let mut next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
         loop {
@@ -78,7 +78,7 @@ impl Writer {
                 self.flush_refusals();
                 self.flush_occupancy(false);
                 if let Some(source) = self.cycle_share.get() {
-                    source.persist(&self.conn, &mut saved_baselines);
+                    source.persist(&self.conn, &mut saved_checkpoints);
                 }
                 next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
             }
@@ -124,7 +124,7 @@ impl Writer {
                 self.flush_refusals();
                 self.flush_occupancy(true);
                 if let Some(source) = self.cycle_share.get() {
-                    source.persist(&self.conn, &mut saved_baselines);
+                    source.persist(&self.conn, &mut saved_checkpoints);
                 }
             }
             for ack in batch.acks {

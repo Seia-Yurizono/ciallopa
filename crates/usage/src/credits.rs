@@ -104,28 +104,26 @@ fn rates(model: &str) -> Option<&'static CreditRates> {
 
 /// Included-usage credits for one request. Flex uses the Standard rate.
 pub fn credits(model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
-    let r = rates(model?)?;
-    let x = match (r.speed, tier) {
+    let rates = rates(model?)?;
+    Some(rates.at(included_multiplier(rates.speed, tier)?, u))
+}
+
+fn included_multiplier(speed: SpeedRates, tier: Tier) -> Option<f64> {
+    Some(match (speed, tier) {
         (_, Tier::Standard | Tier::Flex) => 1.0,
         (Legacy, Tier::PriorityFast) => 2.5,
         (Legacy, Tier::Ultrafast) => 8.0,
         (Gpt62, Tier::PriorityFast) => 2.0,
         (Gpt62, Tier::Ultrafast) => 6.0,
-        (StandardOnly, _) => return None,
-    };
-    Some(r.at(x, u))
+        (StandardOnly, Tier::PriorityFast | Tier::Ultrafast) => return None,
+    })
 }
 
 /// Cycle-share attribution, shared by live forwarding and startup request replay.
 pub fn credits_or_weighted(model: Option<&str>, tier: Tier, u: Usage) -> f64 {
-    credits(model, tier, u).unwrap_or_else(|| {
-        let w = ciallopa_core::config::QuotaWeights::default();
-        let weighted = (u.input - u.cached).max(0) as f64 * w.input
-            + u.cached.max(0) as f64 * w.cached
-            + u.output.max(0) as f64 * w.output;
-        // Use the GPT-6.2 Sol Standard input scale for the default token ratios.
-        weighted * 50.0 / 1e6
-    })
+    const FALLBACK: CreditRates = CreditRates::new(50.0, 5.0, 200.0, Gpt62);
+    let rates = model.and_then(rates).unwrap_or(&FALLBACK);
+    rates.at(included_multiplier(rates.speed, tier).unwrap_or(1.0), u)
 }
 
 /// Purchased credits (点数) for one request served after the window was full.
@@ -174,6 +172,21 @@ mod tests {
                 50.0,
                 "{model}"
             );
+        }
+    }
+
+    #[test]
+    fn cycle_weight_calibrates_unpublished_speeds() {
+        let usage = u(2_000_000, 1_000_000, 1_000_000);
+        for model in [None, Some("unknown"), Some("gpt-6.3-astra")] {
+            for (tier, expected) in [
+                (Tier::Standard, 255.0),
+                (Tier::Flex, 255.0),
+                (Tier::PriorityFast, 510.0),
+                (Tier::Ultrafast, 1530.0),
+            ] {
+                assert_eq!(credits_or_weighted(model, tier, usage), expected);
+            }
         }
     }
 
@@ -283,6 +296,10 @@ mod tests {
         for tier in [Tier::PriorityFast, Tier::Ultrafast] {
             assert_eq!(credits(model, tier, usage), None);
             assert_eq!(purchased(model, tier, 0, usage), None);
+            assert_eq!(
+                credits_or_weighted(model, tier, u(2_000_000, 1_000_000, 1_000_000)),
+                1210.0
+            );
         }
     }
 }

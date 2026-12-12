@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 /// Stable local id of an account = auth file stem (e.g. `alice@example.com-plus`).
@@ -124,6 +125,8 @@ pub struct RouteRequest {
     /// When the current upstream attempt was sent. A later `Success` only clears cooldowns
     /// recorded before this instant (an in-flight success must not undo a newer cooldown).
     pub attempt_at: Option<std::time::SystemTime>,
+    /// Usage row for this request or WS turn, if recording is enabled.
+    pub usage_request_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,23 +152,96 @@ pub struct QuotaSnapshot {
     pub plan: Option<String>,
 }
 
-/// Persist by account id. During an explicit reset, the next window is still unknown.
+impl QuotaSnapshot {
+    /// Apply a newer observation after the caller has checked plan and reset boundaries.
+    /// A partial response may report its only window in a different slot.
+    pub fn merge_same_plan(&mut self, newer: Self, now: SystemTime) {
+        let live = |w: &QuotaWindow| w.resets_at.is_none_or(|end| end > now);
+        let primary = newer.primary.filter(live);
+        let secondary = newer.secondary.filter(live);
+        let changes_kind = |a: &Option<QuotaWindow>, b: &Option<QuotaWindow>| {
+            a.as_ref()
+                .and_then(|w| w.window_minutes)
+                .zip(b.as_ref().and_then(|w| w.window_minutes))
+                .is_some_and(|(a, b)| (a > 1440) != (b > 1440))
+        };
+        if (secondary.is_none() && changes_kind(&primary, &self.primary))
+            || (primary.is_none() && changes_kind(&secondary, &self.secondary))
+        {
+            std::mem::swap(&mut self.primary, &mut self.secondary);
+        }
+        self.primary = primary.or_else(|| self.primary.take().filter(live));
+        self.secondary = secondary.or_else(|| self.secondary.take().filter(live));
+        if newer.plan.is_some() {
+            self.plan = newer.plan;
+        }
+    }
+}
+
+/// One account's complete cycle_share_state_v2 entry. An old v1 baseline
+/// deserializes with an empty ledger and no replay cursor.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CycleShareBaseline {
+pub struct CycleShareCheckpoint {
     pub window_minutes: u32,
     pub resets_at_ms: i64,
     pub baseline_used_pct: f64,
     pub baseline_started_ms: i64,
     pub fresh_reset: bool,
+    #[serde(default)]
+    pub high_water_pct: f64,
+    #[serde(default)]
+    pub settled_pct: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub pending_pct: f64,
+    #[serde(default)]
+    pub interval_weights: BTreeMap<String, f64>,
+    /// Attempt time of the last distribution to one or more keys.
+    #[serde(default)]
+    pub settled_at_ms: Option<i64>,
+    /// Latest attempt included, even when a tick or a completion is still pending.
+    #[serde(default)]
+    pub checkpoint_at_ms: Option<i64>,
+    /// Positive-weight completions already included at exactly checkpoint_at_ms.
+    /// A quota frame can precede its completion with the same attempt time.
+    #[serde(default)]
+    pub checkpoint_usage_count: usize,
+    /// Exact row IDs at the cursor. Ingress order can differ from completion order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoint_usage_ids: Vec<i64>,
 }
 
-/// Startup only. Weights are sums of completed requests since baseline_started_ms.
-/// The quota timestamp is the start of the observation, not the time of hydration.
-#[derive(Debug)]
+pub type CycleShareBaseline = CycleShareCheckpoint;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum CycleShareEvent {
+    Quota {
+        quota: QuotaSnapshot,
+        at: SystemTime,
+    },
+    Usage {
+        #[serde(default)]
+        request_id: Option<i64>,
+        label: String,
+        weight: f64,
+        sent_at: SystemTime,
+    },
+}
+
+/// Startup only. Restore the merged quota through the checkpoint, then apply
+/// events in supplied order (quota before completion for the same attempt).
+/// Include quota after checkpoint_at_ms and positive usage *at or after* it.
+/// The loader omits checkpoint_usage_ids. The router skips any legacy count without IDs.
+/// Without a cursor, replay both from baseline_started_ms inclusive.
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CycleShareHydration {
+    /// Default (zero start) for a standalone quota snapshot without a checkpoint.
     pub baseline: CycleShareBaseline,
     pub quota: Option<(QuotaSnapshot, SystemTime)>,
-    pub key_weights: std::collections::BTreeMap<String, f64>,
+    /// Legacy aggregate for a v1 baseline without chronological events.
+    #[serde(default)]
+    pub key_weights: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub events: Vec<CycleShareEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -182,8 +258,9 @@ pub struct CycleShareSnapshot {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CycleShareKeyUsage {
     pub label: String,
-    /// Fraction in [0, 1]. used_pct is in percentage points of the account window.
+    /// Fraction of settled points, zero before the first distribution.
     pub weight_share: f64,
+    /// Settled percentage points of the account window.
     pub used_pct: f64,
 }
 

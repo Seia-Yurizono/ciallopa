@@ -415,19 +415,8 @@ async fn ws_downgraded_account_keeps_serving_usable_models_and_recovers_on_renew
     assert!(e.router.model_cooling_until(&"a".into(), SOL).is_some());
     assert!(e.router.model_cooling_until(&"a".into(), ASTRA).is_none());
 
-    // 2. Subsequent requests for a usable model (ASTRA) continue using `a` on both WS and HTTP.
-    let before_ws = e.hits("ws-turn").len();
-    let mut ws2 = ws_connect(&e.proxy).await;
-    let usable_ws = ws_turn(&mut ws2, ASTRA, "").await;
-    assert!(
-        usable_ws.iter().any(|f| f.contains("ok-a")),
-        "{usable_ws:?}"
-    );
-    assert_eq!(
-        &e.hits("ws-turn")[before_ws..],
-        &[("a".into(), ASTRA.into())]
-    );
-
+    // 2. The HTTP request routes ASTRA to `a` and teaches the key's new model
+    // hint before the empty-model WS handshake.
     let before_http = e.hits("http").len();
     let usable_http = http_client()
         .post(format!("http://{}/v1/responses", e.proxy))
@@ -440,6 +429,17 @@ async fn ws_downgraded_account_keeps_serving_usable_models_and_recovers_on_renew
     assert!(usable_http.text().await.unwrap().contains("ok-a"));
     assert_eq!(
         &e.hits("http")[before_http..],
+        &[("a".into(), ASTRA.into())]
+    );
+    let before_ws = e.hits("ws-turn").len();
+    let mut ws2 = ws_connect(&e.proxy).await;
+    let usable_ws = ws_turn(&mut ws2, ASTRA, "").await;
+    assert!(
+        usable_ws.iter().any(|f| f.contains("ok-a")),
+        "{usable_ws:?}"
+    );
+    assert_eq!(
+        &e.hits("ws-turn")[before_ws..],
         &[("a".into(), ASTRA.into())]
     );
 

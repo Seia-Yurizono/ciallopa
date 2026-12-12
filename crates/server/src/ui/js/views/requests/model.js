@@ -6,10 +6,12 @@ const RequestsModel = (() => {
   const PAGE = 50;
   const HOUR = 36e5, DAY = 864e5;
 
-  // Request filters (URL names kept from the old page; Overview links use them too).
-  const FILTERS = ["fproblem", "fcause", "foutcome", "fclass", "ftier", "fsrc", "fcode", "fthread", "ferr", "fretry"];
+  // Request filters (URL names kept from the old page; Overview links use them too). fprewarm = 1:
+  // include WS prewarm for this list only (API Keys blocked-count links), leaving the 「含预热」 switch alone.
+  const FILTERS = ["fproblem", "fcause", "foutcome", "fclass", "ftier", "fsrc", "fcode", "fthread", "ferr", "fretry", "fprewarm"];
   // The ones living under 「更多筛选」 (problem / cause are the group tabs).
-  const MORE = ["foutcome", "fclass", "ftier", "fsrc", "fcode", "fthread", "ferr", "fretry"];
+  const MORE = ["foutcome", "fclass", "ftier", "fsrc", "fcode", "fthread", "ferr", "fretry", "fprewarm"];
+  const FLAGS = ["ferr", "fretry", "fprewarm"];
   const PROBLEMS = ["", "error", "upstream", "unfinished", "refused"];
   const CAUSES = {
     error: ["quota", "rate_limit", "request", "upstream", "network", "gateway", "stream"],
@@ -35,7 +37,7 @@ const RequestsModel = (() => {
     const f = emptyFilters();
     for (const k of FILTERS) {
       let v = (q.get(k) || "").trim();
-      if (k === "ferr" || k === "fretry") v = v === "1" ? "1" : "";
+      if (FLAGS.includes(k)) v = v === "1" ? "1" : "";
       else if (CHOICES[k] && !CHOICES[k].includes(v)) v = "";
       f[k] = v;
     }
@@ -68,7 +70,7 @@ const RequestsModel = (() => {
   const moreCount = f => MORE.filter(k => !!f[k]).length;
 
   // Records list parameters. scope: Shell.scope.params() (from, to, account, model, key, instance,
-  // exclude_prewarm); prewarm: the 「含预热」 switch.
+  // exclude_prewarm); prewarm: the 「含预热」 switch (or the request-local fprewarm).
   function recordQuery(st, scope, prewarm) {
     const f = st.f, o = f.foutcome, tier = f.ftier;
     const base = Object.assign({}, scope);
@@ -78,7 +80,7 @@ const RequestsModel = (() => {
       problem: f.fproblem,
       cause: f.fproblem ? f.fcause : "",
       outcome: o === "business" ? "" : o,
-      exclude_prewarm: o === "business" || (o !== "prewarm" && !prewarm) ? 1 : "",
+      exclude_prewarm: o === "business" || (o !== "prewarm" && !prewarm && !f.fprewarm) ? 1 : "",
       errors: f.ferr ? 1 : "",
       source: f.fsrc,
       error: f.fcode,
@@ -309,7 +311,7 @@ const RequestsModel = (() => {
     return to > from ? {from, to} : null;
   }
 
-  return {PAGE, FILTERS, MORE, PROBLEMS, CAUSES, OUTCOMES, CLASSES, SOURCES, TIERS, RECORD_ID, emptyFilters, parse, toParams,
+  return {PAGE, FILTERS, MORE, FLAGS, PROBLEMS, CAUSES, OUTCOMES, CLASSES, SOURCES, TIERS, RECORD_ID, emptyFilters, parse, toParams,
     refusedMode, threadAll, anyFilter, moreCount, recordQuery, countQuery, refusalQuery, scopedOut, qs, pickProblem, setFilter,
     clearRequestFilters, parseSearch, shortId, normTier, outcomeOf, tone, srcOf, labelledError, incompleteCode, isStream, ttftOf,
     nextSteps, nextTarget, conclusion, sameRecord, attemptBars, chartBucket, histogram, windowOf};

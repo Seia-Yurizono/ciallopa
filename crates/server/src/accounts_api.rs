@@ -124,6 +124,7 @@ async fn list(State(s): State<S>, Query(lq): Query<ListQ>) -> Response {
             "cooling_until_ms": cool.map(ms),
             "cooling_reason": cool.and_then(|_| st.router.cooling_reason(&a.id)),
             "model_cooldowns": st.router.model_cooldowns(&a.id),
+            "quota_full": st.router.has_full_window(&a.id),
             "cycle_share": st.router.cycle_share_snapshot(&a.id),
             "weight": a.weight,
             "priority": a.priority,

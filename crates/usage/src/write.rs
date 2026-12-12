@@ -94,6 +94,10 @@ impl WriterState {
 
 use crate::classify::same_reset;
 
+const INSERT_QUOTA_OBS: &str =
+    "INSERT OR IGNORE INTO quota_obs(id,account,instance,plan,p_pct,p_reset,p_win,s_pct,s_reset,s_win,cards,cr_flags,cr_balance,attempt_at_ms)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)";
+
 /// A credit balance change is written at most this often (per account)…
 const CREDIT_WRITE_MS: i64 = 60_000;
 /// …and only when it moved by at least max(1 credit, 1%).
@@ -146,13 +150,10 @@ pub(crate) fn insert_batch(
         let mut st = tx.prepare_cached(
             "INSERT OR IGNORE INTO requests(id,account,first_account,model,effort,transport,endpoint,\
              status,error,retries,switches,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,\
-             key,instance,plan,p_pct,p_reset,s_pct,s_reset,tier,cw_tok,thread,turn,req_tier,resp_model,resp_effort,incomplete,err_source,up_status) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
+             key,instance,plan,p_pct,p_reset,s_pct,s_reset,tier,cw_tok,thread,turn,req_tier,resp_model,resp_effort,incomplete,err_source,up_status,attempt_at_ms) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
         )?;
-        let mut qst = tx.prepare_cached(
-            "INSERT OR IGNORE INTO quota_obs(id,account,instance,plan,p_pct,p_reset,p_win,s_pct,s_reset,s_win,cards,cr_flags,cr_balance) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-        )?;
+        let mut qst = tx.prepare_cached(INSERT_QUOTA_OBS)?;
         let mut dst = tx.prepare_cached(
             "INSERT OR IGNORE INTO error_detail(id,message,body,body_len,truncated,headers,up_req_id,attempts) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         )?;
@@ -210,6 +211,7 @@ pub(crate) fn insert_batch(
                 incomplete,
                 err_source,
                 r.upstream_status,
+                r.attempt_at_ms,
             ])?;
             if let (1, Some(d)) = (n, r.detail.as_deref()) {
                 if r.status >= 400 || r.error.is_some() || d.attempts.is_some() {
@@ -267,7 +269,8 @@ pub(crate) fn insert_batch(
                         q.s_window_min,
                         q.cards,
                         q.cr_flags,
-                        q.cr_balance
+                        q.cr_balance,
+                        r.attempt_at_ms
                     ])?;
                     if stale {
                         continue;
@@ -301,12 +304,10 @@ pub(crate) fn insert_quota(
     let mut pending: Vec<(i64, String, i64, Option<QuotaObs>, QuotaObs)> = Vec::new();
     let mut affected = std::collections::BTreeSet::new();
     {
-        let mut qst = tx.prepare_cached(
-            "INSERT OR IGNORE INTO quota_obs(id,account,instance,plan,p_pct,p_reset,p_win,s_pct,s_reset,s_win,cards,cr_flags,cr_balance) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-        )?;
+        let mut qst = tx.prepare_cached(INSERT_QUOTA_OBS)?;
         for crate::QuotaSnapshot {
             id,
+            attempt_at_ms,
             account,
             observer: by,
             obs: q,
@@ -339,7 +340,8 @@ pub(crate) fn insert_quota(
                 q.s_window_min,
                 q.cards,
                 q.cr_flags,
-                q.cr_balance
+                q.cr_balance,
+                attempt_at_ms
             ])?;
             if stale {
                 if inserted != 0 {

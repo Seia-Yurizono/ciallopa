@@ -83,7 +83,7 @@ pub trait Router: Send + Sync + 'static {
     fn reset_account_quota(&self, id: &AccountId, _at: SystemTime) -> bool {
         self.clear_quota_cooldown(id)
     }
-    /// All keys contribute to the denominator. Pass the actual attempt or turn send time.
+    /// All keys contribute to interval attribution. Pass the actual attempt or turn send time.
     fn record_key_usage(
         &self,
         _id: &AccountId,
@@ -91,6 +91,17 @@ pub trait Router: Send + Sync + 'static {
         _weight: f64,
         _sent_at: SystemTime,
     ) {
+    }
+    /// Identify persisted completions that share a checkpoint millisecond.
+    fn record_key_usage_with_id(
+        &self,
+        id: &AccountId,
+        key_label: &str,
+        weight: f64,
+        sent_at: SystemTime,
+        _request_id: Option<i64>,
+    ) {
+        self.record_key_usage(id, key_label, weight, sent_at);
     }
     /// Restore once per account before accepting requests.
     fn hydrate_cycle_share(&self, _id: &AccountId, _data: CycleShareHydration) {}
@@ -101,6 +112,10 @@ pub trait Router: Send + Sync + 'static {
     /// Includes resets awaiting refresh. Persist this map in usage.db kv.
     fn cycle_share_baselines(&self) -> BTreeMap<AccountId, CycleShareBaseline> {
         BTreeMap::new()
+    }
+    /// Any live window is full, including the short window.
+    fn has_full_window(&self, _id: &AccountId) -> bool {
+        false
     }
     /// Check a pinned connection without rotating the pool or changing affinity.
     fn key_share_exhausted(&self, _req: &RouteRequest, _id: &AccountId) -> bool {

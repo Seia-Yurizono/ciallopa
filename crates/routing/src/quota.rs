@@ -4,7 +4,6 @@
 use ciallopa_core::{
     retry_after::{parse, Format},
     CycleShareBaseline, CycleShareKeyUsage, CycleShareSnapshot, QuotaSnapshot, QuotaWindow,
-    RouteRequest,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
@@ -82,8 +81,6 @@ pub(super) fn ms(t: SystemTime) -> i64 {
 pub(super) struct CycleShareState {
     pub baseline: CycleShareBaseline,
     pub current_used_pct: f64,
-    key_weights: std::collections::BTreeMap<String, f64>,
-    total_weight: f64,
 }
 
 impl CycleShareState {
@@ -95,6 +92,15 @@ impl CycleShareState {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    fn advance_cursor(&mut self, at: SystemTime) {
+        let at = ms(at);
+        if self.baseline.checkpoint_at_ms.is_none_or(|last| at > last) {
+            self.baseline.checkpoint_at_ms = Some(at);
+            self.baseline.checkpoint_usage_count = 0;
+            self.baseline.checkpoint_usage_ids.clear();
         }
     }
 
@@ -113,10 +119,10 @@ impl CycleShareState {
                 baseline_used_pct: pct,
                 resets_at_ms,
                 window_minutes,
-                fresh_reset: false,
+                high_water_pct: pct,
+                ..Default::default()
             },
             current_used_pct: pct,
-            ..Default::default()
         });
         // Match the usage classifier's five-point threshold. A small correction
         // within the same cycle is not a reset unless usage goes all the way to zero.
@@ -129,67 +135,86 @@ impl CycleShareState {
         {
             *cycle = Self::reset(at);
         }
-        cycle.baseline.window_minutes = window_minutes;
-        cycle.baseline.resets_at_ms = resets_at_ms;
-        cycle.baseline.fresh_reset = false;
+        cycle.advance_cursor(at);
+        let ledger = &mut cycle.baseline;
+        ledger.window_minutes = window_minutes;
+        ledger.resets_at_ms = resets_at_ms;
+        ledger.fresh_reset = false;
         cycle.current_used_pct = pct;
+        let delta = pct - ledger.high_water_pct;
+        if delta <= 0.0 {
+            return;
+        }
+        ledger.high_water_pct = pct;
+        let total: f64 = ledger.interval_weights.values().sum();
+        if total > 0.0 {
+            for (label, weight) in std::mem::take(&mut ledger.interval_weights) {
+                *ledger.settled_pct.entry(label).or_default() += delta * (weight / total);
+            }
+            ledger.settled_at_ms = ledger.checkpoint_at_ms;
+        } else {
+            // Headers and WS rate limits can arrive before the completion's usage.
+            ledger.pending_pct += delta;
+        }
     }
 
-    pub fn record(&mut self, label: &str, weight: f64) {
-        if weight > 0.0 && weight.is_finite() {
-            *self.key_weights.entry(label.to_owned()).or_default() += weight;
-            self.total_weight += weight;
+    pub fn record(
+        &mut self,
+        label: &str,
+        weight: f64,
+        sent_at: SystemTime,
+        request_id: Option<i64>,
+    ) {
+        if weight <= 0.0 || !weight.is_finite() || ms(sent_at) < self.baseline.baseline_started_ms {
+            return;
         }
+        self.advance_cursor(sent_at);
+        let ledger = &mut self.baseline;
+        if ledger.checkpoint_at_ms == Some(ms(sent_at)) {
+            ledger.checkpoint_usage_count += 1;
+            if let Some(id) = request_id {
+                ledger.checkpoint_usage_ids.push(id);
+            }
+        }
+        let settled = ledger.settled_pct.entry(label.to_owned()).or_default();
+        if ledger.pending_pct > 0.0 {
+            *settled += std::mem::take(&mut ledger.pending_pct);
+            ledger.settled_at_ms = ledger.checkpoint_at_ms;
+        }
+        // The next observation can still include this completion's own work.
+        *ledger.interval_weights.entry(label.to_owned()).or_default() += weight;
     }
 
     fn distributable(&self) -> f64 {
         (100.0 - self.baseline.baseline_used_pct).max(0.0)
     }
 
-    fn usage(&self, weight: f64) -> (f64, f64) {
-        let share = if self.total_weight > 0.0 {
-            weight / self.total_weight
-        } else {
-            0.0
-        };
-        let delta = (self.current_used_pct - self.baseline.baseline_used_pct).max(0.0);
-        (share, delta * share)
-    }
-
-    pub fn exhausted(&self, req: &RouteRequest) -> bool {
-        let Some(share) = req.quota_share_percent else {
-            return false;
-        };
+    pub fn exhausted(&self, label: Option<&str>, share: u8) -> bool {
         let available = self.distributable();
-        let weight = req
-            .client_key_label
-            .as_deref()
-            .and_then(|label| self.key_weights.get(label))
+        let used = label
+            .and_then(|label| self.baseline.settled_pct.get(label))
             .copied()
             .unwrap_or_default();
-        self.current_used_pct >= 100.0
-            || available <= 0.0
-            || self.usage(weight).1 >= available * (f64::from(share) / 100.0)
+        used >= (available * f64::from(share)) / 100.0
     }
 
     pub fn snapshot(&self) -> CycleShareSnapshot {
+        let ledger = &self.baseline;
+        let total: f64 = ledger.settled_pct.values().sum();
         CycleShareSnapshot {
-            window_minutes: self.baseline.window_minutes,
-            resets_at_ms: self.baseline.resets_at_ms,
-            baseline_started_ms: self.baseline.baseline_started_ms,
-            baseline_used_pct: self.baseline.baseline_used_pct,
+            window_minutes: ledger.window_minutes,
+            resets_at_ms: ledger.resets_at_ms,
+            baseline_started_ms: ledger.baseline_started_ms,
+            baseline_used_pct: ledger.baseline_used_pct,
             current_used_pct: self.current_used_pct,
             distributable_pct: self.distributable(),
-            keys: self
-                .key_weights
+            keys: ledger
+                .settled_pct
                 .iter()
-                .map(|(label, &weight)| {
-                    let (weight_share, used_pct) = self.usage(weight);
-                    CycleShareKeyUsage {
-                        label: label.clone(),
-                        weight_share,
-                        used_pct,
-                    }
+                .map(|(label, &used_pct)| CycleShareKeyUsage {
+                    label: label.clone(),
+                    weight_share: if total > 0.0 { used_pct / total } else { 0.0 },
+                    used_pct,
                 })
                 .collect(),
         }

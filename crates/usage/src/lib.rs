@@ -87,6 +87,8 @@ pub struct Record {
     /// Time-ordered unique id: `start_ms << 20 | seq` (see [`RequestIds`]). Also the SQLite
     /// rowid, so time ranges are rowid range scans and duplicates are ignored on insert.
     pub id: i64,
+    /// Exact upstream send time of the final attempt or WS turn, in Unix milliseconds.
+    pub attempt_at_ms: Option<i64>,
     /// Account that served the final attempt.
     pub account: Option<String>,
     /// First account tried, only when different from `account` (failover).
@@ -300,6 +302,7 @@ pub(crate) enum Msg {
 
 pub(crate) struct QuotaSnapshot {
     pub id: i64,
+    pub attempt_at_ms: Option<i64>,
     pub account: String,
     pub observer: String,
     pub obs: QuotaObs,
@@ -457,9 +460,22 @@ impl Recorder {
     /// As with request records, reserve the id before sending a query when its start
     /// must order the snapshot against responses arriving out of order.
     pub fn observe_quota_with_id(&self, id: i64, account: &str, by: &str, q: QuotaObs) -> bool {
+        self.observe_quota_with_id_at(id, account, by, q, None)
+    }
+
+    /// Persist a standalone quota observation with the router's exact attempt time (Unix ms).
+    pub fn observe_quota_with_id_at(
+        &self,
+        id: i64,
+        account: &str,
+        by: &str,
+        q: QuotaObs,
+        attempt_at_ms: Option<i64>,
+    ) -> bool {
         self.fast
             .try_send(Msg::Quota(Box::new(QuotaSnapshot {
                 id,
+                attempt_at_ms,
                 account: self.alias_account(account),
                 observer: by.to_string(),
                 obs: q,
