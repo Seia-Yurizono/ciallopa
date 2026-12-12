@@ -486,6 +486,14 @@ async fn account_error_families_fail_over() {
         let outcomes = e.outcomes();
         if mode == "unauth" {
             assert_eq!(e.store.refreshed.load(Ordering::SeqCst), 1);
+        } else if mode == "nfmodel" {
+            // B's success headers precede the real output confirming A's rejection.
+            assert!(
+                matches!(&outcomes[start..], [(b, Outcome::Success { .. }), (a, Outcome::ModelUnsupported { .. })]
+                if b == "b" && a == "a"),
+                "{mode}: {:?}",
+                &outcomes[start..]
+            );
         } else {
             let (account, outcome) = &outcomes[start];
             assert_eq!(account, "a", "{mode}");
@@ -509,7 +517,6 @@ async fn account_error_families_fail_over() {
                     "over400" => matches!(outcome, Outcome::Overloaded { .. }),
                     "deact" | "pay402" => matches!(outcome, Outcome::PaymentRequired { .. }),
                     "nf404" => matches!(outcome, Outcome::NotFound { .. }),
-                    "nfmodel" => matches!(outcome, Outcome::ModelUnsupported { .. }),
                     "real403" => matches!(outcome, Outcome::AuthFailed),
                     _ => unreachable!(),
                 },
@@ -605,50 +612,44 @@ async fn cloudflare_block_is_egress_not_auth() {
 /// that account and switches, like `rate_limit_exceeded`; never a usage limit.
 #[tokio::test]
 async fn turn_rate_limit_before_output_cools_model_and_switches() {
-    let rate_limited = |e: &Env| {
-        let o = e.outcomes();
+    for (mode, delay) in [
+        ("pre_turnrl", None),
+        ("pre_turnrl_ws", None),
+        ("pre_turnrl_ra", Some(30)),
+        ("turnrl_ra_ws", Some(30)),
+    ] {
+        let e = env(300).await;
+        let text = if mode.ends_with("_ws") {
+            ws_frames(&e, mode).await.join("")
+        } else {
+            sse_text(&e, mode).await
+        };
         assert!(
-            o.iter().any(|(a, o)| a == "a"
-                && matches!(
-                    o,
-                    Outcome::RateLimited {
-                        usage_limit: false,
-                        ..
-                    }
-                )),
-            "{o:?}"
+            text.contains("r-b") && text.contains("response.completed"),
+            "{mode}: {text}"
         );
         assert!(
-            !o.iter().any(|(_, o)| matches!(
-                o,
+            !text.contains("r-a") && !text.contains("turn_rate_limit"),
+            "{mode}: {text}"
+        );
+        let limits: Vec<_> = e
+            .outcomes()
+            .into_iter()
+            .filter_map(|(id, o)| match o {
                 Outcome::RateLimited {
-                    usage_limit: true,
+                    usage_limit,
+                    retry_after,
                     ..
-                }
-            )),
-            "{o:?}"
+                } => Some((id, usage_limit, retry_after)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            limits,
+            [("a".to_string(), false, delay.map(Duration::from_secs))],
+            "{mode}"
         );
-    };
-    let e = env(300).await;
-    let t = sse_text(&e, "pre_turnrl").await;
-    assert!(!t.contains("turn_rate_limit_exceeded"), "{t}");
-    assert!(
-        t.contains("r-b") && t.contains("response.completed") && !t.contains("r-a"),
-        "{t}"
-    );
-    rate_limited(&e);
-    let e = env(300).await;
-    let got = ws_frames(&e, "pre_turnrl_ws").await;
-    assert!(
-        got.iter().all(|t| !t.contains("turn_rate_limit_exceeded")),
-        "{got:?}"
-    );
-    assert!(
-        got.iter()
-            .any(|t| t.contains("r-b") && t.contains("response.completed")),
-        "{got:?}"
-    );
-    rate_limited(&e);
+    }
 }
 
 /// Retry advice inside a stream's error event (Codex 0.172: `error.headers` before the event's
@@ -720,35 +721,6 @@ async fn stream_overload_no_more_retry_skips_the_wait_for_ws_and_sse() {
             e.mock.hits.load(Ordering::SeqCst),
             2,
             "ws={ws}: one attempt per account, no wait-and-retry"
-        );
-    }
-}
-
-/// `turn_rate_limit_exceeded` with no reset time in the body takes the event's nested
-/// `Retry-After` for the model cooldown.
-#[tokio::test]
-async fn stream_turn_rate_limit_takes_the_event_retry_after_for_ws_and_sse() {
-    for ws in [false, true] {
-        let e = env(300).await;
-        if ws {
-            let got = ws_frames(&e, "turnrl_ra_ws").await;
-            assert!(got.iter().any(|t| t.contains("r-b")), "{got:?}");
-        } else {
-            let t = sse_text(&e, "pre_turnrl_ra").await;
-            assert!(t.contains("r-b") && !t.contains("turn_rate_limit"), "{t}");
-        }
-        let o = e.outcomes();
-        assert!(
-            o.iter().any(|(a, o)| a == "a"
-                && matches!(
-                    o,
-                    Outcome::RateLimited {
-                        usage_limit: false,
-                        retry_after: Some(d),
-                        ..
-                    } if *d == Duration::from_secs(30)
-                )),
-            "ws={ws}: {o:?}"
         );
     }
 }

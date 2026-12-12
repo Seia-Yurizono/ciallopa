@@ -1,5 +1,5 @@
 //! Every account cooling down: short cooldowns are held and routed once one recovers; longer
-//! ones are answered at once (503 without Retry-After, or `usage_limit_reached` when the first
+//! ones are answered at once (503 with reason-specific retry advice, or `usage_limit_reached` when the first
 //! account to recover is out of quota), on both the HTTP and the WebSocket path.
 #![allow(clippy::unwrap_used)]
 use super::support::FixedStore as Store;
@@ -14,10 +14,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const KEY: &str = "sk-cpa-0123456789abcdef";
 
-/// Every account cools until `free_at`; `earliest_quota` = the first to recover is out of quota.
+/// Every account cools until `free_at`.
 struct Cool {
     free_at: Mutex<Instant>,
-    earliest_quota: bool,
+    reason: CooldownReason,
     selects: AtomicUsize,
 }
 impl ciallopa_core::Router for Cool {
@@ -25,10 +25,15 @@ impl ciallopa_core::Router for Cool {
         None
     }
     fn model_cooling_until(&self, _: &AccountId, _: &str) -> Option<std::time::SystemTime> {
-        None
+        let remaining = self
+            .free_at
+            .lock()
+            .unwrap()
+            .checked_duration_since(Instant::now())?;
+        Some(std::time::SystemTime::now() + remaining)
     }
     fn note_attempt(&self, _: &AccountId) {}
-    fn content_ok(&self, _: &AccountId) {}
+    fn content_ok(&self, _: &AccountId, _: &str) {}
 
     fn select(&self, _: &RouteRequest, _: &[Account]) -> Result<Selection, RouteError> {
         self.selects.fetch_add(1, Ordering::SeqCst);
@@ -38,7 +43,7 @@ impl ciallopa_core::Router for Cool {
             return Err(RouteError::AllCoolingDown {
                 retry_after: free - now,
                 quota: false,
-                earliest_quota: self.earliest_quota,
+                reason: self.reason,
             });
         }
         Ok(Selection {
@@ -63,7 +68,7 @@ async fn serve(app: Router) -> String {
     format!("127.0.0.1:{}", addr.port())
 }
 
-async fn env(cool_for: Duration, earliest_quota: bool, wait_secs: u64) -> Env {
+async fn env(cool_for: Duration, reason: CooldownReason, wait_secs: u64) -> Env {
     let hits = Arc::new(AtomicUsize::new(0));
     let (h1, h2) = (hits.clone(), hits.clone());
     let up = Router::new().route(
@@ -100,7 +105,7 @@ async fn env(cool_for: Duration, earliest_quota: bool, wait_secs: u64) -> Env {
     .unwrap();
     let router = Arc::new(Cool {
         free_at: Mutex::new(Instant::now() + cool_for),
-        earliest_quota,
+        reason,
         selects: AtomicUsize::new(0),
     });
     let state = AppState {
@@ -135,13 +140,17 @@ async fn post_http(e: &Env) -> reqwest::Response {
         .unwrap()
 }
 
-async fn ws(e: &Env) -> Result<u16, (u16, Option<String>, String)> {
+fn ws_request(e: &Env) -> http::Request<()> {
     let mut req = format!("ws://{}/v1/responses", e.proxy)
         .into_client_request()
         .unwrap();
     req.headers_mut()
         .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
-    match tokio_tungstenite::connect_async(req).await {
+    req
+}
+
+async fn ws(e: &Env) -> Result<u16, (u16, Option<String>, String)> {
+    match tokio_tungstenite::connect_async(ws_request(e)).await {
         Ok((_, r)) => Ok(r.status().as_u16()),
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err((
             r.status().as_u16(),
@@ -158,7 +167,7 @@ async fn ws(e: &Env) -> Result<u16, (u16, Option<String>, String)> {
 async fn short_cooldown_is_held_then_routed_http() {
     // Measured from before the cooldown starts, so a slow setup cannot shorten the hold.
     let t = Instant::now();
-    let e = env(Duration::from_millis(1200), false, 20).await;
+    let e = env(Duration::from_millis(1200), CooldownReason::Overloaded, 20).await;
     let r = post_http(&e).await;
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("response.completed"));
@@ -174,7 +183,7 @@ async fn short_cooldown_is_held_then_routed_http() {
 async fn short_cooldown_is_held_then_routed_ws() {
     // Measured from before the cooldown starts, so a slow setup cannot shorten the hold.
     let t = Instant::now();
-    let e = env(Duration::from_millis(1200), false, 20).await;
+    let e = env(Duration::from_millis(1200), CooldownReason::Overloaded, 20).await;
     assert_eq!(ws(&e).await.unwrap(), 101);
     assert!(t.elapsed() >= Duration::from_millis(1150));
     assert_eq!(e.hits.load(Ordering::SeqCst), 1);
@@ -182,7 +191,7 @@ async fn short_cooldown_is_held_then_routed_ws() {
 
 #[tokio::test]
 async fn long_cooldown_answers_503_without_retry_after() {
-    let e = env(Duration::from_secs(1800), false, 20).await;
+    let e = env(Duration::from_secs(1800), CooldownReason::Auth, 20).await;
     let t = Instant::now();
     let r = post_http(&e).await;
     assert_eq!(r.status(), 503);
@@ -199,7 +208,7 @@ async fn long_cooldown_answers_503_without_retry_after() {
 
 #[tokio::test]
 async fn first_recovery_out_of_quota_answers_usage_limit() {
-    let e = env(Duration::from_secs(3600), true, 20).await;
+    let e = env(Duration::from_secs(3600), CooldownReason::UsageLimit, 20).await;
     let r = post_http(&e).await;
     assert_eq!(r.status(), 429);
     assert!(r.headers().get("retry-after").is_none());
@@ -215,22 +224,49 @@ async fn first_recovery_out_of_quota_answers_usage_limit() {
 
 #[tokio::test]
 async fn ws_handshake_beyond_hold_gets_short_retry_after() {
-    // 12 s: within the 20 s wait but longer than a handshake may be held.
-    let e = env(Duration::from_secs(12), false, 20).await;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env(Duration::ZERO, CooldownReason::Overloaded, 20).await;
+    let (mut opened, _) = tokio_tungstenite::connect_async(ws_request(&e))
+        .await
+        .unwrap();
+    // Only the initial handshake is capped at 10 real seconds.
     let t = Instant::now();
+    let free = t + Duration::from_secs(12);
+    *e.router.free_at.lock().unwrap() = free;
     let (st, ra, _) = ws(&e).await.unwrap_err();
     assert_eq!(st, 503);
-    let ra: u64 = ra.unwrap().parse().unwrap();
-    assert!((12..=13).contains(&ra), "{ra}");
+    assert_eq!(ra.as_deref(), Some("12"));
     assert!(t.elapsed() < Duration::from_secs(2));
-    // HTTP holds the full wait instead.
-    *e.router.free_at.lock().unwrap() = Instant::now() + Duration::from_millis(300);
-    assert_eq!(post_http(&e).await.status(), 200);
+    let turn = async {
+        opened
+            .send(Message::text(
+                r#"{"type":"response.create","model":"gpt-5.5","input":[]}"#,
+            ))
+            .await
+            .unwrap();
+        let frame = opened.next().await.unwrap().unwrap();
+        assert!(
+            frame.to_text().unwrap().contains("response.completed"),
+            "{frame:?}"
+        );
+        assert!(Instant::now() >= free);
+    };
+    let http = async {
+        assert_eq!(post_http(&e).await.status(), 200);
+        assert!(Instant::now() >= free);
+    };
+    tokio::time::timeout(Duration::from_secs(18), async {
+        tokio::join!(turn, http);
+    })
+    .await
+    .unwrap();
+    assert_eq!(e.hits.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
 async fn zero_wait_answers_at_once() {
-    let e = env(Duration::from_secs(2), false, 0).await;
+    let e = env(Duration::from_secs(2), CooldownReason::Auth, 0).await;
     let t = Instant::now();
     let r = post_http(&e).await;
     assert_eq!(r.status(), 503);
@@ -240,7 +276,7 @@ async fn zero_wait_answers_at_once() {
 
 #[tokio::test]
 async fn client_disconnect_ends_the_hold() {
-    let e = env(Duration::from_secs(2), false, 20).await;
+    let e = env(Duration::from_secs(2), CooldownReason::Overloaded, 20).await;
     let c = reqwest::Client::builder()
         .timeout(Duration::from_millis(300))
         .build()

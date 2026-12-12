@@ -149,7 +149,7 @@ pub const SCHEMA: &[Field] = &[
     f("upstream_opts.preparation_timeout_secs", "int", NewConnection, true, "准备阶段总预算（秒）", "单个请求在重试和换订阅上累计可用的时间：获取令牌、等待响应头、读取错误响应、冷却等待和重试等待都计入，正常生成不计入；耗尽后不再重试，返回 504。WebSocket 握手和每个 turn 各有独立预算。取值 1–86400。"),
     f("upstream_opts.max_attempts", "int", Hot, true, "换订阅重试次数", "首字节前遇到网络错误、408 或 5xx 时最多换订阅的次数，不在同一订阅重试；因 401/402/403/404/429 换订阅不占次数；WebSocket 握手另有固定 4 次重试"),
     f("upstream_opts.transient_cooldown_secs", "int", Hot, true, "5xx 冷却（秒）", "同一订阅连续 3 次 5xx 后按此时长冷却（优先采用上游 Retry-After，最长 60 秒）；最后一个可用订阅不冷却；0 = 不冷却"),
-    f("upstream_opts.overload_streak", "int", Hot, true, "overloaded 冷却阈值（次）", "同一订阅连续 overloaded 达到该次数后开始冷却；最后一个可用订阅不冷却；0 = 不冷却"),
+    f("upstream_opts.overload_streak", "int", Hot, true, "overloaded 冷却阈值（次）", "同一订阅的同一模型连续过载达到该次数后冷却；保留最后一个已知支持该模型的可用订阅；0 = 不冷却"),
     f("upstream_opts.overload_cooldown_secs", "int", Hot, true, "overloaded 冷却起始（秒）", "首次冷却时长，之后每次翻倍直至上限；出现正常输出后重置"),
     f("upstream_opts.overload_cooldown_max_secs", "int", Hot, true, "overloaded 冷却上限（秒）", "翻倍后的最长冷却时间"),
     f("upstream_opts.overload_retry_wait_secs", "int", Hot, true, "overloaded 同订阅重试等待（秒）", "没有其他可用订阅或全部 overloaded 时，等待约该时长后在同一订阅重试 1 次；0 = 不重试"),

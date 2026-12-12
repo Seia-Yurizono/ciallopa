@@ -82,7 +82,15 @@ pub fn routes(state: AppState) -> Router {
         .route("/v1/images/generations", post(images::generations))
         .route("/v1/images/edits", post(images::edits))
         .layer(axum::Extension(cache))
-        .layer(axum::middleware::map_response(errors::clamp_retry_after))
+        .layer(axum::middleware::map_response_with_state(
+            state.config.clone(),
+            |State(config): State<Arc<SharedConfig>>, response: Response| async move {
+                errors::clamp_retry_after(
+                    response,
+                    config.load().upstream_opts.overload_cooldown_max_secs,
+                )
+            },
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admission::admit,

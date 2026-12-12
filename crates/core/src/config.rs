@@ -108,9 +108,9 @@ pub struct UpstreamOpts {
     /// overrides it, capped at 60. 0 = never cool on 5xx. The last usable account is never cooled.
     pub transient_cooldown_secs: u64,
     /// Consecutive overloaded answers (`server_is_overloaded` / `slow_down` / "at capacity")
-    /// on one account before it is cooled. 0 = never cool on overload.
+    /// on one account and model before cooling that pair. 0 = never cool on overload.
     pub overload_streak: u32,
-    /// First overload cooldown (seconds); doubles on each further cooldown until a success.
+    /// First overload cooldown (seconds); doubles until the model delivers content.
     pub overload_cooldown_secs: u64,
     pub overload_cooldown_max_secs: u64,
     /// One jittered pre-output retry when all usable accounts overload; 0 disables it.

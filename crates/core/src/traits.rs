@@ -146,6 +146,28 @@ pub trait Router: Send + Sync + 'static {
                 && self.model_cooling_until(&a.id, &req.model).is_none()
         })
     }
+    /// Positive catalog or output evidence, unless contradicted by a live rejection.
+    fn is_known_supporter(&self, _id: &AccountId, _model: &str) -> bool {
+        false
+    }
+    /// A different eligible account has positive evidence, even if temporarily cooling.
+    fn has_eligible_supporter(
+        &self,
+        _req: &RouteRequest,
+        _current: &AccountId,
+        _accounts: &[Account],
+    ) -> bool {
+        false
+    }
+    /// A different eligible account with positive evidence can serve the request now.
+    fn has_usable_supporter(
+        &self,
+        _req: &RouteRequest,
+        _current: &AccountId,
+        _accounts: &[Account],
+    ) -> bool {
+        false
+    }
     /// The `current` account's window is full (it serves from purchased credits, if any) while
     /// another account [usable](Self::usable_other) for `req` is not full: a connection pinned
     /// to it should move at the next safe point.
@@ -187,7 +209,7 @@ pub trait Router: Send + Sync + 'static {
     /// One upstream attempt was made on this account (24 h overload ratio denominator).
     fn note_attempt(&self, id: &AccountId);
     /// Real output reached the client from this account: resets its overload streak/backoff.
-    fn content_ok(&self, id: &AccountId);
+    fn content_ok(&self, id: &AccountId, model: &str);
     /// Upstream attempts and overloaded ones on this account over the last 24 h (in memory).
     fn overload_stats(&self, _id: &AccountId) -> (u64, u64) {
         (0, 0)

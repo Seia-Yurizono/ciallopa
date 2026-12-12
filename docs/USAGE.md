@@ -92,7 +92,7 @@ gets 502 (504 only for `idle_timeout`).
 | `model`, `effort` | from body / `response.create` (`reasoning.effort`) |
 | `transport` | 1 sse, 2 ws, 3 http (ordinary JSON/non-stream; Images follows its actual reply) |
 | `endpoint` | `responses`, `compact`, `images`, `prewarm` (Codex WS `response.create` with `generate:false`). The panel shows prewarm greyed with a 预热 badge. For prewarm summary filters, see [API](#api-behind-the-same-client-key). |
-| `status` | recorded HTTP response status (WS turn: 200 or handshake status); 0 when no status was recorded, such as cancellation before response headers. UI shows “–” / “未记录 HTTP 状态” for 0 |
+| `status` | recorded HTTP response status (WS turn: 200 or the status of a local error frame); 0 when no status was recorded, such as cancellation before response headers. UI shows “–” / “未记录 HTTP 状态” for 0 |
 | `error` | error code, NULL = ok. Upstream HTTP errors keep the upstream's own `error.code` / `error.type` (e.g. `server_is_overloaded`, `invalid_prompt`, `usage_limit_reached`), else `http_<status>`. Local / network / stream codes: see [Error sources](#error-sources). |
 | `err_source` | v9: `client`, `local`, `network`, `upstream` or `stream` (NULL = ok) |
 | `up_status` | v9: last upstream HTTP status of the request; differs from `status` when the client got a local error (e.g. upstream 503 then no account left) |
@@ -124,10 +124,10 @@ Not recorded: `/models`, `/wham/*` and other passthrough, WS handshakes that suc
 | `err_source` | Meaning | Codes |
 |---|---|---|
 | `client` | the client went away **before** the terminal event | `client_closed` (not counted as an upstream failure; the message says how long the upstream had been silent, e.g. `upstream silent for 301.2s`, or `no upstream data yet`, so a client-side idle timeout is visible). Closing after `response.completed` / `incomplete` / `failed` is a normal end (Codex hangs up as soon as it has the terminal event) and is not recorded as an error |
-| `local` | ciallopa itself could not serve the request | `no_account`, `no_usable_account` (all disabled / excluded / need relogin), `all_cooling` (every account cooling, the first recovers later than the wait), `all_quota_exhausted` (every account out of usage quota), `first_quota_reset` (every account cooling, the first to recover is out of usage quota), `model_cooldown` (WS: the turn's account is cooling for this model; closed so the client replays elsewhere), `quota_full` (WS: the session's account has a full quota window, so upstream would bill 点数, while another account still has quota; redialled on another account when the turn can be replayed, otherwise closed with 1012 so Codex replays it; panel label 额度已满，换号重放), `preparation_timeout` (the preparation budget ran out; no further attempt), `error_body_too_large`, `shutdown`, `internal`; the record message gives the time to the first recovery |
+| `local` | ciallopa itself could not serve the request | `no_account`, `no_usable_account` (all disabled / excluded / need relogin), `all_cooling` (the request cannot wait for an eligible account to recover), `all_quota_exhausted` (every account out of usage quota), `first_quota_reset` (every account cooling, the first to recover is out of usage quota), `model_cooldown` (WS: the pinned account is cooling and another known supporter can take a full replay), `quota_full` (WS: the session's account has a full quota window, so upstream would bill 点数, while another account still has quota; redialled on another account when the turn can be replayed, otherwise closed with 1012 so Codex replays it; panel label 额度已满，换号重放), `preparation_timeout` (the preparation budget ran out; no further attempt), `error_body_too_large`, `shutdown`, `internal`; the record message gives the time to the first recovery |
 | `network` | no usable upstream response | `connect`, `dns`, `tls`, `timeout`, `timeout_connect`, `header_timeout`, `error_body_timeout`, `error_body_read`, `transport` (HTTP and the WS handshake use the same breakdown: `dns`, `tls`, `timeout_connect`, else `connect`), `idle_timeout`, `stream_read_error` (the 200 body broke mid-stream: reset, broken chunking, TLS error), WS `upstream_ws_eof` (the upstream connection ended without a close frame), `upstream_ws_read_error` (reset, TLS or protocol error while reading), `upstream_ws_send_error` (forwarding a client frame failed); with an egress proxy: `proxy_connect` (proxy unreachable, auth or tunnel refused, proxy-side DNS failure), `proxy_timeout` (connect through the proxy timed out). Proxy errors fail the request at once (every account shares the proxy, so no account switching) and never cool an account; the panel labels them 代理. `cf_blocked` (a Cloudflare error page such as `error code: 1010`, browser signature banned, plain text, JSON or HTML) and `challenge` (a Cloudflare challenge page or `cf-mitigated`) on a 403: Cloudflare in front of the upstream blocks this host's egress, so the request fails at once with a neutral 502, no account switching and no cooldown (see [Cloudflare blocks](#cloudflare-blocks)) |
 | `upstream` | upstream HTTP error, passed through verbatim | upstream `error.code` / `error.type`, else `http_<status>`; `invalid_encrypted_content` (also when the upstream reports it inside a 200 stream or WS turn, see below; panel label 加密推理被拒) |
-| `stream` | error inside a 200 stream | the event's upstream code, bucketed like an HTTP error body (`response.error`, then `error`, then the event's own `code`; `code` before `type`, at most 64 chars), e.g. `rate_limit_exceeded`, `context_length_exceeded`, `server_is_overloaded`; quota codes (`usage_limit_reached`, `insufficient_quota`, `usage_not_included`, `credit_balance_exhausted`, or a 429 whose text says usage limit) log as `usage_limit`; a 429 with no code as `rate_limit_exceeded`; no code at all: `upstream_error_event` (`error` event) / `response_failed`. Also `stream_truncated` (the body ended cleanly without a terminal event; a read error is `stream_read_error` / `network`), Images `image_output_missing`, WS `upstream_ws_close` (the upstream sent a close frame mid-turn; the close code and reason are in the detail). An upstream close 1009, read mid-turn or within 200 ms after a failed send, is `upstream_ws_too_big` instead (source `upstream`, class `request`): the client gets 1009 too, the account is not cooled or switched. Rows written before this split carry `upstream_closed`. A WS `error` frame ends the turn only where Codex 0.172.0 treats it as fatal: the code `websocket_connection_limit_reached` or `previous_response_not_found`; a `status` / `status_code` from 100 to 999 outside 2xx; or one of the codes in Codex's `parse_terminal_provider_error` list, whatever the frame's `status` says: `insufficient_quota`, `credit_balance_exhausted`, `usage_not_included`, `invalid_prompt`, `misalignment_policy_violation`, `api_key_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_spend_limit_exceeded`, `cyber_policy`, `bio_policy`, `inference_hook_denied`, `context_length_exceeded`, `invalid_access_program`, `unsupported_access_program`, `content_policy_violation`, `access_program_not_enabled`, `budget_reached`, `audio_too_large`, `audio_too_short`, `invalid_audio`, `invalid_audio_data`, `invalid_audio_format`, `missing_audio_sample_rate`, `flex_unavailable`, `model_not_found` (exact names, no prefix matching). Quota and overload frames end it too. Any other error frame is forwarded, logged as a warning and kept in the detail body, and the turn continues; before the first output it is held back with the preamble like other bookkeeping frames. WS lifecycle codes `websocket_connection_limit_reached` and `previous_response_not_found` are recorded but counted as cancelled (Codex reconnects or resends the history), not as failures |
+| `stream` | error inside a 200 stream | the event's upstream code, bucketed like an HTTP error body (`response.error`, then `error`, then the event's own `code`; `code` before `type`, at most 64 chars), e.g. `rate_limit_exceeded`, `context_length_exceeded`, `server_is_overloaded`; quota codes (`usage_limit_reached`, `insufficient_quota`, `usage_not_included`, `credit_balance_exhausted`, or a 429 whose text says usage limit) log as `usage_limit`; a 429 with no code as `rate_limit_exceeded`; no code at all: `upstream_error_event` (`error` event) / `response_failed`. Also `stream_truncated` (the body ended cleanly without a terminal event; a read error is `stream_read_error` / `network`), Images `image_output_missing`, WS `upstream_ws_close` (the upstream sent a close frame mid-turn; the close code and reason are in the detail). An upstream close 1009, read mid-turn or within 200 ms after a failed send, is `upstream_ws_too_big` instead (source `upstream`, class `request`): the client gets 1009 too, the account is not cooled or switched. Rows written before this split carry `upstream_closed`. A WS `error` frame ends the turn only where Codex 0.172.0 treats it as fatal: the code `websocket_connection_limit_reached` or `previous_response_not_found`; a `status` / `status_code` from 100 to 999 outside 2xx; or one of the codes in Codex's `parse_terminal_provider_error` list, whatever the frame's `status` says: `insufficient_quota`, `credit_balance_exhausted`, `usage_not_included`, `invalid_prompt`, `misalignment_policy_violation`, `api_key_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_spend_limit_exceeded`, `cyber_policy`, `bio_policy`, `inference_hook_denied`, `context_length_exceeded`, `invalid_access_program`, `unsupported_access_program`, `content_policy_violation`, `access_program_not_enabled`, `budget_reached`, `audio_too_large`, `audio_too_short`, `invalid_audio`, `invalid_audio_data`, `invalid_audio_format`, `missing_audio_sample_rate`, `flex_unavailable`, `model_not_found` (exact names, no prefix matching). Quota and overload error frames end it too. A standalone `service_unavailable_error` leaves the turn open. Any other error frame is forwarded, logged as a warning and kept in the detail body, and the turn continues; before the first output it is held back with the preamble like other bookkeeping frames. WS lifecycle codes `websocket_connection_limit_reached` and `previous_response_not_found` are recorded but counted as cancelled (Codex reconnects or resends the history), not as failures |
 
 A rate limit (`rate_limit_exceeded`, the per-turn capacity limit `turn_rate_limit_exceeded` ("Codex is at capacity", panel label 容量不足), or any 429 without a quota code, including a `response.failed` event or code-only WS `error` frame with either code) cools only that model on
 that account; only quota codes cool the whole account. Request-side codes (see `request`
@@ -178,23 +178,21 @@ What the client receives:
 - Complete upstream errors within the buffering bounds ⇒ the most meaningful one is returned verbatim (status, body and
   `retry-after`, `x-codex-*`, `x-request-id`, `cf-ray`, …). Priority: usage-limit 429 > other 429 >
   5xx/408 > 401/402 > 403 > 404; an upstream 5xx is never turned into a 429.
-- Every account cooling down and the first recovers within `routing.cooldown_wait_secs`
-  (default 20; WebSocket handshakes are held at most 10 s because Codex abandons a handshake
-  after 15 s) ⇒ the request is held, then routed to that account. The hold ends when the client
-  disconnects. A handshake whose recovery is within the wait but beyond 10 s gets 503
-  `server_is_overloaded` with a matching short `Retry-After`, and Codex reconnects then.
-- No upstream response ⇒ an upstream-shaped error with a standard code: 503
-  `{"error":{"type":"server_error","code":"server_is_overloaded",…}}` without `Retry-After` for
-  no account, no usable account, and every account cooling with the first recovery beyond the
-  wait, so Codex stops after its short request retries (about 3 s; under 1 s on a WebSocket
-  handshake). 502 / 504 for network failures. Codex retries these.
-- Every account cooling and the first to recover is out of usage quota (all of them or only
-  that one) ⇒ 429 `usage_limit_reached` with its `resets_at` / `resets_in_seconds`, no
-  `plan_type` and no `Retry-After` (the only locally synthesized quota error). Codex stops and
-  shows "You've hit your usage limit. Try again at <time>."
-- `Retry-After` on any 429 / 5xx to the client is kept only as a delay of 1–20 s and dropped
-  otherwise (0, longer, or an HTTP date): Codex sleeps for the full advice before each of its
-  retries, about 30 per turn, with no upper bound.
+- HTTP and replayable turns on established WebSockets wait for the earliest recovery within
+  `routing.cooldown_wait_secs` (default 20). A disconnect ends the hold. WS handshakes wait
+  up to 10 seconds and return 503 with the remaining delay for a capacity recovery beyond that.
+  An incremental turn pinned to a cooling account gets close 1012 if another known supporter
+  can serve it now. Otherwise it receives a local error frame and the connection stays open.
+- Beyond the wait, the earliest recovery determines the local response. Overload, rate limits
+  and transient failures return 503 `server_is_overloaded` with `Retry-After` and
+  `retry-after-ms`. The usage record shows 503, `all_cooling`, source `local`.
+  Long authentication, billing and workspace cooldowns return 503 without retry advice.
+  An empty pool also returns 503 without retry advice. Network failures use 502 or 504.
+- Usage quota exhaustion returns 429 `usage_limit_reached` with `resets_at` and
+  `resets_in_seconds`. It omits `plan_type` and retry headers.
+- Ordinary upstream 429 and 5xx responses keep positive retry advice up to 20 seconds.
+  Local capacity errors and upstream 503 `server_is_overloaded` or `policy_capacity_unavailable`
+  use the [capacity limit](SETTINGS.md#retry-after-and-retry-after-ms).
 - A stream that ends without a terminal event (upstream cut, stream error, idle timeout) ends with
   `event: response.failed` (`code: server_error`, "stream disconnected before completion") so Codex
   retries the turn.
@@ -299,10 +297,19 @@ is left, the most meaningful upstream response goes back verbatim (see above).
 |---|---|---|
 | 402 `{"detail":{"code":"deactivated_workspace"}}` (ChatGPT workspace deactivated) | `deactivated_cooldown_secs` (default 86400) | account |
 | any other 402 (payment / billing) | `payment_required_cooldown_secs` (default 1800) | account |
-| 404 whose body says the model is unsupported (`model_not_found`, `model_not_supported`, `unsupported_model`, `invalid_model`, or a message naming the model as not supported / not found / not available / not existing) | 12 h, or upstream `Retry-After` | that model on that account |
+| Confirmed model rejection on HTTP 400/404, SSE or WS (`model_not_found`, `model_not_supported`, `unsupported_model`, `invalid_model`, or a message naming the model as not supported / not found / not available / not existing) | 12 h, or upstream `Retry-After` | that model on that account |
 | any other 404 (e.g. `{"detail":"Not Found"}`) | `not_found_cooldown_secs` (default 600), or upstream `Retry-After` | that model on that account |
 | 401 after one token refresh, 403 (not a Cloudflare page, see below) | 30 min | account |
-| 429 | from the body (`resets_at` / `resets_in_seconds`) or `Retry-After` | account |
+| Usage-limit 429 | from the body (`resets_at` / `resets_in_seconds`) or `Retry-After` | account |
+
+A model rejection is confirmed immediately if another eligible account lists the model or
+has delivered output, `response.completed` or `response.incomplete` for it. This evidence
+counts during temporary cooldowns and is cleared on plan changes and manual cooldown resets.
+The attempt details retain the upstream rejection. Recovery time and quota status exclude
+confirmed incompatible accounts when other candidates remain. Without positive evidence,
+the gateway tries up to three switches and records the cooldown only upon actual output
+or normal completion elsewhere. HTTP status errors and SSE share this budget. A typo that
+fails everywhere leaves no cooldown.
 
 The three `*_cooldown_secs` keys live in `[upstream_opts]`, are hot-reloaded (next request) and
 `0` means fail over without cooling. A usage-limit 429 never shortens a longer cooldown the
@@ -343,7 +350,7 @@ account stays out of rotation. WS `codex.rate_limits` snapshots count as the han
 (Codex 0.166 retries it like an overload), or an error that only says
 "…overloaded…" / "…at capacity…" with no other code. It usually arrives as HTTP 200 followed by
 an in-stream `error` event and `response.failed`; it can also be an HTTP 503 / 502 / 400 / 429
-body. It is account-level throttling, not quota and not a credential problem.
+body. The gateway treats these errors as capacity limits for the requested model.
 - **Before any output** (SSE: only envelope events have arrived — `response.created`,
   `response.in_progress`, `response.queued`, `response.metadata`, `codex.rate_limits`,
   keepalives — or empty announcements: a `response.output_item.added` message with no content
@@ -362,8 +369,8 @@ body. It is account-level throttling, not quota and not a credential problem.
   is passed through verbatim (the rest of the stream included), and the client decides. No 429
   is ever synthesized for overload.
   The request is logged as failed (`server_is_overloaded`, source `stream`), and the overload
-  counts toward the account's streak instead of the HTTP 200 counting as a success; it never
-  cools the account mid-stream on HTTP.
+  counts toward the streak for that account and model. An HTTP overload after output
+  never starts a cooldown mid-stream.
 - `x-retry-metadata: NO_MORE_RETRY` forbids another try on the same account (it skips the
   wait-and-retry and ends the WS handshake retries on the last account); switching to another account is still allowed.
 - In-stream retry advice: an SSE or WS error event may carry its own JSON `headers`. As in Codex
@@ -374,14 +381,18 @@ body. It is account-level throttling, not quota and not a credential problem.
   `NO_MORE_RETRY` in it skips the wait, and a stream rate limit (`rate_limit_exceeded`,
   `turn_rate_limit_exceeded`) without a reset time in the body takes it as the model cooldown
   (capped like an HTTP 429's `Retry-After`).
-- Cooldown: after `overload_streak` (default 2) consecutive overloaded answers on one account it
-  is cooled for `overload_cooldown_secs` (default 120), doubling on each further cooldown up to
-  `overload_cooldown_max_secs` (default 600). An in-stream overload's `Retry-After` can only
-  lengthen a cooldown the streak triggers, never past `overload_cooldown_max_secs`; it does not
-  cool an account on its own. Delivered output resets both the streak and the
-  doubling. The last usable account is never cooled. The account page shows the reason
-  `overloaded` and, per account, overloaded / upstream attempts over the last 24 h (memory only,
-  cleared on restart and by "解除冷却"; nothing is written to disk for it).
+- Each upstream attempt contributes at most one overload. A WS replay starts a fresh
+  attempt. Duplicate overload frames and idle tails still reach the client.
+- After `overload_streak` (default 2) consecutive overloads for the same account and model,
+  the pair cools for `overload_cooldown_secs` (default 120), doubling up to
+  `overload_cooldown_max_secs` (default 600). A request without a model uses account-wide
+  backoff. In-stream retry advice can extend a triggered cooldown up to that maximum.
+  Output or normal completion resets the model's backoff. HTTP 200 headers and WS 101
+  alone leave it intact.
+- A known supporter can cool only when another known supporter is usable now. An account
+  with unknown support can cool when any other eligible account is usable. The accounts page
+  lists `overloaded` under the affected model and keeps the account-wide 24-hour ratio of
+  overloaded attempts to total attempts in memory.
 - Log: source `stream` (in-stream) or `upstream` (HTTP body), error code as sent upstream (for
   example `server_is_overloaded`); the attempt chain records each switch with `kind: stream`.
 
@@ -389,7 +400,8 @@ body. It is account-level throttling, not quota and not a credential problem.
 Stored for failed requests (status ≥ 400 or `error` set) and for successful requests that
 retried or switched accounts (attempt chain only), in `error_detail`. That includes an HTTP
 stream that switched accounts before output and a WS turn replayed on another account or after
-an overload wait; a request with no retry stores no chain:
+an overload wait. A confirmed model rejection followed by a local cooldown response keeps
+the rejected attempt even when no other account could be tried.
 - `body`: upstream error body (HTTP error response, in-stream `error` / `response.failed` /
   `response.incomplete` event, WS error / quota frame, WS handshake failure, or the local
   JSON error such as `no_account`). Capture stops at 64 KiB; the stored text is redacted and

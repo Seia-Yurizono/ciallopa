@@ -354,8 +354,9 @@ pub enum Outcome {
     },
     /// Upstream capacity / account-level throttling (`server_is_overloaded`, `slow_down`,
     /// `service_unavailable_error`, "at capacity"), in-stream or as HTTP status. Never a quota
-    /// or credential problem. After `streak` consecutive ones the account is cooled for
-    /// `base * 2^level` (capped at `max`, level grows per cooldown, reset by a success);
+    /// or credential problem. After `streak` consecutive ones the model on that account
+    /// (the whole account if the request has no model) cools for
+    /// `base * 2^level` (capped at `max`, level grows per cooldown, reset by delivered content);
     /// `cool = false` (last usable account, or feature off) only counts. `retry_after` (the
     /// event's or response's `Retry-After`) only lengthens a cooldown the streak already
     /// triggers, never past `max`; it never starts one on its own.

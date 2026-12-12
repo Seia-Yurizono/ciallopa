@@ -298,16 +298,18 @@ tell the client that a proxy sits in between, so the reason goes to the operator
 startup (`no accounts yet`) and at most once a minute while requests are rejected, and a
 没有可用账号 banner on the management pages.
 
-While every account is cooling down after upstream errors, a request waits up to
-`routing.cooldown_wait_secs` (default 20) for the first one to recover and is then routed
-normally. When the first recovery is further away, the answer comes at once: 429
-`usage_limit_reached` with that reset time when the account that recovers first is out of usage
-quota (Codex shows "You've hit your usage limit. Try again at …"), otherwise 503
-`server_is_overloaded` without `Retry-After` (Codex 0.163/0.164 can terminate without further
-sampling retries). The log and usage records name the reason and the time to recovery.
+When every eligible account for a model is cooling down, HTTP requests and replayable WS
+turns can wait up to `routing.cooldown_wait_secs` (default 20). WS handshakes wait at most
+10 seconds. If recovery takes longer, the first account to recover determines the response.
+Quota exhaustion returns 429 `usage_limit_reached` with the reset time. Capacity limits and
+transient failures return 503 `server_is_overloaded` with `Retry-After` and `retry-after-ms`.
+Long authentication, billing and workspace cooldowns return 503 without retry advice.
+An account known to lack the model is skipped when another candidate can recover.
 
-Clients never receive a `Retry-After` of 0 or above 20 s on a 429 / 5xx (from the upstream or
-from ciallopa). This bounds each forwarded delay; it does not bound an entire turn.
+Ordinary upstream 429 and 5xx responses keep positive retry advice up to 20 seconds.
+Local capacity errors and upstream 503 responses with `server_is_overloaded` or
+`policy_capacity_unavailable` allow up to the larger of 600 seconds and
+`overload_cooldown_max_secs`. See [retry headers](docs/SETTINGS.md#retry-after-and-retry-after-ms).
 Codex has separate HTTP retries, stream recovery, transport fallback and connection recovery;
 their combined cost depends on the error path and client version. See [recovery boundaries](docs/RECOVERY.md) for verified behavior.
 
@@ -376,8 +378,8 @@ transient_cooldown_secs = 15   # upstream 5xx: fail over to another account if o
                                # after 3 consecutive 5xx (Retry-After wins, max 60 s). The last usable
                                # account is never cooled. 0 = never cool on 5xx.
 overload_streak = 2            # overloaded / "at capacity" before output: replayed on another usable account;
-overload_cooldown_secs = 120   # after 2 in a row the account cools 120 s, doubling up to
-overload_cooldown_max_secs = 600 # 600 s; output resets it. Last usable account never cooled.
+overload_cooldown_secs = 120   # after 2 in a row the model on that account cools 120 s, doubling up to
+overload_cooldown_max_secs = 600 # 600 s. Output resets it. Keep the last known usable supporter available.
 overload_retry_wait_secs = 3   # no other usable account: wait ~2–5 s, retry once on it (0 = off)
 deactivated_cooldown_secs = 86400    # 402 deactivated_workspace: switch account, cool it 24 h
 payment_required_cooldown_secs = 1800 # other 402: switch account, cool it 30 min

@@ -22,14 +22,12 @@ pub enum RouteError {
     NoAccounts,
     #[error("API key quota share exhausted")]
     KeyQuotaShareExhausted,
-    /// Every candidate is cooling down. `retry_after` = until the first one recovers;
-    /// `quota` = every one is out of usage quota; `earliest_quota` = the first one to recover
-    /// is out of usage quota (its reset is `retry_after`). Only these may be answered with a
-    /// synthesized `usage_limit_reached`.
+    /// First recovery and its limiting failure. `quota` covers all candidates
+    /// that could serve the model, excluding confirmed incompatibilities.
     #[error("all accounts cooling down")]
     AllCoolingDown {
         retry_after: Duration,
         quota: bool,
-        earliest_quota: bool,
+        reason: crate::CooldownReason,
     },
 }

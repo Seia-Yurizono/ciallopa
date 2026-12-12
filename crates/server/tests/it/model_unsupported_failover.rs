@@ -40,8 +40,10 @@ fn model_not_found_frame(model: &str) -> String {
 struct Rules {
     /// `(account, model)` pairs that return `model_not_found` on WS and HTTP.
     deny: HashSet<(String, String)>,
-    /// If true, HTTP returns 200 SSE with an in-stream `error` frame instead of HTTP 400.
-    http_sse_error: bool,
+    /// Return 200 SSE errors instead of HTTP 400 for these accounts.
+    sse_accounts: HashSet<String>,
+    overload: Option<String>,
+    terminal: Option<&'static str>,
 }
 
 type Log = Arc<Mutex<Vec<(String, &'static str, String)>>>;
@@ -99,12 +101,14 @@ async fn env_with(accounts: Vec<Account>, with_usage: bool) -> Env {
                 let v: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let model = v["model"].as_str().unwrap_or("").to_string();
                 log.lock().unwrap().push((a.clone(), "http", model.clone()));
-                let (denied, sse_err) = {
+                let (denied, sse_err, terminal, overload) = {
                     let g = rules.lock().unwrap();
                     (
                         g.deny.contains(&(a.clone(), model.clone()))
                             || g.deny.contains(&("*".into(), model.clone())),
-                        g.http_sse_error,
+                        g.sse_accounts.contains(&a),
+                        g.terminal,
+                        g.overload.as_ref() == Some(&a),
                     )
                 };
                 if denied {
@@ -121,6 +125,19 @@ async fn env_with(accounts: Vec<Account>, with_usage: bool) -> Env {
                         .header("content-type", "application/json")
                         .body(Body::from(frame))
                         .unwrap();
+                }
+                if v["stream"] == false {
+                    return Response::builder().header("content-type", "application/json")
+                        .body(Body::from(json!({"id": format!("r-{a}")}).to_string())).unwrap();
+                }
+                if overload {
+                    return Response::builder().header("content-type", "text/event-stream")
+                        .body(Body::from(format!("data: {OVERLOAD}\n\n"))).unwrap();
+                }
+                if let Some(ty) = terminal {
+                    let event = json!({"type":ty, "error":{"code":"bad_input"}});
+                    return Response::builder().header("content-type","text/event-stream")
+                        .body(Body::from(format!("data: {event}\n\n"))).unwrap();
                 }
                 Response::builder()
                     .status(200)
@@ -149,12 +166,14 @@ async fn env_with(accounts: Vec<Account>, with_usage: bool) -> Env {
                         log.lock()
                             .unwrap()
                             .push((a.clone(), "ws-turn", model.clone()));
-                        let denied = {
+                        let (denied, overload) = {
                             let g = rules.lock().unwrap();
-                            g.deny.contains(&(a.clone(), model.clone()))
-                                || g.deny.contains(&("*".into(), model.clone()))
+                            (g.deny.contains(&(a.clone(), model.clone()))
+                                || g.deny.contains(&("*".into(), model.clone())), g.overload.as_ref() == Some(&a))
                         };
-                        if denied {
+                        if overload {
+                            let _ = s.send(Message::Text(OVERLOAD.into())).await;
+                        } else if denied {
                             let _ = s
                                 .send(Message::Text(model_not_found_frame(&model).into()))
                                 .await;
@@ -326,6 +345,8 @@ async fn ws_model_not_found_fails_over_and_cools_only_that_model() {
 
     let recs = wait_records(&e.proxy, 1).await;
     assert_eq!(recs[0]["switches"], 1, "{recs:?}");
+    assert_eq!(e.router.overload_stats(&"b".into()), (1, 0));
+    assert!(e.router.is_known_supporter(&"b".into(), SOL));
     assert!(recs[0]["error"].is_null(), "{recs:?}");
 
     // A fresh WS connection requesting the same model moves off `a` before sending anything to `a`.
@@ -511,7 +532,7 @@ async fn http_400_and_sse_model_not_found_failover_and_bogus_model_safeguard() {
     // and cools `(a, ASTRA)`.
     {
         let mut g = e.rules.lock().unwrap();
-        g.http_sse_error = true;
+        g.sse_accounts.insert("a".into());
         g.deny.insert(("a".into(), ASTRA.into()));
     }
     let r2 = http_client()
@@ -529,7 +550,7 @@ async fn http_400_and_sse_model_not_found_failover_and_bogus_model_safeguard() {
     // zero accounts.
     {
         let mut g = e.rules.lock().unwrap();
-        g.http_sse_error = false;
+        g.sse_accounts.clear();
         g.deny.insert(("*".into(), TYPO.into()));
     }
     let before = e.hits("http").len();
@@ -547,6 +568,279 @@ async fn http_400_and_sse_model_not_found_failover_and_bogus_model_safeguard() {
         assert!(
             e.router.model_cooling_until(&id.into(), TYPO).is_none(),
             "account {id} must not be cooled for universal invalid model"
+        );
+    }
+}
+
+async fn post_model(e: &Env, model: &str) -> reqwest::Response {
+    http_client()
+        .post(format!("http://{}/v1/responses", e.proxy))
+        .bearer_auth(KEY)
+        .json(&json!({"model": model, "stream": true, "input": []}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn record_detail(e: &Env, row: &Value) -> Value {
+    let id = row["request_id"].as_str().unwrap();
+    http_client()
+        .get(format!("http://{}/usage/v1/records/{id}/detail", e.proxy))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn cooling_supporter(transport: &str) {
+    let e = env_with(vec![acct("a", Some("plus")), acct("b", Some("pro"))], true).await;
+    if transport == "sse" {
+        e.router.content_ok(&"b".into(), SOL);
+    } else {
+        e.router
+            .observe_models(&"b".into(), HashSet::from([SOL.to_string()]));
+    }
+    e.router.report(
+        &RouteRequest {
+            model: SOL.into(),
+            ..Default::default()
+        },
+        &"b".into(),
+        &Outcome::Overloaded {
+            streak: 1,
+            base: Duration::from_secs(120),
+            max: Duration::from_secs(300),
+            cool: true,
+            retry_after: None,
+        },
+    );
+    {
+        let mut g = e.rules.lock().unwrap();
+        g.deny.insert(("a".into(), SOL.into()));
+        if transport == "sse" {
+            g.sse_accounts.insert("a".into());
+        }
+    }
+    let (status, body, retry, ms) = if transport == "ws" {
+        let mut ws = ws_connect(&e.proxy).await;
+        let body = ws_turn(&mut ws, SOL, "").await.join("");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        (
+            v["status"].as_u64().unwrap_or_default(),
+            body,
+            v["headers"]["retry-after"].clone(),
+            v["headers"]["retry-after-ms"].clone(),
+        )
+    } else {
+        let r = post_model(&e, SOL).await;
+        let header = |k: &str| json!(r.headers().get(k).and_then(|v| v.to_str().ok()));
+        let headers = (header("retry-after"), header("retry-after-ms"));
+        (
+            r.status().as_u16() as u64,
+            r.text().await.unwrap(),
+            headers.0,
+            headers.1,
+        )
+    };
+    let cooled = e.router.model_cooling_until(&"a".into(), SOL).is_some();
+    assert_eq!((status, cooled), (503, true), "{body}");
+    assert!(body.contains("server_is_overloaded"), "{body}");
+    let secs: u64 = retry.as_str().unwrap().parse().unwrap();
+    assert!((118..=120).contains(&secs));
+    assert_eq!(ms, (secs * 1000).to_string());
+    let cooldown = &e.router.model_cooldowns(&"a".into())[0];
+    assert_eq!(cooldown.reason, CooldownReason::ModelUnsupported);
+    assert!((43_190_000..=43_200_000).contains(&(cooldown.until_ms - ciallopa_usage::now_ms())));
+    let row = &wait_records(&e.proxy, 1).await[0];
+    assert_eq!(row["status"], 503, "{row}");
+    assert_eq!(row["error"], "all_cooling", "{row}");
+    assert_eq!(row["err_source"], "local", "{row}");
+    let detail = record_detail(&e, row).await;
+    assert!(
+        detail["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["account"] == "a"
+                && a["code"] == "model_not_found"
+                && a["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("model_not_in_accessible_catalog"))),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn http_cooling_supporter() {
+    cooling_supporter("http").await;
+}
+#[tokio::test]
+async fn sse_cooling_supporter() {
+    cooling_supporter("sse").await;
+}
+#[tokio::test]
+async fn ws_cooling_supporter() {
+    cooling_supporter("ws").await;
+}
+
+#[tokio::test]
+async fn mixed_model_rejections_never_confirm_a_typo() {
+    let e = env_with(vec![acct("a", None), acct("b", None)], false).await;
+    {
+        let mut g = e.rules.lock().unwrap();
+        g.deny.insert(("*".into(), TYPO.into()));
+        g.sse_accounts.insert("b".into());
+    }
+    let r = post_model(&e, TYPO).await;
+    assert!(r.text().await.unwrap().contains("model_not_found"));
+    assert_eq!(e.hits("http").len(), 2);
+    assert_eq!(e.router.model_cooling_until(&"a".into(), TYPO), None);
+}
+
+#[tokio::test]
+async fn mixed_model_rejections_share_three_switches_and_commit_only_on_output() {
+    for typo in [false, true] {
+        let e = env_with(
+            ["a", "b", "c", "d", "e"].map(|id| acct(id, None)).into(),
+            false,
+        )
+        .await;
+        {
+            let mut rules = e.rules.lock().unwrap();
+            for id in ["a", "b", "c", "d", "e"] {
+                if typo || id < "d" {
+                    rules.deny.insert((id.into(), SOL.into()));
+                }
+            }
+            rules.sse_accounts.extend(["b".into(), "d".into()]);
+        }
+        let body = post_model(&e, SOL).await.text().await.unwrap();
+        assert_eq!(e.hits("http").len(), 4, "{body}");
+        assert!(
+            body.contains(if typo { "model_not_found" } else { "ok-d" }),
+            "{body}"
+        );
+        for id in ["a", "b", "c"] {
+            assert_eq!(
+                e.router.model_cooling_until(&id.into(), SOL).is_some(),
+                !typo
+            );
+        }
+        assert_eq!(e.router.is_known_supporter(&"d".into(), SOL), !typo);
+    }
+}
+
+#[tokio::test]
+async fn incremental_cooling_refuses_only_this_turn_without_a_usable_supporter() {
+    let e = env_with(vec![acct("a", None), acct("b", None)], false).await;
+    let mut ws = ws_connect(&e.proxy).await;
+    assert!(ws_turn(&mut ws, SOL, "").await.join("").contains("ok-a"));
+    e.router.report(
+        &RouteRequest {
+            model: SOL.into(),
+            ..Default::default()
+        },
+        &"a".into(),
+        &Outcome::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+            usage_limit: false,
+            quota: None,
+        },
+    );
+    let answer = ws_turn(&mut ws, SOL, r#","previous_response_id":"r-a""#).await;
+    let frame: Value = serde_json::from_str(&answer[0]).unwrap();
+    assert_eq!(frame["status"], 503);
+    assert_eq!(frame["headers"]["retry-after"], "120");
+    assert_eq!(e.hits("ws-turn").len(), 1);
+    assert!(ws_turn(&mut ws, ASTRA, "").await.join("").contains("ok-a"));
+}
+
+#[tokio::test]
+async fn ordinary_sse_errors_do_not_prove_support_or_commit_a_deferred_rejection() {
+    let e = env_with(vec![acct("a", None), acct("b", None)], false).await;
+    for ty in ["error", "response.failed"] {
+        {
+            let mut rules = e.rules.lock().unwrap();
+            rules.deny.insert(("a".into(), SOL.into()));
+            rules.terminal = Some(ty);
+        }
+        let body = post_model(&e, SOL).await.text().await.unwrap();
+        assert!(body.contains("bad_input"), "{body}");
+        assert!(!e.router.is_known_supporter(&"b".into(), SOL));
+        assert_eq!(e.router.model_cooling_until(&"a".into(), SOL), None);
+    }
+}
+
+const OVERLOAD: &str = r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#;
+
+#[tokio::test]
+async fn json_success_confirms_deferred_rejection() {
+    let e = env_with(vec![acct("a", Some("plus")), acct("b", Some("pro"))], false).await;
+    e.rules
+        .lock()
+        .unwrap()
+        .deny
+        .insert(("a".into(), SOL.into()));
+    let r = http_client()
+        .post(format!("http://{}/v1/responses", e.proxy))
+        .bearer_auth(KEY)
+        .json(&json!({"model": SOL, "stream": false, "input": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["id"], "r-b");
+    assert!(e.router.model_cooling_until(&"a".into(), SOL).is_some());
+}
+
+#[tokio::test]
+async fn excluded_supporter_confirms_rejection_after_prelude_overload() {
+    for transport in ["sse", "ws", "http"] {
+        let e = env_with(vec![acct("a", Some("pro")), acct("b", Some("plus"))], true).await;
+        e.router.content_ok(&"a".into(), SOL);
+        {
+            let mut rules = e.rules.lock().unwrap();
+            rules.overload = Some("a".into());
+            rules.deny.insert(("b".into(), SOL.into()));
+            if transport == "sse" {
+                rules.sse_accounts.insert("b".into());
+            }
+        }
+        let (status, body) = if transport == "ws" {
+            let mut ws = ws_connect(&e.proxy).await;
+            let body = ws_turn(&mut ws, SOL, "").await.join("");
+            (
+                serde_json::from_str::<Value>(&body).unwrap()["status"].clone(),
+                body,
+            )
+        } else {
+            let r = post_model(&e, SOL).await;
+            (json!(r.status().as_u16()), r.text().await.unwrap())
+        };
+        assert_eq!(status, 503, "{transport}: {body}");
+        assert!(body.contains("server_is_overloaded"), "{body}");
+        assert!(e.router.model_cooling_until(&"a".into(), SOL).is_none());
+        let cooldown = &e.router.model_cooldowns(&"b".into())[0];
+        assert_eq!(cooldown.reason, CooldownReason::ModelUnsupported);
+        assert!((43_190_000..=43_200_000).contains(&(cooldown.until_ms - ciallopa_usage::now_ms())));
+        let row = &wait_records(&e.proxy, 1).await[0];
+        assert_eq!(row["error"], "server_is_overloaded", "{row}");
+        let detail = record_detail(&e, row).await;
+        let attempts = detail["attempts"].as_array().unwrap();
+        assert!(
+            attempts
+                .iter()
+                .any(|a| a["account"] == "a" && a["code"] == "server_is_overloaded"),
+            "{detail}"
+        );
+        assert!(
+            attempts
+                .iter()
+                .any(|a| a["account"] == "b" && a["code"] == "model_not_found"),
+            "{detail}"
         );
     }
 }

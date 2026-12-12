@@ -1,7 +1,9 @@
 use super::connect::{connect, TurnStateOrigin};
 use super::frames::{busy_frame, error_event, stamp_error_frame, to_up, Head, Message};
 use super::Ctx;
-use crate::attempt::{quota_plan, Next, OverloadPlan, Policy, MAX_MODEL_UNSUPPORTED_SWITCHES};
+use crate::attempt::{
+    quota_plan, Cooling, Next, OverloadPlan, Policy, MAX_MODEL_UNSUPPORTED_SWITCHES,
+};
 use crate::budget::PreparationBudget;
 #[cfg(test)]
 use crate::classify::classify_observed;
@@ -10,7 +12,7 @@ use crate::timing;
 use crate::usage::{endpoint_of, start_attempt, Created, End, StreamObservation, Tracker};
 use crate::ws_upgrade::DownWs;
 use crate::AppState;
-use ciallopa_core::{AccountId, Outcome, RouteRequest};
+use ciallopa_core::{Account, AccountId, Outcome, RouteError, RouteRequest};
 use ciallopa_routing::parse_quota_event_headers;
 use ciallopa_upstream::drain::{Phase, CUT_FLUSH_MAX};
 use ciallopa_upstream::ws::send_message;
@@ -181,6 +183,7 @@ struct Turn {
     model_unsupported_switches: usize,
     deferred_model_unsupported: Vec<(AccountId, Option<Duration>)>,
     overload_waited: bool,
+    overload_reported: bool,
     progress: StreamObservation,
     phase: TurnPhase,
 }
@@ -478,12 +481,13 @@ impl Session {
             &mut self.route
         };
         let (hold, wait) = match why {
-            Redial::AccountUnavailable
-            | Redial::ModelCooldown
-            | Redial::QuotaFull
-            | Redial::KeyShare => (crate::attempt::WS_HOLD_MAX, None),
+            Redial::AccountUnavailable | Redial::QuotaFull | Redial::KeyShare => {
+                (crate::attempt::WS_HOLD_MAX, None)
+            }
             Redial::Overload { wait, .. } => (Duration::MAX, wait),
-            Redial::ModelUnsupported { .. } | Redial::Quota { .. } => (Duration::MAX, None),
+            Redial::ModelCooldown | Redial::ModelUnsupported { .. } | Redial::Quota { .. } => {
+                (Duration::MAX, None)
+            }
         };
         let (ws, headers, account, gen) = turn
             .budget
@@ -545,12 +549,10 @@ impl Session {
         request: tungstenite::Utf8Bytes,
         why: Redial<'_>,
     ) -> Result<(), RedialFailed> {
-        let overload = matches!(why, Redial::Overload { .. });
         self.redial(why).await?;
-        if overload {
-            self.st.router.note_attempt(&self.up.account);
-        }
+        self.st.router.note_attempt(&self.up.account);
         let turn = self.state.turn_mut().expect("replay needs a running turn");
+        turn.overload_reported = false;
         turn.held();
         start_attempt(&mut self.route, turn.tracker.as_mut());
         let result = write_replay(
@@ -601,6 +603,42 @@ impl Session {
         }
     }
 
+    // Incremental input cannot move to another account. Only close for a full
+    // replay when a known supporter can take it now.
+    fn incremental_cooling(&self, accounts: &[Account]) -> Option<axum::response::Response> {
+        let router = &self.st.router;
+        if router.has_usable_supporter(&self.route, &self.up.account, accounts) {
+            return None;
+        }
+        let mut route = self.route.clone();
+        route.exclude.extend(
+            accounts
+                .iter()
+                .filter(|a| {
+                    a.id != self.up.account && !router.is_known_supporter(&a.id, &self.route.model)
+                })
+                .map(|a| a.id.clone()),
+        );
+        let Err(RouteError::AllCoolingDown {
+            retry_after,
+            quota,
+            reason,
+        }) = router.select(&route, accounts)
+        else {
+            return None;
+        };
+        Some(
+            Cooling::decide(
+                timing::Timing::capture(&self.st.config.load()).cooldown_wait,
+                retry_after,
+                reason,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .respond(&self.st, retry_after, quota),
+        )
+    }
+
     async fn admit_turn(&mut self, create: bool) -> Result<(), Flow> {
         let replayable = self.state.turn().and_then(Turn::request).is_some();
         let accounts = self.st.accounts.accounts();
@@ -625,6 +663,11 @@ impl Session {
             && !self.route.model.is_empty()
             && router.model_cooling_until(id, &self.route.model).is_some()
         {
+            if !replayable {
+                if let Some(response) = self.incremental_cooling(&accounts) {
+                    return Err(self.refuse_turn(response).await);
+                }
+            }
             (
                 Redial::ModelCooldown,
                 "model_cooldown",
@@ -653,6 +696,22 @@ impl Session {
             Err(RedialFailed::Refused(response)) => Err(self.refuse_turn(response).await),
             Err(failure) => Err(self.replay_failed(failure, code, reason)),
         }
+    }
+
+    async fn refuse_model(
+        &mut self,
+        code: &str,
+        message: &Message,
+        response: axum::response::Response,
+    ) -> Flow {
+        if let Some(tracker) = self.state.turn_mut().and_then(|t| t.tracker.as_mut()) {
+            tracker.stream_refusal(
+                &self.up.account,
+                code,
+                message.to_text().unwrap_or_default().as_bytes(),
+            );
+        }
+        self.refuse_turn(response).await
     }
 
     async fn refuse_turn(&mut self, response: axum::response::Response) -> Flow {
@@ -801,6 +860,7 @@ impl Session {
                     model_unsupported_switches: 0,
                     deferred_model_unsupported: Vec::new(),
                     overload_waited: false,
+                    overload_reported: false,
                     progress: StreamObservation::new(),
                     phase: TurnPhase::Prelude {
                         request,
@@ -989,7 +1049,11 @@ impl Session {
         if matches!(class, Class::SoftError) {
             tracing::warn!(account = %ciallopa_core::a(&self.up.account), record_id = self.tracker().map(Tracker::record_id), "upstream websocket error frame without status; forwarded, turn continues");
         }
-        if let Class::Terminal(Terminal::Overloaded(code)) = class {
+        if let (Class::Terminal(Terminal::Overloaded(code)), Some(turn)) = (
+            class,
+            self.state.turn_mut().filter(|t| !t.overload_reported),
+        ) {
+            turn.overload_reported = true;
             let accounts = self.st.accounts.accounts();
             let others =
                 crate::attempt::others_usable(&self.st, &accounts, &self.route, &self.up.account);
@@ -1003,6 +1067,8 @@ impl Session {
                 &self.up.account,
                 &crate::attempt::overload_outcome(
                     &self.st,
+                    &self.route,
+                    &self.up.account,
                     others,
                     ciallopa_upstream::retry::retry_after(&advice),
                 ),
@@ -1080,7 +1146,12 @@ impl Session {
                 self.state.turn().map(|t| &t.phase),
                 Some(TurnPhase::Prelude { .. })
             );
-            if in_prelude && others {
+            let confirmed = in_prelude
+                && self
+                    .st
+                    .router
+                    .has_eligible_supporter(&self.route, &self.up.account, &accounts);
+            if in_prelude && (confirmed || others) {
                 let advice = classified
                     .as_ref()
                     .map(|c| c.frame_headers())
@@ -1089,13 +1160,20 @@ impl Session {
                     &advice,
                     std::time::SystemTime::now(),
                 );
+                if confirmed {
+                    self.st.router.report(
+                        &self.route,
+                        &self.up.account,
+                        &Outcome::ModelUnsupported { retry_after },
+                    );
+                }
                 let replay_req = self.state.turn_mut().and_then(|turn| {
-                    if turn.model_unsupported_switches >= MAX_MODEL_UNSUPPORTED_SWITCHES {
-                        return None;
-                    }
                     let req = turn.request()?;
-                    turn.model_unsupported_switches += 1;
-                    if !self.route.model.is_empty() {
+                    if !confirmed {
+                        if turn.model_unsupported_switches >= MAX_MODEL_UNSUPPORTED_SWITCHES {
+                            return None;
+                        }
+                        turn.model_unsupported_switches += 1;
                         turn.deferred_model_unsupported
                             .push((self.up.account.clone(), retry_after));
                     }
@@ -1108,6 +1186,9 @@ impl Session {
                         .await
                     {
                         Ok(()) => Flow::Continue,
+                        Err(RedialFailed::Refused(response)) if confirmed => {
+                            self.refuse_model(code, &message, response).await
+                        }
                         Err(failure) => self.replay_failed(
                             failure,
                             code,
@@ -1116,6 +1197,11 @@ impl Session {
                     };
                 }
                 if self.state.turn().and_then(Turn::request).is_none() {
+                    if confirmed {
+                        if let Some(response) = self.incremental_cooling(&accounts) {
+                            return self.refuse_model(code, &message, response).await;
+                        }
+                    }
                     self.fail(
                         code.clone(),
                         crate::errors::SRC_STREAM,
@@ -1128,8 +1214,13 @@ impl Session {
         if matches!(
             class,
             Class::Output | Class::Terminal(Terminal::Completed | Terminal::Incomplete)
-        ) && !self.route.model.is_empty()
-        {
+        ) && matches!(
+            self.state.turn().map(|t| &t.phase),
+            Some(TurnPhase::Prelude { .. })
+        ) {
+            self.st
+                .router
+                .content_ok(&self.up.account, &self.route.model);
             let deferred = self
                 .state
                 .turn_mut()
@@ -1147,17 +1238,6 @@ impl Session {
             class,
             Class::Preamble | Class::Created | Class::RateLimits(_) | Class::SoftError
         ) && !done;
-        let content = matches!(
-            class,
-            Class::Output
-                | Class::Terminal(
-                    Terminal::Completed
-                        | Terminal::Incomplete
-                        | Terminal::Failed
-                        | Terminal::Error
-                        | Terminal::ModelUnsupported(_)
-                )
-        );
         let encrypted = matches!(class, Class::Terminal(Terminal::Encrypted(_)));
         if let (Some(turn), Some(classified), Message::Text(text)) =
             (self.state.turn_mut(), classified.as_mut(), &message)
@@ -1193,15 +1273,6 @@ impl Session {
                 }
                 return Flow::Continue;
             }
-        }
-        if content
-            && !done
-            && matches!(
-                self.state.turn().map(|t| &t.phase),
-                Some(TurnPhase::Prelude { .. })
-            )
-        {
-            self.st.router.content_ok(&self.up.account);
         }
         if let Flow::Close(reason) = self.flush_held(true).await {
             return Flow::Close(reason);

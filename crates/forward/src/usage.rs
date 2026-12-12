@@ -499,8 +499,25 @@ impl Tracker {
         a.code = Some(code.to_string());
         a.action = action.into();
         chain.push(a);
-        // Upstream observation describes the final attempt only.
         self.reset_upstream_obs();
+    }
+
+    /// A local cooldown ended the turn before a replacement could be dialed.
+    /// Keep the actual rejection as the last attempt, without inventing a replay.
+    pub(crate) fn stream_refusal(&mut self, account: &AccountId, code: &str, frame: &[u8]) {
+        let mut chain = self
+            .replays
+            .take()
+            .unwrap_or_else(|| crate::errors::Attempts {
+                start: self.start,
+                ..Default::default()
+            });
+        let mut a = crate::errors::attempt(account, "stream");
+        a.code = Some(code.to_owned());
+        a.body = crate::errors::body_snippet(frame);
+        a.action = crate::attempt::Next::Stop.into();
+        chain.push(a);
+        self.attempts(&chain);
     }
 
     fn reset_upstream_obs(&mut self) {

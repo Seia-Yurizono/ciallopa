@@ -375,7 +375,7 @@ pub(crate) fn quota_exhausted(retry: Duration, all: bool) -> Response {
     r
 }
 
-/// Advise retry only when the first recovery fits the client wait bound.
+/// Capacity cooldowns can outlast the local hold budget.
 pub(crate) fn all_cooling(
     recovers_in: Duration,
     wait_secs: u64,
@@ -403,20 +403,32 @@ pub(crate) fn all_cooling(
 pub(crate) const MAX_CLIENT_RETRY_AFTER: u64 = 20;
 
 /// On 429/5xx keep bounded positive retry advice; synchronize seconds and milliseconds.
-pub(crate) async fn clamp_retry_after(mut r: Response) -> Response {
+pub(crate) fn clamp_retry_after(mut r: Response, overload_max: u64) -> Response {
     let s = r.status().as_u16();
     if s == 429 || s >= 500 {
+        let capacity = s == 503
+            && r.extensions().get::<ErrMeta>().is_some_and(|meta| {
+                matches!(
+                    meta.code.as_str(),
+                    "all_cooling" | "server_is_overloaded" | "policy_capacity_unavailable"
+                )
+            });
+        let max = if capacity {
+            overload_max.max(600)
+        } else {
+            MAX_CLIENT_RETRY_AFTER
+        };
         let h = r.headers_mut();
         let secs = h
             .get(http::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|n| (1..=MAX_CLIENT_RETRY_AFTER).contains(n));
+            .filter(|n| (1..=max).contains(n));
         let ms = h
             .get(&RETRY_AFTER_MS)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|m| m.is_finite() && *m > 0.0 && *m <= (MAX_CLIENT_RETRY_AFTER * 1000) as f64)
+            .filter(|m| m.is_finite() && *m > 0.0 && *m <= max.saturating_mul(1000) as f64)
             .map(|m| m.ceil() as u64);
         h.remove(http::header::RETRY_AFTER);
         h.remove(&RETRY_AFTER_MS);
@@ -633,38 +645,8 @@ mod tests {
             Some("image_failed")
         );
     }
-    #[tokio::test]
-    async fn retry_after_clamped_on_429_and_5xx() {
-        let mk = |st: u16, ra: &str| {
-            let mut r = Response::new(axum::body::Body::empty());
-            *r.status_mut() = StatusCode::from_u16(st).unwrap();
-            r.headers_mut().insert(
-                http::header::RETRY_AFTER,
-                HeaderValue::from_str(ra).unwrap(),
-            );
-            r
-        };
-        let ra = |r: &Response| {
-            r.headers()
-                .get(http::header::RETRY_AFTER)
-                .map(|v| v.to_str().unwrap().to_string())
-        };
-        for (st, v, keep) in [
-            (503, "5", true),
-            (429, "20", true),
-            (503, "21", false),
-            (500, "3600", false),
-            (429, "0", false),
-            (502, "Wed, 21 Oct 2026 07:28:00 GMT", false),
-            (200, "3600", true),
-            (400, "0", true),
-        ] {
-            let r = clamp_retry_after(mk(st, v)).await;
-            assert_eq!(ra(&r).is_some(), keep, "{st} {v}");
-        }
-    }
-    #[tokio::test]
-    async fn retry_after_ms_matches_the_kept_retry_after() {
+    #[test]
+    fn retry_after_headers_follow_status_and_capacity_limits() {
         let mk = |st: u16, ra: Option<&str>, ms: Option<&str>| {
             let mut r = Response::new(axum::body::Body::empty());
             *r.status_mut() = StatusCode::from_u16(st).unwrap();
@@ -692,6 +674,11 @@ mod tests {
             (429, None, Some("1500"), (s("2"), s("1500"))),
             (503, None, Some("250.4"), (s("1"), s("251"))),
             (503, None, Some("20000"), (s("20"), s("20000"))),
+            (429, Some("20"), None, (s("20"), s("20000"))),
+            (503, Some("21"), None, (None, None)),
+            (500, Some("3600"), None, (None, None)),
+            (429, Some("0"), None, (None, None)),
+            (400, Some("0"), None, (s("0"), None)),
             // Out of bound or invalid: both dropped.
             (503, Some("3600"), Some("3600000"), (None, None)),
             (503, None, Some("20001"), (None, None)),
@@ -707,8 +694,30 @@ mod tests {
             (200, Some("3600"), None, (s("3600"), None)),
             (400, None, Some("0"), (None, s("0"))),
         ] {
-            let r = clamp_retry_after(mk(st, ra, ms)).await;
+            let r = clamp_retry_after(mk(st, ra, ms), 600);
             assert_eq!(get(&r), want, "{st} {ra:?} {ms:?}");
+        }
+        for (status, code, secs, max, keep) in [
+            (503, "all_cooling", 120, 60, true),
+            (503, "server_is_overloaded", 600, 60, true),
+            (503, "policy_capacity_unavailable", 601, 600, false),
+            (503, "policy_capacity_unavailable", 900, 900, true),
+            (429, "server_is_overloaded", 120, 600, false),
+            (500, "server_is_overloaded", 120, 600, false),
+            (503, "gateway_busy", 120, 600, false),
+        ] {
+            let r = local(
+                StatusCode::from_u16(status).unwrap(),
+                SRC_LOCAL,
+                code,
+                Some(Duration::from_secs(secs)),
+            );
+            let expected = if keep {
+                (Some(secs.to_string()), Some((secs * 1000).to_string()))
+            } else {
+                (None, None)
+            };
+            assert_eq!(get(&clamp_retry_after(r, max)), expected, "{status} {code}");
         }
     }
     #[test]

@@ -274,6 +274,35 @@ async fn http_overload_switches_to_an_account_cooling_only_for_another_model() {
     assert_eq!(e.accounts("http"), ["a", "b"]);
 }
 
+#[tokio::test]
+async fn known_model_needs_a_second_proven_supporter_to_cool() {
+    let e = env(
+        &["a", "b"],
+        "strategy = \"fill-first\"\n[upstream_opts]\noverload_streak = 1\n",
+    )
+    .await;
+    let mut ws = connect(&e, &[]).await;
+    // A real completed turn proves a. The first switch proves b too.
+    assert!(turn(&mut ws, "", "").await.last().unwrap().contains("r-a"));
+    assert!(turn(&mut ws, "over@a", "")
+        .await
+        .last()
+        .unwrap()
+        .contains("r-b"));
+    assert_eq!(e.router.model_cooling_until(&"a".into(), MODEL), None);
+    assert!(turn(&mut ws, "over@b", "")
+        .await
+        .last()
+        .unwrap()
+        .contains("r-a"));
+    assert_eq!(
+        e.router.model_cooldowns(&"b".into())[0].reason,
+        CooldownReason::Overloaded
+    );
+    assert_eq!(e.router.cooling_until(&"b".into()), None);
+    assert_eq!(e.accounts("turn"), ["a", "a", "b", "b", "a"]);
+}
+
 /// Turn 1 leaves `a` (overloaded) for `b`; turn 2 hits a hard quota on `b` before output.
 #[tokio::test]
 async fn ws_later_turn_may_return_to_an_account_left_in_an_earlier_turn() {
@@ -286,6 +315,8 @@ async fn ws_later_turn_may_return_to_an_account_left_in_an_earlier_turn() {
     assert!(second.last().unwrap().contains("r-a"), "{second:?}");
     assert_eq!(e.accounts("turn"), ["a", "b", "b", "a"]);
     assert_eq!(e.accounts("handshake"), ["a", "b", "a"]);
+    assert_eq!(e.router.overload_stats(&"a".into()), (2, 1));
+    assert_eq!(e.router.overload_stats(&"b".into()), (2, 0));
 }
 
 #[tokio::test]

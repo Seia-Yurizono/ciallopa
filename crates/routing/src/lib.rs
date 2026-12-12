@@ -185,6 +185,9 @@ struct AccountState {
     observed_models: Option<HashSet<String>>,
     server_streak: u32,
     overload: OverloadState,
+    // Success headers clear health, but only real content resets overload backoff.
+    model_overloads: HashMap<String, OverloadState>,
+    supported_models: HashSet<String>,
     /// (hour index, attempts, overloaded), last 24 h (memory only).
     stats: [(u64, u64, u64); 24],
     cooled_at: Option<SystemTime>,
@@ -202,6 +205,7 @@ impl AccountState {
         }
         self.observed_plan = Some(plan);
         self.observed_models = None;
+        self.supported_models.clear();
         if upgraded {
             self.models
                 .retain(|_, h| !matches!(h.failure(), Some(Failure::ModelUnsupported)));
@@ -297,6 +301,8 @@ impl AccountState {
         let live = self.cooldowns().any(|s| s.live_until(now).is_some());
         self.health = Health::Healthy;
         self.models.clear();
+        self.model_overloads.clear();
+        self.supported_models.clear();
         self.server_streak = 0;
         self.overload = OverloadState::default();
         self.cooled_at = None;
@@ -331,6 +337,16 @@ impl State {
             self.last_models.clear();
         }
         self.last_models.insert(label.clone(), model.to_owned());
+    }
+
+    fn supports(&self, id: &AccountId, model: &str, now: SystemTime) -> bool {
+        self.accounts.get(id).is_some_and(|a| {
+            (a.supported_models.contains(model)
+                || a.observed_models
+                    .as_ref()
+                    .is_some_and(|m| m.contains(model)))
+                && !self.unsupported(id, model, now)
+        })
     }
 
     fn unsupported(&self, id: &AccountId, model: &str, now: SystemTime) -> bool {
@@ -485,14 +501,15 @@ impl CpaRouter {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `select` could pick another of `accounts` than `current` for `req` now and it
+    /// Whether another account meets the request eligibility rules and
     /// passes `extra`. Read-only: no cooldown expiry, binding or rotation change.
     fn any_other(
         &self,
         req: &RouteRequest,
         current: &AccountId,
         accounts: &[Account],
-        extra: impl Fn(&State, &AccountId, SystemTime) -> bool,
+        exclude: &[AccountId],
+        extra: impl Fn(&State, &AccountId, &str, SystemTime) -> bool,
     ) -> bool {
         let now = (self.clock)();
         let model = canonical_model_key(&req.model);
@@ -500,10 +517,9 @@ impl CpaRouter {
         let st = self.lock();
         accounts.iter().any(|a| {
             a.id != *current
-                && eligible(a, &req.exclude, weighted)
+                && eligible(a, exclude, weighted)
                 && !share_exhausted(&st, req, &a.id, now)
-                && blocked(&st, &a.id, &model, now).is_none()
-                && extra(&st, &a.id, now)
+                && extra(&st, &a.id, &model, now)
         })
     }
 
@@ -626,13 +642,17 @@ fn share_exhausted(st: &State, req: &RouteRequest, id: &str, now: SystemTime) ->
 }
 
 /// Error kind of the state that blocks the account the longest.
-fn blocked_kind(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Option<ErrKind> {
+fn blocking_failure(
+    st: &State,
+    id: &AccountId,
+    model: &str,
+    now: SystemTime,
+) -> Option<(SystemTime, ErrKind)> {
     let a = st.accounts.get(id)?;
     std::iter::once(&a.health)
         .chain(a.models.get(model))
         .filter_map(|s| Some((s.live_until(now)?, s.failure()?.kind())))
         .max_by_key(|(t, _)| *t)
-        .map(|(_, k)| k)
 }
 
 /// Last observed used fraction of the account's fullest live window (0 = unknown).
@@ -641,11 +661,7 @@ fn used(st: &State, id: &str, now: SystemTime) -> f64 {
 }
 
 fn blocked(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Option<SystemTime> {
-    let a = st.accounts.get(id)?;
-    std::iter::once(&a.health)
-        .chain(a.models.get(model))
-        .filter_map(|s| s.live_until(now))
-        .max()
+    blocking_failure(st, id, model, now).map(|(until, _)| until)
 }
 
 /// Expired auth/payment failures still prevent preserving an unavailable binding.
@@ -734,13 +750,55 @@ impl Router for CpaRouter {
         cooldowns
     }
     fn usable_other(&self, req: &RouteRequest, current: &AccountId, accounts: &[Account]) -> bool {
-        self.any_other(req, current, accounts, |_, _, _| true)
+        self.any_other(
+            req,
+            current,
+            accounts,
+            &req.exclude,
+            |st, id, model, now| blocked(st, id, model, now).is_none(),
+        )
+    }
+    fn is_known_supporter(&self, id: &AccountId, model: &str) -> bool {
+        self.lock()
+            .supports(id, &canonical_model_key(model), (self.clock)())
+    }
+    fn has_eligible_supporter(
+        &self,
+        req: &RouteRequest,
+        current: &AccountId,
+        accounts: &[Account],
+    ) -> bool {
+        // A previous attempt still proves support even though it cannot be retried.
+        self.any_other(req, current, accounts, &[], State::supports)
+    }
+    fn has_usable_supporter(
+        &self,
+        req: &RouteRequest,
+        current: &AccountId,
+        accounts: &[Account],
+    ) -> bool {
+        self.any_other(
+            req,
+            current,
+            accounts,
+            &req.exclude,
+            |st, id, model, now| {
+                st.supports(id, model, now) && blocked(st, id, model, now).is_none()
+            },
+        )
     }
     fn prefer_other(&self, req: &RouteRequest, current: &AccountId, accounts: &[Account]) -> bool {
-        self.any_other(req, current, accounts, |st, id, now| {
-            used(st, current, now) >= quota::FULL_FRACTION
-                && used(st, id, now) < quota::FULL_FRACTION
-        })
+        self.any_other(
+            req,
+            current,
+            accounts,
+            &req.exclude,
+            |st, id, model, now| {
+                blocked(st, id, model, now).is_none()
+                    && used(st, current, now) >= quota::FULL_FRACTION
+                    && used(st, id, now) < quota::FULL_FRACTION
+            },
+        )
     }
     fn observe_plan(&self, id: &AccountId, plan: &str) {
         if plan.trim().is_empty() {
@@ -933,9 +991,14 @@ impl Router for CpaRouter {
             .or_default()
             .bump(now, 1, 0);
     }
-    fn content_ok(&self, id: &AccountId) {
-        if let Some(a) = self.lock().accounts.get_mut(id) {
-            a.overload = OverloadState::default();
+    fn content_ok(&self, id: &AccountId, model: &str) {
+        let model = canonical_model_key(model);
+        let mut st = self.lock();
+        let a = st.accounts.entry(id.clone()).or_default();
+        a.overload = OverloadState::default();
+        if !model.is_empty() {
+            a.model_overloads.remove(&model);
+            a.supported_models.insert(model);
         }
     }
     fn overload_stats(&self, id: &AccountId) -> (u64, u64) {
@@ -978,32 +1041,30 @@ impl Router for CpaRouter {
         if cands.len() < before && cands.iter().all(|a| st.unsupported(&a.id, &model, now)) {
             return Err(RouteError::KeyQuotaShareExhausted);
         }
-        let mut earliest: Option<(SystemTime, &AccountId)> = None;
         let available: Vec<&Account> = cands
             .iter()
             .copied()
-            .filter(|a| match blocked(&st, &a.id, &model, now) {
-                Some(t) => {
-                    if earliest.is_none_or(|(e, _)| t < e) {
-                        earliest = Some((t, &a.id));
-                    }
-                    false
-                }
-                None => true,
-            })
+            .filter(|a| blocked(&st, &a.id, &model, now).is_none())
             .collect();
         if available.is_empty() {
-            let retry_after = earliest
-                .and_then(|(e, _)| e.duration_since(now).ok())
-                .unwrap_or_default();
-            let is_quota =
-                |id: &AccountId| blocked_kind(&st, id, &model, now) == Some(ErrKind::UsageLimit);
-            let quota = cands.iter().all(|a| is_quota(&a.id));
-            let earliest_quota = earliest.is_some_and(|(_, id)| is_quota(id));
+            // An incompatible account cannot restore service when its negative cache expires.
+            if cands.iter().any(|a| !st.unsupported(&a.id, &model, now)) {
+                cands.retain(|a| !st.unsupported(&a.id, &model, now));
+            }
+            let mut quota = true;
+            let (until, reason) = cands
+                .iter()
+                .filter_map(|a| {
+                    let (until, reason) = blocking_failure(&st, &a.id, &model, now)?;
+                    quota &= reason == ErrKind::UsageLimit;
+                    Some((until, reason))
+                })
+                .min_by_key(|(until, _)| *until)
+                .expect("all remaining candidates are cooling");
             return Err(RouteError::AllCoolingDown {
-                retry_after,
+                retry_after: until.duration_since(now).unwrap_or_default(),
                 quota,
-                earliest_quota,
+                reason,
             });
         }
 
@@ -1019,8 +1080,7 @@ impl Router for CpaRouter {
             let filtered: Vec<&Account>;
             let mut pool = available.as_slice();
             let supported: Vec<_> = if model.is_empty() {
-                // A handshake has no model yet. Only confirmed incompatibility
-                // is a reason to prefer a different account for the hinted model.
+                // Soft hint only: retain the whole pool if the hinted model is blocked everywhere.
                 if let Some(hint) = req
                     .client_key_label
                     .as_ref()
@@ -1028,7 +1088,7 @@ impl Router for CpaRouter {
                 {
                     pool.iter()
                         .copied()
-                        .filter(|a| !st.unsupported(&a.id, hint, now))
+                        .filter(|a| blocked(st, &a.id, hint, now).is_none())
                         .collect()
                 } else {
                     Vec::new()
@@ -1296,7 +1356,11 @@ impl Router for CpaRouter {
                 retry_after,
             } => {
                 a.bump(now, 0, 1);
-                let e = &mut a.overload;
+                let e = if model.is_empty() {
+                    &mut a.overload
+                } else {
+                    a.model_overloads.entry(model.clone()).or_default()
+                };
                 e.streak = e.streak.saturating_add(1);
                 if !*cool || *streak == 0 || base.is_zero() || e.streak < *streak {
                     return;
@@ -1307,7 +1371,12 @@ impl Router for CpaRouter {
                     .min((*max).max(*base));
                 e.streak = 0;
                 e.level = e.level.saturating_add(1).min(16);
-                a.health.merge_longer(now, now + d, Failure::Overloaded);
+                let health = if model.is_empty() {
+                    &mut a.health
+                } else {
+                    a.models.entry(model).or_default()
+                };
+                health.merge_longer(now, now + d, Failure::Overloaded);
                 Some(ErrKind::Overloaded)
             }
             Outcome::ServerError { cooldown, .. } => {

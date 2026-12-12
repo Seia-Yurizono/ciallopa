@@ -97,7 +97,7 @@ impl ciallopa_core::Router for Rec {
         None
     }
     fn note_attempt(&self, _: &AccountId) {}
-    fn content_ok(&self, _: &AccountId) {}
+    fn content_ok(&self, _: &AccountId, _: &str) {}
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +109,7 @@ enum Scenario {
         retry_after: Option<&'static str>,
         no_more_retry: bool,
     },
+    Capacity(&'static str),
     GrowingOverload,
     QuotaTurns,
     ServiceUnavailable,
@@ -172,8 +173,9 @@ fn frames(mock: &Mock, account: &str, request: &Value) -> Vec<Value> {
             return vec![json!({"type":"error","error":{"code":"usage_limit_reached"}})];
         }
         Scenario::ServiceUnavailable => {
-            return vec![json!({"type":"service_unavailable_error",
-                "error":{"code":"server_is_overloaded","message":"busy"}})];
+            let busy = json!({"type":"service_unavailable_error",
+                "error":{"code":"server_is_overloaded","message":"busy"}});
+            return vec![busy.clone(), busy, completed(account), overloaded()];
         }
         _ => {}
     }
@@ -200,6 +202,13 @@ async fn upstream(
             } else {
                 error_response(403, "forbidden_fixture")
             };
+        }
+        Scenario::Capacity(code) => {
+            let mut response = error_response(503, code);
+            response
+                .headers_mut()
+                .insert("retry-after", "120".parse().unwrap());
+            return response;
         }
         Scenario::Credentials => return error_response(400, "bad_request_fixture"),
         Scenario::Server {
@@ -229,18 +238,13 @@ async fn upstream(
                 match message {
                     Message::Text(text) => {
                         let request: Value = serde_json::from_str(text.as_str()).unwrap();
-                        for frame in frames(&mock, &account, &request) {
-                            if ws.send(Message::text(frame.to_string())).await.is_err() {
-                                return;
+                        for (index, frame) in
+                            frames(&mock, &account, &request).into_iter().enumerate()
+                        {
+                            if index > 0 && matches!(mock.scenario, Scenario::ServiceUnavailable) {
+                                mock.release.notified().await;
                             }
-                        }
-                        if matches!(mock.scenario, Scenario::ServiceUnavailable) {
-                            mock.release.notified().await;
-                            if ws
-                                .send(Message::text(completed(&account).to_string()))
-                                .await
-                                .is_err()
-                            {
+                            if ws.send(Message::text(frame.to_string())).await.is_err() {
                                 return;
                             }
                         }
@@ -578,6 +582,30 @@ async fn d5_http_stops_on_last_account_ws_uses_its_own_retry_budget() {
 }
 
 #[tokio::test]
+async fn only_capacity_503s_keep_long_upstream_retry_advice() {
+    for code in [
+        "server_is_overloaded",
+        "policy_capacity_unavailable",
+        "ordinary_failure",
+    ] {
+        let env = Env::new(Scenario::Capacity(code), 1, "").await;
+        let response = env.post().await;
+        assert_eq!(response.status(), 503);
+        for (header, value) in [("retry-after", "120"), ("retry-after-ms", "120000")] {
+            assert_eq!(
+                response.headers().get(header).map(|v| v.to_str().unwrap()),
+                (code != "ordinary_failure").then_some(value),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            code
+        );
+    }
+}
+
+#[tokio::test]
 async fn d4_ws_server_cooldown_honors_retry_after_like_http() {
     // Parsing/caps/status aliases live in retry_after and policy tables; this proves
     // both transports wire a Retry-After longer than the configured default through.
@@ -628,6 +656,16 @@ async fn d6_http_tries_new_accounts_ws_keeps_its_captured_overload_switch_limit(
     );
     assert_eq!(*env.mock.turns.lock().unwrap(), ["a", "b"]);
     assert_eq!(env.mock.store.count.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        env.rec
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, o)| matches!(o, Outcome::Overloaded { .. }))
+            .count(),
+        2
+    );
     ws.close(None).await.unwrap();
 }
 
@@ -676,13 +714,23 @@ async fn ws_service_unavailable_error_is_overloaded_but_does_not_end_turn() {
         1,
         "this frame must keep the running turn admitted"
     );
-    assert!(env
-        .rec
-        .0
-        .lock()
+    let reports = || {
+        env.rec
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, o)| matches!(o, Outcome::Overloaded { .. }))
+            .count()
+    };
+    let first = reports();
+    env.mock.release.notify_one();
+    assert!(next_frame(&mut ws)
+        .await
+        .to_text()
         .unwrap()
-        .iter()
-        .any(|(_, o)| matches!(o, Outcome::Overloaded { .. })));
+        .contains("service_unavailable_error"));
+    let second = reports();
     env.mock.release.notify_one();
     let frame = next_frame(&mut ws).await;
     assert_eq!(
@@ -690,6 +738,13 @@ async fn ws_service_unavailable_error_is_overloaded_but_does_not_end_turn() {
         completed("a")
     );
     assert_eq!(env.drain.inflight(), 0);
+    env.mock.release.notify_one();
+    let tail = next_frame(&mut ws).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(tail.to_text().unwrap()).unwrap(),
+        overloaded()
+    );
+    assert_eq!([first, second, reports()], [1, 1, 1]);
     let row = env.record().await;
     assert_eq!(row.error.as_deref(), Some("server_is_overloaded"));
     assert_eq!(row.input_tokens, Some(5));

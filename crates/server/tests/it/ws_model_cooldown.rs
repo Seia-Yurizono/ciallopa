@@ -176,41 +176,24 @@ async fn ws_turn_moves_off_an_account_cooling_for_its_model() {
 }
 
 #[tokio::test]
-async fn ws_turn_waits_out_a_short_model_cooldown_on_the_only_account() {
-    let (proxy, router, log, _) = env(vec!["a"]).await;
-    cool_model(&router, "a", units(2));
-    let t = Instant::now();
-    let (st, first) = ws_turn(&proxy).await;
-    assert_eq!(st, 101);
-    assert!(first.contains("response.completed"), "{first}");
-    // Like HTTP: held until the cooldown ends, then sent on the (re-dialled) account.
-    assert!(t.elapsed() >= millis(1500), "{:?}", t.elapsed());
-    assert_eq!(turns(&log, 0), ["acct-a"]);
-}
-
-/// Weighted round robin never picks a zero-weight account, so it is no alternative: the
-/// turn waits for the pinned account like with a single account.
-#[tokio::test]
-async fn ws_turn_waits_when_the_only_other_account_has_zero_weight() {
-    let acct = |id: &str, weight| Account {
-        id: id.into(),
-        email: None,
-        chatgpt_account_id: Some(format!("acct-{id}")),
-        plan_type: None,
-        priority: 0,
-        weight,
-        disabled: false,
-    };
-    let store = Store::with_accounts(vec![acct("a", 1), acct("b", 0)]);
-    let (proxy, router, log, _) =
-        env_with(store, "strategy = \"weighted-round-robin\"\n", None).await;
-    cool_model(&router, "a", units(2));
-    let t = Instant::now();
-    let (st, first) = ws_turn(&proxy).await;
-    assert_eq!(st, 101);
-    assert!(first.contains("response.completed"), "{first}");
-    assert!(t.elapsed() >= millis(1500), "{:?}", t.elapsed());
-    assert_eq!(turns(&log, 0), ["acct-a"]);
+async fn ws_turn_waits_for_the_only_eligible_account() {
+    for ids in [&["a"][..], &["a", "b"]] {
+        let store = Store::new(ids);
+        store.update(|accounts| {
+            if let Some(b) = accounts.get_mut(1) {
+                b.weight = 0;
+            }
+        });
+        let (proxy, router, log, _) =
+            env_with(store, "strategy = \"weighted-round-robin\"\n", None).await;
+        let t = Instant::now();
+        cool_model(&router, "a", units(2));
+        let (st, first) = ws_turn(&proxy).await;
+        assert_eq!(st, 101);
+        assert!(first.contains("response.completed"), "{first}");
+        assert!(t.elapsed() >= millis(1500), "{:?}", t.elapsed());
+        assert_eq!(turns(&log, 0), ["acct-a"]);
+    }
 }
 
 #[tokio::test]
@@ -270,9 +253,8 @@ async fn ws_local_error_frame_carries_the_turn_request_id() {
 #[tokio::test]
 async fn ws_incremental_turn_on_a_cooling_account_closes_for_replay() {
     let (proxy, router, log, _) = env(vec!["a", "b"]).await;
-    // Pin the next handshake to `a` and cool it for the model afterwards: the turn's
-    // previous_response_id lives on this connection only, so the client must replay.
-    cool_model(&router, "b", units(60));
+    // A different, proven supporter can take a full replay.
+    router.content_ok(&"b".into(), MODEL);
     cool_model(&router, "a", units(60));
     let (st, first) = ws_turn_with(&proxy, r#","previous_response_id":"resp_1""#).await;
     assert_eq!(st, 101);

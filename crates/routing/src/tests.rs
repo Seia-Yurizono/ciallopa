@@ -360,7 +360,7 @@ fn all_cooling_flags() {
         status: 502,
         cooldown: Some(TRANSIENT_COOLDOWN),
     };
-    for (outcomes, seconds, all_quota, earliest_quota, other_usable) in [
+    for (outcomes, seconds, all_quota, reason, other_usable) in [
         (
             [
                 vec![quota(60, true)],
@@ -371,28 +371,28 @@ fn all_cooling_flags() {
             ],
             60,
             false,
-            true,
+            ErrKind::UsageLimit,
             false,
         ),
         (
             [vec![quota(300, true)], vec![quota(300, true)]],
             300,
             true,
-            true,
+            ErrKind::UsageLimit,
             false,
         ),
         (
             [vec![quota(300, true)], vec![server; 3]],
             15,
             false,
-            false,
+            ErrKind::Transient,
             true,
         ),
         (
             [vec![quota(120, false)], vec![quota(30, false)]],
             30,
             false,
-            false,
+            ErrKind::RateLimited,
             true,
         ),
     ] {
@@ -408,7 +408,7 @@ fn all_cooling_flags() {
             Err(RouteError::AllCoolingDown {
                 retry_after: Duration::from_secs(seconds),
                 quota: all_quota,
-                earliest_quota,
+                reason,
             })
         );
         assert_eq!(r.select(&rq("other"), &accounts).is_ok(), other_usable);
@@ -417,264 +417,130 @@ fn all_cooling_flags() {
 
 // ---------------- cooldown rules ----------------
 
-struct CoolCase {
-    name: &'static str,
-    outcomes: Vec<Outcome>,
-    model_scoped: bool,
-    want: Option<Duration>,
-    reason: Option<&'static str>,
-}
-
 #[test]
 fn cooldown_table() {
-    let rl = |ra: Option<u64>, ul: bool| Outcome::RateLimited {
-        retry_after: ra.map(Duration::from_secs),
-        usage_limit: ul,
+    let secs = Duration::from_secs;
+    let rl = |hint: Option<u64>, usage_limit| Outcome::RateLimited {
+        retry_after: hint.map(secs),
+        usage_limit,
         quota: None,
     };
-    let cases = vec![
-        CoolCase {
-            name: "429 retry-after used",
-            outcomes: vec![rl(Some(300), false)],
-            model_scoped: true,
-            want: Some(Duration::from_secs(300)),
-            reason: Some("rate_limited"),
-        },
-        CoolCase {
-            name: "429 retry-after floored to 10s",
-            outcomes: vec![rl(Some(2), false)],
-            model_scoped: true,
-            want: Some(Duration::from_secs(10)),
-            reason: Some("rate_limited"),
-        },
-        CoolCase {
-            name: "429 no hint backoff starts at 1s",
-            outcomes: vec![rl(None, false)],
-            model_scoped: true,
-            want: Some(Duration::from_secs(1)),
-            reason: Some("rate_limited"),
-        },
-        CoolCase {
-            name: "429 burst in same window does not escalate",
-            outcomes: vec![rl(None, false), rl(None, false), rl(None, false)],
-            model_scoped: true,
-            want: Some(Duration::from_secs(1)),
-            reason: Some("rate_limited"),
-        },
-        CoolCase {
-            name: "usage_limit is account-wide",
-            outcomes: vec![rl(Some(3600), true)],
-            model_scoped: false,
-            want: Some(Duration::from_secs(3600)),
-            reason: Some("usage_limit"),
-        },
-        CoolCase {
-            name: "auth failed 30min account-wide",
-            outcomes: vec![Outcome::AuthFailed],
-            model_scoped: false,
-            want: Some(AUTH_COOLDOWN),
-            reason: Some("auth"),
-        },
-        CoolCase {
-            name: "404 12h",
-            outcomes: vec![Outcome::ModelUnsupported { retry_after: None }],
-            model_scoped: true,
-            want: Some(NOT_FOUND_COOLDOWN),
-            reason: Some("model_unsupported"),
-        },
-        CoolCase {
-            name: "404 retry-after",
-            outcomes: vec![Outcome::ModelUnsupported {
-                retry_after: Some(Duration::from_secs(90)),
+    let missing = |delay, hint: Option<u64>| Outcome::NotFound {
+        cooldown: secs(delay),
+        retry_after: hint.map(secs),
+    };
+    let payment = |deactivated, delay| Outcome::PaymentRequired {
+        deactivated,
+        cooldown: secs(delay),
+    };
+    let server = |status, cooldown| Outcome::ServerError { status, cooldown };
+    let transient = server(502, Some(TRANSIENT_COOLDOWN));
+    let success = Outcome::Success { quota: None };
+    let (model, account) = (true, false);
+    for (outcomes, scoped, delay, reason) in [
+        (vec![rl(Some(300), false)], model, secs(300), "rate_limited"),
+        (vec![rl(Some(2), false)], model, secs(10), "rate_limited"),
+        (vec![rl(None, false); 3], model, secs(1), "rate_limited"),
+        (
+            vec![rl(Some(3600), true)],
+            account,
+            secs(3600),
+            "usage_limit",
+        ),
+        (vec![Outcome::AuthFailed], account, AUTH_COOLDOWN, "auth"),
+        (
+            vec![Outcome::ModelUnsupported { retry_after: None }],
+            model,
+            NOT_FOUND_COOLDOWN,
+            "model_unsupported",
+        ),
+        (
+            vec![Outcome::ModelUnsupported {
+                retry_after: Some(secs(90)),
             }],
-            model_scoped: true,
-            want: Some(Duration::from_secs(90)),
-            reason: Some("model_unsupported"),
-        },
-        CoolCase {
-            name: "other 404 short, model-scoped",
-            outcomes: vec![Outcome::NotFound {
-                retry_after: None,
-                cooldown: Duration::from_secs(600),
-            }],
-            model_scoped: true,
-            want: Some(Duration::from_secs(600)),
-            reason: Some("not_found"),
-        },
-        CoolCase {
-            name: "other 404 retry-after wins",
-            outcomes: vec![Outcome::NotFound {
-                retry_after: Some(Duration::from_secs(45)),
-                cooldown: Duration::from_secs(600),
-            }],
-            model_scoped: true,
-            want: Some(Duration::from_secs(45)),
-            reason: Some("not_found"),
-        },
-        CoolCase {
-            name: "other 404 cooldown 0: not cooled",
-            outcomes: vec![Outcome::NotFound {
-                retry_after: None,
-                cooldown: Duration::ZERO,
-            }],
-            model_scoped: true,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "402 deactivated_workspace account-wide",
-            outcomes: vec![Outcome::PaymentRequired {
-                deactivated: true,
-                cooldown: Duration::from_secs(86_400),
-            }],
-            model_scoped: false,
-            want: Some(Duration::from_secs(86_400)),
-            reason: Some("workspace_deactivated"),
-        },
-        CoolCase {
-            name: "other 402 account-wide",
-            outcomes: vec![Outcome::PaymentRequired {
-                deactivated: false,
-                cooldown: Duration::from_secs(1_800),
-            }],
-            model_scoped: false,
-            want: Some(Duration::from_secs(1_800)),
-            reason: Some("payment_required"),
-        },
-        CoolCase {
-            name: "402 cooldown 0: not cooled",
-            outcomes: vec![Outcome::PaymentRequired {
-                deactivated: true,
-                cooldown: Duration::ZERO,
-            }],
-            model_scoped: false,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "cloudflare egress block: never cooled",
-            outcomes: vec![Outcome::EgressBlocked; 3],
-            model_scoped: true,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "single 5xx: no cooldown",
-            outcomes: vec![Outcome::ServerError {
-                status: 502,
-                cooldown: Some(TRANSIENT_COOLDOWN),
-            }],
-            model_scoped: true,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "3 consecutive 5xx: cooldown",
-            outcomes: vec![
-                Outcome::ServerError {
-                    status: 502,
-                    cooldown: Some(Duration::from_secs(15)),
-                };
-                3
-            ],
-            model_scoped: true,
-            want: Some(TRANSIENT_COOLDOWN),
-            reason: Some("transient"),
-        },
-        CoolCase {
-            name: "5xx cooldown capped at 60s",
-            outcomes: vec![
-                Outcome::ServerError {
-                    status: 503,
-                    cooldown: Some(Duration::from_secs(600)),
-                };
-                3
-            ],
-            model_scoped: true,
-            want: Some(TRANSIENT_COOLDOWN_MAX),
-            reason: Some("transient"),
-        },
-        CoolCase {
-            name: "last usable account never cooled on 5xx",
-            outcomes: vec![
-                Outcome::ServerError {
-                    status: 500,
-                    cooldown: None,
-                };
-                5
-            ],
-            model_scoped: true,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "success resets the 5xx streak",
-            outcomes: vec![
-                Outcome::ServerError {
-                    status: 500,
-                    cooldown: Some(Duration::from_secs(15)),
-                },
-                Outcome::ServerError {
-                    status: 500,
-                    cooldown: Some(Duration::from_secs(15)),
-                },
-                Outcome::Success { quota: None },
-                Outcome::ServerError {
-                    status: 500,
-                    cooldown: Some(Duration::from_secs(15)),
-                },
-            ],
-            model_scoped: true,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "transport error no cooldown",
-            outcomes: vec![Outcome::Transport],
-            model_scoped: true,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "client error no cooldown",
-            outcomes: vec![Outcome::ClientError { status: 400 }],
-            model_scoped: true,
-            want: None,
-            reason: None,
-        },
-        CoolCase {
-            name: "success clears",
-            outcomes: vec![rl(Some(300), true), Outcome::Success { quota: None }],
-            model_scoped: false,
-            want: None,
-            reason: None,
-        },
-    ];
-    for c in cases {
+            model,
+            secs(90),
+            "model_unsupported",
+        ),
+        (vec![missing(600, None)], model, secs(600), "not_found"),
+        (vec![missing(600, Some(45))], model, secs(45), "not_found"),
+        (
+            vec![payment(true, 86400)],
+            account,
+            secs(86400),
+            "workspace_deactivated",
+        ),
+        (
+            vec![payment(false, 1800)],
+            account,
+            secs(1800),
+            "payment_required",
+        ),
+        (
+            vec![transient.clone(); 3],
+            model,
+            TRANSIENT_COOLDOWN,
+            "transient",
+        ),
+        (
+            vec![server(503, Some(secs(600))); 3],
+            model,
+            TRANSIENT_COOLDOWN_MAX,
+            "transient",
+        ),
+    ] {
         let (r, _) = router(cfg(Strategy::RoundRobin));
-        for o in &c.outcomes {
-            r.report(&rq("m"), &"a".into(), o);
+        let id = acct("a").id;
+        for o in &outcomes {
+            r.report(&rq("m"), &id, o);
         }
-        let id = "a".into();
-        let account_reason = if c.model_scoped { None } else { c.reason };
-        assert_eq!(r.cooling_reason(&id), account_reason, "{}", c.name);
-        if c.model_scoped {
+        assert_eq!(
+            r.cooling_reason(&id),
+            (!scoped).then_some(reason),
+            "{outcomes:?}"
+        );
+        if scoped {
             assert_eq!(
-                r.model_cooldowns(&id).first().map(|c| c.reason.as_str()),
-                c.reason,
-                "{}",
-                c.name
+                r.model_cooldowns(&id)[0].reason.as_str(),
+                reason,
+                "{outcomes:?}"
             );
         }
-        let got = r
-            .model_cooling_until(&"a".into(), "m")
-            .map(|t| t.duration_since(t0()).unwrap());
-        assert_eq!(got, c.want, "{}", c.name);
-        let other = r
-            .model_cooling_until(&"a".into(), "other")
-            .map(|t| t.duration_since(t0()).unwrap());
-        let want_other = if c.model_scoped { None } else { c.want };
-        assert_eq!(other, want_other, "{} (other model)", c.name);
+        assert_eq!(
+            r.model_cooling_until(&id, "m"),
+            Some(t0() + delay),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            r.model_cooling_until(&id, "other"),
+            (!scoped).then_some(t0() + delay),
+            "{outcomes:?}"
+        );
+    }
+    for outcomes in [
+        vec![missing(0, None)],
+        vec![payment(true, 0)],
+        vec![Outcome::EgressBlocked; 3],
+        vec![transient.clone()],
+        vec![server(500, None); 5],
+        vec![
+            transient.clone(),
+            transient.clone(),
+            success.clone(),
+            transient,
+        ],
+        vec![Outcome::Transport],
+        vec![Outcome::ClientError { status: 400 }],
+        vec![rl(Some(300), true), success],
+    ] {
+        let (r, _) = router(cfg(Strategy::RoundRobin));
+        let id = acct("a").id;
+        for o in &outcomes {
+            r.report(&rq("m"), &id, o);
+        }
+        assert_eq!(r.cooling_reason(&id), None, "{outcomes:?}");
+        assert_eq!(r.cooling_until(&id), None, "{outcomes:?}");
+        assert!(r.model_cooldowns(&id).is_empty(), "{outcomes:?}");
     }
 }
 
@@ -1968,7 +1834,7 @@ fn overload_streak_backoff_and_reset() {
         retry_after: None,
     };
     let left = |r: &CpaRouter| {
-        r.cooling_until(&"a".into())
+        r.model_cooling_until(&a, "m")
             .and_then(|t| {
                 t.duration_since(t0() + Duration::from_millis(clk.0.load(Ordering::SeqCst)))
                     .ok()
@@ -1979,19 +1845,22 @@ fn overload_streak_backoff_and_reset() {
     for _ in 0..5 {
         r.report(&rq("m"), &a, &ov(false));
     }
-    assert_eq!(r.cooling_until(&a), None);
-    r.content_ok(&a);
+    assert_eq!(r.model_cooling_until(&a, "m"), None);
+    r.content_ok(&a, "m(high)");
     r.report(&rq("m"), &a, &ov(true));
-    assert_eq!(r.cooling_until(&a), None, "below streak");
+    assert_eq!(r.model_cooling_until(&a, "m"), None, "below streak");
     r.report(&rq("m"), &a, &ov(true));
     assert_eq!(left(&r), Some(120));
-    assert_eq!(r.cooling_reason(&a), Some("overloaded"));
+    assert_eq!(r.cooling_reason(&a), None);
+    assert_eq!(r.model_cooldowns(&a)[0].reason, ErrKind::Overloaded);
     // Not quota: selection error is not flagged as quota exhaustion.
     match r.select(&rq("m"), &[acct("a")]) {
         Err(RouteError::AllCoolingDown { quota, .. }) => assert!(!quota),
         x => panic!("{x:?}"),
     }
-    clk.0.fetch_add(121_000, Ordering::SeqCst);
+    clk.advance(Duration::from_secs(121));
+    r.report(&rq("m"), &a, &Outcome::Success { quota: None });
+    r.content_ok(&a, "n");
     r.report(&rq("m"), &a, &ov(true));
     r.report(&rq("m"), &a, &ov(true));
     assert_eq!(left(&r), Some(240));
@@ -2001,7 +1870,7 @@ fn overload_streak_backoff_and_reset() {
     assert_eq!(left(&r), Some(300), "capped");
     // Delivered content resets the backoff level.
     clk.0.fetch_add(301_000, Ordering::SeqCst);
-    r.content_ok(&a);
+    r.content_ok(&a, "m(high)");
     r.report(&rq("m"), &a, &ov(true));
     r.report(&rq("m"), &a, &ov(true));
     assert_eq!(left(&r), Some(120));
@@ -2024,7 +1893,7 @@ fn overload_retry_after_extends_streak_cooldown_up_to_max() {
         retry_after: Some(Duration::from_secs(ra)),
     };
     let left = |r: &CpaRouter| {
-        r.cooling_until(&"a".into())
+        r.model_cooling_until(&a, "m")
             .and_then(|t| {
                 t.duration_since(t0() + Duration::from_millis(clk.0.load(Ordering::SeqCst)))
                     .ok()
@@ -2035,11 +1904,15 @@ fn overload_retry_after_extends_streak_cooldown_up_to_max() {
     for _ in 0..3 {
         r.report(&rq("m"), &a, &ov(false, 3600));
     }
-    assert_eq!(r.cooling_until(&a), None);
-    r.content_ok(&a);
+    assert_eq!(r.model_cooling_until(&a, "m"), None);
+    r.content_ok(&a, "m");
     // One overload with long advice stays below the streak.
     r.report(&rq("m"), &a, &ov(true, 200));
-    assert_eq!(r.cooling_until(&a), None, "advice does not skip the streak");
+    assert_eq!(
+        r.model_cooling_until(&a, "m"),
+        None,
+        "advice does not skip the streak"
+    );
     r.report(&rq("m"), &a, &ov(true, 200));
     assert_eq!(left(&r), Some(200), "advice beyond the step lengthens it");
     clk.0.fetch_add(201_000, Ordering::SeqCst);
@@ -2048,7 +1921,7 @@ fn overload_retry_after_extends_streak_cooldown_up_to_max() {
     r.report(&rq("m"), &a, &ov(true, 5));
     assert_eq!(left(&r), Some(240), "shorter advice keeps the step");
     clk.0.fetch_add(241_000, Ordering::SeqCst);
-    r.content_ok(&a);
+    r.content_ok(&a, "m");
     r.report(&rq("m"), &a, &ov(true, 3600));
     r.report(&rq("m"), &a, &ov(true, 3600));
     assert_eq!(left(&r), Some(300), "capped at max");
@@ -2619,7 +2492,7 @@ fn hard_cooling_is_account_level_and_only_for_live_hard_failures() {
         for _ in 0..TRANSIENT_STREAK {
             r.report(&req, &id, &outcome);
         }
-        let scoped = matches!(name, "quota" | "transient");
+        let scoped = matches!(name, "quota" | "transient" | "overload");
         assert_eq!(r.cooling_reason(&id), (!scoped).then_some(reason));
         if scoped {
             assert_eq!(r.model_cooldowns(&id)[0].reason.as_str(), reason);
@@ -2934,7 +2807,7 @@ fn share_mixed_pool_model_and_wait_precedence() {
         Err(RouteError::AllCoolingDown {
             retry_after: Duration::from_secs(5),
             quota: false,
-            earliest_quota: false
+            reason: ErrKind::NotFound
         })
     );
     burn(&r, &free.id, 50.);
@@ -2976,9 +2849,12 @@ fn share_filters_both_other_account_queries() {
     let id = &accounts[0].id;
     burn(&r, id, 100.);
     burn(&r, &accounts[1].id, 60.);
+    r.content_ok(&accounts[1].id, "m");
     for (req, expected) in [(limited("rin", 50), false), (rq("m"), true)] {
         assert_eq!(r.usable_other(&req, id, &accounts), expected);
         assert_eq!(r.prefer_other(&req, id, &accounts), expected);
+        assert_eq!(r.has_usable_supporter(&req, id, &accounts), expected);
+        assert_eq!(r.has_eligible_supporter(&req, id, &accounts), expected);
     }
 }
 
@@ -3471,4 +3347,164 @@ fn handshake_hint_from_unsupported_report_is_bounded_and_expires_with_cooldown()
     assert!(r.lock().last_models.len() <= MAX_KEYS);
     clk.advance(Duration::from_secs(10));
     assert_eq!(pick(&r, &handshake, &accounts), "plus");
+}
+
+#[test]
+fn overload_isolated_by_canonical_model() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let id = acct("a").id;
+    let busy = Outcome::Overloaded {
+        streak: 2,
+        base: Duration::from_secs(120),
+        max: Duration::from_secs(300),
+        cool: true,
+        retry_after: None,
+    };
+    r.report(&rq("m(high)"), &id, &busy);
+    r.report(&rq("m"), &id, &Outcome::Success { quota: None });
+    r.content_ok(&id, "n");
+    r.report(&rq("n"), &id, &busy);
+    assert_eq!(
+        r.cooling_until(&id),
+        None,
+        "second report crossed model boundary"
+    );
+    r.report(&rq("m"), &id, &busy);
+    assert_eq!(
+        r.model_cooling_until(&id, "m"),
+        Some(t0() + Duration::from_secs(120))
+    );
+    assert_eq!(r.model_cooling_until(&id, "n"), None);
+}
+
+#[test]
+fn positive_evidence_is_soft_and_obeys_eligibility_and_plan_changes() {
+    let (r, clk) = router(cfg(Strategy::WeightedRoundRobin));
+    let mut accounts = [acct_p("a", 10), acct("b")];
+    let id = "b".to_string();
+    let current = "a".to_string();
+    let mut req = rq("m(high)");
+    r.observe_plan(&id, "plus");
+    r.content_ok(&id, "m");
+    assert_eq!(
+        pick(&r, &req, &accounts),
+        "a",
+        "output history must not reorder cold selection"
+    );
+    assert!(r.has_usable_supporter(&req, &current, &accounts));
+    accounts[1].disabled = true;
+    assert!(!r.has_eligible_supporter(&req, &current, &accounts));
+    accounts[1].disabled = false;
+    accounts[1].weight = 0;
+    assert!(!r.has_eligible_supporter(&req, &current, &accounts));
+    accounts[1].weight = 1;
+    req.exclude.push(id.clone());
+    assert!(r.has_eligible_supporter(&req, &current, &accounts));
+    assert!(!r.has_usable_supporter(&req, &current, &accounts));
+    req.exclude.clear();
+    r.report(&req, &id, &Outcome::AuthFailed);
+    assert!(!r.has_usable_supporter(&req, &current, &accounts));
+    assert!(r.has_eligible_supporter(&req, &current, &accounts));
+    r.report(
+        &req,
+        &id,
+        &Outcome::ModelUnsupported {
+            retry_after: Some(Duration::from_secs(10)),
+        },
+    );
+    assert!(!r.has_eligible_supporter(&req, &current, &accounts));
+    clk.advance(Duration::from_secs(10));
+    assert!(r.has_eligible_supporter(&req, &current, &accounts));
+    r.observe_plan(&id, "free");
+    assert!(!r.is_known_supporter(&id, "m"));
+    r.content_ok(&id, "m");
+    r.clear_cooldown(&id);
+    assert!(!r.is_known_supporter(&id, "m"));
+}
+
+#[test]
+fn unsupported_models_do_not_set_recovery_time_or_quota_flag() {
+    let accounts = [acct("a"), acct("b")];
+    for (delay, usage_limit) in [(60, true), (86400, true), (120, false)] {
+        let (r, _) = router(cfg(Strategy::FillFirst));
+        let req = rq("m");
+        r.report(
+            &req,
+            &accounts[0].id,
+            &Outcome::ModelUnsupported { retry_after: None },
+        );
+        let retry_after = Duration::from_secs(delay);
+        r.report(
+            &req,
+            &accounts[1].id,
+            &Outcome::RateLimited {
+                retry_after: Some(retry_after),
+                usage_limit,
+                quota: None,
+            },
+        );
+        assert_eq!(
+            r.select(&req, &accounts),
+            Err(RouteError::AllCoolingDown {
+                retry_after,
+                quota: usage_limit,
+                reason: if usage_limit {
+                    ErrKind::UsageLimit
+                } else {
+                    ErrKind::RateLimited
+                }
+            })
+        );
+    }
+}
+
+#[test]
+fn handshake_skips_hinted_capacity_blocks_and_falls_back_when_all_blocked() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let accounts = [acct("a"), acct("b")];
+    let req = limited("rin", 100);
+    let handshake = RouteRequest {
+        model: String::new(),
+        ..req.clone()
+    };
+    assert_eq!(pick(&r, &req, &accounts), "a");
+    let busy = Outcome::Overloaded {
+        streak: 1,
+        base: Duration::from_secs(120),
+        max: Duration::from_secs(600),
+        cool: true,
+        retry_after: None,
+    };
+    r.report(&req, &accounts[0].id, &busy);
+    assert_eq!(pick(&r, &handshake, &accounts), "b");
+    r.report(
+        &req,
+        &accounts[1].id,
+        &Outcome::RateLimited {
+            usage_limit: false,
+            retry_after: None,
+            quota: None,
+        },
+    );
+    assert_eq!(pick(&r, &handshake, &accounts), "a");
+    r.report(&handshake, &accounts[0].id, &busy);
+    assert_eq!(r.cooling_reason(&accounts[0].id), Some("overloaded"));
+    assert_eq!(pick(&r, &handshake, &accounts), "b");
+}
+
+#[test]
+fn model_output_resets_handshake_overload_streak() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let a = "a".into();
+    let overload = Outcome::Overloaded {
+        streak: 2,
+        base: Duration::from_secs(120),
+        max: Duration::from_secs(300),
+        cool: true,
+        retry_after: None,
+    };
+    r.report(&rq(""), &a, &overload);
+    r.content_ok(&a, "m");
+    r.report(&rq(""), &a, &overload);
+    assert_eq!(r.cooling_until(&a), None);
 }

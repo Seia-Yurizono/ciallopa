@@ -124,8 +124,6 @@ impl<T: Transport> Loop<'_, T> {
     pub async fn run(mut self) -> Result<(Accepted<T::Conn>, AccountId), Response> {
         let mut best = Best::default();
         let mut last_net = None;
-        let mut model_unsupported_switches = 0usize;
-        let mut deferred_model_unsupported: Vec<(AccountId, Option<Duration>)> = Vec::new();
         'select: loop {
             self.info.leave_account();
             let accounts = self.st.accounts.accounts();
@@ -134,12 +132,12 @@ impl<T: Transport> Loop<'_, T> {
                 Err(RouteError::AllCoolingDown {
                     retry_after,
                     quota,
-                    earliest_quota,
+                    reason,
                 }) => {
                     let cooling = Cooling::decide(
-                        self.st,
+                        crate::timing::Timing::capture(&self.st.config.load()).cooldown_wait,
                         retry_after,
-                        earliest_quota,
+                        reason,
                         self.info.held,
                         self.policy.hold_cap,
                     );
@@ -158,12 +156,26 @@ impl<T: Transport> Loop<'_, T> {
                 }
                 Err(RouteError::KeyQuotaShareExhausted) => return Err(best.on_key_cap(last_net)),
                 Err(RouteError::NoAccounts) => {
+                    // A confirmed rejection after prelude failover leaves the
+                    // known supporter excluded for this request only.
                     let code = if accounts.is_empty() {
                         "no_account"
+                    } else if self.route.exclude.last().is_some_and(|last| {
+                        let model = ciallopa_routing::canonical_model_key(&self.route.model);
+                        self.st
+                            .router
+                            .has_eligible_supporter(self.route, last, &accounts)
+                            && self.st.router.model_cooldowns(last).iter().any(|c| {
+                                c.reason == CooldownReason::ModelUnsupported && c.model == model
+                            })
+                    }) {
+                        "server_is_overloaded"
                     } else {
                         "no_usable_account"
                     };
-                    errors::warn_unroutable(code, accounts.len());
+                    if code != "server_is_overloaded" {
+                        errors::warn_unroutable(code, accounts.len());
+                    }
                     return Err(best.or(|| match last_net {
                         Some(code) => errors::network(code),
                         None => errors::local(
@@ -246,7 +258,19 @@ impl<T: Transport> Loop<'_, T> {
                         self.tracker.as_deref_mut(),
                     )
                     .await;
-                let seen = classify(&dialed, &self.st.config.load().upstream_opts);
+                let mut seen = classify(&dialed, &self.st.config.load().upstream_opts);
+                // A known supporter confirms the rejection even while it is cooling.
+                if let Seen::Refused(Refusal::ModelUnsupported { retry_after }) = seen {
+                    if self
+                        .st
+                        .router
+                        .has_eligible_supporter(self.route, &id, &accounts)
+                    {
+                        seen = Seen::Refused(Refusal::Account(Outcome::ModelUnsupported {
+                            retry_after,
+                        }));
+                    }
+                }
                 let others = matches!(
                     seen,
                     Seen::Transport(_)
@@ -259,7 +283,7 @@ impl<T: Transport> Loop<'_, T> {
                 let mut ctx = Ctx {
                     others,
                     transient: self.info.retries,
-                    model_unsupported_switches,
+                    model_unsupported_switches: self.info.model_unsupported_switches,
                     refreshed,
                     refresh_failed: false,
                     overload: OverloadPlan::PassThrough,
@@ -340,15 +364,6 @@ impl<T: Transport> Loop<'_, T> {
                         self.st.egress.ok();
                         let headers = T::headers(&conn);
                         crate::turn_state::learn(headers, &id);
-                        if !self.route.model.is_empty() {
-                            for (failed_id, retry_after) in deferred_model_unsupported.drain(..) {
-                                self.st.router.report(
-                                    self.route,
-                                    &failed_id,
-                                    &Outcome::ModelUnsupported { retry_after },
-                                );
-                            }
-                        }
                         self.st.router.report(
                             self.route,
                             &id,
@@ -481,16 +496,24 @@ impl<T: Transport> Loop<'_, T> {
                             !matches!(seen, Seen::Refused(Refusal::Overloaded { .. }))
                                 && matches!(&failed, Failed::Response(c)
                                 if matches!(c.response.status().as_u16(), 408 | 500..=599));
-                        if !(server_error && self.policy.final_error == FinalError::Latest) {
+                        let confirmed = matches!(
+                            seen,
+                            Seen::Refused(Refusal::Account(Outcome::ModelUnsupported { .. }))
+                        );
+                        if !(confirmed
+                            || server_error && self.policy.final_error == FinalError::Latest)
+                        {
                             failed.remember(&mut best, self.policy.final_error);
                         }
                         if transient {
                             self.info.retries += 1;
                         }
                         if let Seen::Refused(Refusal::ModelUnsupported { retry_after }) = &seen {
-                            model_unsupported_switches += 1;
+                            self.info.model_unsupported_switches += 1;
                             if !self.route.model.is_empty() {
-                                deferred_model_unsupported.push((id.clone(), *retry_after));
+                                self.info
+                                    .deferred_model_unsupported
+                                    .push((id.clone(), *retry_after));
                             }
                         }
                         self.route.exclude.push(id.clone());
@@ -551,7 +574,9 @@ impl<T: Transport> Loop<'_, T> {
         others: bool,
     ) -> Option<Cooled> {
         let outcome = match seen {
-            Seen::Refused(Refusal::Overloaded { .. }) => overload_outcome(self.st, others, None),
+            Seen::Refused(Refusal::Overloaded { .. }) => {
+                overload_outcome(self.st, self.route, id, others, None)
+            }
             Seen::Refused(Refusal::Unauthorized) => Outcome::AuthFailed,
             Seen::Refused(Refusal::Account(outcome)) => {
                 log_account_error(id, outcome);

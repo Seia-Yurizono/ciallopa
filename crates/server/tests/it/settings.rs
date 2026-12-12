@@ -1361,6 +1361,20 @@ async fn accounts_and_doctor_keep_model_only_cooldowns_healthy() {
             &Outcome::ModelUnsupported { retry_after: None },
         );
     }
+    e.router.report(
+        &RouteRequest {
+            model: "gpt-6.4".into(),
+            ..Default::default()
+        },
+        &id,
+        &Outcome::Overloaded {
+            streak: 1,
+            base: Duration::from_secs(120),
+            max: Duration::from_secs(600),
+            cool: true,
+            retry_after: None,
+        },
+    );
     let get = || async {
         let reply: Value = e
             .req(Method::GET, "/admin/v1/accounts")
@@ -1384,7 +1398,9 @@ async fn accounts_and_doctor_keep_model_only_cooldowns_healthy() {
     assert!(a["cooling_until_ms"].is_null());
     assert!(a["cooling_reason"].is_null());
     let models = a["model_cooldowns"].as_array().unwrap();
-    assert_eq!(models.len(), 2);
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[2]["model"], "gpt-6.4");
+    assert_eq!(models[2]["reason"], "overloaded");
     assert_eq!(models[0]["model"], "gpt-6.2-sol");
     assert_eq!(models[1]["model"], "gpt-6.3-astra");
     assert_eq!(models[1]["reason"], "model_unsupported");

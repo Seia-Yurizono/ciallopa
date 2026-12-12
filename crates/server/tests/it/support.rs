@@ -116,7 +116,7 @@ impl Router for RecordingRouter {
         None
     }
     fn note_attempt(&self, _: &AccountId) {}
-    fn content_ok(&self, _: &AccountId) {}
+    fn content_ok(&self, _: &AccountId, _: &str) {}
 }
 
 pub async fn serve(app: axum::Router) -> String {

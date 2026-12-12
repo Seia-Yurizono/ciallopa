@@ -574,7 +574,7 @@ mod tests {
         fn note_attempt(&self, _: &AccountId) {
             unreachable!()
         }
-        fn content_ok(&self, _: &AccountId) {
+        fn content_ok(&self, _: &AccountId, _: &str) {
             unreachable!()
         }
     }

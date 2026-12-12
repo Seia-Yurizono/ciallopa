@@ -15,7 +15,7 @@ use crate::AppState;
 use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
-use ciallopa_core::{AccountId, AuthError, Outcome, RouteError, RouteRequest};
+use ciallopa_core::{AccountId, AuthError, CooldownReason, Outcome, RouteError, RouteRequest};
 use http::{HeaderMap, Method, StatusCode};
 use std::time::Duration;
 
@@ -58,6 +58,8 @@ pub(crate) struct SendInfo {
     /// Every upstream attempt with ciallopa's reaction (bounded).
     pub attempts: crate::errors::Attempts,
     pub overload_waited: bool,
+    pub model_unsupported_switches: usize,
+    pub deferred_model_unsupported: Vec<(AccountId, Option<Duration>)>,
     pub held: Duration,
     phase: Phase,
     /// The last account-bound phase, so a timeout while selecting/holding still names it.
@@ -65,6 +67,16 @@ pub(crate) struct SendInfo {
 }
 
 impl SendInfo {
+    pub(crate) fn content_ok(&mut self, st: &AppState, route: &RouteRequest, account: &AccountId) {
+        st.router.content_ok(account, &route.model);
+        if !route.model.is_empty() {
+            for (id, retry_after) in self.deferred_model_unsupported.drain(..) {
+                st.router
+                    .report(route, &id, &Outcome::ModelUnsupported { retry_after });
+            }
+        }
+    }
+
     fn leave_account(&mut self) {
         let prev = std::mem::take(&mut self.phase);
         if !matches!(prev, Phase::Selecting | Phase::Holding) {
@@ -98,13 +110,14 @@ impl Preparation {
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) enum Cooling {
     /// Hold the request this long, then select again.
     Hold(Duration),
     /// The first account to recover is out of usage quota: `usage_limit_reached` with its reset.
     Quota,
-    /// Answer 503 with a short Retry-After (a WebSocket handshake that cannot be held that long).
-    RetrySoon(Duration),
+    /// Advertise recovery to the client when the request cannot be held.
+    RetryAfter(Duration),
     /// The first recovery is beyond the wait: answer 503 without Retry-After.
     Long,
 }
@@ -119,13 +132,12 @@ pub(crate) const MAX_MODEL_UNSUPPORTED_SWITCHES: usize = 3;
 impl Cooling {
     /// Subtract earlier holds and apply the transport's single-hold cap.
     pub(crate) fn decide(
-        st: &AppState,
+        budget: Duration,
         recovers_in: Duration,
-        earliest_quota: bool,
+        reason: CooldownReason,
         held: Duration,
         hold_cap: Duration,
     ) -> Self {
-        let budget = crate::timing::Timing::capture(&st.config.load()).cooldown_wait;
         let remaining = budget.saturating_sub(held);
         if !budget.is_zero() && recovers_in <= remaining.min(hold_cap) {
             // A little past the recovery instant so the next selection finds the account free.
@@ -133,24 +145,31 @@ impl Cooling {
                 (recovers_in + Duration::from_millis(50)).max(Duration::from_millis(100)),
             );
         }
-        if earliest_quota {
+        if reason == CooldownReason::UsageLimit {
             return Self::Quota;
         }
-        if !budget.is_zero()
-            && recovers_in <= remaining
-            && recovers_in.as_secs() < errors::MAX_CLIENT_RETRY_AFTER
+        if matches!(
+            reason,
+            CooldownReason::Overloaded | CooldownReason::RateLimited | CooldownReason::Transient
+        ) || (!budget.is_zero() && recovers_in <= remaining)
         {
-            return Self::RetrySoon(Duration::from_secs(recovers_in.as_secs() + 1));
+            let secs = recovers_in.as_secs() + u64::from(recovers_in.subsec_nanos() != 0);
+            return Self::RetryAfter(Duration::from_secs(secs));
         }
         Self::Long
     }
 
     /// The client response for a non-`Hold` verdict (`quota` = every account is out of quota).
     pub(crate) fn respond(&self, st: &AppState, recovers_in: Duration, quota: bool) -> Response {
-        let wait = st.config.load().routing.cooldown_wait_secs;
+        let cfg = st.config.load();
+        let wait = cfg.routing.cooldown_wait_secs;
         match self {
             Self::Quota => errors::quota_exhausted(recovers_in, quota),
-            Self::RetrySoon(d) => errors::all_cooling(recovers_in, wait, Some(*d)),
+            Self::RetryAfter(d) => {
+                let max =
+                    Duration::from_secs(cfg.upstream_opts.overload_cooldown_max_secs.max(600));
+                errors::all_cooling(recovers_in, wait, Some((*d).min(max)))
+            }
             Self::Hold(_) | Self::Long => errors::all_cooling(recovers_in, wait, None),
         }
     }
@@ -232,7 +251,7 @@ pub(crate) async fn send_info(
         }
     };
     info.tried.clone_from(&route.exclude);
-    result.map(|(accepted, account)| Chosen {
+    let chosen = result.map(|(accepted, account)| Chosen {
         resp: match accepted {
             Accepted::Connected(response) => response,
             Accepted::Passthrough {
@@ -245,7 +264,15 @@ pub(crate) async fn send_info(
         route,
         idle: budget.idle,
         tier: ob.tier,
-    })
+    })?;
+    // Both streaming and tracked callers pass here. SSE must wait for actual output.
+    if !chosen.route.model.is_empty()
+        && chosen.resp.status().is_success()
+        && !crate::http::pump::is_sse(chosen.resp.headers(), ob.expect_sse)
+    {
+        info.content_ok(st, &chosen.route, &chosen.account);
+    }
+    Ok(chosen)
 }
 
 pub(crate) fn others_usable(
@@ -292,6 +319,8 @@ pub(crate) fn no_more_retry(h: &HeaderMap) -> bool {
 /// Never cool the last usable account. `retry_after` only lengthens a streak cooldown.
 pub(crate) fn overload_outcome(
     st: &AppState,
+    route: &RouteRequest,
+    id: &AccountId,
     others: bool,
     retry_after: Option<Duration>,
 ) -> Outcome {
@@ -301,7 +330,11 @@ pub(crate) fn overload_outcome(
         streak: o.overload_streak,
         base: Duration::from_secs(o.overload_cooldown_secs),
         max: Duration::from_secs(o.overload_cooldown_max_secs),
-        cool: others,
+        cool: others
+            && (!st.router.is_known_supporter(id, &route.model)
+                || st
+                    .router
+                    .has_usable_supporter(route, id, &st.accounts.accounts())),
         retry_after,
     }
 }
@@ -330,6 +363,58 @@ mod stream_lifecycle_tests {
 #[cfg(test)]
 mod quota_tests {
     use super::*;
+
+    #[test]
+    fn hold_boundaries_and_remaining_budget() {
+        use CooldownReason::*;
+        let secs = Duration::from_secs;
+        for (delay, held, cap, reason, expected) in [
+            (
+                10,
+                0,
+                WS_HOLD_MAX,
+                Overloaded,
+                Cooling::Hold(Duration::from_millis(10050)),
+            ),
+            (
+                12,
+                0,
+                WS_HOLD_MAX,
+                Overloaded,
+                Cooling::RetryAfter(secs(12)),
+            ),
+            (
+                20,
+                0,
+                Duration::MAX,
+                Overloaded,
+                Cooling::Hold(Duration::from_millis(20050)),
+            ),
+            (
+                20,
+                1,
+                Duration::MAX,
+                Transient,
+                Cooling::RetryAfter(secs(20)),
+            ),
+            (
+                21,
+                0,
+                Duration::MAX,
+                RateLimited,
+                Cooling::RetryAfter(secs(21)),
+            ),
+            (21, 0, Duration::MAX, UsageLimit, Cooling::Quota),
+            (21, 0, Duration::MAX, Auth, Cooling::Long),
+            (21, 0, Duration::MAX, PaymentRequired, Cooling::Long),
+            (21, 0, Duration::MAX, WorkspaceDeactivated, Cooling::Long),
+        ] {
+            assert_eq!(
+                Cooling::decide(secs(20), secs(delay), reason, secs(held), cap),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn credential_errors_that_cool() {

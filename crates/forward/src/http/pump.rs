@@ -669,7 +669,7 @@ pub(crate) fn stream_body(
         _ => Observer::Passthrough,
     };
     let router = st.router.clone();
-    let late_overload = overload_outcome(st, false, None);
+    let late_overload = overload_outcome(st, &route, &account, false, None);
     let body = crate::downstream::observed(st.upstream.drain.clone(), link, move |tx| async move {
         BodyPump {
             up,

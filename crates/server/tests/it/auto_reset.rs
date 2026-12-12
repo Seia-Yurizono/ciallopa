@@ -38,7 +38,7 @@ impl ciallopa_core::Router for NoRoute {
         None
     }
     fn note_attempt(&self, _: &AccountId) {}
-    fn content_ok(&self, _: &AccountId) {}
+    fn content_ok(&self, _: &AccountId, _: &str) {}
 
     fn clear_quota_cooldown(&self, id: &AccountId) -> bool {
         self.0.lock().unwrap().push(id.clone());

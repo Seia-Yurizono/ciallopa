@@ -68,7 +68,7 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | `upstream_opts.compress_requests` | When the next HTTP request body is prepared; its retries reuse the prepared bytes. |
 | `upstream_opts.gzip_responses` | Default `true`. Captured when the next direct HTTP Responses request is prepared; every retry and pre-output SSE replay keeps that value. `true` asks for gzip, `false` asks for identity. Gzip responses are stream-decoded before error/SSE handling in either case, so downstream receives plaintext. Changing this setting does not rebuild clients or change compact, models, Images, passthrough, OAuth or WS. |
 | `upstream_opts.max_attempts`, `transient_cooldown_secs` | HTTP captures these at the start of each selection/retry sequence; a replay after a pre-output SSE error starts a new sequence and can see updated values. The retry count remains cumulative for that request. WS uses a fixed handshake retry limit of 4, independent of `max_attempts`, and reads transient cooldown when handling an error. |
-| `upstream_opts.overload_streak`, `overload_cooldown_secs`, `overload_cooldown_max_secs`, `overload_retry_wait_secs`, `deactivated_cooldown_secs`, `payment_required_cooldown_secs`, `not_found_cooldown_secs` | Next error/cooldown decision, including errors from in-flight work. Already-running cooldowns keep their end time; an already-started retry wait is not rescheduled. |
+| `upstream_opts.overload_streak`, `overload_cooldown_secs`, `overload_cooldown_max_secs`, `overload_retry_wait_secs`, `deactivated_cooldown_secs`, `payment_required_cooldown_secs`, `not_found_cooldown_secs` | Next error/cooldown decision, including errors from in-flight work. Overload streaks and backoff apply per account and model. Requests without a model use account-wide backoff. Active cooldowns and retry waits keep their original deadlines. |
 | `routing.*` | Next selection. Cooldowns, quota snapshots, session bindings and round-robin cursors are kept; a new `session_affinity_ttl` applies to bindings written from then on. |
 | `images.*` | Next request. |
 | `log.level` | Immediately, unless `RUST_LOG` is set (it takes precedence; the page says so). |
@@ -119,8 +119,9 @@ session bindings, cooldown state, turn-state ownership and reset-credit listing 
 With session affinity enabled, a WebSocket handshake without a model prefers the most recently
 refreshed usable binding with a model for the session or an inherited parent. Binding or
 succeeding with a model clears conflicting empty-model bindings. A fresh selection uses the
-key's last model as a soft hint. If any candidate lacks an active `ModelUnsupported` cooldown
-for that model, candidates with that cooldown are skipped. The usual quota preferences and
+key's last model as a soft hint. It skips accounts cooling for that model, including overload,
+rate limits and confirmed incompatibility. When all candidates are blocked for the hint, the
+handshake falls back to the full eligible pool. The usual quota preferences and
 explicit account `priority` still apply within the resulting pool.
 
 ### Upstream response compression
@@ -182,14 +183,14 @@ All routes sit behind the client-key middleware.
 | `DELETE /admin/v1/config/keys/{label}` | `If-Match`; the key used by the current session cannot delete itself. |
 | `GET /admin/v1/config/audit?limit=50` | Recent audit entries. |
 | `POST /admin/v1/proxy/test` | `{"proxy_url"?: "…"}` (absent or the masked saved value = the saved address, `""` = direct; unsaved candidates allowed) → `GET <upstream origin>/cdn-cgi/trace` with a fresh client: no account, no credentials, no cookies, not the account pools. Returns `ok`, `direct`, `proxy` (masked), `target`, `latency_ms`, and `ip` / `loc` / `colo` / `status` on a response, or `stage` (`connect` / `timeout` / `transport`) and `error` on failure. Never writes; needs the admin key and the JSON/CSRF rule, not `allow_config_write`. |
-| `GET /admin/v1/accounts` | id, email, plan, status (`normal` / `cooling` / `disabled` / `token_invalid`), account-wide cooldown end and reason (`usage_limit`, `rate_limited`, `auth`, `workspace_deactivated`, `payment_required`, `transient`, `not_found`), `model_cooldowns`, live `cycle_share`, `quota_full` (any live window is at least 100% used), weight, priority, last-24h requests and token counts. An account with only model cooldowns keeps status `normal`. |
+| `GET /admin/v1/accounts` | id, email, plan, status (`normal` / `cooling` / `disabled` / `token_invalid`), account-wide cooldown end and reason (including `usage_limit`, `auth`, `workspace_deactivated` and `payment_required`), `model_cooldowns` (including `overloaded`), live `cycle_share`, `quota_full` (any live window is at least 100% used), weight, priority, last-24h requests and token counts. An account with only model cooldowns keeps status `normal`. |
 | `PATCH /admin/v1/accounts/{id}` | `{"disabled"?, "weight"?, "priority"?}`; takes effect on the next selection. |
 | `DELETE /admin/v1/accounts/{id}` | `{"confirm": "<id>"}`; deletes the auth file and the runtime state above. |
 | `POST /admin/v1/accounts/import` | `{"auth_json": {…}}` — a Codex CLI `auth.json` or CPA codex file. When the account already has a file, its tokens are **replaced**. `"dry_run": true` writes nothing and returns `{account, exists}`; the page uses it to ask before replacing. |
 | `POST /admin/v1/accounts/login/device`, `GET /admin/v1/accounts/login/{id}` | Device-code login (URL + one-time code; the server polls and saves the account). |
 | `POST /admin/v1/accounts/{id}/refresh` | `{"confirm": "<id>"}`; refresh the tokens now. Irreversible: the old refresh token stops working, so a Codex CLI sharing the same `auth.json` is logged out. ciallopa refreshes on its own before expiry. |
 | `POST /admin/v1/accounts/reload` | Re-scan `auth_dir` → `{added, removed, accounts, auth_files}`. Only a file that is gone removes its account. A file that exists but cannot be read (`permission_denied`, `read_error`) or parsed (`invalid_json`, e.g. half-written) is listed in `auth_files.skipped` with its reason; if it belonged to a loaded account, the entry has `kept: true` and the account keeps its last good content and runtime state (cooldowns, session bindings, connection pool). The file watcher follows the same rule. |
-| `POST /admin/v1/accounts/{id}/clear-cooldown` | `{}`; drops every cooldown and the consecutive-5xx count of the account (runtime only, audited; needs the admin key and the JSON/CSRF rule, not `allow_config_write`). |
+| `POST /admin/v1/accounts/{id}/clear-cooldown` | `{}`; clears cooldowns, failure streaks, overload backoff and learned model support for the account (runtime only, audited; needs the admin key and the JSON/CSRF rule, not `allow_config_write`). |
 
 ## Write rules
 
@@ -231,14 +232,17 @@ id and the changed fields, never tokens. Editing or clearing a key share records
 
 ## `Retry-After` and `retry-after-ms`
 
-Every response that carries `Retry-After` (admission 503 `gateway_busy`, buffered-body 503, the
-WS handshake cap, and local cooldown / no-account 429/503 answers) also carries
-`retry-after-ms` with the same delay in milliseconds, matching the OpenAI header pair that Codex
-already prefers (`retry-after-ms` first, then `retry-after`). WS error frames carry the same pair
-in their `headers`. Upstream 429/5xx values go through the same client filter: a delay of
-1–20 s is kept and both headers then state it (an upstream that sent only `retry-after-ms` gets
-the rounded-up `Retry-After`); zero, longer delays and HTTP dates drop both. Bodies and wording
-stay the neutral upstream-style errors.
+Local capacity cooldowns return the remaining seconds rounded up in `Retry-After`, with
+the matching `retry-after-ms`. The maximum is the larger of 600 seconds and
+`upstream_opts.overload_cooldown_max_secs`. The same limit applies to advice on upstream
+503 `server_is_overloaded` and `policy_capacity_unavailable` responses. Other upstream
+429 and 5xx responses use a 20-second limit. Zero, HTTP dates and values over the limit are
+discarded. Valid seconds take precedence. When only milliseconds are valid, the gateway
+preserves the millisecond delay and rounds seconds up.
+
+WS error frames carry the pair in `headers`. Local quota errors include `resets_at` without
+retry headers. Authentication, payment and workspace cooldowns beyond the wait budget also
+omit retry headers.
 
 ## `GET /admin/v1/memory`
 
