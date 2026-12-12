@@ -450,6 +450,12 @@ async def check_accounts(run, fault=None):
     """Subscriptions show cards and a cycle history; users list shares and caps; a key is added and deleted."""
     page = await run.open()
     await login(run, "/ui/accounts")
+    run.step("model-only cooldown")
+    frank = page.get_by_role("article", name="订阅 frank", exact=True)
+    await frank.get_by_text("正常", exact=True).wait_for()
+    await frank.get_by_text(re.compile(r"^gpt-5\.6-sol 冷却")).wait_for()
+    run.check(await frank.get_by_role("button", name="清除冷却", exact=True).is_visible(),
+              "a normal account with a model cooldown must show the clear button")
     run.step("subscription cards")
     alice = page.get_by_role("article", name="订阅 alice", exact=True)
     await alice.wait_for()

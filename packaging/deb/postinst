@@ -22,8 +22,8 @@ fi
 #DEBHELPER#
 
 if [ "$1" = "configure" ]; then
-    # Example price table shipped by earlier packages; prices are now pulled on request
-    # (settings page 「价格」 or `ciallopa prices sync --write`) into the service's data.
+    # Remove the example from earlier packages. The service hot-reloads its local prices.toml
+    # (defaults to /var/lib/ciallopa/prices.toml, configurable under [usage] prices).
     rm -f /etc/ciallopa/prices.example.toml
 fi
 

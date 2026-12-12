@@ -155,7 +155,8 @@ function AccountCard({a, rc, meta, write, reload, onHistory, onEdit}) {
     <footer class="acct-f">
       <${Btn} size="sm" icon="refresh" busy=${busy} onClick=${refresh}>刷新额度</${Btn}>
       ${meta && meta.can_consume && available > 0 && html`<${Btn} size="sm" busy=${busy} onClick=${consume}>使用重置卡</${Btn}>`}
-      ${a.status === "cooling" && html`<${Btn} size="sm" onClick=${clearCool}>清除冷却</${Btn}>`}
+      ${(a.status === "cooling" || (Array.isArray(a.model_cooldowns) && a.model_cooldowns.length > 0)) &&
+        html`<${Btn} size="sm" onClick=${clearCool}>清除冷却</${Btn}>`}
       <${Btn} size="sm" kind="ghost" icon="clock" onClick=${onHistory}>周期历史</${Btn}>
       <span class="grow" />
       <${Btn} size="sm" kind="ghost" disabled=${!write} onClick=${onEdit}>编辑</${Btn}>

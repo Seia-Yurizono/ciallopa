@@ -1,21 +1,34 @@
-本次更新提升额度容量估算与历史统计的准确性，校准 `gpt-6.3-astra` 订阅内额度口径，并修复升级后各 API Key 周期累计额度缺失的问题。
+### Breaking changes
 
-**额度容量估算与历史统计**
+- Remove `usage.prices_source` from `config.toml` before upgrading. Startup rejects the old setting. `ciallopa prices sync` and the admin pricing check, apply, and edit endpoints have been removed. Edit the local `prices.toml` selected by `usage.prices` to hot-reload prices.
+- Switch from `/admin/v1/usage/summary` to `/usage/v1/summary`. The historical `/usage/v1/occupancy` and `/usage/v1/refusals` endpoints have been removed. Use `/admin/v1/runtime` for live concurrency and refusal counters and `/usage/v1/summary` for recorded usage.
+- Use `/admin/v1/runtime` for current memory usage and service logs for configuration audit events. `/admin/v1/memory`, `/admin/v1/config/audit`, and the quota-estimate reset and undo endpoints have been removed.
+- Non-admin usage filters by account require aliases from the current server process. Refresh cached aliases after each restart.
 
-- 优化并发请求下的容量估算稳定性，以及满额与尾段剩余额度的计算。
-- 容量估算与历史统计排除 WebSocket `prewarm` 请求，避免其占用周期额度。
-- 未计价模型用量占比达到 10% 及以上时，不再给出失真的容量预测，仅保留已计价额度作为下限，管理界面明确提示「含未计价模型」。
-- 修复双窗口重置时的归档标记、上游回跳旧窗口时的归因，以及跨套餐历史趋势混在一起比较的问题。
+### Notable changes
 
-**额度归因、费率与账号状态**
+- The usage database upgrades automatically from schema v24 to v25 and recovers legacy account aliases once at startup. **Before first starting v1.0.0, back up `usage.db` and `auth_dir` and ensure all active account files are present and readable in `auth_dir`.** Upgrade older databases through v0.8.4 first.
+- The local SQLite database now stores raw account IDs, which admins can see. Non-admin API callers receive aliases that rotate with each server process.
 
-- 校准 `gpt-6.3-astra` 在 Plus、Pro、Business 订阅内的 3 倍额度口径：订阅内用量按 `1/3×` 计费，加购点数维持原费率。`credits.toml` 新增 `standard_included`，可覆盖订阅内 Standard 倍率。
-- 修复从旧版本升级后各 API Key 周期累计额度缺失的问题，启动时自动回补，不影响已结算份额。
-- 周期份额检查点与请求批次在同一事务内原子落库，降低异常重启时丢账的风险。
-- 管理端账号列表优先展示实时观测到的套餐类型。
+### New features
 
-**升级**
+- Rebuild the Chinese admin UI in Preact across `/ui`, `/ui/requests`, `/ui/accounts`, and `/ui/settings`. Share ranges and filters via the URL, drill down from metrics, manage subscriptions and API key shares, edit schema-driven settings, and view live runtime counters. `/ui/keys` redirects to `/ui/accounts?tab=keys` and `/ui/system` to `/ui/settings#runtime`.
+- Add `/admin/v1/meta` for the shared error catalog and settings schema, and `/admin/v1/keys/status` for per-key subscription pools and cycle shares.
 
-- `usage.db` schema 沿用 0.8.3（v24），现有配置与数据兼容，可从 0.8.3 直接升级。
+### Improvements
 
-安装、备份与升级方法见[部署指南](https://github.com/Seia-Yurizono/ciallopa/blob/v0.8.4/docs/DEPLOYMENT.md#image-tags-and-upgrades)。
+- Filter usage records by request outcome, problem, and cause. Browse records with cursor pagination and include or exclude WebSocket prewarm in drill-downs.
+- Configuration changes now emit structured service logs in place of the persistent JSONL audit file.
+
+### Performance improvements
+
+- Speed up usage summaries and quota history on large databases by aggregating hourly usage as requests are recorded, updating open-cycle totals incrementally, and storing fewer redundant quota observations.
+
+### Bug fixes
+
+- Upstream `server_is_overloaded` backoff and cooldowns apply to the affected account and model. Account-wide backoff applies when the request has no known model.
+- Each active WebSocket attempt counts at most once toward `overload_streak`. Duplicate overload frames and trailing frames after the turn ends no longer inflate the streak.
+- Routing distinguishes known model support, confirmed lack of support, and unknown support. An account with unknown support cannot cause the sole known supporter to cool down. When another eligible supporter exists, a confirmed `model_not_found` immediately marks the rejected account unsupported for that model for 12 hours by default.
+- When all eligible supporters are cooling, HTTP requests and WebSocket handshakes return `503 server_is_overloaded` with `Retry-After` reflecting the supporting accounts' cooldown. Active WebSocket turns receive the capacity error without a 1012 disconnect.
+
+See the [deployment guide](https://github.com/Seia-Yurizono/ciallopa/blob/v1.0.0/docs/DEPLOYMENT.md#image-tags-and-upgrades) for installation, backup, and upgrade instructions.

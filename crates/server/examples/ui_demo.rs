@@ -130,6 +130,15 @@ async fn main() {
             quota: None,
         },
     );
+    // Frank stays normal while this model is cooling.
+    state.router.report(
+        &ciallopa_core::types::RouteRequest {
+            model: "gpt-5.6-sol".into(),
+            ..Default::default()
+        },
+        &"frank".to_string(),
+        &ciallopa_core::types::Outcome::ModelUnsupported { retry_after: None },
+    );
     // Runtime counters: two held requests, one held WebSocket, one refusal of each kind that the
     // admission limits produce (synthetic load, never forwarded).
     let drain = state.upstream.drain.clone();
