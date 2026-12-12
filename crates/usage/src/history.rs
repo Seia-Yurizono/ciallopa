@@ -300,7 +300,7 @@ pub(crate) struct CycleData {
     pub obs: Vec<(i64, f64)>,
     req_credits: Vec<(i64, f64)>,
     /// Included usage (额度) only; requests served after the window was full are excluded.
-    credits_used: f64,
+    credits_used: Option<f64>,
     /// USD and credits of the included requests that have both; their ratio is the cycle's
     /// average $/credit, so requests missing either side never skew it.
     paired_usd: f64,
@@ -431,7 +431,7 @@ fn load_cycle_since(
     let mut rst = c.prepare(
         "SELECT r.id, coalesce(r.in_tok,0), coalesce(r.cached_tok,0), coalesce(r.cw_tok,0), \
          coalesce(r.out_tok,0), r.tier, coalesce(r.resp_model, r.model), \
-         r.p_pct, r.p_reset, r.s_pct, r.s_reset \
+         r.p_pct, r.p_reset, r.s_pct, r.s_reset, r.image_usage \
          FROM requests r \
          WHERE r.account=?1 AND r.id>=?2 AND r.id<?3 ORDER BY r.id",
     )?;
@@ -442,6 +442,7 @@ fn load_cycle_since(
         Option<i64>,
         [Option<f64>; 2],
         [Option<i64>; 2],
+        Option<crate::ImageUsage>,
     );
     let rows = rst.query_map(params![account_id, first, end_exclusive], |r| {
         Ok::<Row, _>((
@@ -451,30 +452,43 @@ fn load_cycle_since(
             r.get(6)?,
             [r.get(7)?, r.get(9)?],
             [r.get(8)?, r.get(10)?],
+            r.get(11)?,
         ))
     })?;
     let (own, other) = (which.index(), 1 - which.index());
     let mut reqs = Vec::new();
+    let mut has_image = false;
     for row in rows {
-        let (id, [inp, cached, cw, out], tier, model, pct, rst) = row?;
-        let u = Usage {
-            input: inp,
-            cached,
-            cache_write: cw,
-            output: out,
-        };
-        names.load([model, tier])?;
-        let model_name = model.and_then(|id| names.get(&id)).map(String::as_str);
-        let tier_name = tier.and_then(|id| names.get(&id)).map(String::as_str);
+        let (id, [inp, cached, cw, out], tier, model, pct, rst, image) = row?;
         let at_ms = id >> SEQ_BITS;
-        let price = pricing.resolve((model, tier), at_ms, model_name, tier_name);
-        let tier = pricing.tier(tier, tier_name);
+        let (credits, bought, usd) = if let Some(image) = image {
+            has_image = true;
+            let charge = image.credits(at_ms);
+            (charge.included, charge.purchased, image.cost(prices, at_ms))
+        } else {
+            let u = Usage {
+                input: inp,
+                cached,
+                cache_write: cw,
+                output: out,
+            };
+            names.load([model, tier])?;
+            let model_name = model.and_then(|id| names.get(&id)).map(String::as_str);
+            let tier_name = tier.and_then(|id| names.get(&id)).map(String::as_str);
+            let price = pricing.resolve((model, tier), at_ms, model_name, tier_name);
+            let tier = pricing.tier(tier, tier_name);
+            (
+                credits::credits(model_name, tier, u),
+                credits::purchased(model_name, tier, at_ms, u),
+                price.cost(u),
+            )
+        };
         let at_s = at_ms.div_euclid(1000);
         reqs.push(CycleReq {
             id,
-            credits: credits::credits(model_name, tier, u),
-            bought: credits::purchased(model_name, tier, at_ms, u),
-            usd: price.cost(u),
+            credits,
+            bought,
+            usd,
             tokens: [(inp - cached).max(0) as f64, cached as f64, out as f64],
             own_pct: pct[own],
             own_full: full(pct[own], rst[own], at_s),
@@ -485,7 +499,8 @@ fn load_cycle_since(
     let mut d = CycleData {
         obs,
         req_credits: Vec::new(),
-        credits_used: 0.0,
+        // Keep legacy empty cycles at zero, but never turn unpriced images into zero credits.
+        credits_used: (!has_image).then_some(0.0),
         paired_usd: 0.0,
         paired_credits: 0.0,
         api_cost: None,
@@ -520,7 +535,7 @@ fn load_cycle_since(
         }
         if let Some(c) = r.credits {
             d.req_credits.push((r.id, c));
-            d.credits_used += c;
+            add(&mut d.credits_used, c);
         }
         if let (Some(usd), Some(c)) = (r.usd, r.credits) {
             d.paired_usd += usd;
@@ -541,7 +556,7 @@ impl CycleData {
             .collect();
         estimate::estimate(
             &estimate::points_from(&obs, &self.req_credits),
-            self.credits_used,
+            self.credits_used.unwrap_or_default(),
         )
     }
 
@@ -823,7 +838,7 @@ fn open_cycle(
     };
     // Right after an estimate reset the cycle has one snapshot and no usage yet; still list it
     // (as 估算中) so the reset is visible.
-    if start_id == last_id && cap.credits_used <= 0.0 && since == i64::MIN {
+    if start_id == last_id && data.credits_used == Some(0.0) && since == i64::MIN {
         return Ok(None);
     }
     Ok(Some(CycleRow {
@@ -837,7 +852,7 @@ fn open_cycle(
         capacity_lo: cap.lo,
         capacity_hi: cap.hi,
         delta_pct: data.delta_pct(),
-        credits_used: Some(cap.credits_used),
+        credits_used: data.credits_used,
         api_cost_usd: data.api_cost(),
         requests: Some(data.requests),
         snapshots: None,

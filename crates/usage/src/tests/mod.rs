@@ -4,6 +4,7 @@ use crate::problem::{failure_class, LIFECYCLE_ERRORS};
 
 mod credits;
 mod cycles;
+mod images;
 mod migrate;
 mod occupancy;
 mod quota;

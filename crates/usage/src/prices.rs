@@ -222,6 +222,21 @@ impl PriceTable {
         self.ignore.iter().any(|x| x.eq_ignore_ascii_case(m))
     }
 
+    pub(crate) fn custom_cost(&self, model: &str, at_ms: i64, usage: Usage) -> Option<f64> {
+        let day = at_ms.div_euclid(86_400_000);
+        let entry = self
+            .models
+            .iter()
+            .filter(|e| {
+                e.custom
+                    && e.tier == Tier::Standard
+                    && e.model.eq_ignore_ascii_case(model.trim())
+                    && e.active_on(day)
+            })
+            .max_by_key(|e| e.dated())?;
+        ResolvedPrice::Priced(entry, 1.0).cost(usage)
+    }
+
     fn find(&self, model: &str, tier: Tier, day: i64) -> Option<&Entry> {
         let m = model.trim();
         let mut undated = None;

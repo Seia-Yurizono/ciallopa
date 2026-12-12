@@ -343,6 +343,24 @@ fn create_fixture(c: &mut rusqlite::Connection, version: i64) {
         )
         .unwrap();
     }
+    if version >= 22 {
+        c.execute_batch(
+            "ALTER TABLE request_obs ADD COLUMN prep_ms INTEGER;
+             ALTER TABLE request_obs ADD COLUMN cred_ms INTEGER;
+             ALTER TABLE request_obs ADD COLUMN hold_ms INTEGER;
+             ALTER TABLE request_obs ADD COLUMN headers_at_ms INTEGER;
+             ALTER TABLE request_obs ADD COLUMN send_to_headers_ms INTEGER;
+             ALTER TABLE request_obs ADD COLUMN down_first_content_ms INTEGER;",
+        )
+        .unwrap();
+    }
+    if version >= 24 {
+        c.execute_batch(
+            "ALTER TABLE requests ADD COLUMN attempt_at_ms INTEGER;
+             ALTER TABLE quota_obs ADD COLUMN attempt_at_ms INTEGER;",
+        )
+        .unwrap();
+    }
     c.pragma_update(None, "user_version", version).unwrap();
 }
 
@@ -356,7 +374,7 @@ fn fixture(version: i64) -> rusqlite::Connection {
 
 #[test]
 fn historical_schemas_upgrade_and_roundtrip() {
-    for version in [1, 4, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21] {
+    for version in [1, 4, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
         let mut c = fixture(version);
         if version >= 14 {
             c.execute(
@@ -419,6 +437,10 @@ fn historical_schemas_upgrade_and_roundtrip() {
             &PriceTable::default(),
         )
         .unwrap();
+        assert!(c
+            .query_row("SELECT image_usage IS NULL FROM requests", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap());
         assert_eq!(rows.len(), 1, "v{version}");
         assert_eq!(rows[0].output_tokens, Some(7));
         assert_eq!(rows[0].model.as_deref(), Some("gpt-5.5"));
@@ -650,8 +672,8 @@ fn v17_does_not_rebuild_an_existing_target_index() {
         c.pragma_query_value::<i64, _>(None, "schema_version", |r| r.get(0))
             .unwrap(),
         // v18 adds the expiry column, v19 four credit columns plus the epoch table and its
-        // index, v21 two attribution columns, v22 six timing columns, and v24 two timestamps.
-        before + 1 + 6 + 2 + 6 + 2
+        // index, v21 two attribution columns, v22 six timing columns, v24 two timestamps, v25 image usage.
+        before + 1 + 6 + 2 + 6 + 2 + 1
     );
     assert_account_index(&c);
 
@@ -999,11 +1021,10 @@ async fn v23_replays_only_retained_closed_cycle_credits() {
     let d = tempfile::tempdir().unwrap();
     let mut config = cfg(d.path());
     config.retention_days = 0;
-    let c = rusqlite::Connection::open(&config.path).unwrap();
-    c.execute_batch(crate::schema::LATEST).unwrap();
+    let mut c = rusqlite::Connection::open(&config.path).unwrap();
+    create_fixture(&mut c, 22);
     c.execute_batch(
-        "PRAGMA user_version=22;
-         INSERT INTO labels VALUES (1,'gpt-6.2-sol'),(2,'default'),(3,'standard'),
+        "INSERT INTO labels VALUES (1,'gpt-6.2-sol'),(2,'default'),(3,'standard'),
                                   (10,'complete'),(11,'missing-request'),(12,'missing-snapshot');
          INSERT INTO quota_est_epochs(grp,account,window,from_id,created_ms)
          VALUES (123,10,'primary',123456789,123);",
@@ -1075,4 +1096,66 @@ async fn v23_replays_only_retained_closed_cycle_credits() {
         assert_eq!(row.over_api_usd, Some(6.25));
     }
     r.shutdown();
+}
+
+#[test]
+fn v25_column_and_version_commit_together_without_repricing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u.db");
+    let mut c = rusqlite::Connection::open(&path).unwrap();
+    create_fixture(&mut c, 24);
+    c.execute_batch(
+        "INSERT INTO requests(id,transport,status,retries,switches,duration_ms,in_tok,attempt_at_ms)
+         VALUES(1,1,200,0,0,1,999,123);
+         INSERT INTO quota_cycle_estimates(account,window,started_ms,ended_ms,ended_obs_id,close_kind,credits_used,confidence)
+         VALUES(1,'primary',1,2,3,'natural',42,'ok');
+         CREATE TRIGGER preserve_archive BEFORE UPDATE ON quota_cycle_estimates
+         BEGIN SELECT RAISE(ABORT,'unexpected replay'); END;",
+    ).unwrap();
+    c.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM requests;")
+        .unwrap();
+    let error = schema::migrate(&mut c).unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    drop(reader);
+    assert_eq!(
+        c.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        24
+    );
+    assert!(c.prepare("SELECT image_usage FROM requests").is_err());
+    drop(c);
+    for _ in 0..2 {
+        let c = schema::open_rw(&path).unwrap();
+        assert_eq!(
+            c.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
+            25
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT in_tok,attempt_at_ms,image_usage FROM requests",
+                [],
+                |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?
+                ))
+            )
+            .unwrap(),
+            (999, 123, None)
+        );
+        assert_eq!(
+            c.query_row("SELECT credits_used FROM quota_cycle_estimates", [], |r| {
+                r.get::<_, f64>(0)
+            })
+            .unwrap(),
+            42.
+        );
+    }
 }

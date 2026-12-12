@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
 /// Schema version this binary migrates to (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 25;
 
 pub(crate) const LATEST: &str = r#"
 CREATE TABLE IF NOT EXISTS labels(
@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS requests(
   err_source    INTEGER,               -- labels.id: client | local | network | upstream | stream
   up_status     INTEGER,               -- last upstream HTTP status (may differ from status)
   -- v24
-  attempt_at_ms INTEGER                -- exact upstream send time (unix ms)
+  attempt_at_ms INTEGER,               -- exact upstream send time (unix ms)
+  -- v25
+  image_usage   TEXT                  -- normalized image and driver token counts (JSON)
 );
 -- v13: session view (`thread` filter); partial, so rows without a thread cost nothing.
 CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread) WHERE thread IS NOT NULL;
@@ -380,9 +382,26 @@ const STEPS: &[(i64, Migration)] = &[
         }
         Ok(())
     }),
-    (23, crate::history::migrate_v23),
+    (23, |tx| {
+        // Historical replay reads requests through the current cycle query.
+        ensure_image_usage_column(tx)?;
+        crate::history::migrate_v23(tx)
+    }),
     (24, migrate_v24),
+    (25, ensure_image_usage_column),
 ];
+
+fn ensure_image_usage_column(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let has: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='image_usage')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        tx.execute_batch("ALTER TABLE requests ADD COLUMN image_usage TEXT")?;
+    }
+    Ok(())
+}
 
 fn migrate_v24(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     for table in ["requests", "quota_obs"] {
