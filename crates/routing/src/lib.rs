@@ -92,6 +92,7 @@ enum Health {
     #[default]
     Healthy,
     Cooling {
+        since: SystemTime,
         until: SystemTime,
         failure: Failure,
     },
@@ -111,7 +112,7 @@ impl Health {
         }
     }
     fn expire(&mut self, now: SystemTime) {
-        if let Self::Cooling { until, failure } = self {
+        if let Self::Cooling { until, failure, .. } = self {
             if *until <= now {
                 *self = Self::Remembered(*failure);
             }
@@ -131,7 +132,11 @@ impl Health {
             }
             _ => {}
         }
-        *self = Self::Cooling { until, failure };
+        *self = Self::Cooling {
+            since: now,
+            until,
+            failure,
+        };
     }
     fn on_rate_limit(&mut self, now: SystemTime, hint: Option<Duration>, usage: bool) {
         let previous = self.failure().and_then(Failure::quota_window);
@@ -157,6 +162,13 @@ impl Health {
         };
         self.merge_longer(now, until, failure);
     }
+    fn on_ok(&mut self, sent_at: Option<SystemTime>) {
+        if matches!(self, Self::Cooling { since, .. } if sent_at.is_some_and(|sent| sent <= *since))
+        {
+            return;
+        }
+        *self = Self::Healthy;
+    }
     fn clear_quota(&mut self, now: SystemTime) -> bool {
         if !matches!(self.failure(), Some(Failure::UsageLimit { .. })) {
             return false;
@@ -176,6 +188,7 @@ struct OverloadState {
 #[derive(Default)]
 struct AccountState {
     health: Health,
+    images: Health,
     models: HashMap<String, Health>,
     quota: Option<QuotaSnapshot>,
     quota_at: Option<SystemTime>,
@@ -279,7 +292,9 @@ impl AccountState {
         slot.2 += overloaded;
     }
     fn cooldowns(&self) -> impl Iterator<Item = &Health> {
-        std::iter::once(&self.health).chain(self.models.values())
+        [&self.health, &self.images]
+            .into_iter()
+            .chain(self.models.values())
     }
     fn on_success(&mut self, model: &str, sent_at: Option<SystemTime>) -> bool {
         if sent_at
@@ -296,6 +311,7 @@ impl AccountState {
     fn clear_cooldowns(&mut self, now: SystemTime) -> bool {
         let live = self.cooldowns().any(|s| s.live_until(now).is_some());
         self.health = Health::Healthy;
+        self.images = Health::Healthy;
         self.models.clear();
         self.server_streak = 0;
         self.overload = OverloadState::default();
@@ -502,7 +518,7 @@ impl CpaRouter {
             a.id != *current
                 && eligible(a, &req.exclude, weighted)
                 && !share_exhausted(&st, req, &a.id, now)
-                && blocked(&st, &a.id, &model, now).is_none()
+                && blocked_kind(&st, &a.id, &model, req.images, now).is_none()
                 && extra(&st, &a.id, now)
         })
     }
@@ -625,27 +641,25 @@ fn share_exhausted(st: &State, req: &RouteRequest, id: &str, now: SystemTime) ->
     })
 }
 
-/// Error kind of the state that blocks the account the longest.
-fn blocked_kind(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Option<ErrKind> {
+/// Deadline and cause of the longest applicable cooldown.
+fn blocked_kind(
+    st: &State,
+    id: &AccountId,
+    model: &str,
+    images: bool,
+    now: SystemTime,
+) -> Option<(SystemTime, ErrKind)> {
     let a = st.accounts.get(id)?;
     std::iter::once(&a.health)
         .chain(a.models.get(model))
+        .chain(images.then_some(&a.images))
         .filter_map(|s| Some((s.live_until(now)?, s.failure()?.kind())))
         .max_by_key(|(t, _)| *t)
-        .map(|(_, k)| k)
 }
 
 /// Last observed used fraction of the account's fullest live window (0 = unknown).
 fn used(st: &State, id: &str, now: SystemTime) -> f64 {
     st.accounts.get(id).map_or(0.0, |a| a.used_fraction(now))
-}
-
-fn blocked(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Option<SystemTime> {
-    let a = st.accounts.get(id)?;
-    std::iter::once(&a.health)
-        .chain(a.models.get(model))
-        .filter_map(|s| s.live_until(now))
-        .max()
 }
 
 /// Expired auth/payment failures still prevent preserving an unavailable binding.
@@ -711,7 +725,7 @@ impl Router for CpaRouter {
     fn model_cooling_until(&self, id: &AccountId, model: &str) -> Option<SystemTime> {
         let now = (self.clock)();
         let model = canonical_model_key(model);
-        blocked(&self.lock(), id, &model, now)
+        blocked_kind(&self.lock(), id, &model, false, now).map(|(until, _)| until)
     }
     fn model_cooldowns(&self, id: &AccountId) -> Vec<ModelCooldown> {
         let now = (self.clock)();
@@ -967,6 +981,9 @@ impl Router for CpaRouter {
         for a in &cands {
             if let Some(state) = st.accounts.get_mut(&a.id) {
                 state.health.expire(now);
+                if req.images {
+                    state.images.expire(now);
+                }
                 if let Some(health) = state.models.get_mut(&model) {
                     health.expire(now);
                 }
@@ -978,28 +995,29 @@ impl Router for CpaRouter {
         if cands.len() < before && cands.iter().all(|a| st.unsupported(&a.id, &model, now)) {
             return Err(RouteError::KeyQuotaShareExhausted);
         }
-        let mut earliest: Option<(SystemTime, &AccountId)> = None;
+        let mut earliest: Option<(SystemTime, ErrKind)> = None;
+        let mut quota = true;
         let available: Vec<&Account> = cands
             .iter()
             .copied()
-            .filter(|a| match blocked(&st, &a.id, &model, now) {
-                Some(t) => {
-                    if earliest.is_none_or(|(e, _)| t < e) {
-                        earliest = Some((t, &a.id));
+            .filter(
+                |a| match blocked_kind(&st, &a.id, &model, req.images, now) {
+                    Some((t, kind)) => {
+                        quota &= kind == ErrKind::UsageLimit;
+                        if earliest.is_none_or(|(e, _)| t < e) {
+                            earliest = Some((t, kind));
+                        }
+                        false
                     }
-                    false
-                }
-                None => true,
-            })
+                    None => true,
+                },
+            )
             .collect();
         if available.is_empty() {
             let retry_after = earliest
                 .and_then(|(e, _)| e.duration_since(now).ok())
                 .unwrap_or_default();
-            let is_quota =
-                |id: &AccountId| blocked_kind(&st, id, &model, now) == Some(ErrKind::UsageLimit);
-            let quota = cands.iter().all(|a| is_quota(&a.id));
-            let earliest_quota = earliest.is_some_and(|(_, id)| is_quota(id));
+            let earliest_quota = matches!(earliest, Some((_, ErrKind::UsageLimit)));
             return Err(RouteError::AllCoolingDown {
                 retry_after,
                 quota,
@@ -1090,7 +1108,13 @@ impl Router for CpaRouter {
         let preserve_quota = cfg.session_affinity_rebind_on == RebindOn::Quota;
         let bind = |st: &mut State, id: &str| keys.bind(&mut st.cache, id, now);
         let preserve = |st: &State, id: &str| {
-            preserve_quota
+            // Image failover may share a session and model with text requests.
+            let image_cooling = req.images
+                && st
+                    .accounts
+                    .get(id)
+                    .is_some_and(|a| a.images.live_until(now).is_some());
+            (preserve_quota || image_cooling)
                 && !share_exhausted(st, req, id, now)
                 && by_id
                     .get(id)
@@ -1198,7 +1222,14 @@ impl Router for CpaRouter {
             return;
         }
         let kind = match outcome {
+            Outcome::ImageRateLimited { retry_after } => {
+                a.images.on_rate_limit(now, *retry_after, true);
+                return;
+            }
             Outcome::Success { quota } => {
+                if req.images {
+                    a.images.on_ok(req.attempt_at);
+                }
                 if quota.as_ref().is_some_and(|q| a.apply_quota(q, at, now)) {
                     *plan_generation += 1;
                 }

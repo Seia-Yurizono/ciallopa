@@ -191,7 +191,7 @@ pub(super) enum Seen {
     Transport(&'static str),
 }
 
-pub(super) fn classify<C>(dialed: &Dialed<C>, opts: &UpstreamOpts) -> Seen {
+pub(super) fn classify<C>(dialed: &Dialed<C>, opts: &UpstreamOpts, images: bool) -> Seen {
     let (status, headers, body) = match dialed {
         Dialed::Refused {
             status,
@@ -203,18 +203,37 @@ pub(super) fn classify<C>(dialed: &Dialed<C>, opts: &UpstreamOpts) -> Seen {
         Dialed::BodyIncomplete { .. } => return Seen::BodyIncomplete,
         Dialed::UnsupportedEncoding { .. } => return Seen::UnsupportedEncoding,
     };
-    let refusal = if let Some(code) = crate::classify::overload_body(*status, body) {
+    if let Some(block) = egress::detect(*status, headers, body) {
+        return Seen::Refused(Refusal::EgressBlocked(block));
+    }
+    if images && crate::classify::image_client_error(body) {
+        return Seen::Refused(Refusal::Client);
+    }
+    // Text retains overload precedence. For Images, explicit model and quota
+    // signals take priority over capacity wording.
+    let overload = crate::classify::overload_body(*status, body);
+    if (images || overload.is_none())
+        && ((*status == 400 && crate::classify::is_model_unsupported_400(body))
+            || (*status == 404 && crate::classify::is_model_unsupported(body)))
+    {
+        return Seen::Refused(Refusal::ModelUnsupported {
+            retry_after: ciallopa_routing::quota::header_retry_after(headers, SystemTime::now()),
+        });
+    }
+    if images {
+        if let Some(limit) =
+            crate::classify::image_rate_limit(*status, headers, body, SystemTime::now())
+        {
+            return Seen::Refused(Refusal::Account(limit));
+        }
+        if matches!(*status, 404 | 405) {
+            return Seen::Refused(Refusal::Client);
+        }
+    }
+    let refusal = if let Some(code) = overload {
         Refusal::Overloaded { code }
     } else if *status == 401 {
         Refusal::Unauthorized
-    } else if let Some(block) = egress::detect(*status, headers, body) {
-        Refusal::EgressBlocked(block)
-    } else if (*status == 400 && crate::classify::is_model_unsupported_400(body))
-        || (*status == 404 && crate::classify::is_model_unsupported(body))
-    {
-        Refusal::ModelUnsupported {
-            retry_after: ciallopa_routing::quota::header_retry_after(headers, SystemTime::now()),
-        }
     } else if matches!(*status, 402..=404 | 429) {
         Refusal::Account(crate::classify::classify_error(
             *status, headers, body, opts,
@@ -807,11 +826,15 @@ mod tests {
                 headers,
                 body: bytes::Bytes::from_static(body.as_bytes()),
             };
-            assert_eq!(
-                classify(&dialed, &opts),
-                Seen::Refused(expected),
-                "{status}: {body}"
-            );
+            let text = classify(&dialed, &opts, false);
+            assert_eq!(text, Seen::Refused(expected), "{status}: {body}");
+            let images = match text {
+                Seen::Refused(Refusal::Account(Outcome::NotFound { .. })) => {
+                    Seen::Refused(Refusal::Client)
+                }
+                other => other,
+            };
+            assert_eq!(classify(&dialed, &opts, true), images, "{status}: {body}");
         }
         assert_eq!(
             classify(
@@ -819,7 +842,8 @@ mod tests {
                     conn: (),
                     status: 200
                 },
-                &opts
+                &opts,
+                false
             ),
             Seen::Connected
         );
@@ -827,18 +851,95 @@ mod tests {
             code: "transport",
             cause: String::new(),
         };
-        assert_eq!(classify(&network, &opts), Seen::Transport("transport"));
+        assert_eq!(
+            classify(&network, &opts, false),
+            Seen::Transport("transport")
+        );
         let encoding: Dialed<()> = Dialed::UnsupportedEncoding {
             status: 200,
             request_id: None,
             message: String::new(),
         };
-        assert_eq!(classify(&encoding, &opts), Seen::UnsupportedEncoding);
+        assert_eq!(classify(&encoding, &opts, false), Seen::UnsupportedEncoding);
+    }
+
+    fn image_refusal(status: u16, body: &'static str) -> Seen {
+        let dialed = Dialed::<()>::Refused {
+            status,
+            headers: HeaderMap::new(),
+            body: body.into(),
+        };
+        classify(&dialed, &UpstreamOpts::default(), true)
+    }
+
+    #[test]
+    fn image_client_errors_pass_through_even_with_another_account() {
+        let ctx = Ctx {
+            others: true,
+            ..ctx()
+        };
+        for (status, body) in [
+            (
+                400,
+                r#"{"error":{"code":"content_policy_violation","type":"model_not_found"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"type":"image_generation_user_error","message":"model not supported"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"param":"size","message":"model not supported"}}"#,
+            ),
+            (403, r#"{"error":{"code":"moderation_blocked"}}"#),
+            (404, "opaque endpoint error"),
+            (404, r#"{"detail":{"code":"missing_resource"}}"#),
+            (405, r#"{"error":{"code":"model_not_found"}}"#),
+        ] {
+            let seen = image_refusal(status, body);
+            assert_eq!(seen, Seen::Refused(Refusal::Client), "{status}: {body}");
+            assert_eq!(decide(&http(), &seen, &ctx), Verdict::Accept);
+        }
+    }
+
+    #[test]
+    fn image_429_requires_route_active_limit_and_structured_usage_error() {
+        let usage = r#"{"error":{"type":"usage_limit_reached","message":"image_gen"}}"#;
+        let image = || Outcome::ImageRateLimited { retry_after: None };
+        let generic = |usage_limit| Outcome::RateLimited {
+            retry_after: None,
+            usage_limit,
+            quota: None,
+        };
+        for (images, limit, body, expected) in [
+            (true, " Image_Gen ", usage, image()),
+            (true, "imagegen_premium", usage, image()),
+            (true, "unknown", usage, generic(true)),
+            (false, "image_gen", usage, generic(true)),
+            (true, "image_gen", "usage limit reached", generic(false)),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-codex-active-limit", limit.parse().expect("limit"));
+            let dialed = Dialed::<()>::Refused {
+                status: 429,
+                headers,
+                body: body.into(),
+            };
+            assert_eq!(
+                classify(&dialed, &UpstreamOpts::default(), images),
+                Seen::Refused(Refusal::Account(expected)),
+                "{images} {limit}: {body}"
+            );
+        }
     }
 
     #[test]
     fn model_unsupported_switches_only_with_others_and_under_cap() {
-        let seen = Seen::Refused(Refusal::ModelUnsupported { retry_after: None });
+        let seen = image_refusal(404, r#"{"error":{"code":"model_not_found"}}"#);
+        assert_eq!(
+            seen,
+            Seen::Refused(Refusal::ModelUnsupported { retry_after: None })
+        );
         let switch = Verdict::Switch {
             jitter: false,
             transient: false,

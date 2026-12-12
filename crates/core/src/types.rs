@@ -116,6 +116,8 @@ pub struct SessionInfo {
 /// Input to `Router::select`.
 #[derive(Debug, Clone, Default)]
 pub struct RouteRequest {
+    /// Images API request, including calls routed through the Responses tool.
+    pub images: bool,
     pub client_key_label: Option<std::sync::Arc<str>>,
     pub quota_share_percent: Option<u8>,
     pub model: String,
@@ -318,6 +320,10 @@ pub enum Outcome {
         retry_after: Option<Duration>,
         usage_limit: bool,
         quota: Option<QuotaSnapshot>,
+    },
+    /// An exhausted Images window shared across this account's image models.
+    ImageRateLimited {
+        retry_after: Option<Duration>,
     },
     /// 401/403 after a forced refresh also failed.
     AuthFailed,
