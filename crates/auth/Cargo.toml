@@ -18,7 +18,7 @@ tracing = { workspace = true }
 base64 = "=0.22.1"
 sha2 = "=0.10.9"
 rand = "=0.9.3"
-url = "=2.5.8"
+url = "=2.5.9"
 libc = "=0.2.186"
 chrono = { version = "=0.4.43", default-features = false, features = ["clock", "std"] }
 
@@ -26,7 +26,7 @@ chrono = { version = "=0.4.43", default-features = false, features = ["clock", "
 tempfile = { workspace = true }
 axum = { workspace = true }
 base64 = "=0.22.1"
-url = "=2.5.8"
+url = "=2.5.9"
 chrono = { version = "=0.4.43", default-features = false, features = ["clock", "std"] }
 
 [lints]

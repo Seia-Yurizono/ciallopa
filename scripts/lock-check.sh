@@ -26,14 +26,11 @@ SECURITY = {
     # rusqlite 0.41 (RUSTSEC-2026-0459 fix; codex-rs 0.169.0 ships the same libsqlite3-sys 0.39.1)
     # needs hashlink 0.12.
     "hashlink": "0.12.2",
-    # RUSTSEC-2026-0391/0398/0403/0410 and the zstd-safe unsound notices. Same libzstd 1.5.7:
-    # level-3 request bodies are byte-identical to the 0.13.3 / 7.2.4 / 2.0.16 build.
-    "zstd": "0.13.4", "zstd-safe": "7.4.0", "zstd-sys": "2.1.2+zstd.1.5.7",
+    # RUSTSEC-2026-0391/0398/0403/0410 and the zstd-safe unsound notices (codex-rs 0.177.3
+    # ships zstd-sys 2.2.0+zstd.1.6.0, while zstd/zstd-safe 0.13.4/7.4.0 stay ahead of 0.13.3/7.2.4).
+    "zstd": "0.13.4", "zstd-safe": "7.4.0",
     # RUSTSEC-2026-0486; dev-dependency only (tempfile), not in the shipped binary.
     "rustix": "1.1.6",
-    # RUSTSEC-2026-0523/0524 (quinn-proto) and RUSTSEC-2026-0538 (quinn-udp). reqwest's optional
-    # http3 stack: in the lockfile only, never compiled (no feature or target enables it).
-    "quinn-proto": "0.11.19", "quinn-udp": "0.5.16",
 }
 def extra(k, v):
     return v - b.get(k, set()) - ({SECURITY[k]} if k in SECURITY else set())
