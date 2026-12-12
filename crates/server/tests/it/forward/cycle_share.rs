@@ -709,7 +709,7 @@ async fn ws_redial_baseline_and_http_first_weight_survive_one_millisecond_replay
     e.flush().await;
     let before = e.router.cycle_share_snapshot(&id).unwrap();
     let live = &e.router.cycle_share_baselines()[&id];
-    assert_eq!(live.interval_weights, [("rin".into(), 4.0)].into());
+    assert_eq!(live.interval_weights, [("rin".into(), 4.0 / 3.0)].into());
     let (request, at, observed): (i64, i64, i64) = fixture
         .db()
         .query_row(
@@ -801,10 +801,11 @@ async fn mixed_two_key_traffic_preserves_attribution_and_429s_after_full_restart
         "acct-a"
     );
 
-    // A's 90 points follow 6 credits from rin and 2 from illya. The
+    // A's 90 points follow 2 included credits from rin and 2/3 from illya. The
     // high-token prewarm and non-interrupted incomplete contribute zero.
     let a = e.router.cycle_share_snapshot(&"a".into()).unwrap();
     assert_eq!(a.current_used_pct, 90.0);
+    assert_eq!(a.keys[1].credits, 2.0);
     assert_eq!(
         a.keys
             .iter()

@@ -756,12 +756,15 @@ Each account has a separate estimate for each window (primary / secondary).
    request up to, but excluding, the current request. The cycle total `U` also includes
    later requests in the same cycle. Count prewarms for replay completeness only.
    Exclude them from billing and keep purchased-credit usage separate.
-2. Use the model and tier's published included-credit rates. For positive-token
-   requests without a rate, use the cycle-share token weights only to measure how much
-   usage lacks a price. If that weight is at least 10% of the combined weight of priced
-   and unpriced included usage, report `unpriced` and withhold capacity and remaining
-   credits. A positive `U` remains a lower bound. Missing prices alone do not indicate
-   use by other clients.
+2. Use the model and tier's published included-credit rates. For GPT-6.3 Astra,
+   purchased credits cost 200/10/1000 per million fresh input, cached input and output
+   tokens at Standard and twice that at Fast; included usage on Plus, Pro and Business
+   uses one third of those rates at each speed. For positive-token requests without a
+   rate, use the cycle-share token weights only to measure how much usage lacks a price.
+   If that weight is at least 10% of the combined weight of priced and unpriced included
+   usage, report `unpriced` and withhold capacity, upper bound and remaining credits,
+   even when the span is too short to fit. A positive `U` remains a lower bound. Missing
+   prices alone do not indicate use by other clients, so `coverage_gap` stays false.
 3. Keep the first snapshot of each consecutive equal-percent run. Exclude readings
    at or above 99.5% from the fit. The slope `s` in credits per percentage point is the
    median of all positive-cost pair slopes spanning at least 5 points, weighted by
@@ -1015,7 +1018,10 @@ at least one admin key; if none is configured those routes answer 403 for every 
 When both `X-Api-Key` and `Authorization: Bearer` are sent, `X-Api-Key` wins — send only one.
 
 The usage writer saves cycle baselines, reset markers, settled usage, pending increases
-and interval weights under `cycle_share_state_v2` in `usage.db` (`kv`). At startup, the
+and interval weights under `cycle_share_state_v2` in `usage.db` (`kv`). Changed checkpoints
+commit in the same transaction as each batch of requests or quota observations. Startup
+rebuilds missing or partial per-key credit totals (`key_credits`) of checkpoints written by
+older versions from retained requests, without changing settled shares. At startup, the
 router merges quota observations per window through the checkpoint, so a newer same-plan
 5h-only snapshot preserves a still-live long window. It restores the ledger and replays
 the remaining quota observations and eligible completions in attempt-time order. At the
@@ -1038,12 +1044,16 @@ count only models with known rates (built-in or configured), so the totals can d
 Live and replay attribution share `credits_or_weighted`. Unknown models use 50/5/200
 credits per million uncached input, cached input and output tokens at Standard, ×2.0 at
 `PriorityFast` and ×6.0 at `Ultrafast`. `StandardFast` models such as `gpt-6.3-astra` use
-their Standard rates at ×2.0 for `PriorityFast` and keep Standard rates for unpublished
-speeds; `StandardOnly` models such as `gpt-6.2-astra-law` keep their own Standard rates at
-every speed. An optional `credits.toml` beside `[usage] prices` (default
+twice their included Standard rate for `PriorityFast` and the included Standard rate for
+unpublished speeds (for `gpt-6.3-astra`, ⅓× Standard and Flex, ⅔× Fast and ⅓× otherwise).
+`StandardOnly` models such as `gpt-6.2-astra-law` keep their own Standard rates at every
+speed. An optional `credits.toml` beside `[usage] prices` (default
 `~/.ciallopa/credits.toml`; `data/credits.toml` under Docker Compose) can add or override
 `[models."<slug>"]` (`input`, `cached`, `output`, optional `speed` preset and explicit
 multipliers) and `[aliases]` entries and reloads live on edit, `SIGHUP`, or config reload.
+`standard_included` (default 1, greater than 0 and at most 100) scales Standard, Flex and
+the preset Fast and Ultrafast multipliers for included usage. Explicit `fast_included`
+and `ultrafast_included` values take precedence. Purchased rates are independent.
 
 ## Config
 ```toml

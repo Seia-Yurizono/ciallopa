@@ -1379,6 +1379,7 @@ async fn accounts_and_doctor_keep_model_only_cooldowns_healthy() {
             .clone()
     };
     let a = get().await;
+    assert_eq!(a["plan"], "free");
     assert_eq!(a["status"], "normal");
     assert!(a["cooling_until_ms"].is_null());
     assert!(a["cooling_reason"].is_null());

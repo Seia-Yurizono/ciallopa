@@ -38,6 +38,7 @@ struct CreditRates {
     cached: f64,
     output: f64,
     speed: SpeedRates,
+    standard_included: Option<f64>,
     fast_included: Option<f64>,
     fast_purchased: Option<f64>,
     ultrafast_included: Option<f64>,
@@ -51,6 +52,7 @@ impl CreditRates {
             cached,
             output,
             speed,
+            standard_included: None,
             fast_included: None,
             fast_purchased: None,
             ultrafast_included: None,
@@ -66,16 +68,17 @@ impl CreditRates {
     }
 
     fn included_multiplier(&self, tier: Tier) -> Option<f64> {
+        let standard = self.standard_included.unwrap_or(1.0);
         match tier {
-            Tier::Standard | Tier::Flex => Some(1.0),
+            Tier::Standard | Tier::Flex => Some(standard),
             Tier::PriorityFast => self.fast_included.or(match self.speed {
-                Legacy => Some(2.5),
-                Gpt62 | StandardFast => Some(2.0),
+                Legacy => Some(2.5 * standard),
+                Gpt62 | StandardFast => Some(2.0 * standard),
                 StandardOnly => None,
             }),
             Tier::Ultrafast => self.ultrafast_included.or(match self.speed {
-                Legacy => Some(8.0),
-                Gpt62 => Some(6.0),
+                Legacy => Some(8.0 * standard),
+                Gpt62 => Some(6.0 * standard),
                 StandardFast | StandardOnly => None,
             }),
         }
@@ -102,7 +105,10 @@ impl CreditRates {
 const RATES: &[(&str, CreditRates)] = &[
     (
         "gpt-6.3-astra",
-        CreditRates::new(200.0, 10.0, 1000.0, StandardFast),
+        CreditRates {
+            standard_included: Some(1.0 / 3.0),
+            ..CreditRates::new(200.0, 10.0, 1000.0, StandardFast)
+        },
     ),
     (
         "gpt-6.2-astra",
@@ -183,6 +189,8 @@ struct RawModelRates {
     #[serde(default)]
     speed: SpeedRates,
     #[serde(default)]
+    standard_included: Option<f64>,
+    #[serde(default)]
     fast_included: Option<f64>,
     #[serde(default)]
     fast_purchased: Option<f64>,
@@ -234,6 +242,7 @@ impl CreditTable {
                 }
             }
             for (field, val) in [
+                ("standard_included", r.standard_included),
                 ("fast_included", r.fast_included),
                 ("fast_purchased", r.fast_purchased),
                 ("ultrafast_included", r.ultrafast_included),
@@ -255,6 +264,7 @@ impl CreditTable {
                         cached: r.cached,
                         output: r.output,
                         speed: r.speed,
+                        standard_included: r.standard_included,
                         fast_included: r.fast_included,
                         fast_purchased: r.fast_purchased,
                         ultrafast_included: r.ultrafast_included,
@@ -331,7 +341,12 @@ fn credits_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) 
 fn credits_or_weighted_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) -> f64 {
     const FALLBACK: CreditRates = CreditRates::new(50.0, 5.0, 200.0, Gpt62);
     let r = model.and_then(|m| rates_in(table, m)).unwrap_or(FALLBACK);
-    r.at(r.included_multiplier(tier).unwrap_or(1.0), u)
+    r.at(
+        r.included_multiplier(tier)
+            .or(r.standard_included)
+            .unwrap_or(1.0),
+        u,
+    )
 }
 
 fn purchased_with(
@@ -433,7 +448,6 @@ mod tests {
     #[test]
     fn standard_matches_published_per_million() {
         for (model, expected) in [
-            ("gpt-6.3-astra", [200.0, 10.0, 1000.0]),
             ("gpt-6.1-sol", [50.0, 2.5, 250.0]),
             ("gpt-6-astra", [250.0, 25.0, 1250.0]),
             ("gpt-6-astra-law", [250.0, 25.0, 1250.0]),
@@ -459,23 +473,28 @@ mod tests {
     }
 
     #[test]
-    fn gpt_6_3_astra_supports_fast_not_ultrafast() {
+    fn gpt_6_3_astra_included_and_purchased_rates() {
         let model = Some("gpt-6.3-astra");
         let usage = u(1_000_000, 0, 0);
-        assert_eq!(credits(model, Tier::Standard, usage), Some(200.0));
-        assert_eq!(credits(model, Tier::Flex, usage), Some(200.0));
-        assert_eq!(credits(model, Tier::PriorityFast, usage), Some(400.0));
-        assert_eq!(credits(model, Tier::Ultrafast, usage), None);
-        assert_eq!(purchased(model, Tier::Standard, 0, usage), Some(200.0));
+        for (tokens, expected) in [
+            (usage, 200.0),
+            (u(1_000_000, 1_000_000, 0), 10.0),
+            (u(0, 0, 1_000_000), 1000.0),
+        ] {
+            assert_eq!(purchased(model, Tier::Standard, 0, tokens), Some(expected));
+        }
         assert_eq!(purchased(model, Tier::PriorityFast, 0, usage), Some(400.0));
         assert_eq!(purchased(model, Tier::Ultrafast, 0, usage), None);
-        // Mixed-key attribution uses the real 200/10/1000 rate (2x Fast, 1x fallback for unpublished Ultrafast).
-        let mixed = u(2_000_000, 1_000_000, 1_000_000);
-        assert_eq!(credits_or_weighted(model, Tier::Standard, mixed), 1210.0);
-        assert_eq!(
-            credits_or_weighted(model, Tier::PriorityFast, mixed),
-            2420.0
-        );
+        assert_eq!(credits(model, Tier::Ultrafast, usage), None);
+        // Three million tokens of each kind cost one million's purchased rate.
+        let mixed = u(6_000_000, 3_000_000, 3_000_000);
+        for (tier, expected) in [
+            (Tier::Standard, 1210.0),
+            (Tier::Flex, 1210.0),
+            (Tier::PriorityFast, 2420.0),
+        ] {
+            assert_eq!(credits(model, tier, mixed), Some(expected));
+        }
         assert_eq!(credits_or_weighted(model, Tier::Ultrafast, mixed), 1210.0);
     }
 
@@ -488,6 +507,7 @@ mod tests {
             cached = 15
             output = 1500
             speed = "standard_fast"
+            standard_included = 0.5
             fast_included = 2.5
 
             [models."gpt-6.2-sol"]
@@ -510,7 +530,7 @@ mod tests {
                 Tier::Standard,
                 usage
             ),
-            Some(300.0)
+            Some(150.0)
         );
         assert_eq!(
             credits_with(&table, Some("gpt-6.4-preview"), Tier::PriorityFast, usage),
@@ -535,7 +555,12 @@ mod tests {
         );
         // Unmentioned built-in model still resolves
         assert_eq!(
-            credits_with(&table, Some("gpt-6.3-astra"), Tier::Standard, usage),
+            credits_with(
+                &table,
+                Some("gpt-6.3-astra"),
+                Tier::Standard,
+                u(3_000_000, 0, 0)
+            ),
             Some(200.0)
         );
         // Missing file loads as empty override
@@ -544,6 +569,8 @@ mod tests {
         // Validation rejects unknown keys, negative rates, and invalid multipliers
         for bad in [
             "[models.x]\ninput = -1\ncached = 0\noutput = 0\n",
+            "[models.x]\ninput = 1\ncached = 0\noutput = 0\nstandard_included = 0\n",
+            "[models.x]\ninput = 1\ncached = 0\noutput = 0\nstandard_included = 101\n",
             "[models.x]\ninput = 1\ncached = 0\noutput = 0\nfast_included = 0\n",
             "[models.x]\ninput = 1\ncached = 0\noutput = 0\nunknown_field = 1\n",
             "[models.x]\ninput = 1\ncached = 0\noutput = 0\nspeed = \"warp\"\n",

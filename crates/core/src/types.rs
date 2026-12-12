@@ -198,6 +198,9 @@ pub struct CycleShareCheckpoint {
     /// Cumulative attribution weights per key for the current cycle.
     #[serde(default)]
     pub key_credits: BTreeMap<String, f64>,
+    /// Older checkpoints may only contain credits accumulated since the last upgrade.
+    #[serde(default)]
+    pub key_credits_complete: bool,
     /// Attempt time of the last distribution to one or more keys.
     #[serde(default)]
     pub settled_at_ms: Option<i64>,

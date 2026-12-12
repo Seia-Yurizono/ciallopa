@@ -70,6 +70,7 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub fn run(mut self) {
+        let cycle_share = self.cycle_share.clone();
         let mut saved_checkpoints = None;
         let mut purge = PurgeState::Idle(Instant::now());
         let mut next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
@@ -77,8 +78,8 @@ impl Writer {
             if Instant::now() >= next_refusals {
                 self.flush_refusals();
                 self.flush_occupancy(false);
-                if let Some(source) = self.cycle_share.get() {
-                    source.persist(&self.conn, &mut saved_checkpoints);
+                if let Some(source) = cycle_share.get() {
+                    source.flush(&self.conn, &mut saved_checkpoints);
                 }
                 next_refusals = Instant::now() + crate::refusals::FLUSH_EVERY;
             }
@@ -105,10 +106,15 @@ impl Writer {
                     if !batch.quotas.is_empty() {
                         write::insert_quota(tx, state, &batch.quotas, &prices)?;
                     }
-                    Ok(())
+                    match cycle_share.get() {
+                        Some(source) => source.persist(tx, saved_checkpoints.as_ref()),
+                        None => Ok(None),
+                    }
                 });
                 match result {
-                    Ok(()) => {
+                    Ok(changed) => {
+                        // Only a committed checkpoint can suppress a later write.
+                        saved_checkpoints = changed.or(saved_checkpoints);
                         self.counters.written.fetch_add(n, Ordering::Relaxed);
                     }
                     Err(error) => {
@@ -123,8 +129,8 @@ impl Writer {
             if batch.stop || !batch.acks.is_empty() {
                 self.flush_refusals();
                 self.flush_occupancy(true);
-                if let Some(source) = self.cycle_share.get() {
-                    source.persist(&self.conn, &mut saved_checkpoints);
+                if let Some(source) = cycle_share.get() {
+                    source.flush(&self.conn, &mut saved_checkpoints);
                 }
             }
             for ack in batch.acks {
@@ -174,10 +180,10 @@ impl Writer {
         batch
     }
 
-    fn in_tx<T>(
+    fn in_tx<T, E: From<rusqlite::Error>>(
         &mut self,
-        f: impl FnOnce(&Transaction<'_>, &mut write::WriterState) -> rusqlite::Result<T>,
-    ) -> rusqlite::Result<T> {
+        f: impl FnOnce(&Transaction<'_>, &mut write::WriterState) -> Result<T, E>,
+    ) -> Result<T, E> {
         let result = (|| {
             // IMMEDIATE: the first statement reads `data_version`; a deferred read that later
             // upgrades to a write fails at once (no busy wait) if another connection wrote.

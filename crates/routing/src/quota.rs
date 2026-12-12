@@ -88,6 +88,7 @@ impl CycleShareState {
         Self {
             baseline: CycleShareBaseline {
                 baseline_started_ms: ms(at),
+                key_credits_complete: true,
                 fresh_reset: true,
                 ..Default::default()
             },
@@ -116,6 +117,7 @@ impl CycleShareState {
         let cycle = state.get_or_insert_with(|| Self {
             baseline: CycleShareBaseline {
                 baseline_started_ms: ms(at),
+                key_credits_complete: true,
                 baseline_used_pct: pct,
                 resets_at_ms,
                 window_minutes,

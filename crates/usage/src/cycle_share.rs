@@ -22,7 +22,11 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub(crate) fn persist(&self, conn: &Connection, saved: &mut Option<Checkpoints>) {
+    pub(crate) fn persist(
+        &self,
+        conn: &Connection,
+        saved: Option<&Checkpoints>,
+    ) -> Result<Option<Checkpoints>, UsageError> {
         let mut checkpoints = self.router.cycle_share_baselines();
         if let Some(aliaser) = self.aliaser.get() {
             checkpoints = checkpoints
@@ -30,14 +34,17 @@ impl Source {
                 .map(|(id, b)| (aliaser.alias(&id), b))
                 .collect();
         }
-        if saved.as_ref() == Some(&checkpoints) {
-            return;
+        if saved == Some(&checkpoints) {
+            return Ok(None);
         }
-        let result = serde_json::to_string(&checkpoints)
-            .map_err(UsageError::from)
-            .and_then(|value| crate::reset::write_kv(conn, CHECKPOINTS_KEY, &value));
-        match result {
-            Ok(()) => *saved = Some(checkpoints),
+        crate::reset::write_kv(conn, CHECKPOINTS_KEY, &serde_json::to_string(&checkpoints)?)?;
+        Ok(Some(checkpoints))
+    }
+
+    pub(crate) fn flush(&self, conn: &Connection, saved: &mut Option<Checkpoints>) {
+        match self.persist(conn, saved.as_ref()) {
+            Ok(Some(checkpoints)) => *saved = Some(checkpoints),
+            Ok(None) => {}
             Err(error) => tracing::warn!(%error, "cycle share checkpoint write failed"),
         }
     }
@@ -67,7 +74,7 @@ impl Recorder {
             let mut result = Vec::new();
             for (alias, id) in accounts {
                 let account = crate::filter::label_id(c, &alias)?;
-                let Some(baseline) = checkpoints.remove(&alias) else {
+                let Some(mut baseline) = checkpoints.remove(&alias) else {
                     let Some(account) = account else { continue };
                     let start = c.query_row(
                         "SELECT coalesce(max(finished_ms), 0) FROM reset_consume
@@ -94,6 +101,9 @@ impl Recorder {
                 }
                 let cursor = baseline.checkpoint_at_ms.or(baseline.settled_at_ms);
                 let start = baseline.baseline_started_ms;
+                if !baseline.key_credits_complete {
+                    baseline.key_credits.clear();
+                }
                 let mut quota = None;
                 let mut events = Vec::new();
                 if let Some(account) = account {
@@ -105,7 +115,7 @@ impl Recorder {
                             .into_iter()
                             .map(|(quota, at)| CycleShareEvent::Quota { quota, at }),
                     );
-                    events.extend(usage_events(c, &preds, account, cursor.unwrap_or(start), &baseline.checkpoint_usage_ids)?);
+                    events.extend(usage_events(c, &preds, account, cursor, &mut baseline)?);
                     // Stable ordering keeps quota before usage within the same millisecond,
                     // and preserves each query's row-id order for equal timestamps.
                     events.sort_by_key(|event| match event {
@@ -113,6 +123,7 @@ impl Recorder {
                         CycleShareEvent::Usage { sent_at, .. } => *sent_at,
                     });
                 }
+                baseline.key_credits_complete = true;
                 result.push((
                     id,
                     CycleShareHydration {
@@ -128,8 +139,7 @@ impl Recorder {
         .await
     }
 
-    /// Let the usage writer checkpoint the router at its periodic tick, explicit flush
-    /// and shutdown. The only connection writing this checkpoint is the usage writer.
+    /// Checkpoint the router with usage batches and on periodic, flush and shutdown ticks.
     pub fn track_cycle_share_baselines(&self, router: Arc<dyn Router>) {
         let _ = self.cycle_share.set(Source {
             router,
@@ -241,9 +251,18 @@ fn usage_events(
     c: &Connection,
     preds: &problem::Preds,
     account: i64,
-    since_ms: i64,
-    included_ids: &[i64],
+    cursor: Option<i64>,
+    baseline: &mut CycleShareCheckpoint,
 ) -> rusqlite::Result<Vec<CycleShareEvent>> {
+    // Scan the prefix only on upgrade. Use the same completed rows and rates as replay.
+    let since_ms = if baseline.key_credits_complete {
+        cursor.unwrap_or(baseline.baseline_started_ms)
+    } else {
+        baseline.baseline_started_ms
+    };
+    let mut legacy = baseline
+        .checkpoint_usage_count
+        .saturating_sub(baseline.checkpoint_usage_ids.len());
     let sql = format!(
         "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
                 coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
@@ -268,9 +287,6 @@ fn usage_events(
     while let Some(r) = rows.next()? {
         let sent_ms = r.get(7)?;
         let id = r.get(8)?;
-        if sent_ms == since_ms && included_ids.contains(&id) {
-            continue;
-        }
         let model: Option<String> = r.get(1)?;
         let tier: Option<String> = r.get(2)?;
         let usage = Usage {
@@ -284,15 +300,29 @@ fn usage_events(
             Tier::from_service_tier(tier.as_deref()),
             usage,
         );
-        if weight > 0.0 && weight.is_finite() {
-            if let Some(sent_at) = unix_time(sent_ms, Duration::from_millis) {
-                events.push(CycleShareEvent::Usage {
-                    request_id: Some(id),
-                    label: r.get(0)?,
-                    weight,
-                    sent_at,
-                });
+        if weight <= 0.0 || !weight.is_finite() {
+            continue;
+        }
+        let Some(sent_at) = unix_time(sent_ms, Duration::from_millis) else {
+            continue;
+        };
+        let at_cursor = cursor == Some(sent_ms);
+        let skip = cursor.is_some_and(|at| sent_ms < at)
+            || (at_cursor && baseline.checkpoint_usage_ids.contains(&id));
+        if !baseline.key_credits_complete && (skip || (at_cursor && legacy > 0)) {
+            *baseline.key_credits.entry(r.get(0)?).or_default() += weight;
+            // The router still needs the count-only rows to skip them during replay.
+            if !skip {
+                legacy -= 1;
             }
+        }
+        if !skip {
+            events.push(CycleShareEvent::Usage {
+                request_id: Some(id),
+                label: r.get(0)?,
+                weight,
+                sent_at,
+            });
         }
     }
     Ok(events)
@@ -306,6 +336,15 @@ mod tests {
     use ciallopa_core::{Account, Outcome, RouteError, RouteRequest, Selection};
 
     const ACCOUNT: &str = "quota-account";
+
+    async fn load(r: &Recorder) -> CycleShareHydration {
+        r.load_cycle_shares([ACCOUNT.into()])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+    }
 
     fn time(ms: i64) -> SystemTime {
         unix_time(ms, Duration::from_millis).unwrap()
@@ -476,12 +515,7 @@ mod tests {
             .pragma_update(None, "user_version", 23)
             .unwrap();
         let recorder = Recorder::open(&config).unwrap();
-        let (_, hydration) = recorder
-            .load_cycle_shares([ACCOUNT.into()])
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
+        let hydration = load(&recorder).await;
         assert_eq!(hydration.baseline.checkpoint_at_ms, None);
         assert!(hydration.quota.is_none());
         assert!(hydration.key_weights.is_empty());
@@ -519,11 +553,11 @@ mod tests {
         recorder.shutdown();
     }
 
-    struct CheckpointRouter(CycleShareCheckpoint);
+    struct CheckpointRouter(std::sync::Mutex<CycleShareCheckpoint>);
 
     impl Router for CheckpointRouter {
         fn cycle_share_baselines(&self) -> Checkpoints {
-            BTreeMap::from([(ACCOUNT.into(), self.0.clone())])
+            BTreeMap::from([(ACCOUNT.into(), self.0.lock().unwrap().clone())])
         }
         fn select(&self, _: &RouteRequest, _: &[Account]) -> Result<Selection, RouteError> {
             unreachable!()
@@ -627,15 +661,117 @@ mod tests {
         assert!(recorder.record(a));
         recorder.shutdown();
         let reopened = Recorder::open(&config).unwrap();
-        let (_, data) = reopened
-            .load_cycle_shares([ACCOUNT.into()])
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
+        let data = load(&reopened).await;
         assert_eq!(data.baseline.interval_weights["b"], 50.);
+        assert_eq!(data.baseline.key_credits, [("b".into(), 50.)].into());
         assert_eq!(data.events.len(), 1, "{:?}", data.events);
         assert_usage(&data.events[0], "a", 100., at);
+        reopened.shutdown();
+    }
+
+    #[tokio::test]
+    async fn backfill_missing_and_partial_key_credits_preserves_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Recorder::open(&crate::tests::cfg(dir.path())).unwrap();
+        let start = crate::now_ms() - 5000;
+        let cursor = start + 2;
+        let row = |at| completion(r.ids.next_at(at), "key", at);
+        assert!(r.record(row(start - 1)));
+        assert!(r.record(row(start)));
+        let included = row(cursor);
+        let id = included.id;
+        assert!(r.record(included));
+        assert!(r.record(row(cursor + 1)));
+        r.flush_blocking().unwrap();
+
+        let mut checkpoint = serde_json::json!({ ACCOUNT: {
+            "window_minutes": 10080, "resets_at_ms": start + 604_800_000,
+            "baseline_started_ms": start, "baseline_used_pct": 0., "fresh_reset": false,
+            "settled_pct": {"key": 12.}, "high_water_pct": 12.,
+            "interval_weights": {"key": 50.}, "checkpoint_at_ms": cursor,
+            "checkpoint_usage_count": 1
+        }});
+        let mut totals = Vec::new();
+        for partial in [false, true] {
+            // v0.8.1 lacks the field. v0.8.2 may only have counted the last request.
+            if partial {
+                checkpoint[ACCOUNT]["checkpoint_usage_ids"] = serde_json::json!([id]);
+                checkpoint[ACCOUNT]["key_credits"] = serde_json::json!({"key": 50.});
+            }
+            r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+            let data = load(&r).await;
+            let b = data.baseline;
+            assert!(b.key_credits_complete);
+            assert_eq!(b.settled_pct["key"], 12.);
+            assert_eq!(b.interval_weights["key"], 50.);
+            assert_eq!((b.high_water_pct, b.pending_pct), (12., 0.));
+            totals.push(b.key_credits.get("key").copied());
+            // The router skips the first cursor event for count-only checkpoints.
+            assert_eq!(data.events.len(), if partial { 1 } else { 2 });
+            assert_usage(data.events.last().unwrap(), "key", 50., cursor + 1);
+        }
+        // Without a cursor all three rows replay, even with residual credits.
+        checkpoint[ACCOUNT]["checkpoint_at_ms"] = serde_json::Value::Null;
+        checkpoint[ACCOUNT]["checkpoint_usage_count"] = serde_json::json!(0);
+        checkpoint[ACCOUNT]["checkpoint_usage_ids"] = serde_json::json!([]);
+        r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+        let data = load(&r).await;
+        assert!(data.baseline.key_credits_complete);
+        assert_eq!(data.events.len(), 3);
+        totals.push(data.baseline.key_credits.get("key").copied());
+        assert_eq!(totals, [Some(100.), Some(100.), None]);
+        r.shutdown();
+    }
+
+    #[tokio::test]
+    async fn late_completion_before_cursor_is_durable_with_its_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::tests::cfg(dir.path());
+        config.batch_size = 1;
+        let r = Recorder::open(&config).unwrap();
+        let start = crate::now_ms() - 30_000;
+        let a = completion(r.ids.next_at(start + 10_000), "a", start + 10_000);
+        let b = completion(r.ids.next_at(start + 20_000), "b", start + 20_000);
+        let router = Arc::new(CheckpointRouter(
+            CycleShareCheckpoint {
+                window_minutes: 10080,
+                resets_at_ms: start + 604_800_000,
+                baseline_started_ms: start,
+                checkpoint_at_ms: b.attempt_at_ms,
+                checkpoint_usage_count: 1,
+                checkpoint_usage_ids: vec![b.id],
+                interval_weights: [("b".into(), 50.)].into(),
+                key_credits: [("b".into(), 50.)].into(),
+                key_credits_complete: true,
+                ..Default::default()
+            }
+            .into(),
+        ));
+        r.track_cycle_share_baselines(router.clone());
+        assert!(r.record_blocking(b));
+        r.flush_blocking().unwrap();
+        {
+            let mut ledger = router.0.lock().unwrap();
+            ledger.interval_weights.insert("a".into(), 50.);
+            ledger.key_credits.insert("a".into(), 50.);
+        }
+        assert!(r.record_blocking(a));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while r.stats().written < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Read before any flush or shutdown can repair a stale checkpoint.
+        let saved: Checkpoints =
+            serde_json::from_str(&r.kv_get(CHECKPOINTS_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(saved[ACCOUNT].key_credits.get("a"), Some(&50.));
+        r.shutdown();
+        let reopened = Recorder::open(&config).unwrap();
+        let data = load(&reopened).await;
+        assert_eq!(data.baseline, saved[ACCOUNT]);
+        assert!(data.events.is_empty());
         reopened.shutdown();
     }
 
@@ -657,13 +793,14 @@ mod tests {
             settled_pct: BTreeMap::from([("old".into(), 60.0), ("already-included".into(), 0.0)]),
             pending_pct: 0.0,
             interval_weights: BTreeMap::from([("already-included".into(), 50.0)]),
+            key_credits_complete: true,
             key_credits: BTreeMap::from([("old".into(), 100.0), ("already-included".into(), 50.0)]),
             settled_at_ms: Some(start + 1),
             checkpoint_at_ms: Some(cursor),
             checkpoint_usage_count: 1,
             checkpoint_usage_ids: vec![],
         };
-        recorder.track_cycle_share_baselines(Arc::new(CheckpointRouter(checkpoint.clone())));
+        recorder.track_cycle_share_baselines(Arc::new(CheckpointRouter(checkpoint.clone().into())));
         assert!(recorder.observe_quota_with_id_at(
             recorder.ids.next_at(start),
             ACCOUNT,
@@ -702,6 +839,7 @@ mod tests {
         assert!(recorder.record(record("already-included", cursor)));
         let mut interrupted = record("interrupted", cursor);
         interrupted.incomplete = Some("interrupted".into());
+        interrupted.input_tokens = Some(3_000_000);
         interrupted.resp_model = Some("gpt-6.3-astra".into());
         interrupted.service_tier = Some("Auto".into());
         interrupted.req_tier = Some("priority".into());
@@ -740,12 +878,7 @@ mod tests {
 
         let reopened = Recorder::open(&config).unwrap();
         reopened.load_or_create_aliaser().unwrap();
-        let (_, hydration) = reopened
-            .load_cycle_shares([ACCOUNT.into()])
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
+        let hydration = load(&reopened).await;
         assert_eq!(hydration.baseline, checkpoint);
         let (quota, at) = hydration.quota.unwrap();
         assert_eq!(at, time(cursor));

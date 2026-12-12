@@ -115,6 +115,20 @@ const PRICES: &str = "[[model]]\nmodel=\"gpt-6.1-sol\"\nin=5.0\ncache=0.5\nout=2
 
 /// Ten 10-credit requests on a 100-credit window, preceded by one request per extra (model, output tokens).
 async fn weekly_estimate(prices: Option<&str>, extra: &[(&str, i64)]) -> Estimate {
+    // The extras come first at 0%, so they sit inside the cycle without adding an observation.
+    let extras = extra
+        .iter()
+        .map(|&(model, output)| (model, "responses", 0, output, 0));
+    let rows = (0..10).map(|i| ("gpt-6.1-sol", "responses", 0, OUT_TOKENS, i * 10));
+    cycle_estimate(prices, "pro", extras.chain(rows)).await
+}
+
+/// One weekly cycle of (model, endpoint, input tokens, output tokens, used %) requests.
+async fn cycle_estimate<'a>(
+    prices: Option<&str>,
+    plan: &str,
+    rows: impl IntoIterator<Item = (&'a str, &'static str, i64, i64, u8)>,
+) -> Estimate {
     let d = tempfile::tempdir().unwrap();
     let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
     if let Some(p) = prices {
@@ -122,32 +136,82 @@ async fn weekly_estimate(prices: Option<&str>, extra: &[(&str, i64)]) -> Estimat
     }
     let reset = now_ms() / 1000 + 3600;
     let t0 = now_ms() - 3_600_000;
-    let send = |i: i64, model: &str, pct: f64, output: i64| {
-        let mut x = Record::new(r.ids.next_at(t0 + i * 1000), Transport::Ws, "responses");
+    for (i, (model, endpoint, input, output, pct)) in rows.into_iter().enumerate() {
+        let mut x = Record::new(r.ids.next_at(t0 + i as i64 * 1000), Transport::Ws, endpoint);
         x.account = Some("a".into());
         x.model = Some(model.into());
         x.status = 200;
+        x.input_tokens = Some(input);
         x.output_tokens = Some(output);
         x.quota = Some(QuotaObs {
-            plan: Some("pro".into()),
-            p_pct: Some(pct),
+            plan: Some(plan.into()),
+            p_pct: Some(pct.into()),
             p_reset: Some(reset),
             p_window_min: Some(10080),
             ..Default::default()
         });
         assert!(r.record_blocking(x));
-    };
-    // The extras come first at 0%, so they sit inside the cycle without adding an observation.
-    for (i, &(model, output)) in extra.iter().enumerate() {
-        send(i as i64 - 100, model, 0.0, output);
-    }
-    for i in 0..10 {
-        send(i, "gpt-6.1-sol", i as f64 * 10.0, OUT_TOKENS);
     }
     r.flush_blocking().unwrap();
     let q = r.quota().await.unwrap();
     r.shutdown();
     q[0].primary.estimate.clone()
+}
+
+#[tokio::test]
+async fn prewarm_does_not_spend_cycle_capacity() {
+    let model = "gpt-6.2-sol";
+    let e = cycle_estimate(
+        None,
+        "pro",
+        [
+            (model, "responses", 100_000, 0, 0),
+            (model, PREWARM_ENDPOINT, 1_000_000, 0, 0),
+            (model, "responses", 100_000, 0, 5),
+            (model, "responses", 100_000, 0, 10),
+        ],
+    )
+    .await;
+    assert_eq!(
+        (e.credits_used, e.capacity_credits),
+        (Some(15.), Some(100.))
+    );
+    // Prewarm tokens never enter the legacy weighted-token sample either.
+    assert_eq!((e.weighted_tokens, e.requests), (Some(200_000.), Some(2)));
+}
+
+#[tokio::test]
+async fn free_cycle_dominated_by_auto_review_only_reports_known_credits() {
+    // Only unpriced reviews between 1–4% and 6–9%. Luna alone suggests 2.32 credits.
+    let rows = [1, 2, 3, 4, 6, 7, 8, 9].map(|pct| {
+        let (model, input) = if pct == 4 {
+            ("gpt-6-luna", 74_240)
+        } else {
+            ("codex-auto-review", 950_000)
+        };
+        (model, "responses", input, 0, pct)
+    });
+    let e = cycle_estimate(None, "free", rows).await;
+    assert_eq!(e.credits_used, Some(0.1856));
+    assert_eq!(e.confidence, Some("unpriced"), "{e:?}");
+    assert!(!e.coverage_gap, "{e:?}");
+    assert_eq!((e.capacity_credits, e.capacity_hi), (None, None));
+    assert_eq!(e.capacity_lo, e.credits_used);
+}
+
+#[tokio::test]
+async fn short_cycle_with_unpriced_usage_keeps_known_credits_as_lower_bound() {
+    // A 2-point span is too short to fit a slope; unpriced usage still dominates.
+    let rows = [
+        ("gpt-6-luna", "responses", 30_000, 0, 0),
+        ("codex-auto-review", "responses", 10_000, 0, 2),
+    ];
+    let e = cycle_estimate(None, "free", rows).await;
+    assert_eq!(e.confidence, Some("unpriced"), "{e:?}");
+    assert!(!e.coverage_gap, "{e:?}");
+    assert_eq!((e.capacity_credits, e.capacity_hi), (None, None));
+    assert_eq!(e.capacity_lo, Some(0.075));
+    assert_eq!(e.capacity_lo, e.credits_used);
 }
 
 #[tokio::test]

@@ -118,7 +118,7 @@ async fn list(State(s): State<S>, Query(lq): Query<ListQ>) -> Response {
         out.push(json!({
             "id": a.id,
             "email": a.email,
-            "plan": a.plan_type,
+            "plan": st.router.observed_plan(&a.id).or_else(|| a.plan_type.clone()),
             "status": status,
             "disabled": a.disabled,
             "cooling_until_ms": cool.map(ms),

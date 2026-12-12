@@ -181,6 +181,41 @@ async fn closed_cycle_counts_gpt_6_2_sol_credits() {
     r.shutdown();
 }
 
+/// GPT-6.3 Astra spends included usage at one third of its purchased 200/10/1000 rate,
+/// while credit-funded requests after the window is full keep the purchased rate.
+#[tokio::test]
+async fn gpt_6_3_astra_included_is_a_third_of_purchased_credits() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(d.path()), "host-a").unwrap();
+    let now = now_ms();
+    let reset = now.div_euclid(1000) + 100;
+    for (ms, pct, reset) in [
+        (now - 180_000, 10.0, reset),
+        (now - 120_000, 20.0, reset),
+        (now - 60_000, 100.0, reset),
+        (now, 0.0, reset + 7 * 86_400),
+    ] {
+        send_for_model(
+            &r,
+            ms,
+            "pro",
+            "gpt-6.3-astra",
+            (3_000_000, 0, 0),
+            pro(pct, reset),
+        );
+    }
+    r.flush_blocking().unwrap();
+    let history = r.quota_history(Some("pro"), 0, now + 1).await.unwrap();
+    let closed = history[0]
+        .cycles
+        .iter()
+        .find(|c| !c.open && c.window == "primary")
+        .expect("closed weekly cycle");
+    assert!(near(closed.credits_used, 400.0, 1e-9), "{closed:?}");
+    assert!(near(closed.over_credits, 600.0, 1e-9), "{closed:?}");
+    r.shutdown();
+}
+
 #[tokio::test]
 async fn credit_funded_requests_do_not_inflate_the_cycle() {
     let run = pro_run(0.3, 0).await;
