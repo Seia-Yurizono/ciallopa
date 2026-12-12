@@ -49,39 +49,40 @@ writer OS thread "usage-writer":  recv first msg → collect until batch_size or
 
 ### Images lifecycle and limits of its metrics
 
-Images calls retain one tracker through response-body completion, failure or cancellation;
-receiving HTTP headers alone is not success. Streaming paths use the existing producer-end
-duration (upstream body read and channel sends), not a measurement of the client's final TCP
-acknowledgment. Buffered wrapped JSON retains its tracker in the response Body. Ordinary
-non-stream Responses likewise become complete only after upstream body EOF.
+With recording enabled, one tracker follows each Images request through body completion,
+failure or cancellation. Buffered wrapper JSON settles when its response body finishes.
+For streamed delivery, the gateway waits for the body to yield the queued image data to
+Hyper. This boundary does not measure the client's final TCP acknowledgment.
 
-Images records keep the requested/default image model, chosen account, retries and attempt
-chain. `transport` follows the actual client reply (SSE or HTTP). The Responses wrapper records
-reported token fields and resolved response model/tier once image output is confirmed. The same
-completion can then contribute to live key quota shares and startup replay. Missing image output
-leaves a failure with no attributed usage. Image counts and payload sizes do not supply token
-values, and the wrapper leaves TTFT unset.
+Images records keep the requested or default image model when known, the chosen account,
+retries and attempt chain. `transport` follows the client reply (SSE or HTTP). TTFT stays unset.
+The Codex passthrough endpoints leave missing model names and multipart bodies untouched.
 
-Direct `/codex/images/*` replies are byte passthrough with HTTP status, idle-timeout and body
-transport-error accounting. Their successful SSE payload is **not** parsed as Responses:
-an `image_generation.completed` stream is never given a fabricated `response.failed` suffix.
-When usage is enabled, complete `event: error` or top-level JSON `type: "error"` events in an
-explicit SSE reply record the event's own code (as for an in-stream error, below; else
-`upstream_error_event`) / `stream`, preserving HTTP 200 and upstream
-request metadata. They do not trigger replay/cooldown or finalize the record before the Body
-ends. Observation keeps at most 64 KiB per event, skips oversized events to their real delimiter,
-then resumes; bytes are forwarded immediately. Nested fields and literal error text do not count.
-Unknown event schemas, oversized errors and non-SSE JSON remain outside this observation contract;
-a complete transfer is not a claim that every Images event schema has been semantically validated.
+Native replies preserve upstream bytes. For a successful JSON response, at least one
+`data[]` item must contain a nonempty `b64_json` or a compatible image URL. For SSE,
+`image_generation.completed` or `image_edit.completed` must carry a final image.
+Observation continues to EOF. An explicit error cancels pending attribution. The last valid
+request usage counts once, even across multiple images. Conflicting counts retain a fallback
+weight while exact costs remain unknown. The observation limit is 20 MiB per JSON body or
+SSE event. Larger replies still pass through.
+
+The wrapper requires a nonempty `image_generation_call.result` and an eligible terminal event.
+It records driver tokens from `response.usage` and image tokens from `response.tool_usage.image_gen`
+separately. If the driver already reports image tokens, only the tool contributes to the
+combined totals and weight when both are present. Exact charges for that overlap stay unknown.
+
+Both paths require completed delivery and valid usage for Key cycle shares. Partial images,
+usage without a final image, cancelled delivery and limit failures contribute no share.
+Live attribution and restart replay use the same image usage calculation. Image counts
+and payload sizes do not supply token values.
 
 The Responses wrapper already knows the events it consumes. It records explicit failure,
 missing image output (`image_output_missing`), a clean EOF before the terminal event
 (`stream_truncated` / `stream`) and a body read error (`stream_read_error` / `network`), and emits
 an error event for a truncated wrapped stream. Cancellation before headers keeps status 0
 with `client_closed`; forced shutdown is `shutdown` / `local` (503 before headers, otherwise
-the status already sent). These changes do not rewrite historical Images records that were
-previously finalized at headers. A non-stream wrapped request whose upstream stream breaks or ends early
-gets 502 (504 only for `idle_timeout`).
+the status already sent). A non-stream wrapped request whose upstream stream breaks or ends
+without a result gets 502 (504 only for `idle_timeout`).
 
 ## Fields
 | column | meaning |
@@ -100,7 +101,8 @@ gets 502 (504 only for `idle_timeout`).
 | `switches` | account switches (401/402/403/404/429 failover, quota-before-output replay) |
 | `ttft_ms` | Tracker start → first event carrying model output: any `*.delta` (output text, reasoning summary/text, tool-call arguments) or `response.output_item.done`. `response.created`, `in_progress`, `output_item.added`, `codex.*` / `responsesapi.*` metadata and rate-limit frames are not output. Same event rule for SSE and WS. Non-stream: → response headers |
 | `duration_ms` | Tracker start → end of body / stream / turn |
-| `in_tok`, `out_tok`, `cached_tok`, `reasoning_tok` | from `response.usage` or `response.tool_usage.image_gen` when the token fields are supplied |
+| `in_tok`, `out_tok`, `cached_tok`, `reasoning_tok` | reported usage counters. For Images, input, output and cached counts use the non-overlapping totals described above |
+| `image_usage` | v25, nullable structured image usage for modality-aware calculations |
 | `cw_tok` | `input_tokens_details.cache_write_tokens` (part of `in_tok`) |
 | `tier` | `service_tier` actually served: terminal event's `response.service_tier` (wins), else `response.created`'s, else the request body's; `auto` from a response is ignored (`priority` = Fast mode, `flex`, `default`/`auto` = standard). Pricing uses this. |
 | `req_tier` | v5: request body's `service_tier` (`fast` stored as `priority`), kept even when downgraded |
@@ -437,7 +439,8 @@ CREATE TABLE requests(
   req_tier INTEGER, resp_model INTEGER, resp_effort INTEGER,  -- v5
   incomplete INTEGER,                                         -- v7
   err_source INTEGER, up_status INTEGER,                      -- v9
-  attempt_at_ms INTEGER);                                     -- v24
+  attempt_at_ms INTEGER,                                      -- v24
+  image_usage TEXT);                                          -- v25
 CREATE INDEX requests_thread ON requests(thread) WHERE thread IS NOT NULL;
 CREATE INDEX requests_account ON requests(account); -- v17; rowid already carries id
 -- quota changes from requests, plus standalone observations
@@ -488,8 +491,11 @@ CREATE TABLE occupancy(minute INTEGER NOT NULL, instance INTEGER NOT NULL, sampl
   lim_inflight INTEGER NOT NULL, lim_ws INTEGER NOT NULL, lim_buffered INTEGER NOT NULL,
   PRIMARY KEY(minute, instance));
 ```
-- Schema is at `user_version = 24`. Opening an older file upgrades it in place. v24 adds
-  nullable `attempt_at_ms` to `requests` and `quota_obs` for HTTP, Images and WS attempts,
+- Schema is at `user_version = 25`. Opening an older file upgrades it in place. v25 adds
+  nullable `requests.image_usage`. The controlled JSON stores model identifiers and reported
+  token counts with the source and tier metadata needed for pricing. Prompts, URLs and Base64
+  payloads are excluded. Older rows retain NULL and continue using the legacy calculation.
+- v24 adds nullable `attempt_at_ms` to `requests` and `quota_obs` for HTTP, Images and WS attempts,
   WS upgrade observations and manual or automatic `/wham/usage` syncs. For legacy NULL
   rows, cycle-share replay estimates send time from the id's start time plus the recorded
   send offset or preparation time when available. Standalone legacy observations use the
@@ -928,6 +934,12 @@ cost = (in − cached − cache_write)·P_in + cached·P_cache + cache_write·P_
   it is a lower bound.
 - Model names match exactly (case-insensitive); add aliases as extra entries.
 
+For eligible Images usage, built-in API-equivalent rates per million tokens are $8 uncached
+input, $2 cached input and $30 output for image tokens, and $5 uncached input and $1.25
+cached input for text tokens where the cached rate applies. Text output has no published
+modality rate. These rates require a loaded, nonempty price catalog and respect `ignore`
+and user-defined price overrides. With an empty catalog, the cost remains unknown.
+
 ### Price updates
 Nothing is fetched in the background. An update downloads the dataset named by
 `[usage] prices_source` through the configured egress (`proxy_url` when `proxy_enabled`; no
@@ -1007,8 +1019,8 @@ a prior plan do not carry forward.
 
 Both live attribution and replay exclude WS prewarm (`generate:false`) from key usage.
 HTTP SSE and WS `response.incomplete` contribute only for `reason == "interrupted"` with
-valid usage. The Images wrapper also requires confirmed image output. Model and tier use
-the terminal response, then `response.created`, then the request as a fallback. With
+valid usage. Images use the [final-output and delivery requirements](#images-lifecycle-and-limits-of-its-metrics).
+Model and tier use the terminal response, then `response.created`, then the request as a fallback. With
 `usage.enabled = false`, enforcement and the Accounts drawer still use the in-memory ledger.
 After restart, the first live long-window observation anchors a new baseline.
 
@@ -1023,6 +1035,13 @@ every speed. An optional `credits.toml` beside `[usage] prices` (default
 `~/.ciallopa/credits.toml`; `data/credits.toml` under Docker Compose) can add or override
 `[models."<slug>"]` (`input`, `cached`, `output`, optional `speed` preset and explicit
 multipliers) and `[aliases]` entries and reloads live on edit, `SIGHUP`, or config reload.
+
+GPT-Image-2, including `gpt-image-2-2026-04-21`, uses the official modality-specific
+subscription rates per million tokens. Uncached input, cached input and output cost
+200 / 50 / 750 points for image tokens and 125 / 31.25 / 250 for text tokens.
+Built-in subscription rates for GPT-Image-2.5 and GPT-Image-2.6 are unknown. Their points
+display as unknown and their Key cycle shares fall back to the 50 / 5 / 200 weights unless
+a configured credit rate applies.
 
 ## Config
 ```toml

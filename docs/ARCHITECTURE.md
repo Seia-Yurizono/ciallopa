@@ -105,6 +105,11 @@ Responses的成功和错误正文都先通过转发层的gzip流式解码，再�
 不能解读为所有401、429、账号切换及WS尝试的统一总次数。
 无输出也不证明操作没有副作用；加密上下文、增量历史和工具调用仍须保留现有约束。
 
+Images 请求遇到 HTTP 429 且 `x-codex-active-limit` 为 `image_gen` 或 `imagegen_premium`，
+并命中 `usage_limit_reached` 时，在 `AccountState.images` 中设置账号级图片冷却。
+该内存状态只影响 Images 选号，与通用账号健康度、文本模型冷却、长周期 `quota_obs` 和文本会话亲和隔离。
+非模型 404 和 405 直接透传，不换号、不冷却。模型不可用复用现有的有界换号机制，最多换号 3 次。
+
 ### 进程准入
 
 `max_inflight_requests` 是可热更新的转发操作上限，默认64，是保守的产品护栏，未由一次压测推导。
@@ -128,8 +133,12 @@ HTTP 请求占一个槽直到 Body EOF、错误或丢弃；WS 每个 turn 从客
 客户端WS消息到达时预留其大小（最多整个预算）；与HTTP一样只占用到副本释放：预留随重放副本在输出提交（首个输出帧，或缓存的前导帧超过1MiB后发给客户端）、该轮结束或下一条客户端消息到达时释放，该轮的并发槽仍持有到轮次结束。没有空间时最多等1秒，再回一个503 `gateway_busy` 错误帧（`retry-after: 3`），连接保持。
 这一预算不限制WS的峰值内存：每个连接的接收与解压缓冲在消息可被计数之前就已存在，上界是 `ws_max_connections`（默认24，超出时握手回503）× `ws_max_message_mb`（默认16MiB，超出时以1009关闭）。
 WS握手时还不知道模型，因此选号不带模型；每一轮 `response.create` 到达后按该轮模型重新检查所选账号的按模型冷却：可重放的轮次改连另一个可用账号（或等短冷却），依赖 `previous_response_id` 的轮次以1012关闭让客户端重放，都无可用账号时回一个与HTTP相同的错误帧，连接保持。
-图像结果不计入这一预算，SSE通道的16个槽按chunk计数。
-Images wrapper对单个请求有上限：单个SSE事件20MiB，保留结果18MiB且最多16项，单个输出响应或帧20MiB，超出时以 `image_output_too_large` 失败。这些上限不计入 `max_buffered_body_mb`，gpt-image-* 直连 `/codex/images/*` 的透传路径也不经这一收集器，因此仍不能把整个进程描述为已具有严格内存界限。
+Images 沿用 `max_body_mb` 的 64 MiB 默认输入上限和 `max_buffered_body_mb` 的 256 MiB 默认共享预算。
+请求 JSON 只解析一次，路由和包装复用同一份解析结果，避免重复解析和整份 JSON 克隆。
+共享预算按原始 HTTP 请求体和客户端 WS 消息计数。解析、multipart 编码、图像结果和 SSE 通道另占内存，
+进程 RSS 可超过该预算。SSE 通道的 16 个槽按 chunk 计数。
+Images wrapper 的单个 SSE 事件及单个输出响应或帧上限均为 20 MiB，保留结果上限为 18 MiB 且最多 16 项，
+超限以 `image_output_too_large` 失败。原生 Images 路径直接流转上游响应，使用专用观察逻辑。
 
 ### WS 消息大小上限
 
@@ -173,10 +182,9 @@ HTTP与初始WS握手选中账号后即更新现有Tracker；头前取消保留�
 成功WS握手丢弃临时记录，业务仍按turn记录；失败握手不再用排除账号列表猜最终候选。
 这不证明凭据已取得或HTTP已发出，也不为未完成的尝试伪造状态码或attempt；
 中途取消的尝试链仍受现有返回边界限制，`status=0`在页面显示为未记录状态。
-直通Images SSE保留原始事件，仅观察明确的 `event:error` / 顶层 `type:error`，不套用Responses终止规则；
-观察缓冲每事件最多64KiB，超限跳到真实事件边界再恢复，转换路径使用自身的结果与错误规则。
-Images的Token与首输出仍为未知，不把内部文本模型计量或工具调用次数冒充图像用量。
-直通图像事件的业务成功语义尚未逐类解析，传输完成不等于验证每一种图像事件成功。
+直通 Images 保留上游 SSE 字节，按 Images 协议观察最终图片、明确的错误、图片用量和限额。
+Responses 终止规则仅用于 Responses 路径，wrapper 按自身的图像结果和错误规则完成转换。
+图片用量归因以非空最终输出和交付完成为条件，详见 [USAGE](USAGE.md#images-lifecycle-and-limits-of-its-metrics)。
 
 ## 应保留的设计边界
 

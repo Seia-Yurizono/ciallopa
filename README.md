@@ -400,8 +400,8 @@ cloudflare_cookies = false # true = per-account in-memory jar of ChatGPT infrast
                            # never forwarded upstream, enabled or not.
 
 [images]
-enabled = true
-main_model = "gpt-6.1-sol"         # wrapper model for non-gpt-image-* Images requests
+enabled = true                           # controls /v1/images/* only
+main_model = "gpt-6.1-sol"                # Responses wrapper for custom models outside the native allowlist
 default_originator = "codex_exec"       # only for clients that don't send one
 default_user_agent = "codex_exec/0.177.3"   # used when client UA doesn't start with "codex"
 ```
@@ -466,7 +466,18 @@ or rewrite history and does not retry or switch accounts for it; the client gets
 [docs/USAGE.md](docs/USAGE.md#encrypted-reasoning-rejected-invalid_encrypted_content)).
 Endpoints: `/backend-api/codex/{responses,responses/compact,models}` (+ WS on `responses`),
 `/backend-api/*` passthrough (`wham/*` …), `/api/codex/*`→`/wham/*`, `/v1/{responses,responses/compact,models}`,
-`/v1/images/{generations,edits}`, `/healthz` (no auth). Everything else 404.
+`/v1/images/{generations,edits}`, `POST /backend-api/codex/images/{generations,edits}`, and
+`/healthz` (no auth). Everything else 404.
+
+For `/v1/images/*`, an omitted or blank `model` defaults to native `gpt-image-2`.
+The native allowlist covers `gpt-image-1.5` (public API retired, retained for compatibility),
+`gpt-image-2` and `gpt-image-2-2026-04-21`, `gpt-image-2.5` and its `-flare` and `-sunburst`
+variants (including those two variants' `2026-09-08` snapshots), and `gpt-image-2.6`
+and its `-flare` and `-sunburst` variants.
+Other model IDs use the Responses wrapper driven by `images.main_model` (default `gpt-6.1-sol`).
+Native failures stay on the native route without automatic wrapper fallback.
+The Codex Images endpoints preserve request and response bytes and observe Images SSE, image usage
+and image limits independently of the `images.enabled` switch. [Images contract](docs/INTERFACES.md#images)
 
 ## Usage log
 Per-request records (account, model, effort, transport, status/error, retries/failover,

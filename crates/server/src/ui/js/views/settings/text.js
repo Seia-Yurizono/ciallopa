@@ -509,8 +509,14 @@ const SettingsText = (() => {
       "WebSocket, compact, models, images and passthrough routes are unchanged."],
     "upstream_opts.cloudflare_cookies": ["Cloudflare cookies per subscription",
       "Keep upstream infrastructure cookies per subscription, replayed only for that subscription"],
-    "images.enabled": ["Images API", "Serve /v1/images/generations and /v1/images/edits"],
-    "images.main_model": ["Images main model", "Wraps image requests that do not use gpt-image-*; default gpt-6.1-sol"],
+    "images.enabled": ["Images API",
+      "Controls /v1/images/generations and /v1/images/edits only.",
+      "POST /backend-api/codex/images/* routes pass bytes through and observe Images SSE, usage and limits."],
+    "images.main_model": ["Images main model",
+      "Responses wrapper for custom models (default gpt-6.1-sol). An omitted or blank image model uses native gpt-image-2.",
+      "Native routes also cover gpt-image-1.5 (retired, kept for compatibility), gpt-image-2-2026-04-21, " +
+      "gpt-image-2.5 and gpt-image-2.6 with their -flare and -sunburst variants, and the two 2.5 variants’ 2026-09-08 snapshots. " +
+      "Native failures stay on the native route."],
     "images.default_originator": ["Default originator", "Only for non-Codex clients that send no originator"],
     "images.default_user_agent": ["Default User-Agent", "Used when the client User-Agent does not start with codex"],
     "log.level": ["Log level", "RUST_LOG takes precedence when set"],
