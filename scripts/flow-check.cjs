@@ -737,7 +737,7 @@ async function mountRequests(o) {
 }
 const lists = ctx => ctx.open('/usage/v1/records?');
 
-test('B5 requests: closing "more filters" by a click outside applies typed code / session; an empty box clears nothing', async () => {
+test('B5 requests: "more filters" keeps a draft until Apply, and outside click discards it', async () => {
   const {c, ctx, S} = await mountRequests({search: '?fcode=old_code'});
   assert.equal(S().st.f.fcode, 'old_code');
   const open = () => {
@@ -745,34 +745,36 @@ test('B5 requests: closing "more filters" by a click outside applies typed code 
     return c.layers.at(-1);
   };
   const box = (layer, k) => layer.content.querySelector('input[data-k="' + k + '"]');
-  // typed, not entered, closed from outside → applied
+  const applyBtn = layer => layer.content.querySelector('.rq-more-foot .btn-primary');
+  // typing and clicking outside discards the draft
   let layer = open();
-  box(layer, 'fcode').value = ' new_code ';
-  box(layer, 'fthread').value = '0199aaaa-bbbb-cccc-dddd-eeeeffff0001';
-  const before = ctx.calls.length;
+  box(layer, 'fcode').value = 'unsaved_code';
+  box(layer, 'fcode').dispatch('input');
+  let before = ctx.calls.length;
   layer.close();
+  await tick();
+  assert.equal(S().st.f.fcode, 'old_code', 'closing without Apply discards the draft');
+  assert.equal(ctx.calls.length, before, 'no reload on discard');
+  // clicking Apply commits all edited fields in one reload
+  layer = open();
+  box(layer, 'fcode').value = ' new_code ';
+  box(layer, 'fcode').dispatch('input');
+  box(layer, 'fthread').value = '0199aaaa-bbbb-cccc-dddd-eeeeffff0001';
+  box(layer, 'fthread').dispatch('input');
+  before = ctx.calls.length;
+  applyBtn(layer).click();
   await tick();
   assert.equal(S().st.f.fcode, 'new_code', 'trimmed value applied');
   assert.equal(S().st.f.fthread, '0199aaaa-bbbb-cccc-dddd-eeeeffff0001');
   const q = new URLSearchParams(c.nav.location.search);
   assert.equal(q.get('fcode'), 'new_code');
-  assert.ok(ctx.calls.length > before, 'the list reloads');
-  // an empty box (and an unchanged value) never clears an applied filter
+  assert.ok(ctx.calls.length > before, 'the list reloads once on Apply');
+  // applying with no changes triggers no reload
   layer = open();
-  box(layer, 'fcode').value = '   ';
-  box(layer, 'fthread').value = '';
   const n = ctx.calls.length;
-  layer.close();
+  applyBtn(layer).click();
   await tick();
-  assert.equal(S().st.f.fcode, 'new_code', 'empty does not clear');
-  assert.equal(S().st.f.fthread, '0199aaaa-bbbb-cccc-dddd-eeeeffff0001');
-  assert.equal(ctx.calls.length, n, 'nothing to apply: no reload');
-  // the same value again is no change either
-  layer = open();
-  box(layer, 'fcode').value = 'new_code';
-  layer.close();
-  await tick();
-  assert.equal(ctx.calls.length, n);
+  assert.equal(ctx.calls.length, n, 'nothing changed: no reload');
 });
 
 test('B5 requests: Esc closes "more filters" without applying what was typed', async () => {
@@ -781,22 +783,31 @@ test('B5 requests: Esc closes "more filters" without applying what was typed', a
   const layer = c.layers.at(-1);
   const input = layer.content.querySelector('input[data-k="fcode"]');
   input.value = 'typed_code';
+  input.dispatch('input');
   const n = ctx.calls.length;
   input.dispatch('keydown', {key: 'Escape'});
-  input.dispatch('change'); // Chromium: closing returns focus to the anchor, the input blurs and fires "change"
   layer.close();
   await tick();
   assert.equal(S().st.f.fcode, 'old_code', 'Esc discards');
   assert.equal(ctx.calls.length, n, 'no reload');
 });
 
-test('B5 requests: the same commit happens when the phone sheet closes', async () => {
+test('B5 requests: phone sheet applies on Apply and discards on dismiss', async () => {
   const {c, ctx, S} = await mountRequests({phone: true});
   find(ctx.root, '.rq-more-btn').click();
-  const layer = c.layers.at(-1);
+  let layer = c.layers.at(-1);
   assert.ok(layer.opts.title, 'a sheet on phones');
   layer.content.querySelector('input[data-k="fcode"]').value = 'usage_limit';
+  layer.content.querySelector('input[data-k="fcode"]').dispatch('input');
   layer.close();
+  await tick();
+  assert.equal(S().st.f.fcode, '', 'dismissing discards draft');
+  find(ctx.root, '.rq-more-btn').click();
+  layer = c.layers.at(-1);
+  layer.content.querySelector('input[data-k="fcode"]').value = 'usage_limit';
+  layer.content.querySelector('input[data-k="fcode"]').dispatch('input');
+  const apply = layer.opts.foot.find(b => b.classList && b.classList.contains('btn-primary'));
+  apply.click();
   await tick();
   assert.equal(S().st.f.fcode, 'usage_limit');
   assert.equal(new URLSearchParams(c.nav.location.search).get('fcode'), 'usage_limit');
@@ -884,6 +895,56 @@ test('B1 settings: a narrow-screen search keeps the main column visible (is-home
   S.search.value = '';
   S.search.dispatch('input');
   assert.ok(!S.view.classList.contains('is-q'));
+});
+
+test('Users local search filters by label without touching summary, site share or deep links', async () => {
+  const c = started({url: '/ui/keys', lang: 'en'});
+  const ctx = viewCtx(c, 'keys');
+  c.Views.keys.mount(ctx.root, ctx);
+  await tick();
+  for (const call of ctx.open('/admin/v1/config')) {
+    call.ok({j: {version: 'v1', write_enabled: true, running: {api_keys: [
+      {label: 'codex-mac', hint: '…1111', admin: true, quota_share_percent: null},
+      {label: 'phone-work', hint: '…2222', admin: false, quota_share_percent: 50},
+    ]}, values: null}, r: {headers: {get: () => '"v1"'}}});
+  }
+  for (const call of ctx.open('/admin/v1/accounts')) call.ok({j: {strategy: 'round_robin', accounts: []}, r: {}});
+  for (const call of ctx.open('/usage/v1/quota')) call.ok({j: {accounts: []}, r: {}});
+  for (const call of ctx.open('/usage/v1/summary')) {
+    const blocked = call.url.searchParams.has('error');
+    const groups = [{group: {key: 'phone-work'}, count: blocked ? 1 : 5}];
+    if (!blocked) groups.push({group: {key: 'codex-mac'}, count: 15});
+    call.ok({j: {summary: {total: {count: blocked ? 1 : 20}, groups}}, r: {}});
+  }
+  await tick(8);
+  const input = find(ctx.root, 'input[data-search]');
+  assert.ok(input, 'Users exposes a [data-search] input for "/"');
+  const rows = () => ctx.root.querySelectorAll('.ky-list .ky-row');
+  assert.equal(rows().length, 2);
+  const before = ctx.calls.length;
+  input.value = 'phw';
+  input.dispatch('input');
+  assert.deepEqual(rows().map(r => r.dataset.key), ['phone-work'], 'fuzzy matches label');
+  assert.ok(find(rows()[0], '.ky-name mark'));
+  assert.equal(find(rows()[0], '.ky-name').dataset.tip, '…2222');
+  assert.equal(find(rows()[0], '.c-req span').dataset.tip, '25% of all');
+  assert.equal(find(rows()[0], '.c-blk a').href, '/ui/requests?fkey=phone-work&fcode=key_account_cap&fprewarm=1');
+  assert.equal(text(find(ctx.root, '.ky-sum-big')), '2');
+  assert.equal(find(ctx.root, '.ky-sum-meta a').href, '/ui/requests?fcode=key_account_cap&fprewarm=1');
+  assert.equal(path_(c), '/ui/keys');
+  assert.equal(ctx.calls.length, before);
+  assert.ok(!find(ctx.root, '.ky-find-count').classList.contains('hide'), 'shows match count');
+  input.value = 'nope';
+  input.dispatch('input');
+  assert.equal(rows().length, 0);
+  assert.ok(!find(ctx.root, '.ky-find-none').classList.contains('hide'));
+  c.nav.history.replaceState(null, '', '/ui/keys#key=codex-mac');
+  c.Views.keys.onRoute();
+  const drawer = c.doc.getElementById('layers');
+  assert.match(text(drawer), /codex-mac/);
+  assert.ok(find(drawer, 'a[href="/ui/requests?fkey=codex-mac&fcode=key_account_cap&fprewarm=1"]'));
+  input.dispatch('keydown', {key: 'Escape'});
+  assert.equal(rows().length, 2, 'Esc clears filter');
 });
 
 // ---------- runner ----------

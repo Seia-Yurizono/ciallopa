@@ -14,6 +14,10 @@ const KeysText = (() => {
     "apikeys.currentTip": ["本页正在使用的 API Key", "The API Key this page is signed in with"],
     "apikeys.keys.move": ["在用户列表中下移 / 上移一行", "Move down / up the user list"],
     "apikeys.keys.open": ["打开当前行的用户详情", "Open the current user's details"],
+    "apikeys.keys.find": ["筛选用户列表", "Filter the user list"],
+    "apikeys.find.label": ["筛选用户", "Filter users"],
+    "apikeys.find.ph": ["按标签、管理员身份或份额筛选", "Filter by label, admin status or share"],
+    "apikeys.find.none": ["没有匹配的用户。", "No matching users."],
 
     // read state
     "apikeys.err.read": ["读取用户失败", "Could not read users"],

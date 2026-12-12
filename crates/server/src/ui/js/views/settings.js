@@ -135,25 +135,26 @@ Views.settings = (() => {
   // ---------- layout ----------
   function buildLayout() {
     const {root} = S;
-    S.search = h("input", {type: "search", class: "input st-search-input", "data-search": true, "aria-label": t("settings.searchLabel"),
-      placeholder: t("settings.search"), autocomplete: "off", spellcheck: "false"});
-    S.search.addEventListener("input", filter);
-    S.search.addEventListener("keydown", e => {
-      if (e.key === "Escape" && S.search.value) {
-        e.stopPropagation();
-        S.search.value = "";
-        filter();
-      }
+    S.searchField = UI.searchField({
+      className: "st-search",
+      inputClass: "st-search-input",
+      ariaLabel: t("settings.searchLabel"),
+      placeholder: t("settings.search"),
+      onInput: filter,
+      onClear: filter,
     });
+    S.search = S.searchField.input;
     S.modBtn = h("button", {type: "button", class: "chip st-modbtn", "aria-pressed": "false", title: t("settings.onlyModifiedTip")},
       t("settings.onlyModified"));
     S.modBtn.addEventListener("click", () => {
-      S.search.value = S.search.value === M.MOD_Q ? "" : M.MOD_Q;
+      const p = M.parseQuery(S.search.value);
+      const next = p.mod ? p.text : (p.text ? M.MOD_Q + " " + p.text : M.MOD_Q);
+      S.searchField.setValue(next);
       filter();
     });
     S.navList = h("div", "st-nav-list", UI.skeleton.lines(6));
     S.nav = h("nav", {class: "st-nav", "aria-label": t("settings.sections")},
-      h("div", "st-search", h("span", "st-search-icon", UI.icon("search")), S.search), h("div", "st-nav-tools", S.modBtn), S.navList);
+      S.searchField.el, h("div", "st-nav-tools", S.modBtn), S.navList);
     S.head = h("div", "st-head");
     S.bannersEl = h("div", "st-banners");
     S.back = h("a", {class: "st-back phone-only", href: "/ui/settings"}, UI.icon("chevron-left"), t("settings.backToList"));
@@ -205,7 +206,7 @@ Views.settings = (() => {
     }
     if (prices) S.prices.load().catch(() => {});
     S.audit.load().catch(() => {});
-    S.search.value = q;
+    S.searchField.setValue(q);
     filter();
   }
 
@@ -748,14 +749,33 @@ Views.settings = (() => {
   }
 
   // ---------- search ----------
+  function markRow(r, term) {
+    for (const sel of [".st-title", ".st-key"]) {
+      const el = r.querySelector(sel);
+      if (!el) continue;
+      if (el.dataset.raw === undefined) el.dataset.raw = el.textContent;
+      const raw = el.dataset.raw;
+      if (!term) {
+        if (el.firstElementChild) el.textContent = raw;
+        continue;
+      }
+      const m = Core.matchTokens(term, [{text: raw, fuzzy: sel === ".st-key"}]);
+      if (m && m.ranges[0] && m.ranges[0].length) Core.fill(el, Core.highlight(raw, m.ranges[0]));
+      else if (el.firstElementChild) el.textContent = raw;
+    }
+  }
+
   function filter() {
     if (!S) return;
-    const raw = S.search.value.trim(), q = raw.toLowerCase(), modq = q === M.MOD_Q;
+    const raw = S.search.value.trim(), q = raw.toLowerCase(), pq = M.parseQuery(raw);
+    const modOnly = pq.mod && !pq.text;
     S.query = q;
+    S.searchField.syncClear();
     S.view.classList.toggle("is-q", !!q);
-    S.modBtn.setAttribute("aria-pressed", String(modq));
+    S.modBtn.setAttribute("aria-pressed", String(pq.mod));
     const all = Array.from(S.secsEl.querySelectorAll("[data-q]"));
     if (!q) {
+      for (const r of all) markRow(r, "");
       for (const r of S.secsEl.querySelectorAll(".st-qh,.st-qmiss")) r.classList.remove("st-qh", "st-qmiss");
       S.qhead.classList.add("hide");
       S.qnone.classList.add("hide");
@@ -767,6 +787,7 @@ Views.settings = (() => {
     for (const r of all) {
       const hit = M.matches(q, r.dataset.q, r.classList.contains("is-mod") || r.classList.contains("is-dirty"));
       r.classList.toggle("st-qh", !hit);
+      markRow(r, hit ? pq.text : "");
       if (hit) n++;
     }
     for (const [, s] of S.secs) {
@@ -777,19 +798,19 @@ Views.settings = (() => {
       }
       s.el.classList.toggle("st-qmiss", !s.el.querySelector("[data-q]:not(.st-qh)"));
     }
-    const chips = modq ? [] : M.SECTIONS.filter(s => (t("settings.p." + s.id) + " " + t("settings.p." + s.id
-      + ".sub")).toLowerCase().includes(q))
-      .map(s => h("a", {class: "chip", href: "#" + s.id}, t("settings.p." + s.id), UI.icon("chevron-right")));
-    Core.fill(S.qhead, h("h2", "st-q-title", modq ? t("settings.modTitle", {n}) : t("settings.searchTitle", {q: raw, n})),
+    const chips = !pq.text ? [] : M.SECTIONS.filter(s => Core.matchTokens(pq.text, [
+      {text: t("settings.p." + s.id) + " " + t("settings.p." + s.id + ".sub"), fuzzy: false},
+    ])).map(s => h("a", {class: "chip", href: "#" + s.id}, t("settings.p." + s.id), UI.icon("chevron-right")));
+    Core.fill(S.qhead, h("h2", "st-q-title", modOnly ? t("settings.modTitle", {n}) : t("settings.searchTitle", {q: raw, n})),
       chips.length ? h("div", "st-q-chips", h("span", "muted small", t("settings.pageHits")), chips) : null);
     S.qhead.classList.remove("hide");
     const clear = UI.button(t("settings.clearSearch"), {onClick: () => {
-      S.search.value = "";
+      S.searchField.setValue("");
       filter();
       S.search.focus();
     }});
-    Core.fill(S.qnone, UI.empty({icon: "search", title: modq ? t("settings.noMod") : t("settings.noMatch"),
-      body: modq ? null : t("settings.noMatchBody"), actions: [clear]}));
+    Core.fill(S.qnone, UI.empty({icon: "search", title: modOnly ? t("settings.noMod") : t("settings.noMatch"),
+      body: modOnly ? null : t("settings.noMatchBody"), actions: [clear]}));
     S.qnone.classList.toggle("hide", n > 0 || chips.length > 0);
   }
 

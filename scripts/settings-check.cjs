@@ -690,6 +690,14 @@ test('Settings no longer renders an API Keys panel; the change log stays and nam
   I18n.setLang('zh', {persist: false});
 });
 
+test('SettingsModel.matches supports multi-token AND and @modified combined with keywords', () => {
+  assert.equal(M.matches('proxy timeout', 'upstream_opts.connect_timeout_secs proxy 代理超时', false), true);
+  assert.equal(M.matches('proxy missing', 'upstream_opts.connect_timeout_secs proxy', false), false);
+  assert.equal(M.matches('@modified proxy', 'proxy_url 出口代理', true), true);
+  assert.equal(M.matches('@modified proxy', 'proxy_url 出口代理', false), false);
+  assert.equal(M.matches('@modified', 'anything', true), true);
+});
+
 (async () => {
   let failed = 0;
   const watchdog = setTimeout(() => {

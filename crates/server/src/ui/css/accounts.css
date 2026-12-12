@@ -96,13 +96,25 @@
 }
 
 .acc-find {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2) var(--s3);
   padding: var(--s3) var(--s4);
   border-bottom: 1px solid var(--line);
 }
 
+.acc-find > .search-field {
+  flex: 1 1 220px;
+  max-width: 360px;
+}
+
 .acc-search-input {
   width: 100%;
-  max-width: 360px;
+}
+
+.acc-find-count {
+  white-space: nowrap;
 }
 
 .acc-find-none {

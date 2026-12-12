@@ -138,6 +138,33 @@
   background: var(--surface-4) repeating-linear-gradient(135deg, var(--hatch-neutral) 0 2px, transparent 2px 4px);
 }
 
+.ky-find {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2) var(--s3);
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line);
+}
+
+.ky-find > .search-field {
+  flex: 1 1 220px;
+  max-width: 360px;
+}
+
+.ky-search-input {
+  width: 100%;
+}
+
+.ky-find-count {
+  white-space: nowrap;
+}
+
+.ky-find-none {
+  padding: var(--s5) var(--s4);
+  text-align: center;
+}
+
 .ky-row {
   display: grid;
   grid-template-columns: minmax(150px, 1.4fr) 76px minmax(200px, 2.2fr) 104px 72px 56px 72px;

@@ -97,20 +97,14 @@
   position: relative;
   display: flex;
   align-items: center;
-  width: 248px;
+  width: 280px;
 }
 
-.rq-search > .icon {
-  position: absolute;
-  left: 9px;
-  width: 15px;
-  height: 15px;
-  color: var(--fg-3);
-  pointer-events: none;
+.rq-search > .cb {
+  width: 100%;
 }
 
 .rq-search-input {
-  padding-left: 30px;
   font-family: var(--font);
 }
 
@@ -628,7 +622,8 @@
 
 .rq-more-foot {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  gap: var(--s2);
   margin-top: var(--s3);
   padding-top: var(--s3);
   border-top: 1px solid var(--line);

@@ -641,16 +641,27 @@ const Shell = (() => {
 
   // Scope bar: time (segmented + pin) and filter buttons on desktop; a time button, filter chips
   // and a filter sheet on phones.
-  let scopeValues = null, scopeValuesAt = 0, scopeValuesLoad = null;
+  let scopeValues = null, scopeValuesAt = 0, scopeValuesLoad = null, scopeValuesState = "idle";
 
-  function loadScopeValues() {
-    if (scopeValues && Date.now() - scopeValuesAt < 60e3) return Promise.resolve(scopeValues);
+  function loadScopeValues(force) {
+    if (!force && scopeValues && Date.now() - scopeValuesAt < 60e3) {
+      scopeValuesState = "ready";
+      return Promise.resolve(scopeValues);
+    }
     if (scopeValuesLoad) return scopeValuesLoad;
+    const ep = Api.epoch();
+    scopeValuesState = "loading";
     scopeValuesLoad = Api.get("/usage/v1/scope-values", {timeout: 30000}).then(j => {
+      if (Api.epoch() !== ep) return null;
       scopeValues = j;
       scopeValuesAt = Date.now();
+      scopeValuesState = "ready";
       return j;
-    }).catch(() => scopeValues).finally(() => {
+    }).catch(() => {
+      if (Api.epoch() !== ep) return null;
+      scopeValuesState = scopeValues ? "ready" : "error";
+      return scopeValues;
+    }).finally(() => {
       scopeValuesLoad = null;
     });
     return scopeValuesLoad;
@@ -715,8 +726,10 @@ const Shell = (() => {
         chips.appendChild(UI.chip({label: fieldLabel(f), value: scopeState[f], onRemove: () => scope.set({[f]: ""}),
           ariaLabel: t("scope.remove", {name: fieldLabel(f), value: scopeState[f]})}));
       }
-      chips.appendChild(UI.chip({icon: "plus", value: t("scope.filters"), dashed: true,
-        onClick: () => openFilterSheet(filterFields, null)}));
+      const addChip = UI.chip({icon: "plus", value: t("scope.filters"), dashed: true,
+        onClick: () => openFilterSheet(filterFields, null)});
+      addChip.dataset.fk = "scope-all";
+      chips.appendChild(addChip);
     }
     if (keepFocus) {
       const f = box.querySelector('[data-fk="' + keepFocus + '"]');
@@ -724,7 +737,80 @@ const Shell = (() => {
     }
   }
 
-  // One field (desktop popover): account → list; model / key / instance → text + suggestions.
+  function accountItems() {
+    const q = status.quota;
+    const rows = q && Array.isArray(q.accounts) ? q.accounts : [];
+    const seen = new Set();
+    const out = [];
+    for (const a of rows) {
+      if (!a || !a.account || seen.has(a.account)) continue;
+      seen.add(a.account);
+      const sub = a.email && a.email !== a.account ? a.email : "";
+      out.push({value: a.account, label: a.account, sub});
+    }
+    if (scopeState.account && !seen.has(scopeState.account)) {
+      out.unshift({value: scopeState.account, label: scopeState.account});
+    }
+    return out;
+  }
+
+  function scopeItemsFor(f) {
+    if (f === "account") return accountItems();
+    const list = (scopeValues && scopeValues[f]) || [];
+    const out = list.map(v => ({
+      value: v.value,
+      label: v.value,
+      meta: v.configured ? t("scope.configured") : fmt.n(v.count),
+    }));
+    if (scopeState[f] && !out.some(x => x.value === scopeState[f])) {
+      out.unshift({value: scopeState[f], label: scopeState[f]});
+    }
+    return out;
+  }
+
+  function makeScopeCombobox(f, o) {
+    const isAcct = f === "account";
+    const statusOf = () => (isAcct ? "ready" : (scopeValuesState === "error" ? "error" :
+      scopeValuesState === "loading" && !scopeValues ? "loading" : "ready"));
+    let cb = null;
+    const reload = () => {
+      if (isAcct) return;
+      if (cb) cb.setStatus(scopeValues ? "ready" : "loading");
+      loadScopeValues(true).then(() => {
+        if (!cb || !cb.el.isConnected) return;
+        cb.setStatus(statusOf());
+        cb.refresh();
+        if (o.onRefresh) o.onRefresh();
+      });
+    };
+    cb = UI.combobox({
+      value: scopeState[f],
+      strict: isAcct,
+      alwaysOpen: !!o.alwaysOpen,
+      placeholder: isAcct ? t("scope.searchAccount") : t("scope.contains"),
+      ariaLabel: fieldLabel(f),
+      listLabel: fieldLabel(f),
+      allOption: isAcct ? {value: "", label: t("scope.allAccounts")} : null,
+      freeOption: isAcct ? null : q => ({value: q, label: t("scope.useContains", {q})}),
+      getItems: () => scopeItemsFor(f),
+      status: statusOf(),
+      onRetry: reload,
+      onOpen: o.onOpen,
+      onPick: o.onPick,
+      onSubmit: o.onSubmit,
+    });
+    if (!isAcct) {
+      loadScopeValues().then(() => {
+        if (!cb.el.isConnected) return;
+        cb.setStatus(statusOf());
+        cb.refresh();
+        if (o.onRefresh) o.onRefresh();
+      });
+    }
+    return cb;
+  }
+
+  // One field (desktop popover): all four fields share the same searchable combobox.
   function openFieldPopover(anchor, f) {
     const body = h("div", "scope-pop");
     const p = UI.popover(anchor, body, {placement: "bottom-start", className: "scope-popover"});
@@ -733,97 +819,38 @@ const Shell = (() => {
       p.close();
       scope.set({[f]: v});
     };
-    body.appendChild(h("div", "menu-label", fieldLabel(f)));
-    if (f === "account") {
-      const list = h("div", {class: "menu", role: "listbox", "aria-label": fieldLabel(f)});
-      const accounts = accountIds();
-      const item = (v, label, meta) => {
-        const b = h("button", {type: "button", class: "menu-item", role: "option", "aria-selected": String(scopeState.account === v)},
-          h("span", "grow trunc", label), meta ? h("span", "menu-meta", meta) : null, UI.icon("check", "check-mark"));
-        b.addEventListener("click", () => apply(v));
-        return b;
-      };
-      list.appendChild(item("", t("scope.allAccounts")));
-      for (const a of accounts) list.appendChild(item(a, a));
-      if (scopeState.account && !accounts.includes(scopeState.account)) list.appendChild(item(scopeState.account, scopeState.account));
-      body.appendChild(list);
-      p.reposition();
-      const sel = list.querySelector('[aria-selected="true"]');
-      if (sel) sel.focus({preventScroll: true});
-      return;
-    }
-    const input = h("input", {class: "input", type: "text", value: scopeState[f], placeholder: t("scope.contains"),
-      "aria-label": fieldLabel(f), autocomplete: "off", autocapitalize: "off", spellcheck: "false"});
-    const list = h("div", {class: "menu", role: "listbox", "aria-label": t("scope.suggestions")});
-    const renderList = () => {
-      Core.clear(list);
-      const q = input.value.trim().toLowerCase();
-      const all = (scopeValues && scopeValues[f]) || [];
-      const opts = (q ? all.filter(v => v.value.toLowerCase().includes(q)) : all).slice(0, 8);
-      for (const v of opts) {
-        const b = h("button", {type: "button", class: "menu-item", role: "option", "aria-selected": String(scopeState[f] === v.value)},
-          h("span", "grow trunc", v.value), h("span", "menu-meta", v.configured ? t("scope.configured") : fmt.n(v.count)));
-        b.addEventListener("click", () => apply(v.value));
-        list.appendChild(b);
-      }
-      p.reposition();
-    };
-    input.addEventListener("input", renderList);
-    input.addEventListener("keydown", e => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        apply(input.value);
-      } else if (e.key === "ArrowDown" && list.firstElementChild) {
-        e.preventDefault();
-        list.firstElementChild.focus();
-      }
+    const cb = makeScopeCombobox(f, {
+      alwaysOpen: true,
+      onPick: it => apply(it.value),
+      onSubmit: v => apply(v),
+      onRefresh: () => p.reposition(),
     });
     const clearBtn = UI.button(t("ui.clear"), {size: "sm", kind: "ghost", onClick: () => apply("")});
-    const ok = UI.button(t("ui.apply"), {size: "sm", onClick: () => apply(input.value)});
-    body.append(input, h("div", "scope-hint", t("scope.containsHint")), list, h("div", "scope-pop-foot", h("span", "grow"), clearBtn, ok));
-    input.focus();
-    renderList();
-    loadScopeValues().then(() => {
-      if (input.isConnected) renderList();
-    });
+    const ok = UI.button(t("ui.apply"), {size: "sm", onClick: () => apply(cb.value())});
+    const hint = f === "account" ? t("scope.accountHint") : t("scope.containsHint");
+    body.append(h("div", "menu-label", fieldLabel(f)), cb.el, h("div", "scope-hint", hint),
+      h("div", "scope-pop-foot", h("span", "grow"), clearBtn, ok));
+    p.reposition();
+    cb.input.focus();
   }
 
-  function accountIds() {
-    const q = status.quota;
-    return q && Array.isArray(q.accounts) ? q.accounts.map(a => a.account) : [];
-  }
-
-  // All filter fields at once (phone sheet; desktop below 1280px as a sheet too).
+  // All filter fields at once (desktop below 1280px and phones): shares the same comboboxes.
   function openFilterSheet(fields) {
     const controls = {};
+    const closeOthers = keep => {
+      for (const k of fields) if (k !== keep && controls[k]) controls[k].close();
+    };
     const body = h("div", "scope-sheet");
     for (const f of fields) {
-      let c;
-      if (f === "account") {
-        c = h("select", {class: "select"}, h("option", {value: ""}, t("scope.allAccounts")),
-          accountIds().map(a => h("option", {value: a}, a)));
-        if (scopeState.account && !accountIds().includes(scopeState.account)) {
-          c.appendChild(h("option", {value: scopeState.account}, scopeState.account));
-        }
-        c.value = scopeState.account;
-      } else {
-        const listId = "scope-dl-" + f;
-        c = h("input", {class: "input", type: "text", value: scopeState[f], placeholder: t("scope.contains"), list: listId,
-          autocomplete: "off", autocapitalize: "off", spellcheck: "false"});
-        const dl = h("datalist", {id: listId});
-        loadScopeValues().then(v => {
-          for (const x of (v && v[f]) || []) dl.appendChild(h("option", {value: x.value}));
-        });
-        body.appendChild(dl);
-      }
-      controls[f] = c;
-      body.appendChild(UI.field({label: fieldLabel(f), control: c}));
+      const cb = makeScopeCombobox(f, {onOpen: () => closeOthers(f)});
+      controls[f] = cb;
+      body.appendChild(UI.field({label: fieldLabel(f), control: cb.el}));
     }
-    body.appendChild(h("div", "scope-hint", t("scope.containsHint")));
+    body.appendChild(h("div", "scope-hint", t("scope.sheetHint")));
     let layer = null;
     const applyAll = () => {
       const patch = {};
-      for (const f of fields) patch[f] = controls[f].value;
+      for (const f of fields) patch[f] = controls[f].value();
       layer.close();
       scope.set(patch);
     };
@@ -833,12 +860,12 @@ const Shell = (() => {
     }});
     const ok = UI.button(t("ui.apply"), {kind: "primary", onClick: applyAll});
     body.addEventListener("keydown", e => {
-      if (e.key === "Enter" && e.target.tagName === "INPUT") {
+      if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT") {
         e.preventDefault();
         applyAll();
       }
     });
-    layer = UI.sheet({title: t("scope.filters"), body, foot: [clearAll, ok]});
+    layer = UI.sheet({title: t("scope.filters"), body, foot: [clearAll, ok], focus: l => l.panel});
   }
 
   // Phone time picker: preset rows with a check, then fix / release the window.
@@ -1055,7 +1082,8 @@ const Shell = (() => {
       (el.offsetParent !== null || el.getClientRects().length > 0);
     const pick = list => Array.from(list).find(shown) || null;
     return pick(current.root.querySelectorAll("[data-search]")) ||
-      pick(Array.from(document.querySelectorAll("#scope [data-fk^='scope-']")).filter(el => el.dataset.fk !== "scope-pin"));
+      pick(Array.from(document.querySelectorAll("#scope [data-fk^='scope-'], #scope-chips [data-fk^='scope-']"))
+        .filter(el => el.dataset.fk !== "scope-pin"));
   }
 
   function onKey(e) {
@@ -1160,6 +1188,9 @@ const Shell = (() => {
     statusSeq++;
     status.quota = status.runtime = null;
     scopeValues = null;
+    scopeValuesAt = 0;
+    scopeValuesLoad = null;
+    scopeValuesState = "idle";
     sysAlerts.clear();
     for (const k of Object.keys(badges)) setBadge(k, null);
     banners.clear();
@@ -1261,6 +1292,6 @@ const Shell = (() => {
   }
 
   return {ROUTES, LEGACY_REQUEST_PARAMS, RANGES, parseRoute, scopeFromQuery, scopeToQuery, scopeWindow, attentionCount, usableCount,
-    scope, href, go, setLeaveGuard, refresh, refreshStatus, status, banner, setBadge, systemAlert, busy, setTheme, theme, setAuto,
-    logout, start, current: () => (current ? current.name : null)};
+    scope, scopeValues: () => scopeValues, loadScopeValues, href, go, setLeaveGuard, refresh, refreshStatus, status, banner, setBadge,
+    systemAlert, busy, setTheme, theme, setAuto, logout, start, current: () => (current ? current.name : null)};
 })();

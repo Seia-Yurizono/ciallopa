@@ -553,8 +553,9 @@ const UI = (() => {
 
   // field({label, hint, control, error, id}) — label is bound to the control by id.
   function field(o) {
-    const id = o.id || (o.control && o.control.id) || "f-" + ++seq;
-    if (o.control && !o.control.id) o.control.id = id;
+    const target = o.control && o.control._input ? o.control._input : o.control;
+    const id = o.id || (target && target.id) || "f-" + ++seq;
+    if (target && !target.id) target.id = id;
     return h("div", "field", o.label ? h("label", {class: "field-label", for: id}, o.label) : null, o.control,
       o.hint ? h("div", "field-hint", o.hint) : null, o.error ? h("div", {class: "field-error", role: "alert"}, o.error) : null);
   }
@@ -615,6 +616,413 @@ const UI = (() => {
     }
     return {el: wrap, table: tbl, tbody, setRows, setSelected,
       rowOf: k => tbody.querySelector('tr[data-key="' + CSS.escape(String(k)) + '"]')};
+  }
+
+  // ---------- searchField: unified local search input with icon, clear button and Esc ----------
+  function searchField(o) {
+    o = o || {};
+    const attrs = Object.assign({
+      type: "search",
+      class: "input search-field-input" + (o.inputClass ? " " + o.inputClass : ""),
+      value: o.value || "",
+      placeholder: o.placeholder || null,
+      "aria-label": o.ariaLabel || null,
+      title: o.title || null,
+      autocomplete: "off",
+      autocapitalize: "off",
+      spellcheck: "false",
+    }, o.inputAttrs || {});
+    if (o.dataSearch !== false) attrs["data-search"] = "";
+    const input = h("input", attrs);
+    const clearBtn = h("button", {type: "button", class: "search-field-clear" + (input.value ? "" : " hide"),
+      "aria-label": t("ui.searchClear"), title: t("ui.searchClear")}, icon("x"));
+    const el = h("div", "search-field" + (o.className ? " " + o.className : ""),
+      h("span", {class: "search-field-icon", "aria-hidden": "true"}, icon("search")), input, clearBtn);
+    el._input = input;
+    let composing = false;
+    const syncClear = () => clearBtn.classList.toggle("hide", !input.value);
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      syncClear();
+      if (o.onInput) o.onInput(input.value);
+    });
+    input.addEventListener("input", () => {
+      syncClear();
+      if (o.onInput) o.onInput(input.value);
+    });
+    clearBtn.addEventListener("click", () => {
+      input.value = "";
+      syncClear();
+      if (o.onInput) o.onInput("");
+      if (o.onClear) o.onClear();
+      input.focus({preventScroll: true});
+    });
+    input.addEventListener("keydown", e => {
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape" && input.value) {
+        e.preventDefault();
+        e.stopPropagation();
+        input.value = "";
+        syncClear();
+        if (o.onInput) o.onInput("");
+        if (o.onClear) o.onClear();
+        return;
+      }
+      if (o.onKeyDown) o.onKeyDown(e);
+    });
+    return {
+      el, input, clearBtn, syncClear,
+      setValue(v) {
+        input.value = v || "";
+        syncClear();
+      },
+      setLabels(ph, aria) {
+        if (ph !== undefined) input.setAttribute("placeholder", ph);
+        if (aria !== undefined) input.setAttribute("aria-label", aria);
+        clearBtn.setAttribute("aria-label", t("ui.searchClear"));
+        clearBtn.setAttribute("title", t("ui.searchClear"));
+      },
+    };
+  }
+
+  // ---------- combobox: WAI-ARIA editable combobox (inline in sheets/popovers, or floating) ----------
+  function combobox(o) {
+    o = o || {};
+    const cid = ++seq;
+    const listId = "cb-list-" + cid;
+    const strict = !!o.strict;
+    const alwaysOpen = !!o.alwaysOpen;
+    const floating = !!o.floating;
+    const showOnFocus = o.showOnFocus !== false;
+    const maxItems = o.maxItems || 60;
+
+    let committed = String(o.value || "");
+    let dirty = false;
+    let isOpen = alwaysOpen;
+    let activeIdx = -1;
+    let composing = false;
+    let status = o.status || "ready";
+    let rendered = [];
+
+    const attrs = Object.assign({
+      type: "text",
+      class: "input cb-input" + (o.inputClass ? " " + o.inputClass : ""),
+      value: committed,
+      placeholder: o.placeholder || null,
+      "aria-label": o.ariaLabel || null,
+      title: o.title || null,
+      role: "combobox",
+      "aria-autocomplete": "list",
+      "aria-expanded": String(isOpen),
+      "aria-controls": listId,
+      autocomplete: "off",
+      autocapitalize: "off",
+      spellcheck: "false",
+    }, o.inputAttrs || {});
+    const input = h("input", attrs);
+    const clearBtn = h("button", {type: "button", class: "cb-clear" + (committed ? "" : " hide"), tabindex: "-1",
+      "aria-label": t("ui.clear"), title: t("ui.clear")}, icon("x"));
+    const toggleBtn = !alwaysOpen && !floating ? h("button", {type: "button", class: "cb-toggle", tabindex: "-1",
+      "aria-label": o.listLabel || t("scope.suggestions")}, icon("chevron-down")) : null;
+    const leadIcon = o.icon ? h("span", {class: "cb-icon", "aria-hidden": "true"}, icon(o.icon)) : null;
+    const control = h("div", "cb-control" + (o.icon ? " has-icon" : ""), leadIcon, input,
+      h("span", "cb-actions", clearBtn, toggleBtn));
+    const list = h("div", {class: "cb-list", id: listId, role: "listbox",
+      "aria-label": o.listLabel || o.ariaLabel || t("scope.suggestions")});
+    const panel = h("div", "cb-panel" + (floating ? " floating" : "") + (alwaysOpen ? " static" : "") + (isOpen ? "" : " hide"), list);
+    const el = h("div", "cb" + (o.className ? " " + o.className : "") + (floating ? " is-floating" : ""), control, panel);
+    el._input = input;
+
+    const rawItems = q => (typeof o.getItems === "function" ? o.getItems(q) : o.items || []) || [];
+    const syncClear = () => clearBtn.classList.toggle("hide", !input.value);
+
+    function displayOf(val) {
+      if (!val) return "";
+      if (o.displayValue) return o.displayValue(val);
+      return val;
+    }
+
+    function computeItems() {
+      const q = dirty ? input.value.trim() : "";
+      if (o.filter === false) return {q, items: rawItems(q).slice(0, maxItems)};
+      const src = rawItems(q);
+      const out = [];
+      if (o.allOption) {
+        const am = q ? Core.matchTokens(q, [{text: o.allOption.label, fuzzy: false}]) : {score: -1, ranges: [[]]};
+        if (am) out.push({item: o.allOption, score: -1, idx: -1, ranges: am.ranges});
+      }
+      const scored = [];
+      for (let i = 0; i < src.length; i++) {
+        const it = src[i];
+        const label = it.label !== undefined ? String(it.label) : String(it.value ?? "");
+        const fields = [{text: label, fuzzy: it.fuzzy !== false}];
+        if (it.sub) fields.push({text: String(it.sub), fuzzy: it.fuzzy !== false});
+        if (Array.isArray(it.search)) {
+          for (const s of it.search) if (s) fields.push(typeof s === "object" ? s : {text: String(s), fuzzy: true});
+        }
+        const m = q ? Core.matchTokens(q, fields) : {score: 0, ranges: fields.map(() => [])};
+        if (m) scored.push({item: it, score: m.score, idx: i, ranges: m.ranges});
+      }
+      if (q) scored.sort((a, b) => a.score - b.score || a.idx - b.idx);
+      const combined = out.concat(scored).slice(0, maxItems).map(x => Object.assign({}, x.item, {
+        _labelRanges: x.ranges[0] || [],
+        _subRanges: x.ranges[1] || [],
+      }));
+      if (!strict && q && o.freeOption) {
+        const hasExact = combined.some(it => !it.isFree && String(it.value || "").toLowerCase() === q.toLowerCase());
+        if (!hasExact) {
+          const fr = o.freeOption(q);
+          if (fr) combined.push(Object.assign({isFree: true}, fr));
+        }
+      }
+      return {q, items: combined};
+    }
+
+    function setActive(idx) {
+      if (!rendered.length) {
+        activeIdx = -1;
+        input.removeAttribute("aria-activedescendant");
+        return;
+      }
+      activeIdx = idx < 0 ? -1 : Core.clamp(idx, 0, rendered.length - 1);
+      const opts = list.querySelectorAll('[role="option"]');
+      for (let i = 0; i < opts.length; i++) opts[i].classList.toggle("is-active", i === activeIdx);
+      if (activeIdx >= 0 && opts[activeIdx]) {
+        input.setAttribute("aria-activedescendant", opts[activeIdx].id);
+        if (opts[activeIdx].scrollIntoView) opts[activeIdx].scrollIntoView({block: "nearest"});
+      } else {
+        input.removeAttribute("aria-activedescendant");
+      }
+    }
+
+    function render() {
+      const prevVal = activeIdx >= 0 && rendered[activeIdx] ? rendered[activeIdx].value : null;
+      const {q, items} = computeItems();
+      rendered = items;
+      clear(list);
+      if (!items.length) {
+        activeIdx = -1;
+        input.removeAttribute("aria-activedescendant");
+        if (status === "loading") {
+          list.appendChild(h("div", "cb-state", t("ui.loading")));
+        } else if (status === "error") {
+          const retry = o.onRetry ? button(t("ui.retry"), {size: "sm", kind: "link", onClick: () => o.onRetry()}) : null;
+          list.appendChild(h("div", "cb-state err", h("span", null, t("ui.suggestionsFailed")), retry));
+        } else {
+          list.appendChild(h("div", "cb-state", q ? (o.noMatchText || t("ui.noMatches")) : (o.emptyText || t("ui.noSuggestions"))));
+        }
+        return;
+      }
+      let lastGroup = null;
+      items.forEach((it, idx) => {
+        if (it.group && it.group !== lastGroup) {
+          lastGroup = it.group;
+          list.appendChild(h("div", "cb-group", it.group));
+        }
+        const label = it.label !== undefined ? String(it.label) : String(it.value ?? "");
+        const selected = !it.isFree && it.kind !== "action" && String(it.value ?? "") === committed;
+        const opt = h("button", {
+          type: "button",
+          class: "cb-opt" + (it.isFree ? " is-free" : ""),
+          id: "cb-opt-" + cid + "-" + idx,
+          role: "option",
+          tabindex: "-1",
+          "aria-selected": String(selected),
+        },
+        h("span", "cb-opt-main",
+          h("span", "cb-opt-label trunc", Core.highlight(label, it._labelRanges)),
+          it.sub ? h("span", "cb-opt-sub trunc", Core.highlight(it.sub, it._subRanges)) : null),
+        it.meta ? h("span", "cb-opt-meta", it.meta) : null,
+        selected ? icon("check", "cb-check") : null);
+        opt.addEventListener("mousedown", e => e.preventDefault());
+        opt.addEventListener("click", () => pick(it, "click"));
+        list.appendChild(opt);
+      });
+      // Decide highlight: keep previous if still present; else autoHighlight when requested.
+      let next = prevVal !== null ? items.findIndex(it => it.value === prevVal) : -1;
+      const auto = typeof o.autoHighlight === "function" ? o.autoHighlight(q, items) :
+        (o.autoHighlight !== undefined ? !!o.autoHighlight : (strict && !!q));
+      if (next < 0 && auto && items.length) next = 0;
+      setActive(next);
+    }
+
+    function pick(item, via) {
+      committed = String(item.value ?? "");
+      dirty = false;
+      if (!o.keepInputEmpty) input.value = displayOf(committed);
+      syncClear();
+      if (!alwaysOpen) close();
+      else render();
+      if (o.onPick) o.onPick(item, via);
+    }
+
+    function open() {
+      if (isOpen) {
+        render();
+        return;
+      }
+      isOpen = true;
+      panel.classList.remove("hide");
+      input.setAttribute("aria-expanded", "true");
+      el.classList.add("is-open");
+      if (o.onOpen) o.onOpen();
+      render();
+    }
+
+    function close() {
+      if (alwaysOpen || !isOpen) return;
+      isOpen = false;
+      activeIdx = -1;
+      panel.classList.add("hide");
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+      el.classList.remove("is-open");
+      if (o.onClose) o.onClose();
+    }
+
+    function settleStrict() {
+      if (!strict) return;
+      const raw = input.value.trim();
+      if (!raw) {
+        committed = "";
+        input.value = "";
+      } else {
+        const hit = rawItems("").find(it => String(it.value ?? "").toLowerCase() === raw.toLowerCase());
+        if (hit) {
+          committed = String(hit.value ?? "");
+          input.value = displayOf(committed);
+        } else {
+          input.value = displayOf(committed);
+        }
+      }
+      dirty = false;
+      syncClear();
+    }
+
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      dirty = true;
+      syncClear();
+      if (!alwaysOpen) open();
+      else render();
+      if (o.onInput) o.onInput(input.value);
+    });
+    input.addEventListener("focus", () => {
+      if (showOnFocus) open();
+    });
+    input.addEventListener("click", () => {
+      if (showOnFocus || input.value) open();
+    });
+    input.addEventListener("input", () => {
+      dirty = true;
+      if (!strict) committed = input.value.trim();
+      else if (!input.value.trim()) committed = "";
+      syncClear();
+      if (!isOpen && (showOnFocus || input.value.trim())) open();
+      else if (isOpen) render();
+      if (o.onInput) o.onInput(input.value);
+    });
+    input.addEventListener("keydown", e => {
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!isOpen) open();
+        if (rendered.length) setActive(activeIdx < 0 ? 0 : (activeIdx + 1) % rendered.length);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!isOpen) open();
+        if (rendered.length) setActive(activeIdx <= 0 ? rendered.length - 1 : activeIdx - 1);
+      } else if (e.key === "Escape") {
+        if (!alwaysOpen && isOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          close();
+        } else if (floating && input.value) {
+          e.preventDefault();
+          e.stopPropagation();
+          input.value = "";
+          committed = "";
+          dirty = false;
+          syncClear();
+          if (o.onInput) o.onInput("");
+        }
+      } else if (e.key === "Enter") {
+        if (isOpen && activeIdx >= 0 && rendered[activeIdx]) {
+          e.preventDefault();
+          e.stopPropagation();
+          pick(rendered[activeIdx], "key");
+        } else if (o.onSubmit) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (strict) settleStrict();
+          o.onSubmit(strict ? committed : input.value);
+        }
+      } else if (e.key === "Tab") {
+        if (strict) settleStrict();
+        if (!alwaysOpen) close();
+      }
+    });
+
+    el.addEventListener("focusout", e => {
+      if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+      if (strict) settleStrict();
+      if (!alwaysOpen) close();
+    });
+
+    clearBtn.addEventListener("mousedown", e => e.preventDefault());
+    clearBtn.addEventListener("click", () => {
+      committed = "";
+      dirty = false;
+      input.value = "";
+      syncClear();
+      if (o.onInput) o.onInput("");
+      if (o.onClear) o.onClear();
+      if (isOpen) render();
+      input.focus({preventScroll: true});
+    });
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener("mousedown", e => e.preventDefault());
+      toggleBtn.addEventListener("click", () => {
+        if (isOpen) close();
+        else {
+          input.focus({preventScroll: true});
+          open();
+        }
+      });
+    }
+
+    if (alwaysOpen) render();
+
+    return {
+      el, input, list, panel,
+      value() {
+        return strict ? committed : input.value.trim();
+      },
+      setValue(v) {
+        committed = String(v || "");
+        dirty = false;
+        input.value = displayOf(committed);
+        syncClear();
+        if (isOpen) render();
+      },
+      setStatus(s) {
+        status = s;
+        if (isOpen) render();
+      },
+      open,
+      close,
+      isOpen: () => isOpen,
+      refresh() {
+        if (isOpen) render();
+      },
+    };
   }
 
   // Panel shown by a view whose data needs an admin key.
@@ -684,5 +1092,5 @@ const UI = (() => {
 
   return {PHONE_Q, isPhone, icon, button, toast, open, modal, drawer, sheet, page, confirm, closeAll, handlePop, afterHistory, layerCount,
     blocking, popover, closePopover, info, menu, clickAgain, disarm, segmented, tabs, skeleton, empty, errorState, banner, badge,
-    tag, dot, chip, kv, field, saveBar, table, needAdmin, init};
+    tag, dot, chip, kv, field, saveBar, table, searchField, combobox, needAdmin, init};
 })();

@@ -12,7 +12,7 @@ Views.keys = (() => {
   const M = KeysModel;
   const SPEND = "ciallopa_key_spend";
 
-  let env = null; // per mount: {ctx, root, store, els, drawer, cur}
+  let env = null; // per mount: {ctx, root, store, els, drawer, cur, query}
 
   function parseHash(hash) {
     const m = /^#?key=(.+)$/.exec(hash || "");
@@ -48,7 +48,33 @@ Views.keys = (() => {
       list: h("div", {class: "ky-list", role: "list", "aria-label": t("nav.keys")}),
       body: h("div", "ky-body"),
     };
-    els.card = h("div", "card card-flush ky-card", els.note, els.head, els.list);
+    const sf = UI.searchField({
+      inputClass: "ky-search-input",
+      value: env.query,
+      ariaLabel: t("apikeys.find.label"),
+      placeholder: t("apikeys.find.ph"),
+      onInput: v => {
+        env.query = v.trim();
+        renderList(rowsNow());
+      },
+      onKeyDown: e => {
+        if (e.key === "ArrowDown" || e.key === "Enter") {
+          const row = els.list.querySelector('[tabindex="0"]') || els.list.firstElementChild;
+          if (row) {
+            e.preventDefault();
+            env.cur = row.dataset.key;
+            for (const r of els.list.children) markCurrent(r, r === row);
+            row.focus({preventScroll: true});
+            row.scrollIntoView({block: "nearest"});
+          }
+        }
+      },
+    });
+    els.searchField = sf;
+    els.findCount = h("span", "ky-find-count small muted num hide");
+    els.none = h("div", "ky-find-none muted hide", t("apikeys.find.none"));
+    els.find = h("div", "ky-find", sf.el, els.findCount);
+    els.card = h("div", "card card-flush ky-card", els.find, els.note, els.head, els.list, els.none);
     els.list.addEventListener("keydown", onListKey);
     Core.fill(root, h("div", "ky-page", els.banners, h("div", "card ky-summary", els.summary, els.toolbar), els.body));
     return els;
@@ -206,10 +232,10 @@ Views.keys = (() => {
     return lines.join("\n");
   }
 
-  function fillRow(row, r) {
+  function fillRow(row, r, hl) {
     const u = r.usage, unit = spendUnit();
     const name = h("button", {type: "button", class: "ky-name trunc", "data-fk": r.label + "|open", "aria-haspopup": "dialog",
-      "data-tip": r.key.hint || null}, r.label);
+      "data-tip": r.key.hint || null}, Core.highlight(r.label, hl && hl[0]));
     name.addEventListener("click", () => openDetail(r.label, name));
     const blk = r.blocked ? h("a", {class: "num c-warn", href: Shell.href("requests", M.drill(r.label, M.CAP)),
       title: t("apikeys.blockedTip")}, fmt.exact(r.blocked)) : null;
@@ -263,6 +289,39 @@ Views.keys = (() => {
     }
   }
 
+  function renderList(rows) {
+    if (!env || !env.els) return;
+    const q = env.query || "";
+    const hits = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!q) {
+        hits.push({r, hl: null, score: 0, idx: i});
+        continue;
+      }
+      const m = Core.matchTokens(q, [
+        {text: r.label, fuzzy: true},
+        {text: r.key.admin ? t("apikeys.admin") + " admin" : "", fuzzy: false},
+        {text: r.share === null ? t("apikeys.unlimited") + " unlimited" : String(r.share) + "%", fuzzy: false},
+      ]);
+      if (m) hits.push({r, hl: m.ranges, score: m.score, idx: i});
+    }
+    if (q) hits.sort((a, b) => a.score - b.score || a.idx - b.idx);
+    const shown = hits.map(x => x.r);
+    const hlBy = new Map(hits.map(x => [x.r.label, x.hl]));
+    env.els.findCount.textContent = q ? t("ui.matchCount", {n: shown.length, total: rows.length}) : "";
+    env.els.findCount.classList.toggle("hide", !q);
+    env.els.none.classList.toggle("hide", !!shown.length);
+    env.els.head.classList.toggle("hide", !shown.length);
+    if (!shown.some(r => r.label === env.cur)) env.cur = shown.length ? shown[0].label : null;
+    Core.keyed(env.els.list, shown, r => r.label, r => {
+      const row = createRow();
+      row.dataset.key = r.label;
+      fillRow(row, r, hlBy.get(r.label));
+      return row;
+    }, (row, r) => fillRow(row, r, hlBy.get(r.label)));
+  }
+
   // ---------- render ----------
   function render() {
     if (!env) return;
@@ -282,6 +341,8 @@ Views.keys = (() => {
     Core.steady([env.els.banners, env.els.summary, env.els.head, env.els.list], () => {
       banners();
       summary(rows);
+      env.els.searchField.setLabels(t("apikeys.find.ph"), t("apikeys.find.label"));
+      env.els.none.textContent = t("apikeys.find.none");
       env.els.card.classList.toggle("no-usage", s.usageOff);
       if (!rows.length) {
         Core.fill(env.els.body, h("div", "card", UI.empty({icon: "users", title: t("apikeys.none"), body: t("apikeys.noneBody")})));
@@ -289,13 +350,7 @@ Views.keys = (() => {
       }
       if (!env.els.card.isConnected) Core.fill(env.els.body, env.els.card);
       headRow();
-      if (!rows.some(r => r.label === env.cur)) env.cur = rows[0].label;
-      Core.keyed(env.els.list, rows, r => r.label, r => {
-        const row = createRow();
-        row.dataset.key = r.label;
-        fillRow(row, r);
-        return row;
-      }, (row, r) => fillRow(row, r));
+      renderList(rows);
     });
     renderDrawer();
   }
@@ -591,12 +646,12 @@ Views.keys = (() => {
   return {
     title: () => t("nav.keys"),
     scope: ["time"],
-    shortcuts: () => [[["j", "k"], t("apikeys.keys.move")], [["Enter"], t("apikeys.keys.open")]],
+    shortcuts: () => [[["/"], t("apikeys.keys.find")], [["j", "k"], t("apikeys.keys.move")], [["Enter"], t("apikeys.keys.open")]],
     parseHash,
     mount(root, ctx) {
       root.appendChild(h("div", "ky-page", h("div", "card ky-summary", UI.skeleton.lines(2)), h("div", "card card-flush",
         UI.skeleton.rows(4, 6))));
-      const me = {ctx, root, els: null, drawer: null, cur: null};
+      const me = {ctx, root, els: null, drawer: null, cur: null, query: ""};
       env = me;
       const alive = () => env === me && ctx.alive();
       me.store = M.createStore({req: (m, p, b, hd) => ctx.req(m, p, b, hd), onChange: () => alive() && render()});
