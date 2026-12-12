@@ -57,6 +57,14 @@ async fn env(ids: &[&str]) -> Env {
             }});
             let output = json!({"type": "response.output_text.delta", "delta": "hello"});
             match (account, mode) {
+                (_, Some("sharing-limit")) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error": {
+                        "code": "subscription_sharing_usage_limit_exceeded",
+                        "resets_in_seconds": 120
+                    }})),
+                )
+                    .into_response(),
                 ("acct-free", _) | (_, Some("404")) => (
                     StatusCode::NOT_FOUND,
                     Json(json!({"error": {"code": "model_not_found"}})),
@@ -185,6 +193,18 @@ async fn assert_cap(r: reqwest::Response) {
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["error"]["code"], CAP);
     assert_eq!(body["error"]["type"], CAP);
+}
+
+#[tokio::test]
+async fn subscription_sharing_limit_cools_account_across_models() {
+    let e = env(&["a"]).await;
+    let first = e.post("/v1/responses", KEY, MODEL, "sharing-limit").await;
+    assert_eq!(first.status(), 429);
+    let next = e.post("/v1/responses", KEY, "gpt-5.5", "probe").await;
+    assert_eq!(next.status(), 429);
+    assert_eq!(*e.calls.lock().unwrap(), ["acct-a"]);
+    assert!(e.router.cooling_until(&"a".into()).is_some());
+    e.usage.shutdown();
 }
 
 #[tokio::test]
@@ -689,7 +709,7 @@ async fn ws_redial_baseline_and_http_first_weight_survive_one_millisecond_replay
     e.flush().await;
     let before = e.router.cycle_share_snapshot(&id).unwrap();
     let live = &e.router.cycle_share_baselines()[&id];
-    assert_eq!(live.interval_weights, [("rin".into(), 1.0)].into());
+    assert_eq!(live.interval_weights, [("rin".into(), 4.0)].into());
     let (request, at, observed): (i64, i64, i64) = fixture
         .db()
         .query_row(
@@ -781,7 +801,7 @@ async fn mixed_two_key_traffic_preserves_attribution_and_429s_after_full_restart
         "acct-a"
     );
 
-    // A's 90 points follow 1.5 credits from rin and 0.5 from illya. The
+    // A's 90 points follow 6 credits from rin and 2 from illya. The
     // high-token prewarm and non-interrupted incomplete contribute zero.
     let a = e.router.cycle_share_snapshot(&"a".into()).unwrap();
     assert_eq!(a.current_used_pct, 90.0);

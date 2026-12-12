@@ -181,10 +181,16 @@ pub(crate) fn sse_block_code(event: &[u8]) -> Option<String> {
 }
 
 pub(crate) fn request_id(h: &HeaderMap) -> Option<String> {
-    ["x-request-id", "x-oai-request-id", "cf-ray"]
-        .iter()
-        .find_map(|k| h.get(*k).and_then(|v| v.to_str().ok()))
-        .map(|v| v.chars().take(128).collect())
+    [
+        "x-request-id",
+        "x-oai-request-id",
+        "x-openai-request-id",
+        "x-ms-request-id",
+        "cf-ray",
+    ]
+    .iter()
+    .find_map(|k| h.get(*k).and_then(|v| v.to_str().ok()))
+    .map(|v| v.chars().take(128).collect())
 }
 
 /// Codex prints `x-request-id` (else `x-oai-request-id`) as "request id: …" on a non-2xx
@@ -760,6 +766,16 @@ mod tests {
         let mut ok = Response::new(axum::body::Body::empty());
         stamp_request_id(&mut ok, "00ff");
         assert!(ok.headers().get("x-request-id").is_none());
+
+        let mut h = HeaderMap::new();
+        h.insert("cf-ray", "ray-1".parse().unwrap());
+        assert_eq!(request_id(&h).as_deref(), Some("ray-1"));
+        h.insert("x-ms-request-id", "ms-1".parse().unwrap());
+        assert_eq!(request_id(&h).as_deref(), Some("ms-1"));
+        h.insert("x-openai-request-id", "openai-1".parse().unwrap());
+        assert_eq!(request_id(&h).as_deref(), Some("openai-1"));
+        h.insert("x-oai-request-id", "oai-1".parse().unwrap());
+        assert_eq!(request_id(&h).as_deref(), Some("oai-1"));
     }
 
     #[test]

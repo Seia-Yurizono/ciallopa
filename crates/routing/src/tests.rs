@@ -1861,6 +1861,28 @@ fn parse_codex_retry_after_layouts() {
     assert!(is_usage_limit(
         br#"{"error":{"type":"usage_limit_reached"}}"#
     ));
+    assert!(is_usage_limit(
+        br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":120}}"#
+    ));
+    assert!(is_usage_limit(
+        br#"{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}"#
+    ));
+    assert_eq!(
+        parse_codex_retry_after(
+            429,
+            br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":120}}"#,
+            now
+        ),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(
+        parse_codex_retry_after(
+            429,
+            br#"{"error":{"type":"subscription_sharing_usage_limit_exceeded","resets_at":1700000300,"resets_in_seconds":1}}"#,
+            now
+        ),
+        Some(Duration::from_secs(300))
+    );
     assert!(!is_usage_limit(
         br#"{"error":{"type":"rate_limit_exceeded"}}"#
     ));

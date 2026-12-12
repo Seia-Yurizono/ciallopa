@@ -755,7 +755,7 @@ mod tests {
         let events = &hydration.events;
         assert_eq!(events.len(), 6);
         assert_usage(&events[0], "already-included", 50.0, cursor);
-        assert_usage(&events[1], "interrupted", 100.0, cursor);
+        assert_usage(&events[1], "interrupted", 400.0, cursor);
         assert_quota(&events[2], 62.0, cursor + 1);
         assert_usage(&events[3], "after-observation", 50.0, cursor + 1);
         assert_usage(&events[4], "before-next-observation", 50.0, cursor + 2);

@@ -194,7 +194,7 @@ async fn fetch(
 fn plan_rank(plan: Option<&str>) -> u8 {
     match plan.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
         Some("pro") => 5,
-        Some("team" | "enterprise" | "business") => 4,
+        Some("team" | "enterprise" | "business" | "hc_consumption" | "law" | "finserv") => 4,
         Some("plus") => 3,
         Some("go") => 2,
         Some("free") => 1,
@@ -532,6 +532,9 @@ mod tests {
             (Some("Team"), 4),
             (Some("enterprise"), 4),
             (Some("business"), 4),
+            (Some("hc_consumption"), 4),
+            (Some("LAW"), 4),
+            (Some("finserv"), 4),
             (Some("PLUS"), 3),
             (Some("Go"), 2),
             (Some("free"), 1),

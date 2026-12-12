@@ -1408,3 +1408,68 @@ async fn accounts_and_doctor_keep_model_only_cooldowns_healthy() {
     assert_eq!(clear["cleared"], true);
     assert_eq!(get().await["model_cooldowns"], json!([]));
 }
+
+#[tokio::test]
+async fn credits_toml_reloads_and_rejects_invalid() {
+    struct ResetOverride;
+    impl Drop for ResetOverride {
+        fn drop(&mut self) {
+            ciallopa_usage::credits::set_override(Default::default());
+        }
+    }
+    let _reset = ResetOverride;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let prices = tmp.path().join("prices.toml");
+    let credits = ciallopa_usage::credits::override_path(&prices);
+    let e = env(&format!("prices = \"{}\"\n", prices.display())).await;
+    let u = ciallopa_usage::prices::Usage {
+        input: 1_000_000,
+        cached: 0,
+        cache_write: 0,
+        output: 0,
+    };
+    assert_eq!(
+        ciallopa_usage::credits::credits(Some("gpt-6.9-custom"), ciallopa_usage::Tier::Standard, u),
+        None
+    );
+
+    // 1. Write valid credits.toml and reload -> live override active.
+    std::fs::write(
+        &credits,
+        "[models.\"gpt-6.9-custom\"]\ninput = 320\ncached = 16\noutput = 1600\nspeed = \"standard_fast\"\n",
+    )
+    .unwrap();
+    let r = e.reload().await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        ciallopa_usage::credits::credits(
+            Some("gpt-6.9-custom"),
+            ciallopa_usage::Tier::PriorityFast,
+            u
+        ),
+        Some(640.0)
+    );
+
+    // 2. Write invalid credits.toml -> reload rejected, previous override kept.
+    std::fs::write(
+        &credits,
+        "[models.\"gpt-6.9-custom\"]\ninput = -5\ncached = 0\noutput = 0\n",
+    )
+    .unwrap();
+    let r = e.reload().await;
+    assert_eq!(r.status(), 422);
+    assert_eq!(
+        ciallopa_usage::credits::credits(Some("gpt-6.9-custom"), ciallopa_usage::Tier::Standard, u),
+        Some(320.0)
+    );
+
+    // 3. Remove credits.toml and reload -> reverts to built-in table.
+    std::fs::remove_file(&credits).unwrap();
+    let r = e.reload().await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        ciallopa_usage::credits::credits(Some("gpt-6.9-custom"), ciallopa_usage::Tier::Standard, u),
+        None
+    );
+}

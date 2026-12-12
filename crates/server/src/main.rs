@@ -258,6 +258,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = ciallopa_auth::file::ensure_auth_dir(&cfg.auth_dir) {
         tracing::warn!(dir = %cfg.auth_dir.display(), error = %e, "cannot create auth_dir");
     }
+    let credits_path = ciallopa_usage::credits::override_path(&cfg.usage.prices);
+    match ciallopa_usage::credits::CreditTable::load(&credits_path) {
+        Ok(c) if !c.is_empty() => {
+            tracing::info!(
+                path = %credits_path.display(),
+                models = c.model_count(),
+                aliases = c.alias_count(),
+                "credit rate overrides loaded"
+            );
+            ciallopa_usage::credits::set_override(c);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(path = %credits_path.display(), error = %e, "credit rate overrides ignored")
+        }
+    }
     let usage = if cfg.usage.enabled {
         match ciallopa_usage::Recorder::open_as(&cfg.usage, &cfg.instance_id) {
             Ok(r) => {

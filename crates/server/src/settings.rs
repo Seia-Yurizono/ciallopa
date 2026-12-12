@@ -47,6 +47,8 @@ struct Status {
     applied_hash: Option<String>,
     /// Hash of the price table file currently loaded.
     prices_hash: Option<String>,
+    /// Hash of the optional credit-rate override file (`credits.toml`) currently loaded.
+    credits_hash: Option<String>,
     pending: Vec<Change>,
     last: Option<LastReload>,
 }
@@ -153,6 +155,8 @@ impl Settings {
             .as_ref()
             .map(|p| hash(&std::fs::read(p).unwrap_or_default()));
         let prices_hash = Some(hash(&std::fs::read(&boot.usage.prices).unwrap_or_default()));
+        let credits_path = ciallopa_usage::credits::override_path(&boot.usage.prices);
+        let credits_hash = Some(hash(&std::fs::read(&credits_path).unwrap_or_default()));
         let rc = ResetCredits::default();
         if let Some(rec) = &st.usage {
             rc.load(rec);
@@ -168,6 +172,7 @@ impl Settings {
             status: Mutex::new(Status {
                 applied_hash,
                 prices_hash,
+                credits_hash,
                 ..Default::default()
             }),
             known_accounts: Default::default(),
@@ -207,11 +212,18 @@ impl Settings {
         Ok((s, v))
     }
 
-    /// Parse + validate + semantic checks (client buildable, price table parses).
+    /// Parse + validate + semantic checks (client buildable, price and credit tables parse).
     fn check(
         &self,
         text: &str,
-    ) -> Result<(Config, Option<ciallopa_usage::PriceTable>), ApplyError> {
+    ) -> Result<
+        (
+            Config,
+            Option<ciallopa_usage::PriceTable>,
+            ciallopa_usage::credits::CreditTable,
+        ),
+        ApplyError,
+    > {
         let c = Config::parse(text)
             .map_err(|e| ApplyError::invalid(ciallopa_core::config::config_error_view(&e)))?;
         ciallopa_upstream::build_reqwest(&ciallopa_upstream::ClientOptions::from(&c))
@@ -224,7 +236,10 @@ impl Settings {
         } else {
             None
         };
-        Ok((c, prices))
+        let credits_path = ciallopa_usage::credits::override_path(&c.usage.prices);
+        let credits = ciallopa_usage::credits::CreditTable::load(&credits_path)
+            .map_err(|e| ApplyError::invalid(format!("credits.toml: {e}")))?;
+        Ok((c, prices, credits))
     }
 
     /// Keep the apply lock inside the blocking job, including if its caller is cancelled.
@@ -272,7 +287,12 @@ impl Settings {
         &self,
         source: &str,
         actor: Option<&str>,
-        checked: Option<(String, Config, Option<ciallopa_usage::PriceTable>)>,
+        checked: Option<(
+            String,
+            Config,
+            Option<ciallopa_usage::PriceTable>,
+            ciallopa_usage::credits::CreditTable,
+        )>,
     ) -> Result<LastReload, ApplyError> {
         if self.path.is_none() {
             return Err(ApplyError::new(
@@ -280,12 +300,12 @@ impl Settings {
                 "no config file (started with built-in defaults)",
             ));
         }
-        let (text, new, prices) = match checked {
+        let (text, new, prices, credits) = match checked {
             Some(checked) => checked,
             None => {
                 let text = self.read_file()?;
-                let (new, prices) = self.check(&text)?;
-                (text, new, prices)
+                let (new, prices, credits) = self.check(&text)?;
+                (text, new, prices, credits)
             }
         };
         let cur = self.st.config.load();
@@ -308,6 +328,21 @@ impl Settings {
         }
         ciallopa_core::logging::set_redact_emails(eff.log.redact_emails);
         let prices_hash = hash(&std::fs::read(&eff.usage.prices).unwrap_or_default());
+        let credits_path = ciallopa_usage::credits::override_path(&eff.usage.prices);
+        let credits_hash = hash(&std::fs::read(&credits_path).unwrap_or_default());
+        let prev_credits_hash = lock(&self.status).credits_hash.clone();
+        let credits_changed = Some(credits_hash.as_str()) != prev_credits_hash.as_deref();
+        if credits_changed {
+            let (credit_models, credit_aliases) = (credits.model_count(), credits.alias_count());
+            ciallopa_usage::credits::set_override(credits);
+            tracing::info!(
+                source,
+                path = %credits_path.display(),
+                models = credit_models,
+                aliases = credit_aliases,
+                "credit rate overrides reloaded"
+            );
+        }
         if let (Some(u), Some(p)) = (&self.st.usage, prices) {
             u.set_weights(eff.usage.quota_weights.clone());
             u.set_retention_days(eff.usage.retention_days);
@@ -331,6 +366,7 @@ impl Settings {
             let mut s = lock(&self.status);
             s.applied_hash = Some(hash(text.as_bytes()));
             s.prices_hash = Some(prices_hash);
+            s.credits_hash = Some(credits_hash);
             s.pending = pending;
             s.last = Some(rep.clone());
         }
@@ -350,18 +386,27 @@ impl Settings {
         Ok(rep)
     }
 
-    /// Whether the file (or price table) differs from what is applied (watcher filter).
+    /// Whether the file (or price / credit table) differs from what is applied (watcher filter).
     fn changed_on_disk(&self) -> bool {
-        let (applied_hash, prices_hash) = {
+        let (applied_hash, prices_hash, credits_hash) = {
             let s = lock(&self.status);
-            (s.applied_hash.clone(), s.prices_hash.clone())
+            (
+                s.applied_hash.clone(),
+                s.prices_hash.clone(),
+                s.credits_hash.clone(),
+            )
         };
         let cfg = self
             .path
             .as_ref()
             .map(|p| hash(&std::fs::read(p).unwrap_or_default()));
-        let prices = hash(&std::fs::read(&self.st.config.load().usage.prices).unwrap_or_default());
-        cfg != applied_hash || Some(prices) != prices_hash
+        let prices_path = self.st.config.load().usage.prices.clone();
+        let prices = hash(&std::fs::read(&prices_path).unwrap_or_default());
+        let credits = hash(
+            &std::fs::read(ciallopa_usage::credits::override_path(&prices_path))
+                .unwrap_or_default(),
+        );
+        cfg != applied_hash || Some(prices) != prices_hash || Some(credits) != credits_hash
     }
 
     pub fn pending(&self) -> Vec<Change> {
@@ -601,11 +646,11 @@ impl Settings {
                     "config file changed since it was read; reload and try again"));
             }
             let text = edit(&old)?;
-            let (config, prices) = s.check(&text)?;
+            let (config, prices, credits) = s.check(&text)?;
             let existed = path.exists();
             atomic_write(&path, text.as_bytes(), existed.then_some(old.as_bytes()))
                 .map_err(|e| ApplyError::new(StatusCode::INTERNAL_SERVER_ERROR, write_error(&e)))?;
-            match s.reload_locked(&action, actor.as_deref(), Some((text, config, prices))) {
+            match s.reload_locked(&action, actor.as_deref(), Some((text, config, prices, credits))) {
                 Ok(r) => Ok(r),
                 Err(e) => {
                     let restore = if existed { atomic_write(&path, old.as_bytes(), None) } else { std::fs::remove_file(&path) };
@@ -938,11 +983,12 @@ pub fn spawn_watcher(s: Arc<Settings>) -> Option<notify::RecommendedWatcher> {
     if let Err(e) = w.watch(&auth_dir, RecursiveMode::NonRecursive) {
         tracing::debug!(dir = %auth_dir.display(), error = %e, "not watching auth dir");
     }
+    let credits_path = ciallopa_usage::credits::override_path(&cfg.usage.prices);
     let names: Vec<PathBuf> = s
         .path()
         .into_iter()
         .map(Path::to_path_buf)
-        .chain([cfg.usage.prices.clone()])
+        .chain([cfg.usage.prices.clone(), credits_path])
         .collect();
     tokio::spawn(async move {
         while let Some(first) = rx.recv().await {
@@ -1571,7 +1617,7 @@ async fn validate(
             .into_response()
         }
     };
-    let out = patch_document(&text, &req.changes).and_then(|t| s.check(&t).map(|(c, _)| c));
+    let out = patch_document(&text, &req.changes).and_then(|t| s.check(&t).map(|(c, ..)| c));
     match out {
         Ok(new) => Json(
             json!({"ok": true, "version": version, "errors": [], "diff": cs::diff(&cur, &new)}),

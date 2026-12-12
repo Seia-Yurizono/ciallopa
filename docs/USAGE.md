@@ -1012,10 +1012,17 @@ the terminal response, then `response.created`, then the request as a fallback. 
 `usage.enabled = false`, enforcement and the Accounts drawer still use the in-memory ledger.
 After restart, the first live long-window observation anchors a new baseline.
 
-Live and replay attribution share `credits_or_weighted`. Unknown models and models on the
-standard fallback such as `gpt-6.3-astra` use 50/5/200 credits per million uncached input,
-cached input and output tokens at Standard, ×2.0 at `PriorityFast` and ×6.0 at `Ultrafast`.
-`StandardOnly` models such as `gpt-6.2-astra-law` keep their own Standard rates at every speed.
+Cycle attribution Credits include estimated weights for unknown models. Summary Credits
+count only models with known rates (built-in or configured), so the totals can differ.
+Live and replay attribution share `credits_or_weighted`. Unknown models use 50/5/200
+credits per million uncached input, cached input and output tokens at Standard, ×2.0 at
+`PriorityFast` and ×6.0 at `Ultrafast`. `StandardFast` models such as `gpt-6.3-astra` use
+their Standard rates at ×2.0 for `PriorityFast` and keep Standard rates for unpublished
+speeds; `StandardOnly` models such as `gpt-6.2-astra-law` keep their own Standard rates at
+every speed. An optional `credits.toml` beside `[usage] prices` (default
+`~/.ciallopa/credits.toml`; `data/credits.toml` under Docker Compose) can add or override
+`[models."<slug>"]` (`input`, `cached`, `output`, optional `speed` preset and explicit
+multipliers) and `[aliases]` entries and reloads live on edit, `SIGHUP`, or config reload.
 
 ## Config
 ```toml
@@ -1261,7 +1268,7 @@ Forwarded requests themselves are never changed.
   `codex_exec`, IDE/desktop originators and unauthenticated requests are ignored.
 - Latest valid one wins (one global value). Persisted in the usage DB (`kv`, schema v8) or, with
   `[usage] enabled = false`, `client_fingerprint.json` next to the usage path; re-validated on
-  restore. Fallback: `codex_cli_rs/0.174.0` + `codex_cli_rs`.
+  restore. Fallback: `codex_cli_rs/0.177.3` + `codex_cli_rs`.
 - `GET /usage/v1/client-fingerprint` → `{user_agent, originator, source: learned|default,
   learned_at_ms, key}` (key = client key label). Shown in the `/ui` header.
 

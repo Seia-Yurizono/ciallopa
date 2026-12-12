@@ -168,7 +168,7 @@ pub struct ImagesConfig {
 /// Codex CLI version the gateway presents (default `User-Agent`, models `client_version`) and
 /// whose error handling it mirrors. The TLS / h2 fingerprint is checked separately
 /// (Cargo.toml, scripts/fp-check.sh, which records the last compared release).
-pub const PINNED_CODEX_VERSION: &str = "0.174.0";
+pub const PINNED_CODEX_VERSION: &str = "0.177.3";
 impl Default for ImagesConfig {
     fn default() -> Self {
         Self {

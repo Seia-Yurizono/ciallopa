@@ -4,26 +4,44 @@
 //! separate multipliers. GPT-6.2 Astra and Sol have a promotional purchased Ultrafast
 //! multiplier through February 2027 (Pacific time). Unknown models and unpublished speeds
 //! return `None`. Cache-write tokens are treated as uncached input (they are part of `input`).
+//!
+//! An optional `credits.toml` next to `usage.prices` (e.g. `~/.ciallopa/credits.toml`) can
+//! override or add model rates and aliases without rebuilding and reloads live on edit.
 use crate::prices::{Tier, Usage};
+use arc_swap::ArcSwap;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// 2027-03-01 00:00 Pacific (08:00 UTC).
 const GPT_6_2_ULTRA_PROMO_END_MS: i64 = 1_803_888_000_000;
+const MAX_RATE: f64 = 1_000_000.0;
+const MAX_MULTIPLIER: f64 = 100.0;
 
-#[derive(Clone, Copy)]
-enum SpeedRates {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedRates {
     Legacy,
     Gpt62,
+    #[default]
+    StandardFast,
     StandardOnly,
 }
 
-use SpeedRates::{Gpt62, Legacy, StandardOnly};
+use SpeedRates::{Gpt62, Legacy, StandardFast, StandardOnly};
 
-/// Per-1M-token Standard credit rates.
+/// Per-1M-token Standard credit rates and optional explicit multiplier overrides.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CreditRates {
     input: f64,
     cached: f64,
     output: f64,
     speed: SpeedRates,
+    fast_included: Option<f64>,
+    fast_purchased: Option<f64>,
+    ultrafast_included: Option<f64>,
+    ultrafast_purchased: Option<f64>,
 }
 
 impl CreditRates {
@@ -33,6 +51,10 @@ impl CreditRates {
             cached,
             output,
             speed,
+            fast_included: None,
+            fast_purchased: None,
+            ultrafast_included: None,
+            ultrafast_purchased: None,
         }
     }
 
@@ -42,11 +64,46 @@ impl CreditRates {
         let out = u.output.max(0) as f64;
         (fresh * self.input + cached * self.cached + out * self.output) * x / 1e6
     }
+
+    fn included_multiplier(&self, tier: Tier) -> Option<f64> {
+        match tier {
+            Tier::Standard | Tier::Flex => Some(1.0),
+            Tier::PriorityFast => self.fast_included.or(match self.speed {
+                Legacy => Some(2.5),
+                Gpt62 | StandardFast => Some(2.0),
+                StandardOnly => None,
+            }),
+            Tier::Ultrafast => self.ultrafast_included.or(match self.speed {
+                Legacy => Some(8.0),
+                Gpt62 => Some(6.0),
+                StandardFast | StandardOnly => None,
+            }),
+        }
+    }
+
+    fn purchased_multiplier(&self, tier: Tier, at_ms: i64) -> Option<f64> {
+        match tier {
+            Tier::Standard | Tier::Flex => Some(1.0),
+            Tier::PriorityFast => self.fast_purchased.or(match self.speed {
+                Legacy | Gpt62 | StandardFast => Some(2.0),
+                StandardOnly => None,
+            }),
+            Tier::Ultrafast => self.ultrafast_purchased.or(match self.speed {
+                Gpt62 if at_ms < GPT_6_2_ULTRA_PROMO_END_MS => Some(3.0),
+                Legacy | Gpt62 => Some(6.0),
+                StandardFast | StandardOnly => None,
+            }),
+        }
+    }
 }
 
 /// Official Standard rates from ChatGPT pricing (learn.chatgpt.com / docs/pricing).
 /// Names are stored lowercase; dated snapshot suffixes are stripped before lookup.
 const RATES: &[(&str, CreditRates)] = &[
+    (
+        "gpt-6.3-astra",
+        CreditRates::new(200.0, 10.0, 1000.0, StandardFast),
+    ),
     (
         "gpt-6.2-astra",
         CreditRates::new(200.0, 10.0, 1000.0, Gpt62),
@@ -65,19 +122,31 @@ const RATES: &[(&str, CreditRates)] = &[
     ("gpt-6.1-terra", CreditRates::new(25.0, 1.25, 125.0, Legacy)),
     ("gpt-6-sol", CreditRates::new(50.0, 5.0, 250.0, Legacy)),
     ("gpt-6-luna", CreditRates::new(2.5, 0.25, 12.5, Legacy)),
-    ("gpt-5.6-sol", CreditRates::new(100.0, 10.0, 500.0, Legacy)),
+    ("gpt-5.6-sol", CreditRates::new(125.0, 12.5, 750.0, Legacy)),
     ("gpt-5.6-terra", CreditRates::new(50.0, 5.0, 300.0, Legacy)),
     ("gpt-5.6-luna", CreditRates::new(5.0, 0.5, 30.0, Legacy)),
     (
         "daybreak-blue",
-        CreditRates::new(100.0, 10.0, 500.0, Legacy),
+        CreditRates::new(125.0, 12.5, 750.0, Legacy),
     ),
     (
         "daybreak-red",
         CreditRates::new(312.5, 31.25, 1875.0, Legacy),
     ),
     (
+        "gpt-6-rosalind-research",
+        CreditRates::new(250.0, 25.0, 1250.0, Legacy),
+    ),
+    (
         "gpt-rosalind-research",
+        CreditRates::new(125.0, 12.5, 625.0, Legacy),
+    ),
+    (
+        "gpt-5.5-rosalind-research",
+        CreditRates::new(125.0, 12.5, 625.0, Legacy),
+    ),
+    (
+        "gpt-5.5-rosalind-discovery",
         CreditRates::new(125.0, 12.5, 625.0, Legacy),
     ),
     ("gpt-image-2", CreditRates::new(125.0, 31.25, 250.0, Legacy)),
@@ -89,54 +158,206 @@ const ALIASES: &[(&str, &str)] = &[
     ("gpt-5.6-sol-codex", "gpt-5.6-sol"),
 ];
 
-fn rates(model: &str) -> Option<&'static CreditRates> {
+/// Optional external credit-rate overrides (`credits.toml` next to `usage.prices`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CreditTable {
+    models: BTreeMap<String, CreditRates>,
+    aliases: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCreditTable {
+    #[serde(default)]
+    models: BTreeMap<String, RawModelRates>,
+    #[serde(default)]
+    aliases: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModelRates {
+    input: f64,
+    cached: f64,
+    output: f64,
+    #[serde(default)]
+    speed: SpeedRates,
+    #[serde(default)]
+    fast_included: Option<f64>,
+    #[serde(default)]
+    fast_purchased: Option<f64>,
+    #[serde(default)]
+    ultrafast_included: Option<f64>,
+    #[serde(default)]
+    ultrafast_purchased: Option<f64>,
+}
+
+impl CreditTable {
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.aliases.is_empty()
+    }
+
+    pub fn model_count(&self) -> usize {
+        self.models.len()
+    }
+
+    pub fn alias_count(&self) -> usize {
+        self.aliases.len()
+    }
+
+    /// Load `credits.toml`. A missing file is valid and yields an empty override table.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Self::parse(&s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let raw: RawCreditTable = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut models = BTreeMap::new();
+        for (name, r) in raw.models {
+            let key = name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                return Err("model name must not be empty".into());
+            }
+            for (field, val) in [
+                ("input", r.input),
+                ("cached", r.cached),
+                ("output", r.output),
+            ] {
+                if !val.is_finite() || !(0.0..=MAX_RATE).contains(&val) {
+                    return Err(format!(
+                        "models.{key}.{field} must be a number from 0 to {MAX_RATE}"
+                    ));
+                }
+            }
+            for (field, val) in [
+                ("fast_included", r.fast_included),
+                ("fast_purchased", r.fast_purchased),
+                ("ultrafast_included", r.ultrafast_included),
+                ("ultrafast_purchased", r.ultrafast_purchased),
+            ] {
+                if let Some(m) = val {
+                    if !m.is_finite() || m <= 0.0 || m > MAX_MULTIPLIER {
+                        return Err(format!(
+                            "models.{key}.{field} must be a number > 0 and <= {MAX_MULTIPLIER}"
+                        ));
+                    }
+                }
+            }
+            if models
+                .insert(
+                    key.clone(),
+                    CreditRates {
+                        input: r.input,
+                        cached: r.cached,
+                        output: r.output,
+                        speed: r.speed,
+                        fast_included: r.fast_included,
+                        fast_purchased: r.fast_purchased,
+                        ultrafast_included: r.ultrafast_included,
+                        ultrafast_purchased: r.ultrafast_purchased,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate model entry {key}"));
+            }
+        }
+        let mut aliases = BTreeMap::new();
+        for (alias, target) in raw.aliases {
+            let alias = alias.trim().to_ascii_lowercase();
+            let target = target.trim().to_ascii_lowercase();
+            if alias.is_empty() || target.is_empty() {
+                return Err("alias name and target must not be empty".into());
+            }
+            if aliases.insert(alias.clone(), target).is_some() {
+                return Err(format!("duplicate alias entry {alias}"));
+            }
+        }
+        Ok(Self { models, aliases })
+    }
+}
+
+/// Companion override file beside `usage.prices` (default `~/.ciallopa/credits.toml`).
+pub fn override_path(prices: &Path) -> PathBuf {
+    prices.with_file_name("credits.toml")
+}
+
+fn override_slot() -> &'static ArcSwap<CreditTable> {
+    static OVERRIDE: OnceLock<ArcSwap<CreditTable>> = OnceLock::new();
+    OVERRIDE.get_or_init(|| ArcSwap::from_pointee(CreditTable::default()))
+}
+
+/// Replace the active runtime override table (hot-reload safe).
+pub fn set_override(table: CreditTable) {
+    override_slot().store(Arc::new(table));
+}
+
+/// Current active runtime override table.
+pub fn current_override() -> Arc<CreditTable> {
+    override_slot().load_full()
+}
+
+fn rates_in(table: &CreditTable, model: &str) -> Option<CreditRates> {
     let key = crate::strip_snapshot(model.trim()).to_ascii_lowercase();
     if key.is_empty() {
         return None;
     }
-    let key = ALIASES
-        .iter()
-        .find(|(a, _)| *a == key)
-        .map(|(_, k)| *k)
+    let key = table
+        .aliases
+        .get(&key)
+        .map(String::as_str)
+        .or_else(|| ALIASES.iter().find(|(a, _)| *a == key).map(|(_, k)| *k))
         .unwrap_or(key.as_str());
-    RATES.iter().find(|(n, _)| *n == key).map(|(_, r)| r)
+    if let Some(&r) = table.models.get(key) {
+        return Some(r);
+    }
+    RATES.iter().find(|(n, _)| *n == key).map(|(_, r)| *r)
+}
+
+#[cfg(test)]
+fn rates(model: &str) -> Option<CreditRates> {
+    rates_in(&override_slot().load(), model)
+}
+
+fn credits_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
+    let r = rates_in(table, model?)?;
+    Some(r.at(r.included_multiplier(tier)?, u))
+}
+
+fn credits_or_weighted_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) -> f64 {
+    const FALLBACK: CreditRates = CreditRates::new(50.0, 5.0, 200.0, Gpt62);
+    let r = model.and_then(|m| rates_in(table, m)).unwrap_or(FALLBACK);
+    r.at(r.included_multiplier(tier).unwrap_or(1.0), u)
+}
+
+fn purchased_with(
+    table: &CreditTable,
+    model: Option<&str>,
+    tier: Tier,
+    at_ms: i64,
+    u: Usage,
+) -> Option<f64> {
+    let r = rates_in(table, model?)?;
+    Some(r.at(r.purchased_multiplier(tier, at_ms)?, u))
 }
 
 /// Included-usage credits for one request. Flex uses the Standard rate.
 pub fn credits(model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
-    let rates = rates(model?)?;
-    Some(rates.at(included_multiplier(rates.speed, tier)?, u))
-}
-
-fn included_multiplier(speed: SpeedRates, tier: Tier) -> Option<f64> {
-    Some(match (speed, tier) {
-        (_, Tier::Standard | Tier::Flex) => 1.0,
-        (Legacy, Tier::PriorityFast) => 2.5,
-        (Legacy, Tier::Ultrafast) => 8.0,
-        (Gpt62, Tier::PriorityFast) => 2.0,
-        (Gpt62, Tier::Ultrafast) => 6.0,
-        (StandardOnly, Tier::PriorityFast | Tier::Ultrafast) => return None,
-    })
+    credits_with(&override_slot().load(), model, tier, u)
 }
 
 /// Cycle-share attribution, shared by live forwarding and startup request replay.
 pub fn credits_or_weighted(model: Option<&str>, tier: Tier, u: Usage) -> f64 {
-    const FALLBACK: CreditRates = CreditRates::new(50.0, 5.0, 200.0, Gpt62);
-    let rates = model.and_then(rates).unwrap_or(&FALLBACK);
-    rates.at(included_multiplier(rates.speed, tier).unwrap_or(1.0), u)
+    credits_or_weighted_with(&override_slot().load(), model, tier, u)
 }
 
 /// Purchased credits (点数) for one request served after the window was full.
 pub fn purchased(model: Option<&str>, tier: Tier, at_ms: i64, u: Usage) -> Option<f64> {
-    let r = rates(model?)?;
-    let x = match (r.speed, tier) {
-        (_, Tier::Standard | Tier::Flex) => 1.0,
-        (Legacy | Gpt62, Tier::PriorityFast) => 2.0,
-        (Gpt62, Tier::Ultrafast) if at_ms < GPT_6_2_ULTRA_PROMO_END_MS => 3.0,
-        (Legacy | Gpt62, Tier::Ultrafast) => 6.0,
-        (StandardOnly, _) => return None,
-    };
-    Some(r.at(x, u))
+    purchased_with(&override_slot().load(), model, tier, at_ms, u)
 }
 
 #[cfg(test)]
@@ -166,7 +387,7 @@ mod tests {
 
     #[test]
     fn cycle_weight_fallback_matches_sol_input_credit_scale() {
-        for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+        for model in ["gpt-6.2-sol", "gpt-6.4-astra"] {
             assert_eq!(
                 credits_or_weighted(Some(model), Tier::Standard, u(1_000_000, 0, 0)),
                 50.0,
@@ -178,7 +399,7 @@ mod tests {
     #[test]
     fn cycle_weight_calibrates_unpublished_speeds() {
         let usage = u(2_000_000, 1_000_000, 1_000_000);
-        for model in [None, Some("unknown"), Some("gpt-6.3-astra")] {
+        for model in [None, Some("unknown"), Some("gpt-6.4-astra")] {
             for (tier, expected) in [
                 (Tier::Standard, 255.0),
                 (Tier::Flex, 255.0),
@@ -192,6 +413,8 @@ mod tests {
 
     #[test]
     fn known_and_unknown() {
+        assert!(rates("gpt-6.3-astra").is_some());
+        assert!(rates("GPT-6.3-Astra-2026-12-10").is_some());
         assert!(rates("gpt-6.1-sol").is_some());
         assert!(rates("GPT-6.1-Sol-2026-10-01").is_some());
         assert!(rates("gpt-6.1-sol-codex").is_some());
@@ -210,12 +433,18 @@ mod tests {
     #[test]
     fn standard_matches_published_per_million() {
         for (model, expected) in [
+            ("gpt-6.3-astra", [200.0, 10.0, 1000.0]),
             ("gpt-6.1-sol", [50.0, 2.5, 250.0]),
             ("gpt-6-astra", [250.0, 25.0, 1250.0]),
             ("gpt-6-astra-law", [250.0, 25.0, 1250.0]),
             ("gpt-6.2-astra", [200.0, 10.0, 1000.0]),
             ("gpt-6.2-astra-law", [200.0, 10.0, 1000.0]),
             ("gpt-6.2-sol", [50.0, 2.5, 250.0]),
+            ("gpt-5.6-sol", [125.0, 12.5, 750.0]),
+            ("daybreak-blue", [125.0, 12.5, 750.0]),
+            ("gpt-6-rosalind-research", [250.0, 25.0, 1250.0]),
+            ("gpt-5.5-rosalind-research", [125.0, 12.5, 625.0]),
+            ("gpt-5.5-rosalind-discovery", [125.0, 12.5, 625.0]),
         ] {
             let million = 1_000_000;
             let usage = [u(million, 0, 0), u(million, million, 0), u(0, 0, million)];
@@ -226,6 +455,101 @@ mod tests {
                     "{model}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gpt_6_3_astra_supports_fast_not_ultrafast() {
+        let model = Some("gpt-6.3-astra");
+        let usage = u(1_000_000, 0, 0);
+        assert_eq!(credits(model, Tier::Standard, usage), Some(200.0));
+        assert_eq!(credits(model, Tier::Flex, usage), Some(200.0));
+        assert_eq!(credits(model, Tier::PriorityFast, usage), Some(400.0));
+        assert_eq!(credits(model, Tier::Ultrafast, usage), None);
+        assert_eq!(purchased(model, Tier::Standard, 0, usage), Some(200.0));
+        assert_eq!(purchased(model, Tier::PriorityFast, 0, usage), Some(400.0));
+        assert_eq!(purchased(model, Tier::Ultrafast, 0, usage), None);
+        // Mixed-key attribution uses the real 200/10/1000 rate (2x Fast, 1x fallback for unpublished Ultrafast).
+        let mixed = u(2_000_000, 1_000_000, 1_000_000);
+        assert_eq!(credits_or_weighted(model, Tier::Standard, mixed), 1210.0);
+        assert_eq!(
+            credits_or_weighted(model, Tier::PriorityFast, mixed),
+            2420.0
+        );
+        assert_eq!(credits_or_weighted(model, Tier::Ultrafast, mixed), 1210.0);
+    }
+
+    #[test]
+    fn override_table_adds_overrides_and_validates() {
+        let table = CreditTable::parse(
+            r#"
+            [models."GPT-6.4-Astra"]
+            input = 300
+            cached = 15
+            output = 1500
+            speed = "standard_fast"
+            fast_included = 2.5
+
+            [models."gpt-6.2-sol"]
+            input = 60
+            cached = 3
+            output = 300
+            speed = "standard_only"
+
+            [aliases]
+            "gpt-6.4-preview" = "gpt-6.4-astra"
+            "#,
+        )
+        .unwrap();
+        let usage = u(1_000_000, 0, 0);
+        // New model + alias + dated snapshot + custom fast_included override
+        assert_eq!(
+            credits_with(
+                &table,
+                Some("gpt-6.4-astra-2027-01-01"),
+                Tier::Standard,
+                usage
+            ),
+            Some(300.0)
+        );
+        assert_eq!(
+            credits_with(&table, Some("gpt-6.4-preview"), Tier::PriorityFast, usage),
+            Some(750.0)
+        );
+        assert_eq!(
+            purchased_with(&table, Some("gpt-6.4-astra"), Tier::PriorityFast, 0, usage),
+            Some(600.0)
+        );
+        assert_eq!(
+            credits_with(&table, Some("gpt-6.4-astra"), Tier::Ultrafast, usage),
+            None
+        );
+        // Built-in model overridden
+        assert_eq!(
+            credits_with(&table, Some("gpt-6.2-sol"), Tier::Standard, usage),
+            Some(60.0)
+        );
+        assert_eq!(
+            credits_with(&table, Some("gpt-6.2-sol"), Tier::PriorityFast, usage),
+            None
+        );
+        // Unmentioned built-in model still resolves
+        assert_eq!(
+            credits_with(&table, Some("gpt-6.3-astra"), Tier::Standard, usage),
+            Some(200.0)
+        );
+        // Missing file loads as empty override
+        let missing = tempfile::tempdir().unwrap().path().join("credits.toml");
+        assert!(CreditTable::load(&missing).unwrap().is_empty());
+        // Validation rejects unknown keys, negative rates, and invalid multipliers
+        for bad in [
+            "[models.x]\ninput = -1\ncached = 0\noutput = 0\n",
+            "[models.x]\ninput = 1\ncached = 0\noutput = 0\nfast_included = 0\n",
+            "[models.x]\ninput = 1\ncached = 0\noutput = 0\nunknown_field = 1\n",
+            "[models.x]\ninput = 1\ncached = 0\noutput = 0\nspeed = \"warp\"\n",
+            "[aliases]\n\"\" = \"gpt-6.3-astra\"\n",
+        ] {
+            assert!(CreditTable::parse(bad).is_err(), "{bad}");
         }
     }
 

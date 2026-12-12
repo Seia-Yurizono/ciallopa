@@ -82,9 +82,11 @@ impl Classified<'_> {
 }
 
 /// Quota-type error codes that justify switching accounts. Codex 0.172.0 maps
-/// `credit_balance_exhausted` to the same `QuotaExceeded` as `insufficient_quota`.
-const QUOTA_CODES: [&str; 4] = [
+/// `credit_balance_exhausted` to the same `QuotaExceeded` as `insufficient_quota`;
+/// `subscription_sharing_usage_limit_exceeded` is an account-level subscription limit.
+const QUOTA_CODES: [&str; 5] = [
     "usage_limit_reached",
+    "subscription_sharing_usage_limit_exceeded",
     "insufficient_quota",
     "usage_not_included",
     "credit_balance_exhausted",
@@ -93,9 +95,10 @@ const QUOTA_CODES: [&str; 4] = [
 fn quota_code(v: Option<&serde_json::Value>) -> bool {
     let Some(o) = v else { return false };
     ["type", "code"].iter().any(|k| {
-        o.get(*k)
-            .and_then(|t| t.as_str())
-            .is_some_and(|t| QUOTA_CODES.contains(&t.trim()))
+        o.get(*k).and_then(|t| t.as_str()).is_some_and(|t| {
+            let t = t.trim();
+            QUOTA_CODES.iter().any(|c| t.eq_ignore_ascii_case(c))
+        })
     })
 }
 
@@ -1543,5 +1546,44 @@ mod tests {
         assert!(!replayable(
             r#"{"type":"response.create","previous_response_id":"r1"}"#
         ));
+    }
+
+    #[test]
+    fn subscription_sharing_usage_limit_is_account_quota_across_http_and_streams() {
+        let http = classify_error(
+            429,
+            &HeaderMap::new(),
+            br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":90}}"#,
+            &ciallopa_core::config::UpstreamOpts::default(),
+        );
+        assert!(matches!(
+            http,
+            Outcome::RateLimited {
+                usage_limit: true,
+                retry_after: Some(d),
+                ..
+            } if d == Duration::from_secs(90)
+        ));
+        for frame in [
+            r#"{"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":45}}"#,
+            r#"{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":45}}}"#,
+        ] {
+            let (class, terminal, _) = classify(frame);
+            assert!(terminal, "{frame}");
+            assert!(
+                matches!(
+                    class,
+                    EventKind::Quota(
+                        Outcome::RateLimited {
+                            usage_limit: true,
+                            retry_after: Some(d),
+                            ..
+                        },
+                        "usage_limit"
+                    ) if d == Duration::from_secs(45)
+                ),
+                "{frame}: {class:?}"
+            );
+        }
     }
 }

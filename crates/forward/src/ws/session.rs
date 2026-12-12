@@ -67,6 +67,8 @@ impl UpLink {
 }
 
 enum Redial<'a> {
+    /// The pinned account was disabled, marked needs_relogin, or removed from auth_dir.
+    AccountUnavailable,
     ModelCooldown,
     KeyShare,
     /// The pinned account's window is full (serving from purchased credits) while another
@@ -476,9 +478,10 @@ impl Session {
             &mut self.route
         };
         let (hold, wait) = match why {
-            Redial::ModelCooldown | Redial::QuotaFull | Redial::KeyShare => {
-                (crate::attempt::WS_HOLD_MAX, None)
-            }
+            Redial::AccountUnavailable
+            | Redial::ModelCooldown
+            | Redial::QuotaFull
+            | Redial::KeyShare => (crate::attempt::WS_HOLD_MAX, None),
             Redial::Overload { wait, .. } => (Duration::MAX, wait),
             Redial::ModelUnsupported { .. } | Redial::Quota { .. } => (Duration::MAX, None),
         };
@@ -510,6 +513,7 @@ impl Session {
             self.initial_account = None;
         }
         let code = match why {
+            Redial::AccountUnavailable => "no_usable_account",
             Redial::ModelCooldown => "model_cooldown",
             Redial::QuotaFull => "quota_full",
             Redial::KeyShare => "key_account_cap",
@@ -602,7 +606,13 @@ impl Session {
         let accounts = self.st.accounts.accounts();
         let router = &self.st.router;
         let id = &self.up.account;
-        let (why, code, reason) = if router.key_share_exhausted(&self.route, id) {
+        let (why, code, reason) = if !accounts.iter().any(|a| a.id == *id && !a.disabled) {
+            (
+                Redial::AccountUnavailable,
+                "no_usable_account",
+                "account disabled or removed",
+            )
+        } else if router.key_share_exhausted(&self.route, id) {
             if !replayable && !router.usable_other(&self.route, id, &accounts) {
                 return Err(self.refuse_turn(crate::errors::key_account_cap()).await);
             }

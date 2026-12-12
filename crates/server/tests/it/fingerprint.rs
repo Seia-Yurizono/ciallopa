@@ -138,12 +138,12 @@ async fn learned_fingerprint_end_to_end() {
     // 1. default before anything is learned
     let v = fp().await;
     assert_eq!(v["source"], "default");
-    assert_eq!(v["user_agent"], "codex_cli_rs/0.174.0");
+    assert_eq!(v["user_agent"], "codex_cli_rs/0.177.3");
     refresh_list().await;
     assert_eq!(
         last(&seen, "list"),
         (
-            Some("codex_cli_rs/0.174.0".into()),
+            Some("codex_cli_rs/0.177.3".into()),
             Some("codex_cli_rs".into())
         )
     );

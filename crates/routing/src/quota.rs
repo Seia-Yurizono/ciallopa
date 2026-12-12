@@ -588,6 +588,12 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
 
 // ---------------- 429 handling ----------------
 
+fn is_usage_limit_code(s: &str) -> bool {
+    let s = s.trim();
+    s.eq_ignore_ascii_case("usage_limit_reached")
+        || s.eq_ignore_ascii_case("subscription_sharing_usage_limit_exceeded")
+}
+
 fn usage_limit_objs(body: &Value) -> impl Iterator<Item = &Value> {
     [
         body.get("error"),
@@ -597,13 +603,16 @@ fn usage_limit_objs(body: &Value) -> impl Iterator<Item = &Value> {
     .into_iter()
     .flatten()
     .filter(|q| {
-        q.get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("usage_limit_reached"))
+        ["type", "code"].iter().any(|k| {
+            q.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(is_usage_limit_code)
+        })
     })
 }
 
-/// CPA `isCodexUsageLimitError`: `error.type` or `type` == usage_limit_reached.
+/// Account-level usage-limit errors (`usage_limit_reached`,
+/// `subscription_sharing_usage_limit_exceeded`) in `type` or `code`.
 pub fn is_usage_limit(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|v| usage_limit_objs(&v).next().is_some())
 }

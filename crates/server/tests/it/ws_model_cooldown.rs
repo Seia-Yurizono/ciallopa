@@ -382,3 +382,114 @@ api_keys = [{{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="illya
     turn(RIN, "fresh", SOL, &pro).await;
     turn(KEY, "other", LUNA, &plus).await;
 }
+
+#[tokio::test]
+async fn ws_disabling_or_removing_pinned_account_stops_next_turn() {
+    let store = Arc::new(Store::new(&["a", "b"]));
+    let log: Log = Default::default();
+    let log_ws = log.clone();
+    let t0 = Instant::now();
+    let up = Router::new().route(
+        "/backend-api/codex/responses",
+        axum::routing::get(
+            move |h: axum::http::HeaderMap, ws: WebSocketUpgrade| async move {
+                let a = acct(&h);
+                log_ws
+                    .lock()
+                    .unwrap()
+                    .push((a.clone(), "ws-handshake", t0.elapsed()));
+                ws.on_upgrade(move |mut s| async move {
+                    while let Some(Ok(m)) = s.recv().await {
+                        if let Message::Text(_) = m {
+                            log_ws
+                                .lock()
+                                .unwrap()
+                                .push((a.clone(), "ws-turn", t0.elapsed()));
+                            let _ = s
+                                .send(Message::Text(
+                                    format!(r#"{{"type":"response.completed","response":{{"id":"{a}"}}}}"#)
+                                        .into(),
+                                ))
+                                .await;
+                        }
+                    }
+                })
+            },
+        ),
+    );
+    let up_addr = serve(up).await;
+    let cfg = Config::parse(&format!(
+        "api_keys = [\"{KEY}\"]\nupstream = \"http://{up_addr}/backend-api\"\n[routing]\nstrategy = \"fill-first\"\n"
+    ))
+    .unwrap();
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
+    let state = proxy_state(cfg, store.clone(), router, None);
+    let proxy = serve(ciallopa::build_app(state)).await;
+
+    // 1. Turn 1 runs on "a"; disable "a"; replayable Turn 2 redials to "b" without hitting "a".
+    let mut req = format!("ws://{proxy}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let full = format!(r#"{{"type":"response.create","model":"{MODEL}","input":[]}}"#);
+    ws.send(tokio_tungstenite::tungstenite::Message::text(full.clone()))
+        .await
+        .unwrap();
+    let r1: serde_json::Value = serde_json::from_str(
+        tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r1["response"]["id"], "acct-a");
+
+    store.update(|accounts| {
+        accounts.iter_mut().find(|a| a.id == "a").unwrap().disabled = true;
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::text(full))
+        .await
+        .unwrap();
+    let r2: serde_json::Value = serde_json::from_str(
+        tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r2["response"]["id"], "acct-b");
+
+    // 2. Remove "b"; incremental Turn 3 (non-replayable) closes with 1012 without sending to "b".
+    store.update(|accounts| accounts.retain(|a| a.id != "b"));
+    let before = log.lock().unwrap().len();
+    let inc = format!(
+        r#"{{"type":"response.create","model":"{MODEL}","previous_response_id":"acct-b","input":[]}}"#
+    );
+    ws.send(tokio_tungstenite::tungstenite::Message::text(inc))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match frame {
+        tokio_tungstenite::tungstenite::Message::Close(Some(cf)) => {
+            assert_eq!(u16::from(cf.code), 1012);
+        }
+        other => panic!("expected 1012 Close frame, got {other:?}"),
+    }
+    let after: Vec<_> = log.lock().unwrap()[before..].to_vec();
+    assert!(
+        after.is_empty(),
+        "removed account must not receive turn 3: {after:?}"
+    );
+}
