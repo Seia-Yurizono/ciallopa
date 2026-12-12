@@ -84,7 +84,7 @@ impl Classified<'_> {
 /// Quota-type error codes that justify switching accounts. Codex 0.172.0 maps
 /// `credit_balance_exhausted` to the same `QuotaExceeded` as `insufficient_quota`;
 /// `subscription_sharing_usage_limit_exceeded` is an account-level subscription limit.
-const QUOTA_CODES: [&str; 5] = [
+pub(crate) const QUOTA_CODES: [&str; 5] = [
     "usage_limit_reached",
     "subscription_sharing_usage_limit_exceeded",
     "insufficient_quota",
@@ -104,7 +104,8 @@ fn quota_code(v: Option<&serde_json::Value>) -> bool {
 
 /// Temporary (per-model) limits, which Codex retries: `rate_limit_exceeded` and the per-turn
 /// capacity limit `turn_rate_limit_exceeded` ("Codex is at capacity").
-const RATE_LIMIT_CODES: [&str; 2] = [crate::errors::RATE_LIMIT_CODE, "turn_rate_limit_exceeded"];
+pub(crate) const RATE_LIMIT_CODES: [&str; 2] =
+    [crate::errors::RATE_LIMIT_CODE, "turn_rate_limit_exceeded"];
 
 fn rate_limit_code(v: Option<&serde_json::Value>) -> Option<&'static str> {
     let code = v?.get("code")?.as_str()?.trim();
@@ -418,16 +419,18 @@ fn empty_announcement(ty: &str, v: &serde_json::Value) -> bool {
     }
 }
 
+pub(crate) const IMAGE_CLIENT_CODES: [&str; 4] = [
+    "content_policy_violation",
+    "misalignment_policy_violation",
+    "moderation_blocked",
+    "image_generation_user_error",
+];
+
 pub(crate) fn image_client_error(body: &[u8]) -> bool {
-    error_texts(body).0.iter().any(|code| {
-        matches!(
-            code.trim(),
-            "content_policy_violation"
-                | "misalignment_policy_violation"
-                | "moderation_blocked"
-                | "image_generation_user_error"
-        )
-    })
+    error_texts(body)
+        .0
+        .iter()
+        .any(|code| IMAGE_CLIENT_CODES.contains(&code.trim()))
 }
 
 pub(crate) fn image_rate_limit(

@@ -165,6 +165,82 @@ pub(crate) fn event_code(v: &serde_json::Value) -> String {
     }
 }
 
+/// Translate a Responses failure without reflecting its envelope, headers or input.
+pub(crate) fn image_error(
+    mut event: serde_json::Value,
+    http_status: Option<StatusCode>,
+) -> (StatusCode, serde_json::Value) {
+    use serde_json::{json, Value};
+    let status = http_status.map(|s| u64::from(s.as_u16())).or_else(|| {
+        event
+            .get("status")
+            .or_else(|| event.get("status_code"))
+            .and_then(Value::as_u64)
+    });
+    let mut error = json!({});
+    for key in ["type", "code", "param", "message", "moderation_details"] {
+        let field = event
+            .pointer_mut("/response/error")
+            .and_then(|e| e.get_mut(key))
+            .map(Value::take)
+            .or_else(|| event.get_mut("error")?.get_mut(key).map(Value::take))
+            .or_else(|| event.get_mut(key).map(Value::take));
+        if let Some(value) = field {
+            match key {
+                "type" if matches!(value.as_str(), Some("error" | "response.failed")) => continue,
+                "code" | "type" | "param"
+                    if !value.is_null()
+                        && !value
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.len() <= 128) =>
+                {
+                    continue
+                }
+                _ => error[key] = value,
+            }
+        }
+    }
+    let fields = [error["code"].as_str(), error["type"].as_str()];
+    let has = |known: &[&str]| fields.iter().flatten().any(|s| known.contains(s));
+    let status = if status == Some(429)
+        || has(&crate::classify::QUOTA_CODES)
+        || has(&crate::classify::RATE_LIMIT_CODES)
+        || has(&[
+            "rate_limit_error",
+            "api_key_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "organization_spend_limit_exceeded",
+        ]) {
+        StatusCode::TOO_MANY_REQUESTS
+    } else if matches!(status, Some(400 | 422))
+        || has(&crate::classify::IMAGE_CLIENT_CODES)
+        || error["param"].is_string()
+        || !error["moderation_details"].is_null()
+        || has(&[
+            "invalid_request_error",
+            "invalid_prompt",
+            "invalid_value",
+            "invalid_parameter",
+            "missing_required_parameter",
+            "unsupported_parameter",
+            "unsupported_value",
+            "content_filter",
+        ])
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    if !error["type"].is_string() {
+        error["type"] = json!(match status {
+            StatusCode::BAD_REQUEST => "invalid_request_error",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+            _ => "upstream_error",
+        });
+    }
+    (status, error)
+}
+
 /// Logged for a 429 / rate limit that carries no quota code (cools the model only).
 pub(crate) const RATE_LIMIT_CODE: &str = "rate_limit_exceeded";
 

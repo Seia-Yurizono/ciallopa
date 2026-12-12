@@ -961,3 +961,272 @@ async fn image_wrapper_reports_limit_once_and_records_it() {
         assert!(message.contains("item count") || message.contains("serialized output bytes"));
     }
 }
+
+#[tokio::test]
+async fn codex_images_only_post_observes_native_wire_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let mock = Mock::default();
+    const SSE: &str = concat!(
+        "event: image_edit.completed\r\n",
+        "data: {\"type\":\"image_edit.completed\",\"b64_json\":\"YQ==\",",
+        "\"usage\":{\"input_tokens\":0,\"output_tokens\":100}}\r\n\r\n"
+    );
+    const JSON: &str =
+        r#"{"data":[{"b64_json":"YQ=="}],"usage":{"input_tokens":0,"output_tokens":100}}"#;
+    async fn echo(
+        State(m): State<Mock>,
+        method: http::Method,
+        uri: http::Uri,
+        h: HeaderMap,
+        b: Bytes,
+    ) -> Response {
+        m.record(&h, &b);
+        let r = Response::builder()
+            .header("x-path", uri.to_string())
+            .header("x-method", method.as_str());
+        if method == http::Method::POST && uri.path().ends_with("/edits") {
+            r.header("content-type", "text/event-stream")
+                .body(Body::from(SSE))
+                .unwrap()
+        } else {
+            r.header("content-type", "application/json")
+                .body(Body::from(JSON))
+                .unwrap()
+        }
+    }
+    let up = serve(Router::new().fallback(echo).with_state(mock.clone())).await;
+    let cfg = Config::parse(&format!(
+        "api_keys=['{KEY}']\nupstream='http://{up}/backend-api'\n[images]\nenabled=false"
+    ))
+    .unwrap();
+    let state = proxy_state(
+        cfg,
+        Arc::new(Store::new(&["a"])),
+        Arc::new(Rec::default()),
+        Some(rec.clone()),
+    );
+    let base = format!("http://{}", serve(ciallopa::build_app(state)).await);
+    let client = http_client();
+    let form = multipart(&[
+        ("image", Some("one.png"), "bytes"),
+        ("model", None, "custom-image"),
+    ]);
+    let raw = r#"{ "prompt" : "cat", "unknown": 123 }"#;
+    for (method, path, ct, body) in [
+        ("POST", "codex/images/generations", "application/json", raw),
+        (
+            "POST",
+            "codex/images/edits",
+            "multipart/form-data; boundary=XB",
+            form.as_str(),
+        ),
+        ("PUT", "codex/images/edits", "application/json", raw),
+        (
+            "POST",
+            "codex/images/generations/other",
+            "application/json",
+            raw,
+        ),
+        ("POST", "other", "application/json", raw),
+    ] {
+        let r = client
+            .request(
+                method.parse().unwrap(),
+                format!("{base}/backend-api/{path}?x=a%2Fb&x=2"),
+            )
+            .bearer_auth(KEY)
+            .header("originator", "custom_codex")
+            .header("user-agent", "custom-agent")
+            .header("x-codex-turn-metadata", r#"{"turn_id":"turn-test"}"#)
+            .header("content-type", ct)
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            r.headers()["x-path"],
+            format!("/backend-api/{path}?x=a%2Fb&x=2")
+        );
+        assert_eq!(r.headers()["x-method"], method);
+        let text = r.text().await.unwrap();
+        if path.ends_with("/edits") && method == "POST" {
+            assert_eq!(text, SSE);
+        } else {
+            assert_eq!(text, JSON);
+        }
+        let seen = mock.seen.lock().unwrap();
+        let (h, b) = seen.last().unwrap();
+        assert_eq!(&b[..], body.as_bytes());
+        for (k, v) in [
+            ("content-type", ct),
+            ("originator", "custom_codex"),
+            ("user-agent", "custom-agent"),
+            ("x-codex-turn-metadata", r#"{"turn_id":"turn-test"}"#),
+        ] {
+            assert!(h.contains(&(k.to_owned(), v.to_owned())));
+        }
+    }
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 5);
+    rec.flush_blocking().unwrap();
+    let rows = rec
+        .recent(ciallopa_usage::RecentQuery {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.endpoint.as_deref(), Some("images"));
+        assert!(row.error.is_none());
+        assert_eq!(row.output_tokens, Some(100));
+        assert!(row.image_usage.is_some());
+        assert!(
+            row.model.is_none(),
+            "no model inferred for missing or opaque input"
+        );
+    }
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/images/generations"))
+            .bearer_auth(KEY)
+            .body(raw)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn codex_images_429_leaves_text_eligible() {
+    let (base, mock) = image_failover_proxy(429).await;
+    let client = http_client();
+    let r = client
+        .post(format!(
+            "{}/backend-api/codex/images/generations",
+            base.trim_end_matches("/v1")
+        ))
+        .bearer_auth(KEY)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    r.bytes().await.unwrap();
+    let text = client
+        .post(format!("{base}/responses"))
+        .bearer_auth(KEY)
+        .header("x-test-mode", "usage")
+        .json(&json!({"model":"gpt-6.1-sol","stream":true,"input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(text.status(), 200);
+    text.bytes().await.unwrap();
+    let seen = mock.seen.lock().unwrap();
+    let accounts: Vec<_> = seen
+        .iter()
+        .map(|(h, _)| {
+            h.iter()
+                .find(|(k, _)| k == "chatgpt-account-id")
+                .unwrap()
+                .1
+                .as_str()
+        })
+        .collect();
+    assert_eq!(accounts, ["acct-a", "acct-b", "acct-a"]);
+}
+
+#[tokio::test]
+async fn wrapper_errors_keep_safe_fields_and_status_after_partial_output() {
+    let e = env(300).await;
+    for (mode, status, expected) in [
+        (
+            "moderation",
+            400,
+            json!({"type":"invalid_request_error","code":"moderation_blocked","message":"blocked","param":"prompt","moderation_details":{"categories":["violence"]}}),
+        ),
+        (
+            "quota",
+            429,
+            json!({"type":"insufficient_quota","code":"usage_limit_reached","param":null,"message":"quota"}),
+        ),
+        (
+            "param",
+            400,
+            json!({"type":"invalid_request_error","code":"unsupported_parameter","param":"size","message":"bad size"}),
+        ),
+        (
+            "internal",
+            502,
+            json!({"type":"server_error","code":"server_error","message":"failed for [REDACTED_EMAIL]"}),
+        ),
+    ] {
+        for stream in [false, true] {
+            let r = e
+                .post("/v1/images/generations")
+                .header("x-test-mode", format!("wrapper-{mode}"))
+                .json(&json!({"model":"custom-image","prompt":"cat","stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), if stream { 200 } else { status }, "{mode}");
+            let text = r.text().await.unwrap();
+            let data = if stream {
+                assert!(text.starts_with("event: image_generation.partial_image"));
+                assert_eq!(text.matches("event: error").count(), 1);
+                text.split_once("event: error\ndata: ")
+                    .unwrap()
+                    .1
+                    .trim_end()
+            } else {
+                &text
+            };
+            let v: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(v["error"], expected, "{mode}");
+        }
+    }
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test]
+async fn wrapper_http_errors_and_idle_timeouts_use_images_semantics() {
+    let e = env(1).await;
+    for (mode, stream, status) in [
+        ("wrapper-http", false, 400),
+        ("idle", false, 504),
+        ("idle", true, 200),
+    ] {
+        let r = e
+            .post("/v1/images/generations")
+            .header("x-test-mode", mode)
+            .json(&json!({"model":"custom-image","prompt":"cat","stream":stream}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status);
+        let text = r.text().await.unwrap();
+        let data = if stream {
+            text.strip_prefix("event: error\ndata: ")
+                .unwrap()
+                .trim_end()
+        } else {
+            &text
+        };
+        let v: Value = serde_json::from_str(data).unwrap();
+        if mode == "idle" {
+            assert_eq!(v["error"]["code"], "idle_timeout");
+        } else {
+            assert_eq!(
+                v["error"],
+                json!({"type":"invalid_request_error","param":"size","message":"invalid size","code":"invalid_value"})
+            );
+        }
+    }
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 3);
+}

@@ -270,6 +270,19 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
                 .chain(futures::stream::pending());
             return Response::builder().header("content-type", "application/json").body(Body::from_stream(stream)).unwrap();
         }
+        "wrapper-http" => return Response::builder().status(422).header("content-type","application/json")
+            .body(Body::from(r#"{"error":{"type":"invalid_request_error","param":"size","code":"invalid_value","message":"invalid size","debug":"private"}}"#)).unwrap(),
+        mode @ ("wrapper-moderation" | "wrapper-quota" | "wrapper-param" | "wrapper-internal") => {
+            let event = match mode {
+                "wrapper-moderation" => r#"{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"moderation_blocked","message":"blocked","param":"prompt","moderation_details":{"categories":["violence"]},"input":"private"}},"error":{"code":"wrong","message":"wrong"}}"#,
+                "wrapper-quota" => r#"{"type":"error","error":{"type":"insufficient_quota","code":"usage_limit_reached","param":null,"message":"quota"}}"#,
+                "wrapper-param" => r#"{"type":"error","code":"unsupported_parameter","param":"size","message":"bad size"}"#,
+                _ => r#"{"type":"error","error":{"type":"server_error","code":"server_error","message":"failed for private@example.test","headers":{"secret":"hidden"}}}"#,
+            };
+            let partial = r#"{"type":"response.image_generation_call.partial_image","partial_image_b64":"UA=="}"#;
+            return Response::builder().header("content-type","text/event-stream")
+                .body(Body::from(format!("data: {partial}\n\ndata: {event}\n\n"))).unwrap();
+        }
         "image_failed" => {
             let mut r = sse_resp("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"image_failed\",\"message\":\"image failed locally in fixture\"},\"usage\":{\"input_tokens\":99,\"output_tokens\":30}}}\n\n");
             r.headers_mut().insert("x-request-id", "image-upstream-id".parse().unwrap());

@@ -101,14 +101,11 @@ pub(super) async fn run(
             headers: out_headers(&st.config.load().images, &headers, stream),
             body,
             route,
-            expect_sse: false,
+            expect_sse: stream,
             decode_response: false,
             tier,
         };
-        return match crate::attempt::send_tracked(&st, ob, trk).await {
-            Ok(c) => crate::http::pump::stream_back_tracked(&st, c, trk.take(), false, true),
-            Err(r) => r,
-        };
+        return super::direct(&st, ob, trk).await;
     }
 
     let main_model = st.config.load().images.main_model.clone();
@@ -127,9 +124,32 @@ pub(super) async fn run(
         decode_response: false,
         tier: ciallopa_usage::Tier::Standard,
     };
+    let translate = |status: StatusCode| matches!(status.as_u16(), 400 | 422 | 429 | 500..=599);
     let c = match crate::attempt::send_tracked(&st, ob, trk).await {
         Ok(c) if c.resp.status().is_success() => c,
+        // Refusals have already been buffered under ERROR_BODY_LIMIT by the attempt layer.
+        Ok(c) if translate(c.resp.status()) => {
+            let status = c.resp.status().as_u16();
+            let headers = c.resp.headers().clone();
+            let bytes = c.resp.bytes().await.unwrap_or_default();
+            let mut r = crate::attempt::buffered(status, &headers, bytes.clone());
+            r.extensions_mut()
+                .insert(errors::meta_upstream(status, &headers, &bytes));
+            return http_error(r, bytes);
+        }
         Ok(c) => return crate::http::pump::stream_back_tracked(&st, c, trk.take(), false, true),
+        Err(mut r)
+            if r.extensions()
+                .get::<errors::ErrMeta>()
+                .is_some_and(|m| m.source == errors::SRC_UPSTREAM)
+                && translate(r.status()) =>
+        {
+            let body = std::mem::take(r.body_mut());
+            let bytes = axum::body::to_bytes(body, crate::limits::ERROR_BODY_LIMIT)
+                .await
+                .unwrap_or_default();
+            return http_error(r, bytes);
+        }
         Err(r) => return r,
     };
     let events = sse_events(c.resp, c.idle);
@@ -148,6 +168,21 @@ pub(super) async fn run(
     } else {
         buffered_images(events, reducer, response_format, trk).await
     }
+}
+
+fn http_error(mut response: Response, bytes: Bytes) -> Response {
+    let event = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let (status, error) = errors::image_error(event, Some(response.status()));
+    *response.status_mut() = status;
+    *response.body_mut() = axum::body::Body::from(json!({"error":safe_error(error)}).to_string());
+    let headers = response.headers_mut();
+    headers.remove(http::header::CONTENT_ENCODING);
+    headers.remove(http::header::CONTENT_LENGTH);
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 fn wrap_request(
@@ -282,7 +317,8 @@ enum ImageStep {
     NoImage,
     Failed {
         code: String,
-        message: Value,
+        status: StatusCode,
+        error: Value,
     },
     Truncated,
 }
@@ -335,12 +371,12 @@ impl Collector {
             }
             Some("response.failed" | "error") => {
                 let code = errors::event_code(&event);
-                let message = event
-                    .pointer_mut("/response/error/message")
-                    .map(Value::take)
-                    .or_else(|| event.pointer_mut("/error/message").map(Value::take))
-                    .unwrap_or(json!("upstream failed"));
-                Some(ImageStep::Failed { code, message })
+                let (status, error) = errors::image_error(event, None);
+                Some(ImageStep::Failed {
+                    code,
+                    status,
+                    error,
+                })
             }
             _ => None,
         };
@@ -458,46 +494,68 @@ impl Collector {
 }
 
 impl ImageStep {
-    fn error_body(self, trk: &mut Option<Tracker>, stream: bool) -> Result<Bytes, ImageError> {
+    fn error_body(
+        self,
+        trk: &mut Option<Tracker>,
+        stream: bool,
+    ) -> Result<(StatusCode, Bytes), ImageError> {
         const TRUNCATED: &str = "upstream image stream ended before completion";
-        let (code, message) = match self {
-            Self::NoImage => (None, json!("upstream did not return image output")),
-            Self::Failed { code, message } => (Some(code), message),
+        let (status, error) = match self {
+            Self::NoImage => (
+                StatusCode::BAD_GATEWAY,
+                json!({"type":"upstream_error","message":"upstream did not return image output"}),
+            ),
+            Self::Failed {
+                code,
+                status,
+                error,
+            } => {
+                let error = safe_error(error);
+                fail(
+                    trk,
+                    &code,
+                    errors::SRC_STREAM,
+                    error["message"].as_str().unwrap_or("upstream failed"),
+                );
+                (status, error)
+            }
             Self::Truncated => {
                 fail(trk, "stream_truncated", errors::SRC_STREAM, TRUNCATED);
+                let message = if stream {
+                    TRUNCATED
+                } else {
+                    "stream error: stream disconnected before completion"
+                };
                 (
-                    None,
-                    json!(if stream {
-                        TRUNCATED
-                    } else {
-                        "stream error: stream disconnected before completion"
-                    }),
+                    StatusCode::BAD_GATEWAY,
+                    json!({"type":"upstream_error","message":message}),
                 )
             }
             _ => unreachable!("only failed image steps have an error body"),
         };
-        let mut data = json!({"error": {}});
-        data["error"]["message"] = if stream || message.is_string() {
-            message
-        } else {
-            json!("upstream failed")
-        };
-        if !stream {
-            data["error"]["type"] = json!("upstream_error");
-        }
-        let bytes = encode(&data, stream.then_some("error"), OUTPUT_BYTES)?;
-        if let Some(code) = code {
-            fail(
-                trk,
-                &code,
-                errors::SRC_STREAM,
-                data["error"]["message"]
-                    .as_str()
-                    .unwrap_or("upstream failed"),
-            );
-        }
-        Ok(bytes)
+        let bytes = encode(
+            &json!({"error":error}),
+            stream.then_some("error"),
+            OUTPUT_BYTES,
+        )?;
+        Ok((status, bytes))
     }
+}
+
+fn safe_error(mut error: Value) -> Value {
+    use ciallopa_usage::detail::{redact_body, BODY_CAP};
+    let message = error["message"].as_str().unwrap_or("upstream failed");
+    error["message"] = Value::String(message.chars().take(4096).collect());
+    if let Some(details) = error.get_mut("moderation_details") {
+        // Bound structured data before creating a serialized copy for redaction.
+        if encode(details, None, BODY_CAP).is_err() {
+            error
+                .as_object_mut()
+                .expect("error object")
+                .remove("moderation_details");
+        }
+    }
+    serde_json::from_str(&redact_body(&error.to_string())).expect("redacted JSON object")
 }
 
 // serde_json may expand strings while escaping them. Check each write before growing the
@@ -563,11 +621,7 @@ fn stream_images(
             Ok(end) => end,
             Err(error) => {
                 fail(&mut trk, error.code, error.source, &error.message);
-                let mut data = json!({"error":{"message": error.message}});
-                if error.code == TOO_LARGE {
-                    data["error"]["type"] = json!(TOO_LARGE);
-                }
-                let _ = tx.send(Ok(sse("error", &data))).await;
+                let _ = tx.send(Ok(sse("error", &error.body()))).await;
                 End::Completed
             }
         };
@@ -631,7 +685,8 @@ async fn send_images(
             }
             step => {
                 drop(events);
-                let _ = tx.send(Ok(step.error_body(trk, true)?)).await;
+                let (_, bytes) = step.error_body(trk, true)?;
+                let _ = tx.send(Ok(bytes)).await;
                 return Ok(End::Completed);
             }
         }
@@ -696,9 +751,7 @@ async fn buffered_images(
             let data = buffered_output(results, created, usage, response_format);
             encode(&data, None, OUTPUT_BYTES).map(|bytes| (StatusCode::OK, bytes))
         }
-        step => step
-            .error_body(trk, false)
-            .map(|bytes| (StatusCode::BAD_GATEWAY, bytes)),
+        step => step.error_body(trk, false),
     });
     match result {
         Ok((status, bytes)) => {
@@ -717,15 +770,7 @@ async fn buffered_images(
             } else {
                 StatusCode::BAD_GATEWAY
             };
-            json_error(
-                status,
-                if error.code == TOO_LARGE {
-                    TOO_LARGE
-                } else {
-                    "upstream_error"
-                },
-                &error.message,
-            )
+            errors::with_json(status, error.body())
         }
     }
 }
@@ -841,6 +886,15 @@ struct ImageError {
 }
 
 impl ImageError {
+    fn body(&self) -> Value {
+        let ty = if self.code == TOO_LARGE {
+            TOO_LARGE
+        } else {
+            "upstream_error"
+        };
+        json!({"error":{"type":ty, "code":self.code, "message":ciallopa_usage::detail::redact_text(&self.message)}})
+    }
+
     fn limit(name: &str, max: usize) -> Self {
         Self {
             code: TOO_LARGE,
@@ -907,6 +961,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wrapped_error_bounds_and_redacts_nested_details() {
+        let error = safe_error(
+            json!({"message":"x".repeat(10000),"moderation_details":{"key":"safe","token":"private"}}),
+        );
+        assert_eq!(error["message"].as_str().unwrap().len(), 4096);
+        assert_eq!(error["moderation_details"]["key"], "safe");
+        assert_eq!(error["moderation_details"]["token"], "[REDACTED]");
+        let error = safe_error(
+            json!({"code":"invalid_prompt","moderation_details":{"large":"x".repeat(ciallopa_usage::detail::BODY_CAP)}}),
+        );
+        assert!(error.get("moderation_details").is_none());
+        assert_eq!(error["code"], "invalid_prompt");
+    }
+
+    #[test]
     fn reducer_keeps_partial_completion_and_failure_distinct() {
         let mut reducer = Collector::default();
         for event in [
@@ -944,7 +1013,7 @@ mod tests {
         }
         assert!(matches!(
             reducer.step(json!({"type":"error","error":{"code":"bad_image","message":{"reason":"failed"}}}), &mut None).unwrap(),
-            Some(ImageStep::Failed { code, message }) if code == "bad_image" && message == json!({"reason":"failed"})
+            Some(ImageStep::Failed { code, error, status }) if code == "bad_image" && error["message"] == json!({"reason":"failed"}) && status == StatusCode::BAD_GATEWAY
         ));
     }
 

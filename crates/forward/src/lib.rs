@@ -167,6 +167,14 @@ async fn forward(
     let Some(path) = map_path(pq(uri)) else {
         return errors::json_error(::http::StatusCode::NOT_FOUND, "not_found", "unknown path");
     };
+    if method == Method::POST
+        && matches!(
+            uri.path(),
+            "/backend-api/codex/images/generations" | "/backend-api/codex/images/edits"
+        )
+    {
+        return images::native(st, key, path, headers, req).await;
+    }
     let parsed = if inspect {
         let limit = st.config.load().max_body_mb.saturating_mul(1024 * 1024);
         reqbody::inspect_json(&headers, &req.bytes, limit)
@@ -195,7 +203,7 @@ async fn forward(
     } else {
         None
     };
-    let expect_sse = inspect && client_wants_sse(&path, &headers, parsed.as_ref());
+    let expect_sse = inspect && client_wants_sse(&headers, parsed.as_ref());
     // The parsed request is as large as the body; free it before making another copy.
     drop(parsed);
     let (compress_requests, gzip_responses) = {
@@ -241,16 +249,8 @@ async fn forward(
     crate::http::exchange::send_streaming(&st, ob, trk).await
 }
 
-/// `/responses`-family request that asked for a stream (`"stream": true` or
-/// `Accept: text/event-stream`).
-pub(crate) fn client_wants_sse(
-    path: &str,
-    headers: &HeaderMap,
-    body: Option<&serde_json::Value>,
-) -> bool {
-    if !path.starts_with("/codex/responses") {
-        return false;
-    }
+/// Streaming hint for Responses and native Images when Content-Type is absent.
+pub(crate) fn client_wants_sse(headers: &HeaderMap, body: Option<&serde_json::Value>) -> bool {
     let accept = headers
         .get_all(::http::header::ACCEPT)
         .iter()

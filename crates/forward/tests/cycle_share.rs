@@ -390,6 +390,11 @@ async fn http_and_image_routes_filter_and_attribute_without_recorder() {
         ("/v1/images/generations", "gpt-image-2", "image-json"),
         ("/v1/images/generations", "gpt-image-2", "image"),
         ("/v1/images/generations", "wrapper", "sse"),
+        (
+            "/backend-api/codex/images/generations",
+            "gpt-image-2",
+            "image",
+        ),
     ] {
         let b = "b".to_owned();
         env.state.router.reset_account_quota(&b, SystemTime::now());
