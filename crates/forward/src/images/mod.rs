@@ -91,6 +91,8 @@ pub(crate) async fn handler(
     } else {
         client_path.trim_start_matches("/backend-api").to_owned()
     };
+    // The image observer reads JSON and SSE directly from the upstream bytes.
+    headers.remove(header::ACCEPT_ENCODING);
     let expect_sse = stream || crate::accepts_sse(&headers);
     let outbound = Outbound {
         method: Method::POST,

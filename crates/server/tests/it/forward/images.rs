@@ -194,6 +194,41 @@ const IMAGE_PATHS: [&str; 4] = [
 ];
 
 #[tokio::test]
+async fn native_images_do_not_negotiate_compression_for_usage_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let e = env_usage(300, Some(rec.clone())).await;
+    for path in IMAGE_PATHS {
+        let r = e
+            .post(path)
+            .header("accept-encoding", "gzip, deflate")
+            .header("x-test-mode", "image_negotiate_gzip")
+            .json(&serde_json::json!({"prompt":"cat","stream":path.ends_with("/edits")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        r.bytes().await.unwrap();
+    }
+    let rows = wait_rows(&e, IMAGE_PATHS.len()).await;
+    rec.shutdown();
+    let seen = e.mock.seen.lock().unwrap();
+    assert_eq!(seen.len(), IMAGE_PATHS.len());
+    assert_eq!(rows.len(), IMAGE_PATHS.len());
+    for (i, row) in rows.iter().rev().enumerate() {
+        let encoding = hdr(&seen[i].0, "accept-encoding");
+        assert!(
+            row["error"].is_null(),
+            "{}: {encoding:?}, {row}",
+            IMAGE_PATHS[i]
+        );
+        assert_eq!(encoding, None, "{}", IMAGE_PATHS[i]);
+        assert_eq!(row["input_tokens"], 7);
+        assert_eq!(row["output_tokens"], 42);
+    }
+}
+
+#[tokio::test]
 async fn four_image_posts_forward_original_json_and_use_route_specific_headers() {
     let dir = tempfile::tempdir().unwrap();
     let rec = usage_recorder(dir.path());

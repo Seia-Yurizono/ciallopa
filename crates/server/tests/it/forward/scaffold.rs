@@ -771,6 +771,21 @@ pub(super) async fn up_images(
                 .unwrap();
         }
         "image_direct_sse" => return sse_resp(IMAGE_DIRECT_SSE),
+        "image_negotiate_gzip" => {
+            let response = if uri.path().ends_with("/edits") {
+                sse_resp("data: {\"type\":\"image_edit.completed\",\"b64_json\":\"X\",\"usage\":{\"input_tokens\":7,\"output_tokens\":42}}\n\n")
+            } else {
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"data":[{"b64_json":"X"}],"usage":{"input_tokens":7,"output_tokens":42}}"#))
+                    .unwrap()
+            };
+            return if h.contains_key("accept-encoding") {
+                gzip_fixture(response, "gzip").await
+            } else {
+                response
+            };
+        }
         mode @ ("image_http_400" | "image_http_500") => {
             return Response::builder()
                 .status(if mode == "image_http_400" { 400 } else { 500 })
