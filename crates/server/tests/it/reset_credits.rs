@@ -1518,6 +1518,7 @@ async fn short_window_only_refresh_preserves_exhaustion_across_restart() {
         "api_key_spend_limit_exceeded"
     );
 
+    reopened.shutdown();
     reopened
         .kv_set("cycle_share_state_v2", "corrupt json")
         .unwrap();
@@ -1529,7 +1530,6 @@ async fn short_window_only_refresh_preserves_exhaustion_across_restart() {
     .await;
     assert!(empty.cycle_share_snapshot(&id).is_none());
     assert!(!empty.key_share_exhausted(&limited_route(), &id));
-    reopened.shutdown();
 }
 
 #[tokio::test]
