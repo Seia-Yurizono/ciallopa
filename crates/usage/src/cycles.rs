@@ -4,8 +4,9 @@ use crate::{
     credits::CreditSnapshot,
     estimate::{self, Capacity, Confidence, Point},
     filter::LabelNames,
+    images::Bill,
     prices::{PriceTable, QueryPrices, Usage},
-    WindowKind, SEQ_BITS,
+    Charge, ImageUsage, WindowKind, SEQ_BITS,
 };
 use rusqlite::{Connection, OptionalExtension, Result};
 use std::{
@@ -161,13 +162,6 @@ struct Ledger {
     sampled: i64,
     points: Vec<Point>,
 }
-#[derive(Clone, Copy)]
-struct Charge {
-    credits: Option<f64>,
-    bought: Option<f64>,
-    usd: Option<f64>,
-    unpriced: f64,
-}
 impl Ledger {
     fn charge(&mut self, r: Charge, over: bool) {
         let add = |total: &mut Option<f64>, value: Option<f64>| {
@@ -176,19 +170,21 @@ impl Ledger {
             }
         };
         if over {
-            add(&mut self.over, r.bought);
+            add(&mut self.over, r.purchased);
             add(&mut self.over_api, r.usd);
             return;
         }
         self.included += 1;
         add(&mut self.api, r.usd);
-        self.credits += r.credits.unwrap_or(0.);
+        self.credits += r.included.unwrap_or(0.);
         // A censored prefix precedes the origin of the fitted observations.
         if let Some(total) = &mut self.fitting_credits {
-            *total += r.credits.unwrap_or(0.);
+            *total += r.included.unwrap_or(0.);
         }
-        self.unpriced += r.unpriced;
-        if let (Some(c), Some(p)) = (r.credits, r.usd) {
+        if r.included.is_none() {
+            self.unpriced += r.weight;
+        }
+        if let (Some(c), Some(p)) = (r.included, r.usd) {
             self.paired_usd += p;
             self.paired_credits += c
         }
@@ -373,7 +369,7 @@ fn scan(
     let mut pricing = QueryPrices::new(prices);
     let mut st = c.prepare_cached(
         "SELECT id,coalesce(in_tok,0),coalesce(cached_tok,0),coalesce(cw_tok,0),coalesce(out_tok,0),
-                tier,coalesce(resp_model,model),p_pct,p_reset,s_pct,s_reset,outcome
+                tier,coalesce(resp_model,model),p_pct,p_reset,s_pct,s_reset,outcome,img_in,img_cached,img_out,img_state
          FROM requests WHERE account=? AND id>=? AND id<? ORDER BY id"
     )?;
     let mut rows = st.query([
@@ -398,7 +394,8 @@ fn scan(
         let model = r.get(6)?;
         names.load([tier, model])?;
         let name = |x: Option<i64>| x.and_then(|x| names.get(&x)).map(String::as_str);
-        let price = pricing.resolve((model, tier), name(model), name(tier));
+        let bill = Bill::new(u, ImageUsage::read(r, 12)?);
+        let price = pricing.resolve((model, tier), name(model), name(tier), bill.image.state);
         let tier = pricing.tier(tier, name(tier));
         let model = name(model);
         let at = id >> SEQ_BITS;
@@ -407,21 +404,7 @@ fn scan(
         let full = |i: usize| {
             pct[i].is_some_and(|p| p >= estimate::FULL_PCT) && rst[i].is_none_or(|s| s > at / 1000)
         };
-        let credits = rates.included(model, tier, u);
-        let charge = Charge {
-            credits,
-            bought: if full(0) || full(1) {
-                rates.bought(model, tier, at, u)
-            } else {
-                None
-            },
-            usd: price.cost(u),
-            unpriced: if credits.is_none() && (u.input > 0 || u.output > 0) {
-                rates.weight(model, tier, u)
-            } else {
-                0.
-            },
-        };
+        let charge = bill.charge(rates, model, tier, at, price);
         for (i, d) in data.iter_mut().enumerate() {
             if !bounds[i].contains(&id) {
                 continue;

@@ -1045,3 +1045,147 @@ async fn rollup_matches_raw_through_reload_late_insert_partial_purge_and_duplica
     assert_eq!(r.summary(q).await.unwrap().total.cost_usd, Some(expected));
     r.shutdown();
 }
+
+#[tokio::test]
+async fn image_rollup_matches_raw_without_reading_requests() {
+    use crate::rollup::HOUR;
+    use ImageModalityState::{Conflict, Known, UnknownModality};
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let base = (now_ms() / HOUR - 2) * HOUR;
+    let model = "gpt-image-2";
+    let prices = PriceTable::parse("[[model]]\nmodel='gpt-image-2'\nin=1\nout=2").unwrap();
+    r.set_prices(prices.clone());
+    for (i, state) in [
+        ImageModalityState::None,
+        Known,
+        UnknownModality,
+        Conflict,
+        Known,
+        Known,
+        Known,
+        Known,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = Record::new(
+            (base + i as i64) << SEQ_BITS,
+            Transport::Sse,
+            if i == 6 {
+                PREWARM_ENDPOINT
+            } else {
+                "responses"
+            },
+        );
+        row.account = Some("acct".into());
+        row.model = Some(model.into());
+        row.key = Some(if i == 7 { "other" } else { "mine" }.into());
+        if i == 4 {
+            row.resp_model = Some("gpt-image-2.5-flare".into());
+        }
+        row.status = 200;
+        row.input_tokens = Some(1_000_000);
+        row.output_tokens = Some(1_000_000);
+        row.duration_ms = 100 + i as u32;
+        row.ttft_ms = Some(10 + i as u32);
+        if i != 0 {
+            row.image_usage = Some(ImageUsage {
+                state,
+                tokens: ImageTokens {
+                    img_in: (state != UnknownModality).then_some(1_000_000),
+                    img_cached: Some(0),
+                    img_out: Some(1_000_000),
+                },
+            });
+        }
+        assert!(r.record(row));
+        // Merge into an existing histogram after other states were written.
+        if i == 4 {
+            r.flush_blocking().unwrap();
+        }
+    }
+    r.flush_blocking().unwrap();
+    let c = crate::schema::open_write(r.path()).unwrap();
+    let facts = || -> (i64, i64, i64, i64, i64) {
+        c.query_row(
+            "SELECT sum(raw_pricing),count(*),sum(price_model!=0),sum(img_in),sum(img_out)
+             FROM hourly_rollup",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(facts(), (0, 7, 1, 6_000_000, 7_000_000));
+    let q = SummaryQuery {
+        from_ms: base,
+        to_ms: base + HOUR - 1,
+        bucket_day: Some(0),
+        bucket_hour: true,
+        group_by: vec![Dim::Account, Dim::Model, Dim::Key],
+        filters: Filters {
+            model: vec!["missing".into(), model.into()],
+            exact_model: true,
+            key: vec!["mine".into(), "other".into()],
+            exact_key: true,
+            key_scope: Some("mine".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let raw = |q: &SummaryQuery| {
+        crate::summary::query(
+            &c,
+            q,
+            &r.prices(),
+            &mut crate::credits::CreditSnapshot::new(),
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let expected = raw(&q);
+    assert_eq!(expected.groups.len(), 1);
+    let t = &expected.total;
+    assert_eq!((t.count, t.prewarm_count, t.duration_samples), (6, 1, 6));
+    assert_eq!((t.cost_usd, t.unknown_price), (Some(155.), 2));
+    assert_eq!((t.credits, t.unknown_credits), (Some(3225.), 3));
+    assert_eq!(r.summary(q.clone()).await.unwrap(), expected);
+    let [_, scoped, keys, _] = r.all_scope_values(Some("mine".into())).await.unwrap();
+    assert_eq!(
+        (scoped.len(), scoped[0].count, scoped[0].last_ms),
+        (1, 7, base + 6)
+    );
+    assert_eq!((keys.len(), keys[0].value.as_str()), (1, "mine"));
+    let [all, ..] = r.scope_values(100).await.unwrap();
+    assert_eq!((all.len(), all[0].count, all[0].last_ms), (1, 8, base + 7));
+
+    // Reject any read of requests, even a scan that would return the right answer.
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let mut only_hours = crate::schema::open_read(r.path()).unwrap();
+    only_hours
+        .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "requests",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    assert!(only_hours.prepare("SELECT id FROM requests").is_err());
+    assert_eq!(
+        crate::summary::summary(&only_hours, &q, &prices).unwrap(),
+        expected
+    );
+    let usage =
+        crate::summary::account_usage(&only_hours, &prices, q.from_ms, q.to_ms, false).unwrap();
+    assert_eq!(
+        (usage["acct"].requests, usage["acct"].cost_usd),
+        (7, Some(193.))
+    );
+
+    purge_db(r.path(), base + 1, 10).unwrap();
+    assert_eq!(facts(), (0, 6, 1, 6_000_000, 7_000_000));
+    assert_eq!(r.summary(q.clone()).await.unwrap(), raw(&q));
+    r.shutdown();
+}

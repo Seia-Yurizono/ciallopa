@@ -1,6 +1,6 @@
 use crate::filter::{names_for, recent_where, RecentQuery};
 use crate::problem::row_failure_class;
-use crate::{Transport, UsageError, SEQ_BITS};
+use crate::{images::Bill, prices::ResolvedPrice, ImageUsage, Transport, UsageError, SEQ_BITS};
 use rusqlite::{params_from_iter, types::Value, Connection};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -214,12 +214,10 @@ pub(crate) fn row_cost(
     tier: Option<&str>,
     tok: [Option<i64>; 4],
     cw: Option<i64>,
+    image: ImageUsage,
 ) -> (Option<f64>, &'static str) {
     if tok[0].is_none() && tok[1].is_none() {
         return (None, "no_tokens");
-    }
-    if model.is_some_and(|m| prices.is_ignored(m)) {
-        return (Some(0.0), "ignored");
     }
     let u = crate::prices::Usage {
         input: tok[0].unwrap_or(0),
@@ -227,7 +225,14 @@ pub(crate) fn row_cost(
         cached: tok[2].unwrap_or(0),
         cache_write: cw.unwrap_or(0),
     };
-    match prices.cost(model, crate::Tier::from_service_tier(tier), u) {
+    let bill = Bill::new(u, image);
+    let price = prices.resolve_usage(
+        model,
+        crate::Tier::from_service_tier(tier),
+        bill.image.state,
+    );
+    match bill.usd(price) {
+        Some(c) if matches!(price, ResolvedPrice::Ignored) => (Some(c), "ignored"),
         Some(c) => (Some(c), "ok"),
         None => (None, "unknown_price"),
     }
@@ -270,7 +275,7 @@ fn record_rows(
         "SELECT id,account,first_account,model,effort,transport,endpoint,status,error,retries,switches,\
          ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,key,instance,plan,p_pct,p_reset,s_pct,s_reset,\
          tier,cw_tok,thread,turn,EXISTS(SELECT 1 FROM error_detail d WHERE d.id = requests.id),\
-         req_tier,resp_model,resp_effort,incomplete,err_source,up_status \
+         req_tier,resp_model,resp_effort,incomplete,err_source,up_status,img_in,img_cached,img_out,img_state \
          FROM requests WHERE {w} ORDER BY id DESC LIMIT ? OFFSET ?"
     );
     // One extra row lets the public API detect a next page without another count query.
@@ -291,16 +296,17 @@ fn record_rows(
         if let Some(id) = row.get::<_, Option<i64>>(26)? {
             threads.push(id);
         }
-        page.push(
+        page.push((
+            ImageUsage::read(row, 35)?,
             (0..35)
                 .map(|col| row.get::<_, Value>(col))
                 .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
+        ));
     }
     let names = names_for(c, "labels", ids)?;
     let threads = names_for(c, "threads", threads)?;
     let name = |id: Option<i64>| id.and_then(|i| names.get(&i).cloned());
-    let rows = page.into_iter().map(|row| {
+    let rows = page.into_iter().map(|(image, row)| {
         let r = StoredRow(row);
         (|| -> rusqlite::Result<RecordRow> {
             let id: i64 = r.get(0)?;
@@ -312,14 +318,15 @@ fn record_rows(
             let reasoning: Option<i64> = r.get(16)?;
             let tier = name(r.get(24)?);
             let cw: Option<i64> = r.get(25)?;
+            let resp_model = name(r.get(30)?);
             let (cost_usd, price_status) = row_cost(
                 prices,
-                model.as_deref(),
+                image.usd_model(model.as_deref(), resp_model.as_deref().or(model.as_deref())),
                 tier.as_deref(),
                 [inp, out, cached, reasoning],
                 cw,
+                image,
             );
-            let resp_model = name(r.get(30)?);
             let model_mismatch = crate::model_mismatch(model.as_deref(), resp_model.as_deref());
             let (status, error, err_source, endpoint): (u16, _, _, _) = (
                 r.get(7)?,

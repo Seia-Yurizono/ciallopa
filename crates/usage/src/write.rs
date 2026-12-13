@@ -193,8 +193,8 @@ pub(crate) fn insert_batch(
         let mut st = tx.prepare_cached(
             "INSERT OR IGNORE INTO requests(id,account,first_account,model,effort,transport,endpoint,\
              status,error,retries,switches,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,\
-             key,instance,plan,p_pct,p_reset,s_pct,s_reset,tier,cw_tok,thread,turn,req_tier,resp_model,resp_effort,incomplete,err_source,up_status,attempt_at_ms,outcome,cause) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37)",
+             key,instance,plan,p_pct,p_reset,s_pct,s_reset,tier,cw_tok,thread,turn,req_tier,resp_model,resp_effort,incomplete,err_source,up_status,attempt_at_ms,outcome,cause,img_in,img_cached,img_out,img_state) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41)",
         )?;
 
         let mut dst = tx.prepare_cached(
@@ -230,6 +230,15 @@ pub(crate) fn insert_batch(
                 switches: r.switches,
             };
             let class = crate::problem::classify(&facts);
+            let image = r
+                .image_usage
+                .unwrap_or_default()
+                .normalized(crate::prices::Usage {
+                    input: r.input_tokens.unwrap_or_default(),
+                    cached: r.cached_tokens.unwrap_or_default(),
+                    output: r.output_tokens.unwrap_or_default(),
+                    cache_write: r.cache_write_tokens.unwrap_or_default(),
+                });
             let n = st.execute(params![
                 r.id,
                 account,
@@ -267,7 +276,11 @@ pub(crate) fn insert_batch(
                 r.upstream_status,
                 r.attempt_at_ms,
                 class.outcome as i64,
-                class.cause.and_then(crate::problem::cause_id)
+                class.cause.and_then(crate::problem::cause_id),
+                image.tokens.img_in,
+                image.tokens.img_cached,
+                image.tokens.img_out,
+                image.state as i64,
             ])?;
             if n == 0 {
                 continue;
@@ -289,6 +302,7 @@ pub(crate) fn insert_batch(
                     r.reasoning_tokens,
                     r.cache_write_tokens,
                 ],
+                image,
                 false,
             ));
             if let Some(d) = r.detail.as_deref() {
