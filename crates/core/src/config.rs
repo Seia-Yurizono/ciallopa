@@ -159,6 +159,8 @@ impl Default for UpstreamOpts {
 #[serde(default, deny_unknown_fields)]
 pub struct ImagesConfig {
     pub enabled: bool,
+    /// Retired. Accepted only when reading older configuration files.
+    #[serde(default, skip_serializing)]
     pub main_model: String,
     /// `originator` sent for Images API requests from non-Codex clients (absent header only).
     pub default_originator: String,
@@ -173,7 +175,7 @@ impl Default for ImagesConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            main_model: "gpt-6.1-sol".into(),
+            main_model: String::new(),
             default_originator: "codex_exec".into(),
             default_user_agent: format!("codex_exec/{PINNED_CODEX_VERSION}"),
         }

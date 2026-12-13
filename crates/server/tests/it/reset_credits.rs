@@ -147,21 +147,6 @@ async fn up_ws_response(ws: WebSocketUpgrade) -> Response {
 }
 
 async fn up_response(Json(body): Json<Value>) -> Response {
-    if body.pointer("/tools/0/type").and_then(Value::as_str) == Some("image_generation") {
-        let q = json!({"type":"codex.rate_limits","rate_limits":{
-            "primary":{"used_percent":20,"window_minutes":10080,"reset_after_seconds":604800}
-        }});
-        let done = json!({"type":"response.completed","response":{
-            "model": "gpt-6.2-sol",
-            "tool_usage": {"image_gen": {"input_tokens":60000,"output_tokens":0}},
-            "output": [{"type":"image_generation_call","result":"YQ=="}]
-        }});
-        return (
-            [("content-type", "text/event-stream")],
-            format!("data: {q}\n\ndata: {done}\n\n"),
-        )
-            .into_response();
-    }
     let model = body["model"].as_str().unwrap();
     if model == "split-quota" {
         let q = json!({"type":"codex.rate_limits","plan_type":"pro","rate_limits":{
@@ -1592,35 +1577,4 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
     assert_eq!(restored.current_used_pct, live.current_used_pct);
     assert_eq!(restored.baseline_used_pct, 0.0);
     assert_eq!(restored.keys, live.keys);
-}
-
-#[tokio::test]
-async fn restart_replays_wrapped_image_usage_and_quota_events() {
-    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, true, Some(router.clone())).await;
-    let reply = e
-        .http
-        .post(format!("{}/v1/images/generations", e.base))
-        .bearer_auth(RIN_KEY)
-        .json(&json!({"prompt":"A circle"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reply.status(), 200, "{}", reply.text().await.unwrap());
-    let _: Value = reply.json().await.unwrap();
-    let id = "a".to_string();
-    let before = router.cycle_share_snapshot(&id).unwrap();
-    assert_eq!(before.baseline_used_pct, 20.0);
-    assert_eq!(before.keys[0].label, "rin");
-    let store = e.st.usage.as_ref().unwrap();
-    store.flush_blocking().unwrap();
-    let r = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    ciallopa::hydrate_cycle_shares(&AppState {
-        router: r.clone(),
-        ..e.st.clone()
-    })
-    .await;
-    let restored = r.cycle_share_snapshot(&id).unwrap();
-    assert_eq!(restored.current_used_pct, 20.0);
-    assert_eq!(restored.keys, before.keys);
 }

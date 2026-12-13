@@ -2,6 +2,14 @@
 //! The observed source takes precedence over the default when a code has several origins.
 use serde::Serialize;
 
+/// Image request errors shared by upstream classification and client error handling.
+pub const IMAGE_CLIENT_CODES: &[&str] = &[
+    "content_policy_violation",
+    "misalignment_policy_violation",
+    "moderation_blocked",
+    "image_generation_user_error",
+];
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ErrorSpec {
     pub code: &'static str,

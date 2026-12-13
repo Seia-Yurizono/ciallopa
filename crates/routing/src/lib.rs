@@ -1304,6 +1304,7 @@ impl Router for CpaRouter {
             self.mark_cycle_share_changed(cycle_changed);
         }
         let kind = match outcome {
+            Outcome::ImageRateLimited { .. } => return,
             Outcome::Success { .. } => {
                 if !a.on_success(&model, req.attempt_at) {
                     return;

@@ -227,18 +227,6 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"gAAA\"}}\n\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-c\"}}\n\n"
         )),
-        ("image", concat!(
-            "data: {\"type\":\"response.image_generation_call.partial_image\",\"partial_image_b64\":\"UA==\",\"partial_image_index\":0}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\",\"size\":\"1024x1024\"}}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"created_at\":7,\"output\":[],\"tool_usage\":{\"image_gen\":{\"images\":1}}}}\n\n"
-        )),
-        ("image_incomplete", concat!(
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\"}}\n\n",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
-        )),
-        ("image_content_filter",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
-        ),
     ];
     if let Some((_, body)) = FIXTURES.iter().find(|(name, _)| *name == mode) {
         return sse_resp(body);
@@ -324,34 +312,6 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             let stream = futures::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"{\"id\":")) })
                 .chain(futures::stream::pending());
             return Response::builder().header("content-type", "application/json").body(Body::from_stream(stream)).unwrap();
-        }
-        "image_failed" => {
-            let mut r = sse_resp("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"image_failed\",\"message\":\"image failed locally in fixture\"},\"usage\":{\"input_tokens\":99,\"output_tokens\":30}}}\n\n");
-            r.headers_mut().insert("x-request-id", "image-upstream-id".parse().unwrap());
-            return r;
-        }
-        "image_many_items" => {
-            let item = r#"data: {"type":"response.output_item.done","item":{"type":"image_generation_call","result":"YQ=="}}"#;
-            let body = format!("{item}\n\n").repeat(17) + "data: {\"type\":\"response.completed\"}\n\n";
-            return Response::builder().header("content-type", "text/event-stream").body(Body::from(body)).unwrap();
-        }
-        "image_large_output" => {
-            // Both upstream events fit individually. Joining the image with terminal usage exceeds O.
-            let image = "A".repeat(11 << 20);
-            let usage = "u".repeat(10 << 20);
-            let item = format!(r#"data: {{"type":"response.output_item.done","item":{{"type":"image_generation_call","result":"{image}"}}}}"#);
-            let terminal = format!(r#"data: {{"type":"response.completed","response":{{"tool_usage":{{"image_gen":{{"detail":"{usage}"}}}}}}}}"#);
-            return Response::builder().header("content-type", "text/event-stream")
-                .body(Body::from(format!("{item}\n\n{terminal}\n\n"))).unwrap();
-        }
-        "image_truncated" => return sse_resp("data: {\"type\":\"response.created\"}\n\n"),
-        "image_reset" => {
-            let s = futures::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.created\"}\n\n")) })
-                .chain(futures::stream::once(async {
-                    tokio::time::sleep(millis(50)).await;
-                    Err(std::io::Error::other("connection reset"))
-                }));
-            return Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap();
         }
         "event_literal_truncated" => return sse_resp("data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n"),
         mode @ ("event_large_completed" | "event_large_literal" | "event_large_plain" | "event_large_held" | "event_large_delta_completed") => {

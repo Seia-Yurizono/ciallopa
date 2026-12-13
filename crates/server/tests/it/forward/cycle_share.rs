@@ -892,9 +892,6 @@ mod edges {
                 created,
                 json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":mode},"usage":usage}}),
             ],
-            "no-image" => {
-                vec![json!({"type":"response.completed","response":{"usage":usage,"output":[]}})]
-            }
             _ => return None,
         })
     }
@@ -939,15 +936,15 @@ mod edges {
             return Json(json!({"usage":usage})).into_response();
         }
         let data = scenario(mode).unwrap_or_else(|| match mode {
-        "image" => {
-            vec![json!({"type":"image_generation.completed","usage":usage,"b64_json":"YQ=="})]
-        }
-        _ => vec![
-            content,
-            limits(if mode == "wrapped" { 0 } else { 60 }),
-            json!({"type":"response.completed","response":{"usage":usage,"output":[{"type":"image_generation_call","result":"YQ=="}]}}),
-        ],
-    });
+            "image" => {
+                vec![json!({"type":"image_generation.completed","usage":usage,"b64_json":"YQ=="})]
+            }
+            _ => vec![
+                content,
+                limits(60),
+                json!({"type":"response.completed","response":{"usage":usage}}),
+            ],
+        });
         super::sse(&data)
     }
 
@@ -1113,12 +1110,6 @@ mod edges {
         }
     }
 
-    fn unix_ms(at: SystemTime) -> i64 {
-        at.duration_since(SystemTime::UNIX_EPOCH)
-            .expect("attempt after epoch")
-            .as_millis() as i64
-    }
-
     fn assert_cap(body: &Value) {
         assert_eq!(body["error"]["code"], "api_key_spend_limit_exceeded");
         assert_eq!(body["error"]["type"], "api_key_spend_limit_exceeded");
@@ -1133,7 +1124,6 @@ mod edges {
             ("/v1/responses/compact", "m", "json"),
             ("/v1/images/generations", "gpt-image-2", "json"),
             ("/v1/images/generations", "gpt-image-2", "image"),
-            ("/v1/images/generations", "wrapper", "sse"),
         ] {
             let b = "b".to_owned();
             env.state.router.reset_account_quota(&b, SystemTime::now());
@@ -1325,20 +1315,6 @@ mod edges {
         }
     }
 
-    #[tokio::test]
-    async fn wrapper_missing_image_is_never_attributed() {
-        let env = Env::configured(&["a"], true).await;
-        let response = env
-            .post("/v1/images/generations", "wrapper", "no-image")
-            .await;
-        assert_eq!(response.status(), 502);
-        response.bytes().await.expect("response body");
-        assert!(env.state.router.cycle_share_baselines()["a"]
-            .settled_pct
-            .is_empty());
-        assert!(env.replay("a").await.is_empty());
-    }
-
     async fn retry_after_full_header(mode: &str) {
         let env = Env::new(&["a"]).await;
         let response = env.post("/v1/responses", "m", mode).await;
@@ -1432,32 +1408,5 @@ mod edges {
                 0.09
             );
         }
-    }
-
-    #[tokio::test]
-    async fn wrapped_image_uses_request_model_and_exact_send_time() {
-        let env = Env::configured(&["a"], true).await;
-        let response = env
-            .post("/v1/images/generations", "gpt-6.2-astra", "wrapped")
-            .await;
-        assert_eq!(response.status(), 200);
-        response.bytes().await.expect("response body");
-        let events = env.replay("a").await;
-        let [CycleShareEvent::Quota { at, .. }, CycleShareEvent::Usage {
-            sent_at, weight, ..
-        }] = events.as_slice()
-        else {
-            panic!("{events:?}")
-        };
-        assert_eq!(at, sent_at);
-        assert_eq!(*weight, 0.045);
-        assert_eq!(
-            env.state.router.cycle_share_baselines()["a"].interval_weights["rin"],
-            0.045
-        );
-        assert_eq!(
-            env.state.router.cycle_share_baselines()["a"].checkpoint_at_ms,
-            Some(unix_ms(*sent_at))
-        );
     }
 }
