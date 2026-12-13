@@ -151,7 +151,7 @@ async fn v24_alias_upgrade_preserves_account_across_restarts() {
         let summary = rec
             .summary(SummaryQuery {
                 filters: Filters {
-                    account: Some(RAW.into()),
+                    account: vec![RAW.into()],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -306,4 +306,204 @@ reset_credits_refresh_mins = 0
         child.kill().await.unwrap();
     }
     assert_ne!(masks[0], masks[1]);
+}
+
+const ADMIN: &str = "sk-scope-admin-0123456789";
+const DEV: &str = "sk-scope-user-0123456789";
+const SPECIAL: &str = "云,+%";
+const ENCODED: &str = "%E4%BA%91%2C%2B%25";
+
+fn scope_app(dir: &std::path::Path) -> (axum::Router, Arc<Recorder>, i64) {
+    let mut cfg = Config::parse(&format!(
+        r#"
+        instance_id = "idle-box"
+        api_keys = [{{label="idle",key="{ADMIN}",admin=true}},{{label="dev",key="{DEV}"}}]
+    "#
+    ))
+    .unwrap();
+    cfg.usage.path = dir.join("usage.db");
+    let start = (ciallopa_usage::now_ms() / 3_600_000 - 2) * 3_600_000;
+    let old = Recorder::open_as(&cfg.usage, SPECIAL).unwrap();
+    let insert = |rec: &Recorder, offset, account: &str, model: &str, key: &str| {
+        let mut r = Record::new(rec.ids.next_at(start + offset), Transport::Sse, "responses");
+        r.status = 200;
+        r.account = Some(account.into());
+        r.model = Some(model.into());
+        r.key = Some(key.into());
+        assert!(rec.record(r));
+    };
+    insert(&old, -3, "removed", "m1", "dev");
+    insert(&old, -2, "removed", " old ", "former");
+    insert(&old, -1, "sub-a", "m1", "dev");
+    insert(&old, 0, SPECIAL, SPECIAL, SPECIAL);
+    old.shutdown();
+    let rec = Recorder::open_as(&cfg.usage, "box").unwrap();
+    insert(&rec, 1, "sub-a", "m1", "dev");
+    insert(&rec, 2, "sub-a", "m1", "dev-test");
+    insert(&rec, 3, "sub-b", "m1", "dev");
+    insert(&rec, 4, "sub-a", "m2", "dev");
+    rec.flush_blocking().unwrap();
+    let app = ciallopa::build_app(super::support::proxy_state(
+        cfg,
+        Arc::new(super::support::FixedStore::new(&[
+            "sub-a", "sub-b", "idle-sub",
+        ])),
+        Arc::new(super::support::RecordingRouter::default()),
+        Some(rec.clone()),
+    ));
+    (app, rec, start)
+}
+
+async fn scope_get(app: &axum::Router, path: &str, key: &str, status: u16) -> Value {
+    let req = Request::get(format!("/usage/v1/{path}"))
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    let code = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(
+        code.as_u16(),
+        status,
+        "{path}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    if status == 200 {
+        serde_json::from_slice(&body).unwrap()
+    } else {
+        Value::Null
+    }
+}
+
+const TOTALS: [(&str, &str); 3] = [
+    ("summary", "/summary/total/count"),
+    ("records", "/total"),
+    ("records/counts", "/all"),
+];
+
+#[tokio::test]
+async fn repeated_scope_across_rollups_pages_and_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, rec, start) = scope_app(dir.path());
+    let window = format!("from={start}&to={}&exclude_prewarm=1", start + 3_599_999);
+    let multi = format!("account=sub-a&account={ENCODED}&account=missing&model={ENCODED}&model=m1&exact_model=1&key=dev&key={ENCODED}&exact_key=1&instance=box&instance={ENCODED}&exact_instance=1");
+    for (scope, expected) in [
+        ("account=sub-a&key=dev&exact_key=1", 2),
+        (&multi, 2),
+        (
+            "account=sub-a&account=sub-b&key=dev&key=dev-test&exact_key=1",
+            4,
+        ),
+        ("key=DEV&key=missing&model=1&model=2", 4),
+        ("key=missing&key=absent", 0),
+        ("account=missing&account=absent", 0),
+        (
+            "instance=box&instance=unknown&exact_instance=1&model=m1&model=m3",
+            3,
+        ),
+    ] {
+        for (path, ptr) in TOTALS {
+            let body = scope_get(&app, &format!("{path}?{window}&{scope}"), ADMIN, 200).await;
+            assert_eq!(
+                body.pointer(ptr).and_then(Value::as_u64),
+                Some(expected),
+                "{path} {scope}"
+            );
+        }
+    }
+    let summary = scope_get(
+        &app,
+        &format!("summary?{window}&{multi}&compare=1&group=account,model"),
+        ADMIN,
+        200,
+    )
+    .await;
+    assert_eq!(summary["previous"]["total"]["count"], 1);
+    let page = format!("records?{window}&{multi}&limit=1");
+    let first = scope_get(&app, &page, ADMIN, 200).await;
+    assert_eq!(first["records"][0]["key"], "dev");
+    let cursor = first["next_before_id"].as_str().unwrap();
+    let second = scope_get(&app, &format!("{page}&before_id={cursor}"), ADMIN, 200).await;
+    assert_eq!(second["total"], 2);
+    assert_eq!(second["records"][0]["key"], SPECIAL);
+    assert!(second["next_before_id"].is_null());
+    for bad in [
+        "records?limit=x",
+        "records?limit=1&limit=2",
+        "summary?from=x",
+        "summary?exact_model=1&exact_model=0",
+    ] {
+        scope_get(&app, bad, ADMIN, 400).await;
+    }
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn full_scope_retains_history_and_limits_non_admin_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, rec, start) = scope_app(dir.path());
+    for i in 0..55 {
+        let mut row = Record::new(rec.ids.next_at(start + 10 + i), Transport::Sse, "responses");
+        row.model = Some(format!("private-{i}"));
+        row.key = Some("dev-test".into());
+        row.account = Some("sub-b".into());
+        row.status = 200;
+        assert!(rec.record(row));
+    }
+    rec.flush_blocking().unwrap();
+    let recent = scope_get(&app, "scope-values", ADMIN, 200).await;
+    assert_eq!(recent["model"].as_array().unwrap().len(), 50);
+    assert!(recent.get("account").is_none());
+    let all = scope_get(&app, "scope-values?all=1", ADMIN, 200).await;
+    let values = |field: &str| all[field].as_array().unwrap();
+    assert_eq!(values("model").len(), 59);
+    assert_eq!(values("model")[0]["value"], "m1");
+    assert_eq!(values("model")[0]["count"], 5);
+    assert_eq!(values("model")[0]["last_ms"], start + 3);
+    assert_eq!(values("model").last().unwrap()["value"], " old ");
+    let exact = scope_get(&app, "records?model=%20old%20&exact_model=1", ADMIN, 200).await;
+    assert_eq!(exact["total"], 1);
+    assert!(values("account")
+        .iter()
+        .any(|v| v["value"] == "removed" && v["count"] == 2));
+    for (field, idle) in [
+        ("account", "idle-sub"),
+        ("key", "idle"),
+        ("instance", "idle-box"),
+    ] {
+        assert_eq!(
+            values(field).last().unwrap(),
+            &serde_json::json!({"value":idle,"count":0,"last_ms":null,"configured":true})
+        );
+    }
+    let user = scope_get(&app, "scope-values?all=1", DEV, 200).await;
+    assert_eq!(user["key"].as_array().unwrap().len(), 1);
+    assert_eq!(user["key"][0]["value"], "dev");
+    assert_eq!(user["key"][0]["count"], 5);
+    let accounts = user["account"].as_array().unwrap();
+    assert_eq!(accounts.len(), 3);
+    assert!(accounts
+        .iter()
+        .all(|v| v["value"].as_str().unwrap().starts_with("acct_")));
+    assert_eq!(accounts[0]["count"], 3);
+    assert_eq!(accounts[1]["count"], 1);
+    for hidden in [
+        "sub-a", "sub-b", "removed", "dev-test", "private-", "former",
+    ] {
+        assert!(!user.to_string().contains(hidden), "{hidden}");
+    }
+    let a = accounts[0]["value"].as_str().unwrap();
+    let b = accounts[1]["value"].as_str().unwrap();
+    for (path, ptr) in TOTALS {
+        for extra in ["", "&key=dev&key=dev-test&exact_key=1"] {
+            let valid = format!("{path}?account={a}&account={b}{extra}");
+            let data = scope_get(&app, &valid, DEV, 200).await;
+            assert_eq!(data.pointer(ptr).unwrap(), 4);
+        }
+        let others = scope_get(&app, &format!("{path}?key=dev-test&key=former"), DEV, 200).await;
+        assert_eq!(others.pointer(ptr).unwrap(), 0);
+        scope_get(&app, &format!("{path}?account={a}&account=sub-b"), DEV, 400).await;
+    }
+    assert_eq!(scope_get(&app, "scope-values", ADMIN, 200).await, recent);
+    rec.shutdown();
 }

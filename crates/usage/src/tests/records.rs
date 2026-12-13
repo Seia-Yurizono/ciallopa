@@ -35,7 +35,7 @@ fn broad_scope_contains_has_no_bind_variable_limit() {
     }
     tx.commit().unwrap();
     let filters = Filters {
-        model: Some("MODEL-".into()),
+        model: vec!["MODEL-".into()],
         ..Default::default()
     };
     let q = RecentQuery {
@@ -651,8 +651,8 @@ async fn drill_down_is_exact_but_search_still_matches_substrings() {
     r.flush_blocking().unwrap();
     for (exact, expected) in [(false, 2), (true, 1)] {
         let filters = Filters {
-            key: Some("dev".into()),
-            model: Some("dev".into()),
+            key: vec!["dev".into()],
+            model: vec!["dev".into()],
             exact_model: exact,
             exact_key: exact,
             ..Default::default()
@@ -676,4 +676,37 @@ async fn drill_down_is_exact_but_search_still_matches_substrings() {
         );
     }
     r.shutdown();
+}
+
+#[test]
+fn full_scope_includes_values_older_than_two_hundred_thousand_rows() {
+    use crate::rollup::{Batch, Counts, Sample, HOUR};
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::schema::migrate(&mut db).unwrap();
+    db.execute_batch("INSERT INTO labels VALUES(1,'retired'),(2,'current')")
+        .unwrap();
+    // Seed the two hourly projections together without writing 200,001 raw fixtures.
+    let mut batch = Batch::default();
+    for (id, count) in [(1, 1), (2, 200_000)] {
+        let hour = HOUR * id;
+        batch.add(Sample {
+            id: (hour + 123) << SEQ_BITS,
+            key: [hour, id, id, id, id, 0, 0],
+            served: id,
+            counts: Counts {
+                req_count: count,
+                ..Default::default()
+            },
+            latency: [None; 3],
+        });
+    }
+    batch.flush(&db).unwrap();
+    let recent = crate::records::scope_values(&db, 200_000).unwrap();
+    assert_eq!(recent[0].len(), 1);
+    for field in crate::records::all_scope_values(&db, None).unwrap() {
+        assert_eq!(field.len(), 2);
+        assert_eq!(field[0].count, 200_000);
+        assert_eq!(field[1].value, "retired");
+        assert_eq!(field[1].last_ms, HOUR + 123);
+    }
 }

@@ -488,6 +488,15 @@ impl Recorder {
         self.read(move |c| records::scope_values(c, max_rows)).await
     }
 
+    /// Retained accounts, models, key labels and instances, optionally for one exact key.
+    pub async fn all_scope_values(
+        &self,
+        key: Option<String>,
+    ) -> Result<[Vec<ScopeValue>; 4], UsageError> {
+        self.read(move |c| records::all_scope_values(c, key.as_deref()))
+            .await
+    }
+
     /// Hot-reload: raw-row retention (0 = keep forever); the writer picks it up within a minute.
     pub fn set_retention_days(&self, days: u32) {
         self.retention_days.store(days, Ordering::Relaxed);

@@ -474,7 +474,7 @@ fn main() {
                     rt.block_on(r.recent(RecentQuery {
                         limit: 100,
                         filters: Filters {
-                            account: account.map(str::to_owned),
+                            account: account.into_iter().map(str::to_owned).collect(),
                             ..Default::default()
                         },
                         errors_only: account.is_some(),

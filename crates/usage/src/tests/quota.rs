@@ -34,7 +34,7 @@ async fn keys_instances_quota_and_cost() {
         .recent(RecentQuery {
             limit: 100,
             filters: Filters {
-                key: Some("ci".into()),
+                key: vec!["ci".into()],
                 ..Default::default()
             },
             ..Default::default()

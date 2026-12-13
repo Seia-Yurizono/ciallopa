@@ -120,7 +120,7 @@ fn account_range_and_same_millisecond_pagination() {
         since_ms: Some(1),
         before_ms: Some(2),
         filters: Filters {
-            account: Some("acct_01234567".into()),
+            account: vec!["acct_01234567".into()],
             ..Default::default()
         },
         ..Default::default()

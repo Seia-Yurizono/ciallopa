@@ -68,13 +68,13 @@ pub(crate) fn contains_filters(
     c: &Connection,
     sql: &mut String,
     params: &mut Vec<Value>,
-    fields: &[(&str, &Option<String>)],
+    fields: &[(&str, &[String])],
 ) -> rusqlite::Result<bool> {
     let mut active: Vec<_> = fields
         .iter()
-        .filter_map(|(col, v)| {
-            v.as_ref()
-                .map(|v| (*col, v.to_lowercase(), Vec::<i64>::new()))
+        .map(|(col, values)| {
+            let needles = values.iter().map(|v| v.to_lowercase()).collect::<Vec<_>>();
+            (*col, needles, Vec::<i64>::new())
         })
         .collect();
     if active.is_empty() {
@@ -84,8 +84,8 @@ pub(crate) fn contains_filters(
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
         let name = row.get::<_, String>(1)?.to_lowercase();
-        for (_, needle, ids) in &mut active {
-            if name.contains(needle.as_str()) {
+        for (_, needles, ids) in &mut active {
+            if needles.iter().any(|needle| name.contains(needle)) {
                 ids.push(row.get::<_, i64>(0)?);
             }
         }
@@ -101,16 +101,19 @@ pub(crate) fn contains_filters(
 }
 
 /// Account is exact; model, key label and instance are literal, case-insensitive
-/// substrings unless the respective exact flag is set. An unknown exact account or a substring with no labels matches nothing.
+/// substrings unless the respective exact flag is set. A row must match at least
+/// one value in each nonempty dimension.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filters {
     pub exact_model: bool,
     pub exact_key: bool,
     pub exact_instance: bool,
-    pub account: Option<String>,
-    pub model: Option<String>,
-    pub key: Option<String>,
-    pub instance: Option<String>,
+    pub account: Vec<String>,
+    pub model: Vec<String>,
+    pub key: Vec<String>,
+    /// Exact caller restriction, independent of any requested key fragments.
+    pub key_scope: Option<String>,
+    pub instance: Vec<String>,
 }
 impl Filters {
     pub(crate) fn sql(&self, c: &Connection) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
@@ -118,19 +121,28 @@ impl Filters {
         let mut p = vec![];
         let mut partial = Vec::new();
         for (col, value, exact) in [
-            ("account", &self.account, true),
+            ("account", self.account.as_slice(), true),
+            ("key", self.key_scope.as_slice(), true),
             ("model", &self.model, self.exact_model),
             ("key", &self.key, self.exact_key),
             ("instance", &self.instance, self.exact_instance),
         ] {
-            if !exact {
-                partial.push((col, value));
-            } else if let Some(v) = value {
-                let Some(id) = label_id(c, v)? else {
-                    return Ok(None);
-                };
-                s.push_str(&format!(" AND {col} = ?"));
-                p.push(id.into());
+            match value {
+                [] => {}
+                values if !exact => partial.push((col, values)),
+                [v] => {
+                    let Some(id) = label_id(c, v)? else {
+                        return Ok(None);
+                    };
+                    s.push_str(&format!(" AND {col} = ?"));
+                    p.push(id.into());
+                }
+                values => {
+                    s.push_str(&format!(
+                        " AND {col} IN (SELECT id FROM labels WHERE name IN (SELECT value FROM json_each(?)))"
+                    ));
+                    p.push(serde_json::json!(values).to_string().into());
+                }
             }
         }
         if !contains_filters(c, &mut s, &mut p, &partial)? {

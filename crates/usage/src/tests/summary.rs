@@ -55,7 +55,7 @@ async fn roundtrip_dedupe_summary_purge() {
         .recent(RecentQuery {
             limit: 10,
             filters: Filters {
-                account: Some("b".into()),
+                account: vec!["b".into()],
                 ..Default::default()
             },
             ..Default::default()
@@ -67,7 +67,7 @@ async fn roundtrip_dedupe_summary_purge() {
         .recent(RecentQuery {
             limit: 10,
             filters: Filters {
-                account: Some("nobody".into()),
+                account: vec!["nobody".into()],
                 ..Default::default()
             },
             ..Default::default()
@@ -787,7 +787,7 @@ async fn outcome_matrix_agrees_across_records_filters_groups_and_buckets() {
     let empty = r
         .summary(SummaryQuery {
             filters: Filters {
-                model: Some("absent".into()),
+                model: vec!["absent".into()],
                 ..Default::default()
             },
             ..query
@@ -1001,9 +1001,15 @@ async fn rollup_matches_raw_through_reload_late_insert_partial_purge_and_duplica
     purge_db(r.path(), base + hour + 2, 17).unwrap();
     assert_eq!(r.summary(q.clone()).await.unwrap().total.usage_samples, 60);
     assert_eq!(r.scope_values(200).await.unwrap()[0][0].count, 79);
+    let [accounts, models, keys, instances] = r.all_scope_values(None).await.unwrap();
+    assert_eq!(accounts[0].count, 79);
+    assert_eq!(
+        [models, keys, instances],
+        r.scope_values(200).await.unwrap()
+    );
     let filtered = SummaryQuery {
         filters: Filters {
-            instance: Some("dev".into()),
+            instance: vec!["dev".into()],
             exact_instance: true,
             ..Default::default()
         },

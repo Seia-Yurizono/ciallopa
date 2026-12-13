@@ -89,7 +89,7 @@ pub(crate) fn models_since(c: &Connection, since_ms: i64) -> Result<Vec<String>,
     Ok(out.into_iter().filter(|m| !m.is_empty()).collect())
 }
 
-/// One distinct model / key label / instance from recent rows (scope-filter suggestions).
+/// One distinct usage label with its frequency and most recent request time.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ScopeValue {
     pub value: String,
@@ -104,19 +104,7 @@ pub(crate) fn scope_values(
     c: &Connection,
     max_rows: u32,
 ) -> Result<[Vec<ScopeValue>; 3], UsageError> {
-    let mut acc: [HashMap<i64, (u64, i64)>; 3] = Default::default();
-    let mut add = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-        let n = r.get::<_, i64>(3)? as u64;
-        let last: i64 = r.get(4)?;
-        for (i, m) in acc.iter_mut().enumerate() {
-            if let Some(id) = r.get::<_, Option<i64>>(i)?.filter(|&id| id != 0) {
-                let e = m.entry(id).or_default();
-                e.0 += n;
-                e.1 = e.1.max(last >> SEQ_BITS);
-            }
-        }
-        Ok(())
-    };
+    let mut acc: [ScopeCounts; 3] = Default::default();
     let mut left = i64::from(max_rows);
     let mut st = c.prepare_cached(
         "SELECT hour_ms,sum(rows) FROM hourly_scope GROUP BY hour_ms ORDER BY hour_ms DESC",
@@ -135,7 +123,7 @@ pub(crate) fn scope_values(
                 left,
             ])?;
             while let Some(row) = rows.next()? {
-                add(row)?
+                add_scope_row(&mut acc, row)?
             }
             break;
         }
@@ -147,16 +135,63 @@ pub(crate) fn scope_values(
     )?;
     let mut rows = st.query([first])?;
     while let Some(r) = rows.next()? {
-        add(r)?
+        add_scope_row(&mut acc, r)?
     }
+    scope_lists(c, acc, true)
+}
+
+/// All retained hours, including the current hour. Writes update the rollup in
+/// the same transaction and retention rebuilds the partially purged hour.
+pub(crate) fn all_scope_values(
+    c: &Connection,
+    key: Option<&str>,
+) -> Result<[Vec<ScopeValue>; 4], UsageError> {
+    let mut acc: [ScopeCounts; 4] = Default::default();
+    let mut st = c.prepare_cached(
+        "SELECT account,model,key,instance,req_count+prewarm_count,last_id
+         FROM hourly_rollup WHERE ?1 IS NULL OR key=(SELECT id FROM labels WHERE name=?1)",
+    )?;
+    let mut rows = st.query([key])?;
+    while let Some(r) = rows.next()? {
+        add_scope_row(&mut acc, r)?;
+    }
+    scope_lists(c, acc, false)
+}
+
+type ScopeCounts = HashMap<i64, (u64, i64)>;
+
+fn add_scope_row(acc: &mut [ScopeCounts], r: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+    let n = r.get::<_, i64>(acc.len())? as u64;
+    let last: i64 = r.get(acc.len() + 1)?;
+    for (i, m) in acc.iter_mut().enumerate() {
+        if let Some(id) = r.get::<_, Option<i64>>(i)?.filter(|&id| id != 0) {
+            let e = m.entry(id).or_default();
+            e.0 += n;
+            e.1 = e.1.max(last >> SEQ_BITS);
+        }
+    }
+    Ok(())
+}
+
+fn scope_lists<const N: usize>(
+    c: &Connection,
+    acc: [ScopeCounts; N],
+    trim: bool,
+) -> Result<[Vec<ScopeValue>; N], UsageError> {
     let names = names_for(c, "labels", acc.iter().flat_map(|a| a.keys().copied()))?;
     Ok(acc.map(|m| {
         let mut v: Vec<ScopeValue> = m
             .into_iter()
             .filter_map(|(id, (count, last_ms))| {
-                let value = names.get(&id)?.trim();
-                (!value.is_empty()).then(|| ScopeValue {
-                    value: value.to_string(),
+                let value = names.get(&id)?;
+                // Recent suggestions historically trim labels. Full candidates
+                // must round-trip through exact filters without losing spaces.
+                (!value.trim().is_empty()).then(|| ScopeValue {
+                    value: if trim {
+                        value.trim().to_owned()
+                    } else {
+                        value.clone()
+                    },
                     count,
                     last_ms,
                 })

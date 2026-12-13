@@ -64,11 +64,6 @@ pub fn routes(
 
 #[derive(Deserialize, Default)]
 struct FiltersQ {
-    account: Option<String>,
-    model: Option<String>,
-    /// Client key **label**.
-    key: Option<String>,
-    instance: Option<String>,
     #[serde(default, deserialize_with = "flag")]
     exact_key: bool,
     #[serde(default, deserialize_with = "flag")]
@@ -76,17 +71,50 @@ struct FiltersQ {
     #[serde(default, deserialize_with = "flag")]
     exact_instance: bool,
 }
-impl From<FiltersQ> for Filters {
-    fn from(q: FiltersQ) -> Self {
-        Filters {
-            account: q.account,
-            model: q.model,
-            key: q.key,
-            instance: q.instance,
-            exact_model: q.exact_model,
-            exact_key: q.exact_key,
-            exact_instance: q.exact_instance,
+
+// Query<Vec<(String, String)>> preserves repeated keys and form-decodes each
+// value. The typed query still validates all scalar fields, including exact_*.
+type Pairs = Vec<(String, String)>;
+
+impl FiltersQ {
+    fn resolve(
+        self,
+        pairs: Pairs,
+        accounts: &dyn AccountStore,
+        key: &ClientKey,
+    ) -> Result<Filters, &'static str> {
+        let mut filters = Filters {
+            exact_model: self.exact_model,
+            exact_key: self.exact_key,
+            exact_instance: self.exact_instance,
+            ..Default::default()
+        };
+        for (name, value) in pairs {
+            match name.as_str() {
+                "account" => filters.account.push(value),
+                "model" => filters.model.push(value),
+                "key" => filters.key.push(value),
+                "instance" => filters.instance.push(value),
+                _ => {}
+            }
         }
+        if !resolve_accounts(&mut filters.account, accounts, key.admin) {
+            return Err("invalid account filter");
+        }
+        // Preserve existing single-value links. Multi-select queries from
+        // non-admins are scoped to their own label, even without a key filter.
+        let multi = [
+            &filters.account,
+            &filters.model,
+            &filters.key,
+            &filters.instance,
+        ]
+        .iter()
+        .any(|values| values.len() > 1);
+        if multi && !key.admin {
+            filters.key_scope = Some(key.label.to_string());
+        }
+        Ok(filters)
     }
 }
 
@@ -175,16 +203,19 @@ fn mask_row(r: &mut ciallopa_usage::RecordRow) {
 }
 
 /// Only accept a public id from the configured accounts. Never fall back to a raw lookup.
-fn resolve_account(filter: &mut Option<String>, accounts: &dyn AccountStore, admin: bool) -> bool {
-    if admin {
+fn resolve_accounts(filters: &mut [String], accounts: &dyn AccountStore, admin: bool) -> bool {
+    if admin || filters.is_empty() {
         return true;
     }
-    let Some(id) = filter else { return true };
     let known = accounts.accounts();
-    let Some(a) = known.iter().find(|a| mask_account(&a.id) == *id) else {
-        return false;
-    };
-    *id = a.id.clone();
+    let aliases: std::collections::HashMap<_, _> =
+        known.iter().map(|a| (mask_account(&a.id), &a.id)).collect();
+    for id in filters {
+        let Some(raw) = aliases.get(id) else {
+            return false;
+        };
+        id.clone_from(raw);
+    }
     true
 }
 
@@ -240,7 +271,13 @@ struct RecordsReq {
     limit: usize,
 }
 
-fn records_query(q: RecordsQ) -> Result<RecordsReq, String> {
+fn records_query(
+    q: RecordsQ,
+    pairs: Pairs,
+    accounts: &dyn AccountStore,
+    key: &ClientKey,
+) -> Result<RecordsReq, String> {
+    let filters = q.f.resolve(pairs, accounts, key)?;
     if q.from.zip(q.to).is_some_and(|(from, to)| from > to) {
         return Err("from > to".into());
     }
@@ -296,7 +333,7 @@ fn records_query(q: RecordsQ) -> Result<RecordsReq, String> {
         before_ms: q.to.map(|t| t.saturating_add(1)),
         before_id,
         since_ms: q.from,
-        filters: q.f.into(),
+        filters,
         tier: q.tier,
         downgraded: q.downgraded,
         sources: q
@@ -351,16 +388,14 @@ fn is_admin(key: &Option<axum::Extension<ClientKey>>) -> bool {
 
 async fn records(
     State(St { rec, accounts, .. }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
-    Query(mut q): Query<RecordsQ>,
+    key: axum::Extension<ClientKey>,
+    Query(q): Query<RecordsQ>,
+    Query(pairs): Query<Pairs>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    if !resolve_account(&mut q.f.account, accounts.as_ref(), is_admin(&key)) {
-        return err(StatusCode::BAD_REQUEST, "invalid account filter");
-    }
-    let RecordsReq { mut rq, limit } = match records_query(q) {
+    let RecordsReq { mut rq, limit } = match records_query(q, pairs, accounts.as_ref(), &key) {
         Ok(r) => r,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m),
     };
@@ -370,7 +405,7 @@ async fn records(
     let thread = rq.thread.clone();
     match rec.records_page(rq).await {
         Ok((total, mut rows)) => {
-            if !is_admin(&key) {
+            if !key.admin {
                 for r in &mut rows {
                     mask_row(r);
                 }
@@ -397,16 +432,14 @@ async fn records(
 /// Request counts per problem chip and cause, under the same filters as `/usage/v1/records`
 async fn record_counts(
     State(St { rec, accounts, .. }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
-    Query(mut q): Query<RecordsQ>,
+    key: axum::Extension<ClientKey>,
+    Query(q): Query<RecordsQ>,
+    Query(pairs): Query<Pairs>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    if !resolve_account(&mut q.f.account, accounts.as_ref(), is_admin(&key)) {
-        return err(StatusCode::BAD_REQUEST, "invalid account filter");
-    }
-    let mut rq = match records_query(q) {
+    let mut rq = match records_query(q, pairs, accounts.as_ref(), &key) {
         Ok(r) => r.rq,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m),
     };
@@ -517,15 +550,17 @@ struct SummaryQ {
 
 async fn summary(
     State(St { rec, accounts, .. }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
-    Query(mut q): Query<SummaryQ>,
+    key: axum::Extension<ClientKey>,
+    Query(q): Query<SummaryQ>,
+    Query(pairs): Query<Pairs>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    if !resolve_account(&mut q.f.account, accounts.as_ref(), is_admin(&key)) {
-        return err(StatusCode::BAD_REQUEST, "invalid account filter");
-    }
+    let filters = match q.f.resolve(pairs, accounts.as_ref(), &key) {
+        Ok(filters) => filters,
+        Err(m) => return err(StatusCode::BAD_REQUEST, m),
+    };
     let to = q.to.unwrap_or_else(now_ms);
     let from = q.from.unwrap_or_else(|| to.saturating_sub(86_400_000));
     if from > to {
@@ -570,7 +605,7 @@ async fn summary(
             .error
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty()),
-        filters: q.f.into(),
+        filters,
         bucket_day,
         bucket_hour: q.bucket.as_deref() == Some("hour"),
         exclude_prewarm: q.exclude_prewarm,
@@ -590,7 +625,7 @@ async fn summary(
         Ok(p) => p,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    if !is_admin(&key) {
+    if !key.admin {
         for group in &mut s.groups {
             if let Some(id) = group.group.get_mut("account") {
                 mask(id);
@@ -613,10 +648,82 @@ async fn summary(
     .into_response()
 }
 
-/// Suggestions for the model / key / instance scope inputs: distinct values of recent rows
-/// (most used first, then most recent) plus configured key labels and this instance, which
-/// may not have traffic yet. Cached for `SCOPE_TTL`; never writes.
-async fn scope_values(State(st): State<St>) -> Response {
+#[derive(Deserialize)]
+struct ScopeQ {
+    all: Option<String>,
+}
+
+async fn scope_values(
+    State(st): State<St>,
+    key: axum::Extension<ClientKey>,
+    Query(q): Query<ScopeQ>,
+) -> Response {
+    let all = q.all.as_deref() == Some("1");
+    let (mut keys, instance) = match &st.config {
+        Some(c) => (
+            c.keys().iter().map(|k| k.label.clone()).collect::<Vec<_>>(),
+            Some(c.load().instance_id.clone()),
+        ),
+        None => (vec![], None),
+    };
+    let field = |used: &[ciallopa_usage::ScopeValue], configured: &[String]| {
+        let mut out: Vec<serde_json::Value> = used
+            .iter()
+            .take(if all { usize::MAX } else { SCOPE_MAX })
+            .map(|v| serde_json::json!(v))
+            .collect();
+        if configured.is_empty() {
+            return out;
+        }
+        let seen: std::collections::HashSet<_> = used.iter().map(|v| v.value.as_str()).collect();
+        for c in configured {
+            let c = if all { c.as_str() } else { c.trim() };
+            if !c.trim().is_empty() && !seen.contains(c) {
+                out.push(serde_json::json!({"value": c, "count": 0, "last_ms": null, "configured": true}));
+            }
+        }
+        out
+    };
+    if all {
+        // Full lists depend on the caller. Never use the shared recent-suggestions cache.
+        let caller = (!key.admin).then(|| key.label.to_string());
+        if let Some(label) = &caller {
+            keys.retain(|k| k == label);
+        }
+        let [mut accounts, models, labels, instances] = match &st.rec {
+            None => Default::default(),
+            Some(rec) => match rec.all_scope_values(caller).await {
+                Ok(v) => v,
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            },
+        };
+        let mut configured: Vec<_> = st
+            .accounts
+            .accounts()
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        if !key.admin {
+            // Only configured accounts have public ids accepted by resolve_accounts.
+            let known: std::collections::HashSet<_> = configured.iter().collect();
+            accounts.retain(|v| known.contains(&v.value));
+            for id in configured
+                .iter_mut()
+                .chain(accounts.iter_mut().map(|v| &mut v.value))
+            {
+                *id = mask_account(id);
+            }
+        }
+        return Json(serde_json::json!({
+            "account": field(&accounts, &configured),
+            "model": field(&models, &[]),
+            "key": field(&labels, &keys),
+            "instance": field(&instances, instance.as_slice()),
+            "rows_scanned_max": null,
+            "cache_secs": 0,
+        }))
+        .into_response();
+    }
     let cached = {
         let g = st.scope_cache.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref()
@@ -635,30 +742,6 @@ async fn scope_values(State(st): State<St>) -> Response {
             }
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         },
-    };
-    let (keys, instance) = match &st.config {
-        Some(c) => (
-            c.keys().iter().map(|k| k.label.clone()).collect::<Vec<_>>(),
-            Some(c.load().instance_id.clone()),
-        ),
-        None => (vec![], None),
-    };
-    let field = |used: &[ciallopa_usage::ScopeValue], configured: &[String]| {
-        let mut out: Vec<serde_json::Value> = used
-            .iter()
-            .take(SCOPE_MAX)
-            .map(|v| serde_json::json!({"value": v.value, "count": v.count, "last_ms": v.last_ms}))
-            .collect();
-        for c in configured {
-            let c = c.trim();
-            if !c.is_empty()
-                && !used.iter().any(|v| v.value == c)
-                && out.len() < SCOPE_MAX + configured.len()
-            {
-                out.push(serde_json::json!({"value": c, "count": 0, "last_ms": null, "configured": true}));
-            }
-        }
-        out
     };
     Json(serde_json::json!({
         "model": field(&used[0], &[]),
@@ -756,7 +839,7 @@ async fn quota_history(
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    if !resolve_account(&mut q.account, accounts.as_ref(), is_admin(&key)) {
+    if !resolve_accounts(q.account.as_mut_slice(), accounts.as_ref(), is_admin(&key)) {
         return err(StatusCode::BAD_REQUEST, "invalid account filter");
     }
     let to = q.to.unwrap_or_else(now_ms);
