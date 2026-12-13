@@ -93,6 +93,7 @@ enum Health {
     #[default]
     Healthy,
     Cooling {
+        since: SystemTime,
         until: SystemTime,
         failure: Failure,
     },
@@ -112,7 +113,7 @@ impl Health {
         }
     }
     fn expire(&mut self, now: SystemTime) {
-        if let Self::Cooling { until, failure } = self {
+        if let Self::Cooling { until, failure, .. } = self {
             if *until <= now {
                 *self = Self::Remembered(*failure);
             }
@@ -123,6 +124,10 @@ impl Health {
         self.expire(now);
         let previous = self.live_until(now);
         if previous.is_some_and(|old| old >= until) && failure.quota_window().is_some() {
+            // The deadline stays put, but this failure supersedes in-flight successes.
+            if let Self::Cooling { since, .. } = self {
+                *since = now;
+            }
             return;
         }
         let until = previous.map_or(until, |old| old.max(until));
@@ -132,7 +137,18 @@ impl Health {
             }
             _ => {}
         }
-        *self = Self::Cooling { until, failure };
+        *self = Self::Cooling {
+            since: now,
+            until,
+            failure,
+        };
+    }
+    fn on_ok(&mut self, sent_at: Option<SystemTime>) {
+        if matches!(self, Self::Cooling { since, .. } if sent_at.is_some_and(|sent| sent <= *since))
+        {
+            return;
+        }
+        *self = Self::Healthy;
     }
     fn on_rate_limit(&mut self, now: SystemTime, hint: Option<Duration>, usage: bool) {
         let previous = self.failure().and_then(Failure::quota_window);
@@ -177,6 +193,7 @@ struct OverloadState {
 #[derive(Default)]
 struct AccountState {
     health: Health,
+    images: Health,
     models: HashMap<String, Health>,
     quota: Option<QuotaSnapshot>,
     quota_at: Option<SystemTime>,
@@ -290,7 +307,9 @@ impl AccountState {
         slot.2 += overloaded;
     }
     fn cooldowns(&self) -> impl Iterator<Item = &Health> {
-        std::iter::once(&self.health).chain(self.models.values())
+        [&self.health, &self.images]
+            .into_iter()
+            .chain(self.models.values())
     }
     fn on_success(&mut self, model: &str, sent_at: Option<SystemTime>) -> bool {
         if sent_at
@@ -307,6 +326,7 @@ impl AccountState {
     fn clear_cooldowns(&mut self, now: SystemTime) -> bool {
         let live = self.cooldowns().any(|s| s.live_until(now).is_some());
         self.health = Health::Healthy;
+        self.images = Health::Healthy;
         self.models.clear();
         self.model_overloads.clear();
         self.supported_models.clear();
@@ -337,7 +357,8 @@ impl State {
         let Some(label) = &req.client_key_label else {
             return;
         };
-        if model.is_empty() || self.last_models.get(label).is_some_and(|m| m == model) {
+        if req.images || model.is_empty() || self.last_models.get(label).is_some_and(|m| m == model)
+        {
             return;
         }
         if self.last_models.len() >= MAX_KEYS && !self.last_models.contains_key(label) {
@@ -662,11 +683,13 @@ fn blocking_failure(
     st: &State,
     id: &AccountId,
     model: &str,
+    images: bool,
     now: SystemTime,
 ) -> Option<(SystemTime, ErrKind)> {
     let a = st.accounts.get(id)?;
     std::iter::once(&a.health)
         .chain(a.models.get(model))
+        .chain(images.then_some(&a.images))
         .filter_map(|s| Some((s.live_until(now)?, s.failure()?.kind())))
         .max_by_key(|(t, _)| *t)
 }
@@ -674,10 +697,6 @@ fn blocking_failure(
 /// Last observed used fraction of the account's fullest live window (0 = unknown).
 fn used(st: &State, id: &str, now: SystemTime) -> f64 {
     st.accounts.get(id).map_or(0.0, |a| a.used_fraction(now))
-}
-
-fn blocked(st: &State, id: &AccountId, model: &str, now: SystemTime) -> Option<SystemTime> {
-    blocking_failure(st, id, model, now).map(|(until, _)| until)
 }
 
 /// Expired auth/payment failures still prevent preserving an unavailable binding.
@@ -743,7 +762,7 @@ impl Router for CpaRouter {
     fn model_cooling_until(&self, id: &AccountId, model: &str) -> Option<SystemTime> {
         let now = (self.clock)();
         let model = canonical_model_key(model);
-        blocked(&self.lock(), id, &model, now)
+        blocking_failure(&self.lock(), id, &model, false, now).map(|(until, _)| until)
     }
     fn model_cooldowns(&self, id: &AccountId) -> Vec<ModelCooldown> {
         let now = (self.clock)();
@@ -771,7 +790,7 @@ impl Router for CpaRouter {
             current,
             accounts,
             &req.exclude,
-            |st, id, model, now| blocked(st, id, model, now).is_none(),
+            |st, id, model, now| blocking_failure(st, id, model, req.images, now).is_none(),
         )
     }
     fn is_known_supporter(&self, id: &AccountId, model: &str) -> bool {
@@ -799,7 +818,8 @@ impl Router for CpaRouter {
             accounts,
             &req.exclude,
             |st, id, model, now| {
-                st.supports(id, model, now) && blocked(st, id, model, now).is_none()
+                st.supports(id, model, now)
+                    && blocking_failure(st, id, model, req.images, now).is_none()
             },
         )
     }
@@ -810,7 +830,7 @@ impl Router for CpaRouter {
             accounts,
             &req.exclude,
             |st, id, model, now| {
-                blocked(st, id, model, now).is_none()
+                blocking_failure(st, id, model, req.images, now).is_none()
                     && used(st, current, now) >= quota::FULL_FRACTION
                     && used(st, id, now) < quota::FULL_FRACTION
             },
@@ -1079,7 +1099,7 @@ impl Router for CpaRouter {
         let available: Vec<&Account> = cands
             .iter()
             .copied()
-            .filter(|a| blocked(&st, &a.id, &model, now).is_none())
+            .filter(|a| blocking_failure(&st, &a.id, &model, req.images, now).is_none())
             .collect();
         if available.is_empty() {
             // An incompatible account cannot restore service when its negative cache expires.
@@ -1090,7 +1110,7 @@ impl Router for CpaRouter {
             let (until, reason) = cands
                 .iter()
                 .filter_map(|a| {
-                    let (until, reason) = blocking_failure(&st, &a.id, &model, now)?;
+                    let (until, reason) = blocking_failure(&st, &a.id, &model, req.images, now)?;
                     quota &= reason == ErrKind::UsageLimit;
                     Some((until, reason))
                 })
@@ -1123,7 +1143,7 @@ impl Router for CpaRouter {
                 {
                     pool.iter()
                         .copied()
-                        .filter(|a| blocked(st, &a.id, hint, now).is_none())
+                        .filter(|a| blocking_failure(st, &a.id, hint, req.images, now).is_none())
                         .collect()
                 } else {
                     Vec::new()
@@ -1183,7 +1203,12 @@ impl Router for CpaRouter {
                 .unwrap_or(Err(RouteError::NoAccounts));
         };
         let preserve_quota = cfg.session_affinity_rebind_on == RebindOn::Quota;
-        let bind = |st: &mut State, id: &str| keys.bind(&mut st.cache, id, now);
+        // A new image binding would also steer the next empty-model WS handshake.
+        let bind = |st: &mut State, id: &str| {
+            if !req.images {
+                keys.bind(&mut st.cache, id, now);
+            }
+        };
         let preserve = |st: &State, id: &str| {
             preserve_quota
                 && !share_exhausted(st, req, id, now)
@@ -1211,7 +1236,12 @@ impl Router for CpaRouter {
                 });
             }
         }
-        if let Some(cached) = st.cache.get_and_refresh(&keys.primary, now) {
+        let primary = if req.images {
+            st.cache.get(&keys.primary, now)
+        } else {
+            st.cache.get_and_refresh(&keys.primary, now)
+        };
+        if let Some(cached) = primary {
             let leave = in_avail(&cached) && moving(&st, &cached);
             if in_avail(&cached) && !leave {
                 bind(&mut st, &cached);
@@ -1260,7 +1290,11 @@ impl Router for CpaRouter {
         let now = (self.clock)();
         let cfg = self.cfg.load_full();
         let model = canonical_model_key(&req.model);
-        let keys = BindingKeys::new(req, &model, &cfg);
+        let keys = if req.images {
+            None
+        } else {
+            BindingKeys::new(req, &model, &cfg)
+        };
         // These failures never cool credentials or change bindings.
         if matches!(
             outcome,
@@ -1304,8 +1338,14 @@ impl Router for CpaRouter {
             self.mark_cycle_share_changed(cycle_changed);
         }
         let kind = match outcome {
-            Outcome::ImageRateLimited { .. } => return,
+            Outcome::ImageRateLimited { retry_after } => {
+                a.images.on_rate_limit(now, *retry_after, true);
+                return;
+            }
             Outcome::Success { .. } => {
+                if req.images {
+                    a.images.on_ok(req.attempt_at);
+                }
                 if !a.on_success(&model, req.attempt_at) {
                     return;
                 }
