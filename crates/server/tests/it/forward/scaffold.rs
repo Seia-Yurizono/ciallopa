@@ -739,7 +739,13 @@ pub(super) async fn up_compact(State(m): State<Mock>, h: HeaderMap, b: Bytes) ->
 /// Upstream catalog shape (service_tiers is an array; `[]` when a model has none).
 pub(super) const MODELS_BODY: &str = r#"{"models":[{"slug":"gpt-5.5","service_tiers":[{"id":"priority","name":"Fast"}]},{"slug":"gpt-6-luna","service_tiers":[]}]}"#;
 
-pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> Response {
+pub(super) async fn up_images(
+    State(m): State<Mock>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    method: http::Method,
+    h: HeaderMap,
+    b: Bytes,
+) -> Response {
     m.record(&h, &b);
     match h
         .get("x-test-mode")
@@ -765,6 +771,17 @@ pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> 
                 .unwrap();
         }
         "image_direct_sse" => return sse_resp(IMAGE_DIRECT_SSE),
+        mode @ ("image_http_400" | "image_http_500") => {
+            return Response::builder()
+                .status(if mode == "image_http_400" { 400 } else { 500 })
+                .header("content-type", "application/json")
+                .header("x-request-id", "image-http-error")
+                .header("x-retry-metadata", "NO_MORE_RETRY")
+                .body(Body::from(image_http_error(
+                    h["x-test-error-code"].to_str().unwrap(),
+                )))
+                .unwrap();
+        }
         mode @ ("image_error_event"
         | "image_error_type"
         | "image_error_after_large"
@@ -790,11 +807,23 @@ pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> 
     }
     Response::builder()
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"created":1,"data":[{"b64_json":"X"}]}"#))
+        .header(
+            "x-test-upstream-path",
+            uri.path_and_query().unwrap().as_str(),
+        )
+        .header("x-test-upstream-method", method.as_str())
+        .body(Body::from(IMAGE_NATIVE_JSON))
         .unwrap()
 }
 
+pub(super) const IMAGE_NATIVE_JSON: &str = r#"{ "created": 1, "data": [{"b64_json":"X"}] }"#;
 pub(super) const IMAGE_DIRECT_SSE: &str = "event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"X\"}\n\n";
+
+pub(super) fn image_http_error(code: &str) -> String {
+    format!(
+        r#"{{ "error": {{"code":"{code}","message":"fixture failure"}}, "data":[{{"b64_json":"image-content-marker"}}] }}"#
+    )
+}
 
 pub(super) fn image_event_fixture(mode: &str) -> String {
     match mode {
@@ -1259,8 +1288,14 @@ pub(super) async fn env_inner(
         )
         .route("/backend-api/codex/models", get(up_models))
         .route("/backend-api/codex/responses/compact", post(up_compact))
-        .route("/backend-api/codex/images/generations", post(up_images))
-        .route("/backend-api/codex/images/edits", post(up_images))
+        .route(
+            "/backend-api/codex/images/generations",
+            axum::routing::any(up_images),
+        )
+        .route(
+            "/backend-api/codex/images/edits",
+            axum::routing::any(up_images),
+        )
         .route("/backend-api/wham/usage", get(up_models))
         .with_state(mock.clone());
     let mut up_addr = serve(up).await;
