@@ -24,7 +24,7 @@ pub use classify::WindowKind;
 pub use detail::{DetailRow, ErrorDetail};
 pub use filter::{Filters, RecentQuery, ThreadMatch, THREAD_FRAGMENT_MIN};
 pub use history::{AccountHistory, CycleRow, ResetEvent};
-pub use images::{ImageModalityState, ImagePricingKind, ImageTokens, ImageUsage};
+pub use images::{charge, Charge, ImageModalityState, ImagePricingKind, ImageTokens, ImageUsage};
 pub use observation::{Observation, ObservationRow};
 pub use prices::{PriceTable, Tier};
 pub use problem::FAILURE_CLASSES;

@@ -329,7 +329,7 @@ fn usage_events(
         "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
                 coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
                 coalesce(r.in_tok,0), coalesce(r.cached_tok,0),
-                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id
+                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id, r.img_in,r.img_cached,r.img_out,r.img_state
          FROM requests r
          LEFT JOIN request_obs o ON o.id=r.id
          JOIN labels key ON key.id=r.key
@@ -360,6 +360,7 @@ fn usage_events(
             model.as_deref(),
             Tier::from_service_tier(tier.as_deref()),
             usage,
+            Some(crate::ImageUsage::read(r, 9)?),
         );
         if weight <= 0.0 || !weight.is_finite() {
             continue;
@@ -507,11 +508,9 @@ mod tests {
         let exact_quota_id = (start - 49) << SEQ_BITS;
         let reset = week(0.0, start).p_reset.unwrap();
         {
-            let c = Connection::open(&config.path).unwrap();
-            c.execute_batch(crate::schema::LATEST).unwrap();
+            let c = crate::schema::open_and_migrate(&config.path).unwrap();
             c.execute_batch(
-                "PRAGMA user_version=25;
-                 INSERT INTO labels VALUES (1, 'quota-account'), (2, 'legacy'),
+                "INSERT INTO labels VALUES (1, 'quota-account'), (2, 'legacy'),
                                            (3, 'interrupted'), (4, 'pro');",
             )
             .unwrap();
@@ -722,6 +721,69 @@ mod tests {
         assert_eq!(data[0].0, "live");
         assert_eq!(data[0].1.quota, Some((short.routing_snapshot(), time(at))));
         recorder.shutdown();
+    }
+
+    #[tokio::test]
+    async fn image_checkpoint_backfill_and_replay_match_live_weights() {
+        use crate::{
+            credits::usage_weight,
+            ImageModalityState::{Conflict, Known, UnknownModality},
+            ImageTokens, ImageUsage,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tests::cfg(dir.path());
+        let r = Recorder::open(&config).unwrap();
+        let at = crate::now_ms() - 1000;
+        let mut live = vec![];
+        for (key, model, state, weight) in [
+            ("saved", "gpt-image-2", Known, 200.),
+            ("live", "gpt-image-2", Known, 200.),
+            ("unknown", "gpt-image-2", UnknownModality, 50.),
+            ("conflict", "gpt-image-2", Conflict, 50.),
+            ("unlisted", "gpt-image-2.6-flare", Known, 50.),
+        ] {
+            let mut row = completion(r.ids.next_at(at), key, at);
+            row.resp_model = Some(model.into());
+            row.image_usage = Some(ImageUsage {
+                state,
+                tokens: ImageTokens {
+                    img_in: Some(1_000_000),
+                    ..Default::default()
+                },
+            });
+            let u = Usage {
+                input: 1_000_000,
+                ..Default::default()
+            };
+            let actual = usage_weight(Some(model), Tier::Standard, u, row.image_usage);
+            assert_eq!(actual, weight);
+            live.push((row.id, key, actual));
+            assert!(r.record(row));
+        }
+        let mut failed = completion(r.ids.next_at(at), "failed", at);
+        failed.image_usage = Some(ImageUsage {
+            state: Conflict,
+            ..Default::default()
+        });
+        failed.status = 500;
+        assert!(r.record(failed));
+        let checkpoint = serde_json::json!({ ACCOUNT: {
+            "window_minutes":10080, "resets_at_ms":at+604_800_000,
+            "baseline_started_ms":at, "baseline_used_pct":0., "fresh_reset":false,
+            "checkpoint_at_ms":at,"checkpoint_usage_count":1,
+            "checkpoint_usage_ids":[live[0].0],"interval_weights":{"saved":200.}
+        }});
+        r.flush_blocking().unwrap();
+        r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+        r.shutdown();
+        let reopened = Recorder::open(&config).unwrap();
+        let data = load(&reopened).await;
+        assert_eq!(data.baseline.key_credits, [("saved".into(), 200.)].into());
+        assert_eq!(data.events.len(), live.len() - 1);
+        for (event, &(_, key, weight)) in data.events.iter().zip(&live[1..]) {
+            assert_usage(event, key, weight, at);
+        }
+        reopened.shutdown();
     }
 
     #[tokio::test]

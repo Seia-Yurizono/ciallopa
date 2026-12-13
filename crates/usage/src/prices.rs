@@ -1,4 +1,5 @@
 //! Notional API-equivalent costs for subscription traffic; reasoning is already in output tokens.
+use crate::ImageModalityState;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -201,6 +202,42 @@ impl PriceTable {
     pub fn cost(&self, model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
         self.resolve(model, tier).cost(u)
     }
+    pub(crate) fn resolve_usage(
+        &self,
+        model: Option<&str>,
+        tier: Tier,
+        state: ImageModalityState,
+    ) -> ResolvedPrice<'_> {
+        if state == ImageModalityState::None {
+            return self.resolve(model, tier);
+        }
+        let Some(model) =
+            model.filter(|_| !self.is_empty() && state != ImageModalityState::Conflict)
+        else {
+            return ResolvedPrice::Unknown;
+        };
+        match self.resolve(Some(model), Tier::Standard) {
+            ResolvedPrice::Ignored => return ResolvedPrice::Ignored,
+            price @ ResolvedPrice::Priced(e, _) if e.custom => return price,
+            _ => {}
+        }
+        let model = crate::strip_snapshot(model.trim());
+        if state == ImageModalityState::Known
+            && [
+                "gpt-image-2",
+                "gpt-image-2.5-flare",
+                "gpt-image-2.5-sunburst",
+                "gpt-image-2.6-flare",
+                "gpt-image-2.6-sunburst",
+            ]
+            .iter()
+            .any(|m| model.eq_ignore_ascii_case(m))
+        {
+            ResolvedPrice::Image
+        } else {
+            ResolvedPrice::Unknown
+        }
+    }
     fn resolve(&self, model: Option<&str>, tier: Tier) -> ResolvedPrice<'_> {
         let Some(model) = model else {
             return ResolvedPrice::Unknown;
@@ -232,6 +269,7 @@ impl PriceTable {
 
 #[derive(Clone, Copy)]
 pub(crate) enum ResolvedPrice<'a> {
+    Image,
     Unknown,
     Ignored,
     Priced(&'a Entry, f64),
@@ -246,7 +284,7 @@ impl ResolvedPrice<'_> {
     // For a rollup the threshold applies to individual requests, never their sum.
     pub fn cost_at(self, u: Usage, max_input: i64) -> Option<f64> {
         let (e, mult) = match self {
-            Self::Unknown => return None,
+            Self::Unknown | Self::Image => return None,
             Self::Ignored => return Some(0.0),
             Self::Priced(e, mult) => (e, mult),
         };
@@ -274,7 +312,10 @@ impl ResolvedPrice<'_> {
 pub(crate) struct QueryPrices<'a> {
     prices: &'a PriceTable,
     tiers: std::collections::HashMap<Option<i64>, Tier>,
-    entries: std::collections::HashMap<(Option<i64>, Option<i64>), ResolvedPrice<'a>>,
+    entries: std::collections::HashMap<
+        (Option<i64>, Option<i64>, ImageModalityState),
+        ResolvedPrice<'a>,
+    >,
 }
 impl<'a> QueryPrices<'a> {
     pub fn new(prices: &'a PriceTable) -> Self {
@@ -295,13 +336,14 @@ impl<'a> QueryPrices<'a> {
         ids: (Option<i64>, Option<i64>),
         model: Option<&str>,
         tier: Option<&str>,
+        state: ImageModalityState,
     ) -> ResolvedPrice<'a> {
         let parsed = self.tier(ids.1, tier);
 
         *self
             .entries
-            .entry((ids.0, ids.1))
-            .or_insert_with(|| self.prices.resolve(model, parsed))
+            .entry((ids.0, ids.1, state))
+            .or_insert_with(|| self.prices.resolve_usage(model, parsed, state))
     }
 }
 
