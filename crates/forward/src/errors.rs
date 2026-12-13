@@ -550,6 +550,30 @@ pub(crate) fn json_error(status: StatusCode, kind: &str, msg: &str) -> Response 
     )
 }
 
+pub(crate) fn image_request_error(
+    status: StatusCode,
+    message: &'static str,
+    param: Option<&'static str>,
+) -> Response {
+    let (kind, source) = if status == StatusCode::NOT_FOUND {
+        ("not_found", SRC_LOCAL)
+    } else {
+        (ErrorCode::InvalidRequestError.as_str(), SRC_CLIENT)
+    };
+    let mut response = with_json(
+        status,
+        serde_json::json!({"error": {"type": kind, "message": message, "param": param}}),
+    );
+    response.extensions_mut().insert(ErrMeta {
+        source,
+        code: kind.into(),
+        upstream_status: None,
+        upstream_request_id: None,
+        message: Some(message.into()),
+    });
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

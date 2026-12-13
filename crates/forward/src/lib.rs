@@ -74,10 +74,18 @@ pub fn routes(state: AppState) -> Router {
         .route("/v1/responses/compact", post(responses))
         .route("/backend-api/codex/models", get(models::handler))
         .route("/v1/models", get(models::handler))
+        .route(
+            "/backend-api/codex/images/generations",
+            any(passthrough).post(images::handler),
+        )
+        .route(
+            "/backend-api/codex/images/edits",
+            any(passthrough).post(images::handler),
+        )
+        .route("/v1/images/generations", post(images::handler))
+        .route("/v1/images/edits", post(images::handler))
         .route("/backend-api/{*rest}", any(passthrough))
         .route("/api/codex/{*rest}", any(passthrough))
-        .route("/v1/images/generations", post(images::generations))
-        .route("/v1/images/edits", post(images::edits))
         .layer(axum::Extension(cache))
         .layer(axum::middleware::map_response_with_state(
             state.config.clone(),
@@ -256,16 +264,19 @@ pub(crate) fn client_wants_sse(
     if !path.starts_with("/codex/responses") {
         return false;
     }
-    let accept = headers
-        .get_all(::http::header::ACCEPT)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| v.to_ascii_lowercase().contains("text/event-stream"));
-    accept
+    accepts_sse(headers)
         || body
             .and_then(|b| b.get("stream"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
+}
+
+fn accepts_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(::http::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.to_ascii_lowercase().contains("text/event-stream"))
 }
 
 /// Official Codex compression level (`codex-rs/http-client/src/request.rs`).
