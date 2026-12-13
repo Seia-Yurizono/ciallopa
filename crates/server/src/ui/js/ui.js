@@ -1,5 +1,5 @@
 "use strict";
-// Shared Preact components: icons, controls, tags, meters, KPI tiles, tables, overlays (modal and
+// Shared Preact components: icons, controls, tags, meters, tables, overlays (modal and
 // drawer with focus return), toasts and the confirm dialog, plus the <TrendChart> wrapper of
 // Charts.timeSeries. Dynamic sizes go through CSS variables set with CSSOM (`style` objects), never
 // a style attribute string.
@@ -86,29 +86,6 @@ function Card({title, extra, children, cls, id}) {
     ${children}</section>`;
 }
 
-function Kpi({label, value, sub, delta, tone, onClick}) {
-  const Tag2 = onClick ? "button" : "div";
-  return html`<${Tag2} type=${onClick ? "button" : null} class=${cx("kpi", tone, onClick && "kpi-btn")} onClick=${onClick || null}>
-    <span class="kpi-l">${label}</span><span class="kpi-v num">${value}</span>
-    <span class="kpi-s">${delta && html`<span class=${cx("delta", delta.tone)}>${delta.text}</span>`}${sub}</span></${Tag2}>`;
-}
-
-// Proportional bar of parts [{key, label, value, color}]; a click on a part or its legend item picks it.
-function SegBar({parts, label, onPick, format}) {
-  const f = format || Fmt.exact;
-  const total = parts.reduce((a, p) => a + (Number(p.value) || 0), 0);
-  return html`<div class="segbar">
-    <div class="segbar-track" role="img" aria-label=${label + "：" + parts.map(p => p.label + " " + f(p.value)).join("，")}>
-      ${!total && html`<span class="segbar-empty" />`}
-      ${parts.filter(p => p.value > 0).map(p => html`<span key=${p.key} class=${"segbar-part sw-" + p.color}
-        style=${{"--w": (p.value / total) * 100 + "%"}} title=${p.label + " · " + f(p.value) + " · " + Fmt.pct(p.value / total)} />`)}
-    </div>
-    <div class="chart-legend">${parts.map(p => html`<button type="button" key=${p.key} class="legend-item linkish"
-      disabled=${!onPick || !p.value} onClick=${() => onPick && onPick(p)}><span class=${"legend-key sw-" + p.color} />${p.label}
-      <span class="num strong">${f(p.value)}</span></button>`)}</div>
-  </div>`;
-}
-
 // Charts.timeSeries as a component. Options change → update(); `disabled` drops brushing and clicks.
 function TrendChart(props) {
   const box = useRef(null), chart = useRef(null);
@@ -126,9 +103,9 @@ function TrendChart(props) {
   return html`<div class=${cx("chart-box", props.disabled && "is-disabled")} ref=${box} />`;
 }
 
-function Switch({checked, onChange, label, disabled, busy}) {
+function Switch({checked, onChange, label, disabled, busy, id}) {
   return html`<label class=${cx("switch", disabled && "is-disabled")}>
-    <input type="checkbox" role="switch" checked=${!!checked} disabled=${disabled || busy}
+    <input type="checkbox" id=${id} role="switch" checked=${!!checked} disabled=${disabled || busy}
       onChange=${e => onChange(e.currentTarget.checked)} /><span class="switch-ui" aria-hidden="true" />
     ${label && html`<span class="switch-l">${label}</span>`}</label>`;
 }
@@ -141,11 +118,12 @@ function CopyBtn({text, label}) {
 // Responsive compact table: one DOM for every width. Columns carry a priority; the table's own
 // container width hides pri 2 / 3 columns (container queries), and it scrolls sideways otherwise.
 // cols: [{key, label, pri, num, cls, render(row)}]
-function Table({cols, rows, rowKey, onRow, active, label, empty, foot}) {
+function Table({cols, rows, rowKey, onRow, active, label, empty, total}) {
   const open = (e, r) => {
+    if (e.isComposing || e.target.closest("a,button,input")) return;
     if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
     if (e.type === "keydown") e.preventDefault();
-    if (e.target.closest("a,button,input") && e.target !== e.currentTarget) return;
+    e.currentTarget.focus({preventScroll: true});
     onRow(r, e.currentTarget);
   };
   return html`<div class="tbl-wrap"><table class="tbl" aria-label=${label}>
@@ -155,59 +133,82 @@ function Table({cols, rows, rowKey, onRow, active, label, empty, foot}) {
       return html`<tr key=${k} data-key=${k} class=${cx(onRow && "clickable", active === k && "active")}
         tabindex=${onRow ? 0 : null} onClick=${onRow ? e => open(e, r) : null} onKeyDown=${onRow ? e => open(e, r) : null}>
         ${cols.map(c => html`<td class=${cx(c.pri && "p" + c.pri, c.num && "num", c.cls)}>${c.render ? c.render(r) : r[c.key]}</td>`)}</tr>`;
-    })}</tbody></table>
-    ${!rows.length && empty}${foot}</div>`;
+    })}</tbody>
+    ${total && rows.length > 0 && html`<tfoot><tr>${cols.map(c => html`<td class=${cx(c.pri && "p" + c.pri, c.num && "num", c.cls)}>
+      ${c.render ? c.render(total) : total[c.key]}</td>`)}</tr></tfoot>`}</table>
+    ${!rows.length && empty}</div>`;
 }
 
 // ---------- overlays ----------
-const layerStack = [];
+// Native modal focus containment also works for nested confirmations. Escape is handled
+// on keydown so an IME cancelling composition cannot dismiss the editor.
+const layers = [];
 addEventListener("keydown", e => {
-  if (e.key === "Escape" && layerStack.length) {
-    e.preventDefault();
-    layerStack[layerStack.length - 1]();
-  }
+  if (e.key !== "Escape" || e.defaultPrevented || !layers.length) return;
+  e.preventDefault();
+  if (!e.isComposing) layers.at(-1).current();
 });
 
-// Modal dialog (kind "dialog") or side drawer (kind "drawer"). Focus moves in on open and returns
-// to the element that had it when the layer closes.
-function Layer({title, onClose, kind, children, foot, wide}) {
+function Layer({title, label, onClose, kind = "dialog", children, foot, tools, cls, anchor}) {
   const box = useRef(null);
+  const close = useRef(onClose);
+  close.current = onClose;
   useLayoutEffect(() => {
-    const before = document.activeElement;
-    const close = () => onCloseRef.current();
-    layerStack.push(close);
-    const t = box.current.querySelector("[data-autofocus]") || box.current;
-    t.focus({preventScroll: true});
+    const node = box.current, before = document.activeElement;
+    layers.push(close);
+    node.showModal();
+    (node.querySelector("[data-autofocus]") || node).focus({preventScroll: true});
     document.body.classList.add("has-layer");
+    const position = () => {
+      if (!anchor || innerWidth < 768) return;
+      const r = anchor.getBoundingClientRect();
+      const w = node.offsetWidth, h = node.offsetHeight;
+      node.style.setProperty("--x", Math.max(8, Math.min(innerWidth - w - 8, r.left)) + "px");
+      node.style.setProperty("--y", Math.max(8, Math.min(innerHeight - h - 8, r.bottom + 6)) + "px");
+    };
+    const observer = new ResizeObserver(position);
+    observer.observe(node);
+    addEventListener("resize", position);
+    position();
     return () => {
-      layerStack.splice(layerStack.indexOf(close), 1);
-      if (!layerStack.length) document.body.classList.remove("has-layer");
-      if (before && before.isConnected && before.focus) before.focus({preventScroll: true});
+      observer.disconnect();
+      removeEventListener("resize", position);
+      layers.splice(layers.indexOf(close), 1);
+      node.close();
+      if (!document.querySelector("dialog[open]")) document.body.classList.remove("has-layer");
+      if (before?.isConnected) before.focus({preventScroll: true});
     };
   }, []);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  // Tab stays inside the layer.
-  const trap = e => {
-    if (e.key !== "Tab") return;
-    const f = Array.from(box.current.querySelectorAll("a[href],button:not([disabled]),input:not([disabled]),select,textarea,[tabindex='0']"));
-    if (!f.length) return;
-    const [a, b] = [f[0], f[f.length - 1]];
-    if (e.shiftKey && document.activeElement === a) {
-      e.preventDefault();
-      b.focus();
-    } else if (!e.shiftKey && document.activeElement === b) {
-      e.preventDefault();
-      a.focus();
-    }
-  };
-  return html`<div class=${cx("layer", "layer-" + (kind || "dialog"))}>
-    <div class="scrim" onClick=${onClose} />
-    <div class=${cx("layer-box", wide && "wide")} role="dialog" aria-modal="true" aria-label=${title} tabindex="-1" ref=${box} onKeyDown=${trap}>
-      <header class="layer-h"><h2 class="layer-t">${title}</h2><${Btn} kind="ghost" icon="x" aria-label="关闭" onClick=${onClose} /></header>
-      <div class="layer-b">${children}</div>
-      ${foot && html`<footer class="layer-f">${foot}</footer>`}
-    </div></div>`;
+  const back = kind === "drawer" || kind === "add";
+  return html`<dialog class=${cx("layer-box", "layer-" + kind, cls)} aria-label=${label || title}
+    ref=${box} onCancel=${e => e.preventDefault()} onClick=${e => {
+      onLink(e);
+      e.stopPropagation();
+      if (e.target !== box.current) return;
+      const r = box.current.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) onClose();
+    }}>
+    <header class="layer-h">
+      ${back && html`<${Btn} cls="phone-only" kind="ghost" icon="back" aria-label="返回" onClick=${onClose} />`}
+      <h2 class="layer-t">${title}</h2>${tools}
+      <${Btn} kind="ghost" cls=${back && "desktop"} icon="x" aria-label="关闭" onClick=${onClose} />
+    </header>
+    <div class="layer-b">${children}</div>
+    ${foot && html`<footer class="layer-f">${foot}</footer>`}
+  </dialog>`;
+}
+
+function FilterInput({value, onChange, label}) {
+  return html`<div class="search"><${Icon} name="search" />
+    <input type="search" class="input" aria-label=${label} placeholder=${label} value=${value}
+      onInput=${e => onChange(e.currentTarget.value)} /></div>`;
+}
+
+function Info({text}) {
+  const [anchor, show] = useState(null);
+  return html`<button class="info-tip" title=${text} aria-label=${text}
+    onClick=${e => show(e.currentTarget)}><${Icon} name="info" /></button>
+    ${anchor && html`<${Layer} kind="popup" title="说明" anchor=${anchor} onClose=${() => show(null)}>${text}</${Layer}>`}`;
 }
 
 function DialogHost() {
@@ -231,8 +232,14 @@ function ConfirmDialog({d}) {
 
 function ToastHost() {
   const list = useObservable(Toasts);
-  return html`<div class="toasts" role="status" aria-live="polite">${list.map(t => html`<div key=${t.id} class=${cx("toast", t.kind)}>
-    <${Icon} name=${t.kind === "ok" ? "check" : "alert"} /><span>${t.text}</span></div>`)}</div>`;
+  const box = useRef(null);
+  useLayoutEffect(() => {
+    const node = box.current;
+    node.hidePopover?.();
+    if (list.length) node.showPopover?.();
+  }, [list]);
+  return html`<div ref=${box} popover="manual" class="toasts" role="status" aria-live="polite">${list.map(t => html`<div key=${t.id} class=${cx("toast", t.kind)}>
+    <${Icon} name=${t.kind === "ok" ? "check" : t.kind === "err" ? "alert" : "info"} /><span>${t.text}</span></div>`)}</div>`;
 }
 
 // Key/value grid (detail panes).

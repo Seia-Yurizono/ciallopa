@@ -117,7 +117,7 @@ const Charts = (() => {
           parts.forEach((p, k) => {
             const y1 = y(base), y2 = y(base + p.v);
             base += p.v;
-            const gap = k > 0 ? 2 : 0;
+            const gap = k > 0 && y1 - y2 > 5 ? 1 : 0;
             const hgt = Math.max(0, y1 - y2 - gap);
             if (hgt < 0.5) return;
             marks.appendChild(svg("path", {class: "mark-bar c-" + colorOf(p.sr, p.si), "data-i": i,
@@ -293,7 +293,7 @@ const Charts = (() => {
       if (e.pointerType === "mouse") {
         const b = brush;
         brush = null;
-        if (b && b.a !== b.b) {
+        if (b && o.onBrush && b.a !== b.b) {
           hideHover();
           o.onBrush(Math.min(b.a, b.b), Math.max(b.a, b.b));
           return;
@@ -311,7 +311,7 @@ const Charts = (() => {
       } else lastTap = {i, at: now};
     });
     root.addEventListener("keydown", e => {
-      if (!geo || !geo.n) return;
+      if (e.isComposing || !geo || !geo.n) return;
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         e.preventDefault();
         const step = e.key === "ArrowRight" ? 1 : -1;
@@ -394,7 +394,7 @@ const Charts = (() => {
       const w = width(texts[i]);
       const cx = band * (i + 0.5);
       const l = start ? cx : cx - w / 2;
-      if (l < right + 10) continue;
+      if (l < right + 10 || l + w > plotW + 3) continue;
       out.push({i, text: texts[i], start});
       right = l + w;
     }

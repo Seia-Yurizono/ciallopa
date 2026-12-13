@@ -10,14 +10,16 @@ are vendored; there is no bundler, npm or external resource, and the page is ass
 index.html                 icon sprite, <div id="root">, <style>/*@css*/</style>, <script>/*@js*/</script>
 css/tokens.css             colour / type / space / radius tokens, light + dark
 css/base.css               reset, layout utilities, controls, cards, tables, layers, toasts
-css/app.css                shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below) and the four views
-js/vendor/preact-htm.js    Preact 10 + preact/hooks + HTM 3 (official UMD builds, MIT; globals preact, preactHooks, htm)
+css/app.css                shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below) and login
+css/usage.css              overview, chart controls, request filters, list and responsive detail
+css/manage.css             subscriptions, cycle graphs, users, settings and runtime
+js/vendor/preact-htm.js    Preact 10.26.9 + preact/hooks + HTM 3.1.1 (official UMD builds, MIT; globals preact, preactHooks, htm)
 js/core.js                 Store, Fmt, observables, Api, Meta, toasts / ask(), Router, Scope, refresh, hooks
 js/charts.js               Charts.timeSeries (SVG; hover, click, brush, keyboard)
 js/ui.js                   shared components (Btn, Seg, Tabs, Chip, Meter, Table, Layer, KV, TrendChart …)
 js/views/overview.js       概览 + the scope bar and filter chips shared with 请求
 js/views/requests.js       请求 (search, problem tabs, chips reducer, record list, detail)
-js/views/accounts.js       订阅与用户 (订阅 cards, cycle history, 用户份额)
+js/views/accounts.js       订阅与用户 (quota slots, cycle history, pool shares)
 js/views/settings.js       设置 (schema-driven fields) + 运行状态 (#runtime)
 js/main.js                 login, shell, URL fixups, render
 ```
@@ -39,9 +41,11 @@ the same document from disk. A new file must be added there. All scripts share o
   remembered range (`localStorage.ciallopa_range`) only fills a URL without one. Request filters change
   through one reducer (`rqPatch`).
 - **Writes** send JSON (the server's CSRF check needs `Content-Type: application/json`, DELETE included) and
-  config writes send `If-Match` with the config version.
-- Breakpoints: 768 / 1024 / 1280 px. Tables are one DOM at every width: columns carry a priority
-  (`.p2`, `.p3`) hidden by container queries on `.tbl-wrap`, which also scrolls sideways if needed.
+  config and key edits send `If-Match` with the config version. Settings review uses the server diff from
+  `POST /admin/v1/config/validate`. Subscriptions read the current window from `GET /usage/v1/quota`.
+- The six views share one shell. Request details open in a full-screen dialog below 768 px, a drawer
+  up to 1279 px, and a sticky panel at 1280 px and above. Container queries adapt list columns. Phone
+  layouts reuse the same rows. Settings use a directory on phones and a section rail on larger screens.
 
 ## Develop and test
 
@@ -50,9 +54,12 @@ cargo run -p ciallopa --example ui_demo -- 127.0.0.1:8399 /tmp/ui-demo   # key s
 node scripts/ui-dev.cjs 8398 http://127.0.0.1:8399                       # page from disk, same CSP, proxies the API
 cargo test --locked -p ciallopa --lib ui
 cargo build --locked -p ciallopa --example ui_demo
-uv run --no-project --with playwright==1.65.2 python scripts/ui-browser-check.py [--self-test]
+uv run --no-project --with playwright==1.65.2 python scripts/ui-browser-check.py [--port PORT] [--self-test]
 ```
 
 The dev server re-reads the files on every request. `ui-browser-check.py` drives every page in headless
 Chromium against a fresh demo (login, console / CSP errors, markup in names, drill-downs, search, chips,
-detail, accounts, settings, runtime, 390 px and 1280 px widths).
+detail, accounts, settings, runtime, 390 px and 1280 px widths). Subscription writes that would contact
+a provider or change subscription files are intercepted in the browser. The document check compares
+`node scripts/ui-dev.cjs --print` byte for byte with the built demo, so rebuild after UI edits.
+`--self-test` also verifies that each injected fault fails for the expected reason.

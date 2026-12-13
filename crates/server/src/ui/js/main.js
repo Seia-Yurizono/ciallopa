@@ -1,13 +1,19 @@
 "use strict";
-// App shell: login, navigation (sidebar ≥ 1024 px, icon rail 768–1023 px, bottom tab bar below),
-// top bar (title, refresh, auto refresh, theme), the four views and the global layers.
-
 const NAV = [
-  {path: "/ui", icon: "overview", label: "概览", view: () => Overview},
-  {path: "/ui/requests", icon: "requests", label: "请求", view: () => Requests},
-  {path: "/ui/accounts", icon: "layers", label: "订阅与用户", short: "订阅", view: () => Accounts},
-  {path: "/ui/settings", icon: "settings", label: "设置", view: () => Settings},
+  {url: "/ui", icon: "overview", label: "概览", view: Overview},
+  {url: "/ui/requests", icon: "requests", label: "请求", view: Requests},
+  {url: "/ui/accounts", icon: "layers", label: "订阅", view: Subscriptions},
+  {url: "/ui/accounts?tab=keys", icon: "users", label: "用户", view: Users},
+  {url: "/ui/settings", icon: "settings", label: "设置", view: Settings},
+  {url: "/ui/settings#runtime", icon: "activity", label: "系统", view: Runtime},
+  {url: "/ui#more", icon: "more", label: "更多", view: More},
 ];
+function currentScreen({path, query, hash}) {
+  if (path === "/ui" && hash === "more") return NAV[6];
+  if (path === "/ui/accounts" && query.get("tab") === "keys") return NAV[3];
+  if (path === "/ui/settings" && hash === "runtime") return NAV[5];
+  return NAV.find(n => n.url === path) || NAV[0];
+}
 const SCOPED = ["/ui", "/ui/requests"];
 
 // URL fixups before a render: legacy paths, and a time range for pages that use the scope.
@@ -54,69 +60,111 @@ function Login() {
   };
   return html`<div class="login"><form class="login-card" onSubmit=${submit} novalidate>
     <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg>ciallopa</div>
-    <h1 class="login-t">管理页登录</h1>
-    <p class="muted">输入配置文件中 admin = true 的 API Key。Key 只保存在当前标签页。</p>
+    <h1 class="login-t">登录管理面板</h1>
+    <p class="muted">输入配置文件中 admin = true 的 API Key。</p>
     ${notice && html`<div class="banner warn">${notice}</div>`}
     <input class="input" name="key" type="password" aria-label="API Key" placeholder="sk-…" autocomplete="current-password"
       spellcheck="false" autocapitalize="off" autofocus />
     <${Btn} kind="primary" type="submit" busy=${busy}>登录</${Btn}>
     <div class="login-err" role="alert">${err}</div>
+    <p class="muted small">API Key 只保存在当前标签页，关闭标签页后清除。</p>
   </form></div>`;
 }
 
-function NavLinks({path, cls}) {
-  return NAV.map(n => html`<a key=${n.path} class=${cls} href=${n.path} aria-current=${path === n.path ? "page" : null}
-    title=${n.label}><${Icon} name=${n.icon} /><span class="nav-t">${cls === "tab-link" ? n.short || n.label : n.label}</span></a>`);
+function NavItem({item, nav, count, tab}) {
+  const active = nav === item || (tab && item.view === More && NAV.indexOf(nav) > 2);
+  return html`<a class=${tab ? "tab-link" : "side-link"} href=${item.url} aria-current=${active ? "page" : null}
+    aria-label=${item.label} title=${item.label}><${Icon} name=${item.icon} /><span class="nav-t">${item.label}</span>
+    ${item.view === Subscriptions && count > 0 && html`<span class="badge num">${count}</span>`}</a>`;
 }
 
-function TopBar({title}) {
+function TopBar({nav, route, accounts}) {
   const auto = useObservable(AutoRefresh);
-  const theme = useObservable(Theme);
-  const nextTheme = () => Theme.set(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]);
-  return html`<header class="topbar">
-    <h1 class="page-t">${title}</h1>
-    <div class="top-end">
-      <${Btn} size="sm" kind="ghost" cls="auto" aria-pressed=${auto ? "true" : "false"} title="每 30 秒自动刷新"
-        onClick=${() => {
-          AutoRefresh.set(!auto);
-          Store.set("ciallopa_auto", auto ? "0" : "1");
-        }}><span class=${cx("dot", auto && "on")} />自动</${Btn}>
-      <${Btn} size="sm" icon="refresh" aria-label="刷新" title="刷新" onClick=${() => refreshNow(true)} />
-      <${Btn} size="sm" kind="ghost" icon=${THEME_ICON[theme]} cls="phone-only" aria-label=${"主题：" + THEME_LABEL[theme]}
-        onClick=${nextTheme} />
-      <${Btn} size="sm" kind="ghost" icon="logout" cls="phone-only" aria-label="退出登录" onClick=${logout} />
-    </div></header>`;
+  const refresh = useObservable(Refresh);
+  const [scrolled, setScrolled] = useState(false);
+  useEffect(() => {
+    const fn = () => setScrolled(scrollY > 0);
+    fn();
+    addEventListener("scroll", fn);
+    return () => removeEventListener("scroll", fn);
+  }, []);
+  const toggle = () => {
+    AutoRefresh.set(!auto);
+    Store.set("ciallopa_auto", auto ? "0" : "1");
+  };
+  return html`<header class=${cx("topbar", scrolled && "scrolled")}>
+    ${refresh.n > 0 && html`<div class="progress" key=${refresh.n} />`}
+    <h1 class="page-t">${nav.label}</h1>
+    ${SCOPED.includes(nav.url) && html`<${ScopeBar} route=${route} accounts=${accounts} />`}
+    <div class="row refresh-group">
+      <button class="desktop" aria-pressed=${String(auto)} title="每 30 秒自动刷新" onClick=${toggle}>
+        <span class=${cx("dot", auto && "on")} />自动刷新${auto ? "开" : "关"}</button>
+      <${Btn} kind="ghost" size="sm" icon="refresh" title="刷新" aria-label="刷新" onClick=${() => refreshNow(true)} />
+    </div>
+  </header>`;
 }
 
 async function logout() {
+  if (Router.guard() && !(await Router.guard()())) return;
   if (await ask({title: "退出登录？", body: "将清除当前标签页保存的 API Key。", ok: "退出"})) Api.setKey("");
+}
+
+function More() {
+  const theme = useObservable(Theme);
+  const auto = useObservable(AutoRefresh);
+  return html`<div class="page more-page">
+    <div class="card flush">${[4, 3, 5].map(i => html`<a class="row" href=${NAV[i].url}>
+      <${Icon} name=${NAV[i].icon} /><span class="grow">${NAV[i].label}</span><${Icon} name="chevron-right" /></a>`)}</div>
+    <div class="card stack"><span class="muted small">主题</span>
+      <${Seg} label="主题" value=${theme} onChange=${Theme.set} options=${THEMES.map(value => ({value, label: THEME_LABEL[value]}))} />
+      <${Switch} checked=${auto} label="每 30 秒自动刷新" onChange=${v => {
+        AutoRefresh.set(v);
+        Store.set("ciallopa_auto", v ? "1" : "0");
+      }} />
+    </div>
+    <button class="card row t-err" onClick=${logout}><${Icon} name="logout" />退出登录</button>
+  </div>`;
 }
 
 function Shell() {
   const route = Router.useRoute();
   const theme = useObservable(Theme);
-  const nav = NAV.find(n => n.path === route.path) || NAV[0];
-  const View = nav.view();
-  useEffect(() => {
-    document.title = nav.label + " · ciallopa";
-  }, [nav]);
-  return html`<div class="app" onClick=${onLink}>
+  const nav = currentScreen(route);
+  const [rail, setRail] = useState(Store.get("ciallopa_rail") === "1");
+  const acc = useFetch(signal => Api.get("/admin/v1/accounts", {signal}), []);
+  const accounts = acc.data?.accounts || [];
+  const count = accounts.filter(a => a.status === "token_invalid").length;
+  const item = (i, tab) => html`<${NavItem} item=${NAV[i]} nav=${nav} tab=${tab} count=${count} />`;
+  const collapse = () => {
+    Store.set("ciallopa_rail", rail ? null : "1");
+    setRail(!rail);
+  };
+  useEffect(() => { document.title = nav.label + " · ciallopa"; }, [nav]);
+  return html`<div class=${cx("app", rail && "rail")} onClick=${onLink}>
     <a class="skip" href="#view">跳到正文</a>
     <aside class="side">
-      <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span class="nav-t">ciallopa</span></div>
-      <nav class="side-nav" aria-label="主导航"><${NavLinks} path=${nav.path} cls="side-link" /></nav>
-      <div class="side-foot">
-        <button type="button" class="side-link" title=${"主题：" + THEME_LABEL[theme]}
-          onClick=${() => Theme.set(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length])}>
-          <${Icon} name=${THEME_ICON[theme]} /><span class="nav-t">${THEME_LABEL[theme]}</span></button>
-        <button type="button" class="side-link" title="退出登录" onClick=${logout}><${Icon} name="logout" /><span class="nav-t">退出登录</span></button>
-      </div>
+      <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span class="nav-t grow">ciallopa</span>
+        <${Btn} kind="ghost" size="sm" cls="collapse" aria-label=${rail ? "展开侧栏" : "折叠侧栏"} icon="panel" onClick=${collapse} /></div>
+      <nav class="side-nav" aria-label="主导航">
+        <span class="nav-t group-label">运维</span>${item(0)}${item(1)}${item(2)}
+        <span class="nav-t group-label">配置</span>${item(3)}${item(4)}
+        <div class="side-foot">
+          ${item(5)}
+          <button type="button" class="side-link" title=${"主题 · " + THEME_LABEL[theme]}
+            onClick=${() => Theme.set(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length])}>
+            <${Icon} name=${THEME_ICON[theme]} /><span class="nav-t">主题 · ${THEME_LABEL[theme]}</span></button>
+          <button type="button" class="side-link" title="退出登录" onClick=${logout}>
+            <${Icon} name="logout" /><span class="nav-t">退出</span></button>
+        </div>
+      </nav>
     </aside>
     <div class="main">
-      <${TopBar} title=${nav.label} />
-      <main id="view" class="view" tabindex="-1"><${View} key=${nav.path} route=${route} /></main>
+      <${TopBar} nav=${nav} route=${route} accounts=${accounts} />
+      <main id="view" class="view" tabindex="-1">
+        <${nav.view} key=${nav.url} route=${route} acc=${acc} accounts=${accounts} />
+      </main>
     </div>
-    <nav class="tabbar" aria-label="主导航"><${NavLinks} path=${nav.path} cls="tab-link" /></nav>
+    <nav class="tabbar" aria-label="主导航">${[0, 1, 2, 6].map(i => item(i, true))}</nav>
   </div>`;
 }
 

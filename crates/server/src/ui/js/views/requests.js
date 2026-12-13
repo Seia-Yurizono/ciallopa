@@ -58,19 +58,21 @@ function score(value, text) {
   return j === t.length ? 100 : 0;
 }
 
-function useCandidates(open) {
+function useCandidates(open, accounts) {
   const [src, set] = useState(null);
   useEffect(() => {
     if (!open || src) return;
-    Promise.all([Api.get("/usage/v1/scope-values").catch(() => ({})), Api.get("/admin/v1/accounts").catch(() => ({accounts: []}))])
-      .then(([sv, acc]) => {
-        const out = [];
-        for (const f of ["model", "key", "instance"]) for (const v of sv[f] || []) out.push({field: f, value: v.value, count: v.count || 0});
-        for (const a of acc.accounts || []) out.push({field: "account", value: a.id, alt: a.email, count: 0});
-        set(out);
-      });
+    const ac = new AbortController();
+    Api.get("/usage/v1/scope-values", {signal: ac.signal}).then(set, e => fail(e, "读取候选项"));
+    return () => ac.abort();
   }, [open]);
-  return src || [];
+  return useMemo(() => {
+    const out = accounts.map(a => ({field: "account", value: a.id, alt: a.email}));
+    for (const field of ["model", "key", "instance"]) {
+      for (const v of src?.[field] || []) out.push({field, value: v.value, count: v.count || 0});
+    }
+    return out;
+  }, [src, accounts]);
 }
 
 function suggestions(text, cands) {
@@ -80,7 +82,7 @@ function suggestions(text, cands) {
   if (isId(t)) out.push({kind: "id", value: t.toLowerCase(), label: "打开记录", score: 1e9});
   for (const c of cands) {
     const sc = Math.max(score(c.value, t), c.alt ? score(c.alt, t) : 0);
-    if (sc) out.push({kind: "entity", field: c.field, value: c.value, alt: c.alt, label: Scope.ENTITY_LABEL[c.field], score: sc + Math.min(50, Math.log2(1 + c.count))});
+    if (sc) out.push({kind: "entity", field: c.field, value: c.value, alt: c.alt, label: Scope.ENTITY_LABEL[c.field], score: sc + Math.min(50, Math.log2(1 + (c.count || 0)))});
   }
   for (const e of Meta.state.get().errors.values()) {
     const sc = Math.max(score(e.code, t), score(e.zh_label, t));
@@ -93,11 +95,11 @@ function suggestions(text, cands) {
   return top;
 }
 
-function SearchBox({onLocal}) {
+function SearchBox({onLocal, accounts}) {
   const [text, setText] = useState("");
   const [open, setOpen] = useState(false);
   const [act, setAct] = useState(0);
-  const cands = useCandidates(open);
+  const cands = useCandidates(open, accounts);
   const list = useMemo(() => suggestions(text, cands), [text, cands]);
   const choose = c => {
     if (!c) return;
@@ -110,6 +112,7 @@ function SearchBox({onLocal}) {
     setOpen(false);
   };
   const key = e => {
+    if (e.isComposing) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       setOpen(true);
@@ -142,26 +145,34 @@ function SearchBox({onLocal}) {
   </div>`;
 }
 
-// Less common filters (tier, flags, error sources) behind one compact toggle; same reducer.
 function MoreFilters({q}) {
+  const [anchor, open] = useState(null);
   const v = k => q.get(k) || "";
   const set = (field, value) => dispatch({type: "text", field, value: value || null});
   const src = v("source") ? v("source").split(",") : [];
   const n = ["tier", "downgraded", "retried", "source", "exclude_prewarm"].filter(v).length;
   const flag = (k, label) => html`<${Switch} label=${label} checked=${v(k) === "1"} onChange=${on => set(k, on)} />`;
-  return html`<details class="more-f"><summary class="small">更多筛选${n ? `（${n}）` : ""}</summary>
-    <div class="more-f-b" role="group" aria-label="更多筛选">
-      <label class="row small">服务档位<select class="input" value=${v("tier")} onChange=${e => set("tier", e.currentTarget.value)}>
-        ${TIERS.map(([k, l]) => html`<option key=${k} value=${k}>${l}</option>`)}</select></label>
-      ${flag("downgraded", "档位降级")}${flag("retried", "重试或换号")}${flag("exclude_prewarm", "不含预热")}
-      <span class="row wrap small" role="group" aria-label="错误来源">错误来源${Object.entries(SOURCE_LABEL).map(([k, l]) => html`<label key=${k}
-        class="row"><input type="checkbox" checked=${src.includes(k)}
-        onChange=${e => set("source", (e.currentTarget.checked ? src.concat(k) : src.filter(x => x !== k)).join(","))} />${l}</label>`)}</span>
-    </div></details>`;
+  const done = () => open(null);
+  return html`<${Btn} cls=${cx("scope-btn", n && "set")} icon="filter" onClick=${e => open(e.currentTarget)}>
+      更多筛选${n ? " " + n : ""}</${Btn}>
+    ${anchor && html`<${Layer} kind="popup" anchor=${anchor} cls="filters" title="更多筛选" onClose=${done}
+      foot=${html`<${Btn} kind="primary" onClick=${done}>完成</${Btn}>`}>
+      <div class="stack">
+        <span class="muted small">服务档位</span>
+        <${Seg} label="服务档位" value=${v("tier")} options=${TIERS.map(([value, label]) => ({value, label}))} onChange=${k => set("tier", k)} />
+        <div class="split">
+          <div class="stack"><span class="muted small">请求条件</span>
+            ${flag("downgraded", "档位降级")}${flag("retried", "重试或换号")}${flag("exclude_prewarm", "不含预热")}</div>
+          <div class="stack" role="group" aria-label="错误来源"><span class="muted small">错误来源</span>
+            ${Object.entries(SOURCE_LABEL).map(([k, l]) => html`<button class="row check" role="checkbox" aria-checked=${String(src.includes(k))}
+              onClick=${() => set("source", (src.includes(k) ? src.filter(x => x !== k) : src.concat(k)).join(","))}>
+              <${Icon} name="check" />${l}</button>`)}</div>
+        </div>
+      </div></${Layer}>`}`;
 }
 
 // ---------- page ----------
-function Requests({route}) {
+function Requests({route, accounts}) {
   const q = route.query;
   const s = Scope.read(q);
   const f = Object.assign(Scope.filters(s), rqParams(q));
@@ -185,7 +196,7 @@ function Requests({route}) {
     const w = Scope.span(s);
     return Api.get("/usage/v1/records/counts" + Api.qs(Object.assign({from: w.from, to: w.fixed ? w.to : null}, countsQ)), {signal});
   }, [s.range, s.from, s.to, countsQ]);
-  const c = counts.data;
+  const c = counts.key === counts.depKey ? counts.data : null;
   const causes = c && c.causes && c.causes[problem] ? Object.entries(c.causes[problem]) : [];
   const chips = filterChips(q);
   const rows = local ? list.rows.filter(r => [r.request_id, r.model, r.key, r.account, r.instance, r.error, Meta.err(r.error).label, r.thread_id]
@@ -198,21 +209,23 @@ function Requests({route}) {
     u.searchParams.set("to", w.to);
     copyText(u.toString());
   };
-  const detail = id && html`<${Detail} id=${id} key=${id} onClose=${() => Router.setQuery({id: null})} inline=${wide} />`;
-  return html`<div class=${cx("page", "rq", wide && id && "with-aside")}>
-    <div class="rq-main">
-      <${ScopeBar} route=${route} chips=${false}>
-        <${Btn} size="sm" kind="ghost" icon="link" title="复制固定时间链接" onClick=${copyFixed}>复制固定时间链接</${Btn}>
-      </${ScopeBar}>
-      <${Card} title="范围内全部请求" cls="dist" extra=${html`<span class="muted small">不受问题分组、原因和搜索影响，拖动可固定时间段</span>`}>
-        <${Distribution} f=${dist} />
-      </${Card}>
-      <section class="card" aria-label="筛选结果">
-        <header class="card-h"><h2 class="card-t">筛选结果${list.total !== null && html` <span class="muted num">共 ${Fmt.exact(list.total)} 条</span>`}</h2>
-          <div class="card-x"><${SearchBox} onLocal=${setLocal} /></div></header>
+  const detail = id && html`<${Detail} id=${id} rows=${rows} onClose=${() => Router.setQuery({id: null})} inline=${wide} />`;
+  return html`<section class="page rq" aria-label="筛选结果">
+    <div class="stack">
+      <div class="toolbar">
         <${Tabs} label="问题分组" value=${problem} onChange=${v => dispatch({type: "problem", value: v})}
           options=${PROBLEMS.map(([v, l]) => ({value: v, label: l, count: c ? c[v] : null}))} />
-        <${MoreFilters} q=${q} />
+        <div class="row rq-tools">
+          <${SearchBox} accounts=${accounts} onLocal=${setLocal} />
+          <${MoreFilters} q=${q} />
+        </div>
+      </div>
+      <div class="row small muted">
+        <span>${c ? Fmt.exact(c.error) + " 条报错 · " + Fmt.exact(c.unfinished) + " 条未完成" : "正在统计…"}</span>
+        <button class="link" onClick=${() => dispatch({type: "problem", value: problem === "error" ? "all" : "error"})}>
+          ${problem === "error" ? "全部请求" : "只看报错"} ›</button>
+        <${Btn} size="sm" kind="ghost" icon="link" title="复制固定时间链接" onClick=${copyFixed} />
+      </div>
         ${problem !== "all" && causes.length > 0 && html`<div class="causes" role="group" aria-label="原因">
           <button type="button" class=${cx("pill", !q.get("cause") && "on")} aria-pressed=${!q.get("cause") ? "true" : "false"}
             onClick=${() => dispatch({type: "cause", value: null})}>全部原因</button>
@@ -227,6 +240,13 @@ function Requests({route}) {
             setLocal("");
             dispatch({type: "reset"});
           }}>清除全部</button></div>`}
+    </div>
+    <div class=${cx("page", wide && id && "with-aside")}>
+      <div class="page">
+        <section class="card dist" aria-label="范围内全部请求"><${Distribution} f=${dist} /></section>
+        <section class="card flush">
+          <header class="card-h"><h2 class="card-t">${list.total !== null ? "共 " + Fmt.exact(list.total) + " 条" : "请求列表"}</h2>
+            <${Info} text="选择一条请求查看结论、响应和诊断信息" /></header>
         ${list.pending > 0 && html`<button type="button" class="banner info newrows" onClick=${list.showNew}>
           <${Icon} name="arrow-up" />有 ${list.pending >= PAGE ? PAGE + "+" : list.pending} 条新请求，点击显示</button>`}
         ${list.error && html`<${Failed} error=${list.error} onRetry=${list.reload} />`}
@@ -237,9 +257,10 @@ function Requests({route}) {
         ${list.next && html`<div class="more"><${Btn} busy=${list.loading} onClick=${list.more}>加载更多</${Btn}>
           <span class="muted small">已显示 ${Fmt.exact(list.rows.length)} 条</span></div>`}
       </section>
+      </div>
+      ${detail}
     </div>
-    ${detail}
-  </div>`;
+  </section>`;
 }
 
 // The filtered list: first page, before_id paging, and new rows held back until asked for.
@@ -301,44 +322,86 @@ function Distribution({f}) {
   const stale = f.key !== f.depKey;
   const t = f.data.summary.total;
   const fix = (i, j) => Router.setQuery({...Scope.bounds(f.data, i, j), range: null, id: null});
-  return html`<div class="dist-body">
-    <div class="dist-sum muted small">${Fmt.time(f.data.w.from)} – ${Fmt.time(f.data.w.to)} · 请求 ${Fmt.exact(t.count)} · 失败
-      ${Fmt.exact(t.failures)}（${Fmt.pct(t.failure_rate, 1)}）· 未完成 ${Fmt.exact(t.incomplete)}</div>
-    <${TrendChart} x=${b.map(x => x.start_ms)} kind="bar" height=${150} loading=${stale || f.loading} disabled=${stale}
+  return html`<div class="dist-body stack">
+    <div class="row"><b>请求分布</b><span class="muted small grow">${Scope.bucket(f.data.w) === "day" ? "每天" : "每小时"}</span>
+      <b class="num">${Fmt.exact(t.count + t.prewarm_count)}</b><${Info} text="范围内全部请求，不受问题分组和更多筛选影响。拖动可固定时间段。" /></div>
+    <${TrendChart} x=${b.map(x => x.start_ms)} kind="bar" height=${110} loading=${stale || f.loading} disabled=${stale}
       label="范围内全部请求分布"
       series=${[{id: "fail", label: "失败", color: "err", values: b.map(x => x.failures)},
-        {id: "ok", label: "其他", color: "s1", values: b.map(x => x.count - x.failures)}]}
+        {id: "ok", label: "其他请求", color: "neutral", values: b.map(x => x.count + x.prewarm_count - x.failures)}]}
       hint="拖动固定时间段，点击只看该时段"
       onBrush=${fix} onClick=${fix} />
   </div>`;
 }
 
-function outcomeTag(r) {
+const NEXT = {egress: "检查出口", attempts: "排查详情", detail: "查看详情", "/ui/keys": "查看用户", account: "检查订阅",
+  accounts: "检查订阅", cooldown: "查看冷却", new_session: "新建会话", refresh_quota: "检查额度"};
+
+function Status({r}) {
   const [label, tone] = OUTCOME[r.outcome] || [r.outcome || "—", ""];
   const e = r.error ? Meta.err(r.error) : null;
-  return html`<span class=${cx("tag", tone)} title=${e ? e.code + (e.tip ? " · " + e.tip : "") : null}>${e ? e.label : label}</span>
-    ${r.rescued && html`<span class="tag ok">已救回</span>`}`;
+  return html`<span class=${cx("row status", tone && "t-" + tone)} title=${e ? e.code + (e.tip ? " · " + e.tip : "") : label}>
+    <i class=${cx("dot", tone)} /><span class="mono">${r.status || "—"}</span>
+    <span class="trunc">${r.rescued ? "已救回" : e?.label || label}</span></span>`;
 }
 
 function RecordTable({rows, onRow, active, empty}) {
+  const peak = Math.max(1, ...rows.map(r => r.duration_ms || 0));
   const cols = [
-    {key: "ts", label: "时间", cls: "nowrap", render: r => html`<span class="num">${Fmt.time(r.ts_ms, true)}</span>`},
-    {key: "out", label: "结果", render: outcomeTag},
-    {key: "model", label: "模型", render: r => html`<span class="trunc">${r.model || Fmt.NONE}</span>
-      ${r.reasoning_effort && html`<span class="muted small"> ${r.reasoning_effort}</span>`}`},
-    {key: "key", label: "用户", pri: 2, render: r => html`<span class="trunc">${r.key || Fmt.NONE}</span>`},
-    {key: "acct", label: "订阅", pri: 2, render: r => html`<span class="trunc">${r.account || Fmt.NONE}</span>
-      ${r.switches > 0 && html`<span class="muted small"> 换号 ${r.switches}</span>`}`},
-    {key: "dur", label: "耗时", num: true, pri: 2, render: r => Fmt.ms(r.duration_ms)},
-    {key: "tok", label: "Token 入 / 出", num: true, pri: 3, render: r => Fmt.n(r.input_tokens) + " / " + Fmt.n(r.output_tokens)},
-    {key: "cost", label: "费用", num: true, pri: 3, render: r => Fmt.usd(r.cost_usd)},
-    {key: "inst", label: "实例", pri: 3, render: r => r.instance || Fmt.NONE},
+    {label: "时间", cls: "stamp", render: r => html`<span class="num muted" title=${Fmt.full(r.ts_ms)}>${Fmt.full(r.ts_ms).slice(-8)}</span>`},
+    {label: "状态", cls: "result", render: r => html`<${Status} r=${r} />`},
+    {label: "模型", cls: "model", render: r => html`<div class="row"><span class="trunc" title=${r.model}>${r.model || Fmt.NONE}</span>
+      <span class="muted small">${r.reasoning_effort}</span>${["priority", "fast", "flex"].includes(r.service_tier) &&
+        html`<${Tag} tone="outline">${TIER_LABEL[r.service_tier]}</${Tag}>`}</div>`},
+    {label: "耗时", num: true, cls: "elapsed", render: r => html`${Fmt.ms(r.duration_ms)} <span class="mini">
+      <i style=${{width: Fmt.pct((r.duration_ms || 0) / peak, 1)}} /></span>`},
+    {label: "订阅", cls: "subscription", render: r => html`<span class="trunc" title=${r.account}>${r.account || Fmt.NONE}</span>`},
+    {label: "Token 入 / 出", cls: "volume", num: true, render: r => Fmt.isNum(r.input_tokens) || Fmt.isNum(r.output_tokens) ?
+      Fmt.n(r.input_tokens) + " / " + Fmt.n(r.output_tokens) : "—"},
+    {label: "重试", cls: "retry", num: true, render: r => r.retries || r.switches ?
+      html`<span class="t-warn" title=${"换号 " + r.switches}>${r.retries}${r.switches > 0 && " ↻"}</span>` : "—"},
+    {label: "用户", cls: "user", render: r => html`<span class="trunc" title=${r.key}>${r.key || Fmt.NONE}</span>`},
+    {label: "TTFT", cls: "latency", num: true, render: r => Fmt.ms(r.ttft_ms)},
+    {label: "参考费用", cls: "cost", num: true, render: r => Fmt.usd(r.cost_usd)},
+    {label: "下一步", cls: "next", render: r => r.next?.length ? html`<span class="link">${NEXT[r.next[0]] || "查看详情"} ›</span>` : ""},
   ];
   return html`<${Table} label="请求列表" cols=${cols} rows=${rows} rowKey=${r => r.request_id} onRow=${onRow} active=${active} empty=${empty} />`;
 }
 
-// ---------- detail: inline aside on wide screens, drawer otherwise ----------
-function Detail({id, onClose, inline}) {
+function Detail({id, rows, onClose, inline}) {
+  const idx = rows.findIndex(r => r.request_id === id);
+  const move = i => Router.setQuery({id: rows[i].request_id}, {replace: true});
+  const title = "请求 " + id;
+  const r = rows[idx];
+  const heading = r ? (OUTCOME[r.outcome]?.[0] || "请求") + " · " + r.model : title;
+  const close = () => {
+    onClose();
+    if (inline && isId(id)) requestAnimationFrame(() => document.querySelector(`tr[data-key="${id}"]`)?.focus());
+  };
+  useEffect(() => {
+    if (!inline) return;
+    const escape = e => {
+      if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented && !layers.length) close();
+    };
+    addEventListener("keydown", escape);
+    return () => removeEventListener("keydown", escape);
+  }, [inline, id]);
+  const tools = html`<div class="row detail-tools">
+    <${Btn} kind="ghost" size="sm" icon="arrow-up" aria-label="上一条" disabled=${idx <= 0} onClick=${() => move(idx - 1)} />
+    <${Btn} kind="ghost" size="sm" icon="arrow-down" aria-label="下一条" disabled=${idx < 0 || idx + 1 >= rows.length} onClick=${() => move(idx + 1)} />
+    <span class="muted small num grow">${idx >= 0 ? idx + 1 + " / " + rows.length : "—"}</span>
+    <${Btn} kind="ghost" size="sm" icon="link" title="复制链接" onClick=${() => copyText(location.href)} />
+    <${CopyBtn} text=${id} />
+  </div>`;
+  const body = html`<${RecordDetail} key=${id} id=${id} />`;
+  if (!inline) return html`<${Layer} kind="drawer" cls="detail" title=${heading} label=${title} tools=${tools} onClose=${close}>${body}</${Layer}>`;
+  return html`<aside class="rq-aside detail card" aria-label=${title}>
+    <header class="layer-h"><h2 class="layer-t">${heading}</h2>${tools}
+      <${Btn} kind="ghost" icon="x" aria-label="关闭详情" onClick=${close} /></header>
+    <div class="layer-b" key=${id}>${body}</div></aside>`;
+}
+
+function RecordDetail({id}) {
   const rec = useFetch(async signal => {
     const {record} = await Api.get("/usage/v1/records/" + id, {signal});
     const opt = p => Api.get(p, {signal}).catch(e => (e.status === 404 ? null : Promise.reject(e)));
@@ -346,16 +409,7 @@ function Detail({id, onClose, inline}) {
       opt("/usage/v1/records/" + id + "/observation")]);
     return {record, detail, obs};
   }, [id], {noAuto: true});
-  const close = () => {
-    onClose();
-    if (inline && isId(id)) requestAnimationFrame(() => document.querySelector(`tr[data-key="${id}"]`)?.focus());
-  };
-  const body = rec.error ? html`<${Failed} error=${rec.error} />` : rec.data ? html`<${DetailBody} d=${rec.data} />` : html`<${Skeleton} rows=${6} />`;
-  const title = "请求 " + id;
-  if (!inline) return html`<${Layer} kind="drawer" title=${title} onClose=${close}>${body}</${Layer}>`;
-  return html`<aside class="rq-aside card" aria-label=${title}>
-    <header class="layer-h"><h2 class="layer-t">${title}</h2><${Btn} kind="ghost" icon="x" aria-label="关闭详情" onClick=${close} /></header>
-    <div class="layer-b">${body}</div></aside>`;
+  return rec.error ? html`<${Failed} error=${rec.error} />` : rec.data ? html`<${DetailBody} d=${rec.data} />` : html`<${Skeleton} rows=${6} />`;
 }
 
 function DetailBody({d}) {
@@ -365,18 +419,34 @@ function DetailBody({d}) {
   const tier = r.requested_service_tier && r.requested_service_tier !== r.service_tier ?
     (TIER_LABEL[r.requested_service_tier] || r.requested_service_tier) + " → " + (TIER_LABEL[r.service_tier] || r.service_tier || "标准") :
     TIER_LABEL[r.service_tier] || r.service_tier;
+  const ttft = Fmt.isNum(r.ttft_ms);
+  const part = ttft && r.duration_ms ? Math.min(1, r.ttft_ms / r.duration_ms) : 0;
+  const result = OUTCOME[r.outcome] || ["未知", ""];
   return html`<div class="stack">
-    <div class="row wrap">${outcomeTag(r)}<span class="muted num">${Fmt.full(r.ts_ms)}</span>
-      <${CopyBtn} text=${location.origin + "/ui/requests?id=" + r.request_id} label="复制链接" /></div>
-    ${e && html`<div class="banner err"><div><div class="strong">${e.label} <code>${e.code}</code></div>
-      ${e.tip && html`<div>${e.tip}</div>`}${e.desc && html`<div class="muted small">${e.desc}</div>`}
-      <div class="muted small">来源：${SOURCE_LABEL[r.err_source] || r.err_source || Fmt.NONE}${r.failure_class ? " · 失败分类：" +
-        (FAILURE_LABEL[r.failure_class] || r.failure_class) : ""}</div></div></div>`}
-    ${r.incomplete && html`<div class="banner warn">未完成：<code>${r.incomplete}</code></div>`}
-    ${r.rescued && html`<div class="banner ok">上游中途出错，但客户端最终收到正常结果（已救回）。</div>`}
+    <div class=${cx("banner conclusion", result[1] || "info")}>
+      <div class="grow stack-s"><div class="row"><${Status} r=${r} />
+        <span class="mono muted">${r.transport?.toUpperCase()}</span></div>
+        ${e && html`<span>${e.tip || (r.failure_class ? "计入失败率 · " + FAILURE_LABEL[r.failure_class] : e.desc)}</span>`}
+        ${r.incomplete && html`<span>未完成 · ${r.incomplete}</span>`}
+        ${r.rescued && html`<span>上游中途出错，但客户端最终收到正常结果。</span>`}
+        ${r.next?.includes("/ui/keys") && html`<a class="link" href="/ui/accounts?tab=keys">查看用户份额 ›</a>`}
+        ${r.next?.includes("egress") && html`<a class="link" href="/ui/settings#network">检查网络与出口 ›</a>`}
+      </div>
+    </div>
+    <div class="split timings">${[["TTFT", Fmt.ms(r.ttft_ms)], ["总耗时", Fmt.ms(r.duration_ms)],
+      ["Token 输入 → 输出", Fmt.n(r.input_tokens) + " → " + Fmt.n(r.output_tokens)], ["参考费用", Fmt.usd(r.cost_usd)]]
+      .map(([label, v]) => html`<div><div class="small muted">${label}</div><b class="num">${v}</b></div>`)}</div>
+    <div class="stack-s small num">
+      <div class="row muted"><span class="grow">0</span>${Fmt.ms(r.duration_ms)}</div>
+      <span class=${cx("timeline", e && "failed")}><i style=${{width: Fmt.pct(part, 1)}} /></span>
+      <div>总耗时 ${Fmt.ms(r.duration_ms)} · ${ttft ? "首字 " + Fmt.ms(r.ttft_ms) : "无 TTFT 记录"}</div>
+    </div>
+    ${(d.detail || e) && html`<${ErrorDetail} d=${d.detail || {}} e=${e} r=${r} />`}
+    <h3>标识与元数据</h3>
     <${KV} rows=${[
+      ["时间", Fmt.full(r.ts_ms)], ["记录 ID", html`<code>${r.request_id}</code> <${CopyBtn} text=${r.request_id} />`],
       ["模型", (r.model || Fmt.NONE) + (r.response_model && r.response_model !== r.model ? " → " + r.response_model : "")],
-      ["推理强度", r.reasoning_effort + (r.response_effort && r.response_effort !== r.reasoning_effort ? " → " + r.response_effort : "")],
+      ["推理强度", (r.reasoning_effort || "—") + (r.response_effort && r.response_effort !== r.reasoning_effort ? " → " + r.response_effort : "")],
       ["服务档位", tier],
       ["用户", r.key], ["订阅", r.first_account && r.first_account !== r.account ? r.first_account + " → " + r.account : r.account],
       ["实例", r.instance], ["传输 / 接口", r.transport + " · " + r.endpoint],
@@ -398,14 +468,17 @@ function DetailBody({d}) {
       ["上游请求 ID", o.upstream_request_id && html`<code>${o.upstream_request_id}</code>`],
       ["下游未完整收到", o.down_incomplete === null || o.down_incomplete === undefined ? null : o.down_incomplete ? "是" : "否"],
     ]} /></${Card}>`}
-    ${d.detail && html`<${ErrorDetail} d=${d.detail} />`}
   </div>`;
 }
 
-function ErrorDetail({d}) {
+function ErrorDetail({d, e, r}) {
   const attempts = Array.isArray(d.attempts) ? d.attempts : [];
   const headers = Object.entries(d.headers || {});
-  return html`<${Card} title="错误详情" cls="flat">
+  return html`<div class="stack">
+    <div class="card stack-s">
+    ${e && html`<div class="row wrap small"><span class="t-err">${SOURCE_LABEL[r.err_source] || r.err_source}</span>
+      <code>${e.code}</code>${FAILURE_LABEL[r.failure_class]} · ${e.label}</div>`}
+
     ${d.message && html`<p class="mono wrap-any">${d.message}</p>`}
     ${attempts.length > 0 && html`<ol class="attempts" aria-label="尝试链">${attempts.map((a, i) => html`<li key=${i}>
       <span class="num muted">+${Fmt.ms(a.t_ms)}</span><span class="strong">${a.account || Fmt.NONE}</span>
@@ -413,9 +486,10 @@ function ErrorDetail({d}) {
       <span class="muted">${a.action === "switch" ? "换号" : a.action === "retry" ? "重试" : a.action === "ok" ? "成功" : a.action === "stop" ? "停止" : a.action}</span>
       ${a.body && html`<pre class="code">${a.body}</pre>`}</li>`)}</ol>`}
     ${d.upstream_request_id && html`<p class="small">上游请求 ID <code>${d.upstream_request_id}</code></p>`}
-    ${headers.length > 0 && html`<details><summary>响应头（${headers.length}）</summary>
+    </div>
+    ${d.headers && html`<details><summary>响应头（${headers.length}）</summary>
       <pre class="code">${headers.map(([k, v]) => k + ": " + v).join("\n")}</pre></details>`}
-    ${d.body && html`<details open><summary>响应体${d.truncated ? "（已截断，共 " + Fmt.bytes(d.body_len) + "）" : ""}</summary>
-      <pre class="code">${d.body}</pre></details>`}
-  </${Card}>`;
+    ${(d.body != null || d.body_len != null) && html`<details><summary>响应体${d.truncated ? "（已截断，共 " + Fmt.bytes(d.body_len) + "）" : ""}</summary>
+      <pre class="code">${d.body || "无响应内容"}</pre></details>`}
+  </div>`;
 }

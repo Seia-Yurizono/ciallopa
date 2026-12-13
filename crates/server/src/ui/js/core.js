@@ -212,7 +212,20 @@ const Meta = (() => {
 // ---------- toasts and dialogs ----------
 const Toasts = observable([]);
 let toastSeq = 0;
+function readableError(text) {
+  const s = String(text);
+  const i = s.indexOf("{");
+  if (i < 0) return s;
+  try {
+    const body = JSON.parse(s.slice(i));
+    return s.slice(0, i) + (body.error?.message || body.message || "服务返回异常，请稍后再试");
+  } catch {
+    return s;
+  }
+}
+
 function toast(text, kind) {
+  if (kind === "err") text = readableError(text);
   const id = ++toastSeq;
   Toasts.set(list => list.concat({id, text, kind: kind || "ok"}).slice(-4));
   setTimeout(() => Toasts.set(list => list.filter(t => t.id !== id)), kind === "err" ? 7000 : 3500);
@@ -240,9 +253,13 @@ const Router = (() => {
     hash: decodeURIComponent(location.hash.slice(1))});
   // The location on screen: Back / Forward to another page asks the guard first and, when it says
   // stay, puts that location back.
+  const leaves = (a, b) => a.pathname !== b.pathname ||
+    (a.pathname === "/ui/settings" && (a.hash === "#runtime") !== (b.hash === "#runtime")) ||
+    (a.pathname === "/ui/accounts" && a.searchParams.get("tab") !== b.searchParams.get("tab")) ||
+    (a.pathname === "/ui" && a.hash !== b.hash);
   let shown = location.href;
   addEventListener("popstate", async () => {
-    if (guard && new URL(shown).pathname !== location.pathname) {
+    if (guard && leaves(new URL(shown), new URL(location.href))) {
       const back = shown;
       if (!(await guard())) return history.pushState(null, "", back);
     }
@@ -260,8 +277,8 @@ const Router = (() => {
   async function go(url, opts) {
     opts = opts || {};
     const target = new URL(url, location.href);
-    if (!opts.force && guard && target.pathname !== location.pathname && !(await guard())) return false;
-    const moved = target.pathname !== location.pathname;
+    const moved = leaves(target, new URL(location.href));
+    if (!opts.force && guard && moved && !(await guard())) return false;
     history[opts.replace ? "replaceState" : "pushState"](null, "", target.pathname + target.search + target.hash);
     fix();
     shown = location.href;
@@ -285,7 +302,7 @@ const Router = (() => {
     useObservable(loc);
     return cur();
   }
-  return {cur, normalize, go, setQuery, useRoute, setGuard: g => (guard = g), onChange: f => (fix = f)};
+  return {guard: () => guard, cur, normalize, go, setQuery, useRoute, setGuard: g => (guard = g), onChange: f => (fix = f)};
 })();
 
 // Internal links: <a href="/ui/..."> navigate without a reload.

@@ -23,6 +23,8 @@ const CSS: &str = concat!(
     include_str!("ui/css/tokens.css"),
     include_str!("ui/css/base.css"),
     include_str!("ui/css/app.css"),
+    include_str!("ui/css/usage.css"),
+    include_str!("ui/css/manage.css"),
 );
 const JS: &str = concat!(
     include_str!("ui/js/vendor/preact-htm.js"),
