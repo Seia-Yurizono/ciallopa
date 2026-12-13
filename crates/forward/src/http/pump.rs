@@ -1,4 +1,4 @@
-use crate::attempt::{overload_outcome, Chosen};
+use crate::attempt::{overload_outcome, Chosen, SendInfo};
 use crate::classify::{classify, Class, Terminal};
 use crate::errors;
 use crate::headers::downstream_headers;
@@ -14,14 +14,36 @@ use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use std::time::Duration;
 
-// Images have their own event vocabulary and must not use Responses terminal policy.
 pub(crate) fn stream_back_tracked(
+    st: &AppState,
+    c: Chosen,
+    trk: Option<Tracker>,
+    expect_sse: bool,
+    account_reported: bool,
+) -> Response {
+    stream_back(st, c, trk, expect_sse, account_reported, None)
+}
+
+pub(crate) fn stream_images(
+    st: &AppState,
+    c: Chosen,
+    trk: Option<Tracker>,
+    expect_sse: bool,
+    info: SendInfo,
+) -> Response {
+    stream_back(st, c, trk, expect_sse, false, Some(info))
+}
+
+// Images have their own event vocabulary and must not use Responses terminal policy.
+fn stream_back(
     st: &AppState,
     c: Chosen,
     mut trk: Option<Tracker>,
     expect_sse: bool,
-    images: bool,
+    account_reported: bool,
+    image_info: Option<SendInfo>,
 ) -> Response {
+    let images = image_info.is_some();
     let status = c.resp.status();
     let is_sse = is_sse(c.resp.headers(), expect_sse);
     let sse = status.is_success() && is_sse;
@@ -43,10 +65,10 @@ pub(crate) fn stream_back_tracked(
             t.rec.transport = ciallopa_usage::Transport::Http;
         }
     }
-    let observation = match (sse, images) {
+    let observation = match (sse, image_info) {
         (false, _) => Observation::Http,
-        (true, true) => Observation::Images,
-        (true, false) => Observation::Responses(StreamObservation::new()),
+        (true, Some(info)) => Observation::Images(Box::new((st.clone(), info))),
+        (true, None) => Observation::Responses(StreamObservation::new()),
     };
     stream_body(
         st,
@@ -60,7 +82,7 @@ pub(crate) fn stream_back_tracked(
         trk,
         observation,
         c.idle,
-        false,
+        account_reported,
     )
 }
 
@@ -74,11 +96,10 @@ pub(crate) fn response_read_failure(error: &reqwest::Error) -> (&'static str, &'
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum Observation {
     Http,
     Responses(crate::usage::StreamObservation),
-    Images,
+    Images(Box<(AppState, SendInfo)>),
 }
 
 /// Retain EOF explicitly so later reads cannot invent a new upstream.
@@ -292,9 +313,13 @@ impl ResponsesObserver {
 
 enum Observer {
     Passthrough,
+    LimitedImage,
     Json(bytes::BytesMut),
     Responses(ResponsesObserver),
-    Images(crate::image_events::ImageEvents, HeaderMap),
+    Images(
+        crate::image_events::ImageEvents,
+        Option<Box<(AppState, SendInfo)>>,
+    ),
 }
 
 impl Observer {
@@ -456,14 +481,23 @@ impl<'a> BodyPump<'a> {
                 if buf.len().saturating_add(chunk.len()) <= JSON_MAX {
                     buf.extend_from_slice(&chunk);
                 } else {
-                    self.observer = Observer::Passthrough;
+                    self.observer = if self.route.images {
+                        Observer::LimitedImage
+                    } else {
+                        Observer::Passthrough
+                    };
                 }
                 (chunk, None)
             }
-            Observer::Passthrough => (chunk, None),
-            Observer::Images(events, headers) => {
-                let error =
-                    events.observe(&chunk, |data| attribution.json(data, self.trk.as_mut()));
+            Observer::Passthrough | Observer::LimitedImage => (chunk, None),
+            Observer::Images(events, confirmation) => {
+                let error = events.observe(chunk.clone(), &self.route.model);
+                if events.content {
+                    if let Some(confirmation) = confirmation.take() {
+                        let (st, mut info) = *confirmation;
+                        info.content_ok(&st, self.route, self.account);
+                    }
+                }
                 if let (Some(error), Some(t)) = (error, self.trk.as_mut()) {
                     t.meta_err(&errors::ErrMeta {
                         source: errors::SRC_STREAM,
@@ -473,7 +507,6 @@ impl<'a> BodyPump<'a> {
                         upstream_request_id: self.upstream_request_id.clone(),
                         message: Some(error.message),
                     });
-                    t.error_headers(headers);
                     t.error_text(&error.event);
                 }
                 (chunk, None)
@@ -528,10 +561,33 @@ impl<'a> BodyPump<'a> {
 
     async fn end(mut self, tx: &crate::downstream::ObsTx, end: BodyEnd) {
         let eof = matches!(end, BodyEnd::Eof);
-        if let (true, Observer::Json(bytes)) = (eof, &self.observer) {
-            self.attribution().json(bytes, self.trk.as_mut());
-        }
         let mut result = finish(&self.observer, &end);
+        let attribution = self.attribution();
+        if eof {
+            let pending = match &mut self.observer {
+                Observer::Json(bytes) if self.route.images => crate::image_events::json(bytes),
+                Observer::Json(bytes) => {
+                    attribution.json(bytes, self.trk.as_mut());
+                    Ok(None)
+                }
+                Observer::Images(events, _) => events.finish(),
+                Observer::LimitedImage => Err(End::ObservationIncomplete),
+                _ => Ok(None),
+            };
+            match pending {
+                Ok(Some(usage)) => {
+                    // Release response buffers before waiting on a slow consumer.
+                    self.observer = Observer::Passthrough;
+                    if crate::downstream::wait_delivered(tx).await {
+                        attribution.image(usage, self.trk.as_mut());
+                    } else {
+                        result.record = End::ClientGone;
+                    }
+                }
+                Err(end) => result.record = end,
+                Ok(None) => {}
+            }
+        }
         if let End::Failed { message, .. } = &mut result.record {
             if matches!(end, BodyEnd::Idle) {
                 *message = Some(format!(
@@ -647,21 +703,22 @@ pub(crate) fn stream_body(
         }
         Observation::Http
             if status.is_success()
-                && route.client_key_label.is_some()
-                && (!route.model.is_empty() || super::exchange::is_json(&headers)) =>
+                && ((route.images && trk.is_some())
+                    || (route.client_key_label.is_some()
+                        && (!route.model.is_empty() || super::exchange::is_json(&headers)))) =>
         {
             Observer::Json(bytes::BytesMut::new())
         }
-        Observation::Images if trk.is_some() || route.client_key_label.is_some() => {
-            let events = if route.client_key_label.is_some() {
-                crate::image_events::ImageEvents::with_usage()
-            } else {
-                crate::image_events::ImageEvents::default()
-            };
-            Observer::Images(events, headers.clone())
+        Observation::Images(info) => {
+            Observer::Images(crate::image_events::ImageEvents::default(), Some(info))
         }
         _ => Observer::Passthrough,
     };
+    // Hyper can stop polling at Content-Length before the producer observes EOF.
+    let mut headers = headers;
+    if route.images && status.is_success() {
+        headers.remove(http::header::CONTENT_LENGTH);
+    }
     let router = st.router.clone();
     let late_overload = overload_outcome(st, &route, &account, false, None);
     let body = crate::downstream::observed(st.upstream.drain.clone(), link, move |tx| async move {
@@ -840,10 +897,7 @@ mod finish_tests {
                 let observers = [
                     Observer::Responses(responses),
                     Observer::Passthrough,
-                    Observer::Images(
-                        crate::image_events::ImageEvents::default(),
-                        HeaderMap::new(),
-                    ),
+                    Observer::Images(crate::image_events::ImageEvents::default(), None),
                 ];
                 for observer in observers {
                     let sse = matches!(observer, Observer::Responses(_));

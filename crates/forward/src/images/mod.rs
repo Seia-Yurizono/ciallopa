@@ -2,7 +2,7 @@
 use crate::{
     attempt::{send_tracked, Outbound},
     errors,
-    http::pump::stream_back_tracked,
+    http::pump::stream_images,
     reqbody::ReqBody,
     usage::{Started, Tracker},
     AppState, Key,
@@ -103,7 +103,7 @@ pub(crate) async fn handler(
         tier,
     };
     match send_tracked(&st, outbound, &mut tracker).await {
-        Ok(chosen) => stream_back_tracked(&st, chosen, tracker, expect_sse, true),
+        Ok((chosen, info)) => stream_images(&st, chosen, tracker, expect_sse, info),
         Err(response) => record_error(response, tracker).await,
     }
 }

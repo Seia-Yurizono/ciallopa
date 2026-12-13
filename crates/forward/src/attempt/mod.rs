@@ -190,7 +190,7 @@ pub(crate) async fn send_tracked(
     st: &AppState,
     ob: Outbound,
     trk: &mut Option<Tracker>,
-) -> Result<Chosen, Response> {
+) -> Result<(Chosen, SendInfo), Response> {
     let mut info = SendInfo::default();
     let result = send_info(st, &ob, &mut info, &mut Preparation::new(st), trk.as_mut()).await;
     if let Some(t) = trk.as_mut() {
@@ -208,7 +208,8 @@ pub(crate) async fn send_tracked(
             t.error_headers(r.headers());
         }
     }
-    result
+    // Streaming image attempts still need the deferred model rejections.
+    result.map(|chosen| (chosen, info))
 }
 
 pub(crate) async fn send_info(

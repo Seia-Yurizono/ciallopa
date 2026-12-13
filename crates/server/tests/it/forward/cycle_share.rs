@@ -932,6 +932,52 @@ mod edges {
             )
                 .into_response();
         }
+        if mode.starts_with("native-") {
+            if mode.starts_with("native-switch") && id == "a" {
+                return (
+                    http::StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{
+                        "code":"model_not_found","subreason":"model_not_in_accessible_catalog",
+                        "message":"model is not supported for this account"
+                    }})),
+                )
+                    .into_response();
+            }
+            let usage = |output| {
+                json!({"input_tokens":1000,"output_tokens":output,
+                "input_tokens_details":{"image_tokens":400,"cached_tokens":200,
+                    "cached_tokens_details":{"image_tokens":100}}})
+            };
+            let done = |n| {
+                json!({"type":"image_generation.completed","b64_json":"YQ==",
+                "model":"gpt-image-2","usage":usage(n)})
+            };
+            return match mode {
+                "native-json" => Json(json!({
+                    "model":"gpt-image-2", "data":[{"url":"https://example.test/a"}],
+                    "usage":usage(100)
+                }))
+                .into_response(),
+                "native-missing" => Json(json!({
+                    "data":[{"b64_json":" "}],"usage":usage(100)
+                }))
+                .into_response(),
+                "native-conflict" => super::sse(&[done(150), done(100)]),
+                "native-error" => {
+                    super::sse(&[done(100), json!({"type":"error","message":"late failure"})])
+                }
+                "native-switch-error" => {
+                    super::sse(&[json!({"type":"error","message":"no content"})])
+                }
+                "native-truncated" => (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {}\n\ndata: {{", done(100)),
+                )
+                    .into_response(),
+                "native-multi" | "native-switch" => super::sse(&[done(50), done(100), done(100)]),
+                _ => panic!("unknown image mode {mode}"),
+            };
+        }
         if mode == "json" {
             return Json(json!({"usage":usage})).into_response();
         }
@@ -985,6 +1031,7 @@ mod edges {
 
     struct Env {
         addr: String,
+        app: Router,
         state: AppState,
         _dir: tempfile::TempDir,
         hits: Arc<AtomicUsize>,
@@ -1049,16 +1096,15 @@ mod edges {
             });
             let router = Arc::new(CpaRouter::new(cfg.routing.clone()));
             let state = proxy_state(cfg, Arc::new(Store::new(ids)), router, usage);
-            let addr = serve(
-                ciallopa_forward::routes(state.clone()).layer(axum::Extension(ClientKey {
-                    label: "rin".into(),
-                    admin: false,
-                    quota_share_percent: Some(50),
-                })),
-            )
-            .await;
+            let app = ciallopa_forward::routes(state.clone()).layer(axum::Extension(ClientKey {
+                label: "rin".into(),
+                admin: false,
+                quota_share_percent: Some(50),
+            }));
+            let addr = serve(app.clone()).await;
             let env = Self {
                 addr,
+                app,
                 state,
                 _dir: dir,
                 hits,
@@ -1115,6 +1161,174 @@ mod edges {
         assert_eq!(body["error"]["type"], "api_key_spend_limit_exceeded");
     }
 
+    const IMAGES: &str = "/v1/images/generations";
+
+    #[tokio::test]
+    async fn native_image_weights_match_sql_replay_with_and_without_recorder() {
+        // Fresh/cached text = 500/100, fresh/cached image = 300/100, output = 100.
+        // Conflicting snapshots use 800*50 + 200*5 + 100*200 per million.
+        for (mode, expected) in [
+            ("native-json", 0.205625),
+            ("native-multi", 0.205625),
+            ("native-conflict", 0.061),
+        ] {
+            for record in [true, false] {
+                let e = Env::configured(&["a"], record).await;
+                let r = e.post(IMAGES, "alias", mode).await;
+                assert_eq!(r.status(), 200);
+                assert!(!r.headers().contains_key("content-length"));
+                r.bytes().await.unwrap();
+                let live = &e.state.router.cycle_share_baselines()["a"];
+                assert_eq!(live.interval_weights["rin"], expected, "{mode}");
+                if record {
+                    // Reopen the file with a fresh recorder and router. The frozen
+                    // pre-request checkpoint forces SQL replay instead of a cache hit.
+                    e.state.usage.as_ref().unwrap().shutdown();
+                    let db =
+                        ciallopa_usage::Recorder::open_as(&e.state.config.load().usage, "test")
+                            .unwrap();
+                    let (_, hydration) = db
+                        .load_cycle_shares(["a".to_owned()])
+                        .await
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    let events = &hydration.events;
+                    let [CycleShareEvent::Usage {
+                        weight, sent_at, ..
+                    }] = events.as_slice()
+                    else {
+                        panic!("{events:?}")
+                    };
+                    assert_eq!(*weight, expected, "{mode}");
+                    assert_eq!(
+                        live.checkpoint_at_ms,
+                        Some(
+                            sent_at
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as i64
+                        )
+                    );
+                    let restored = CpaRouter::new(Default::default());
+                    restored.hydrate_cycle_share(&"a".into(), hydration);
+                    let after = &restored.cycle_share_baselines()["a"];
+                    assert_eq!(after.interval_weights, live.interval_weights);
+                    assert_eq!(after.key_credits, live.key_credits);
+                    db.shutdown();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_images_and_late_stream_errors_cannot_settle() {
+        for (mode, error) in [
+            ("native-missing", "image_output_missing"),
+            ("native-error", "upstream_error_event"),
+            ("native-truncated", "stream_truncated"),
+        ] {
+            let e = Env::configured(&["a"], true).await;
+            let r = e.post(IMAGES, "gpt-image-2", mode).await;
+            assert_eq!(r.status(), 200);
+            r.bytes().await.unwrap();
+            e.assert_unsettled(error).await;
+        }
+    }
+
+    impl Env {
+        async fn assert_unsettled(&self, error: &str) {
+            assert!(self.replay("a").await.is_empty());
+            assert!(self.state.router.cycle_share_baselines()["a"]
+                .interval_weights
+                .is_empty());
+            let rows = self
+                .state
+                .usage
+                .as_ref()
+                .unwrap()
+                .recent(ciallopa_usage::RecentQuery {
+                    limit: 2,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].error.as_deref(), Some(error));
+            assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (None, None));
+        }
+    }
+
+    #[tokio::test]
+    async fn image_sse_confirms_deferred_rejections_only_on_content() {
+        for (mode, success) in [("native-switch", true), ("native-switch-error", false)] {
+            let e = Env::new(&["a", "b"]).await;
+            let r = e.post(IMAGES, "gpt-image-2", mode).await;
+            assert_eq!(r.status(), 200);
+            r.bytes().await.unwrap();
+            assert_eq!(e.hits.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                e.state
+                    .router
+                    .is_known_supporter(&"b".into(), "gpt-image-2"),
+                success
+            );
+            assert_eq!(
+                e.state
+                    .router
+                    .model_cooling_until(&"a".into(), "gpt-image-2")
+                    .is_some(),
+                success
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unconsumed_image_bodies_cancel_on_drop_and_force() {
+        use tower::ServiceExt;
+        for mode in ["native-json", "native-multi"] {
+            for force in [false, true] {
+                let e = Env::configured(&["a"], true).await;
+                let req = http::Request::post(IMAGES)
+                    .header("x-test-mode", mode)
+                    .body(axum::body::Body::from(r#"{"model":"gpt-image-2"}"#))
+                    .unwrap();
+                let response = e.app.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), 200);
+                // Keep the application body unpolled, even after the SSE output was observed.
+                if mode == "native-multi" {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while !e
+                            .state
+                            .router
+                            .is_known_supporter(&"a".into(), "gpt-image-2")
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("SSE output observed");
+                }
+                let drain = &e.state.upstream.drain;
+                if force {
+                    drain.force();
+                    assert!(response
+                        .into_body()
+                        .into_data_stream()
+                        .next()
+                        .await
+                        .unwrap()
+                        .is_err());
+                } else {
+                    drop(response);
+                }
+                assert_eq!(drain.wait_idle(Duration::from_secs(3)).await, 0);
+                e.assert_unsettled(if force { "shutdown" } else { "client_closed" })
+                    .await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn http_and_image_routes_filter_and_attribute_without_recorder() {
         let env = Env::new(&["a", "b"]).await;
@@ -1122,7 +1336,7 @@ mod edges {
         for (path, model, mode) in [
             ("/v1/responses", "m", "sse"),
             ("/v1/responses/compact", "m", "json"),
-            ("/v1/images/generations", "gpt-image-2", "json"),
+            ("/v1/images/generations", "gpt-image-2", "native-json"),
             ("/v1/images/generations", "gpt-image-2", "image"),
         ] {
             let b = "b".to_owned();

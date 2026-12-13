@@ -227,6 +227,27 @@ async fn env_with_router(
         )
         .route("/backend-api/wham/usage", get(up_usage))
         .route(
+            "/backend-api/codex/images/generations",
+            post(|| async {
+                (
+                    [
+                        ("x-codex-primary-used-percent", "20".to_owned()),
+                        ("x-codex-primary-window-minutes", "10080".to_owned()),
+                        (
+                            "x-codex-primary-reset-at",
+                            (ciallopa_usage::now_ms() / 1000 + 604800).to_string(),
+                        ),
+                    ],
+                    Json(json!({
+                        "model":"gpt-image-2","data":[{"b64_json":"YQ=="}],
+                        "usage":{"input_tokens":4000,"output_tokens":1000,
+                            "input_tokens_details":{"image_tokens":2000,"cached_tokens":2000,
+                                "cached_tokens_details":{"image_tokens":1000}}}
+                    })),
+                )
+            }),
+        )
+        .route(
             "/backend-api/codex/responses",
             post(up_response).get(up_ws_response),
         )
@@ -1577,4 +1598,39 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
     assert_eq!(restored.current_used_pct, live.current_used_pct);
     assert_eq!(restored.baseline_used_pct, 0.0);
     assert_eq!(restored.keys, live.keys);
+}
+
+#[tokio::test]
+async fn restart_preserves_native_image_modality_credits_and_quota() {
+    let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
+    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let reply = e
+        .http
+        .post(format!("{}/v1/images/generations", e.base))
+        .bearer_auth(RIN_KEY)
+        .json(&json!({"prompt":"A circle"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["data"][0]["b64_json"],
+        "YQ=="
+    );
+    let id = "a".to_string();
+    let live = router.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(live.baseline_used_pct, 20.);
+    assert_eq!(live.keys[0].label, "rin");
+    // 1k each of fresh/cached text, fresh/cached image and image output.
+    assert_eq!(
+        router.cycle_share_baselines()["a"].key_credits["rin"],
+        1.15625
+    );
+    let restarted = restart_quota(&e).await;
+    assert_eq!(restarted.router.cycle_share_snapshot(&id).unwrap(), live);
+    assert_eq!(
+        restarted.router.cycle_share_baselines()["a"].key_credits["rin"],
+        1.15625
+    );
+    restarted.usage.unwrap().shutdown();
 }

@@ -140,6 +140,41 @@ impl Attribution<'_> {
         );
     }
 
+    /// Called only after EOF and downstream consumption, with or without a recorder.
+    pub fn image(
+        &self,
+        pending: crate::image_events::PendingImageUsage,
+        tracker: Option<&mut Tracker>,
+    ) {
+        let u = pending.usage;
+        let image = Some(pending.image);
+        if let (Some(label), Some(at)) = (&self.route.client_key_label, self.route.attempt_at) {
+            let model = pending.model.as_deref().unwrap_or(&self.route.model);
+            let tier = pending
+                .tier
+                .as_deref()
+                .map_or(self.tier, |s| Tier::from_service_tier(Some(s)));
+            self.router.record_key_usage_with_id(
+                self.account,
+                label,
+                ciallopa_usage::credits::usage_weight(Some(model), tier, u, image),
+                at,
+                self.route.usage_request_id,
+            );
+        }
+        if let Some(t) = tracker {
+            t.rec.input_tokens = Some(u.input);
+            t.rec.output_tokens = Some(u.output);
+            t.rec.cached_tokens = Some(u.cached);
+            t.rec.cache_write_tokens = Some(u.cache_write);
+            t.rec.image_usage = image;
+            t.rec.resp_model = pending.model;
+            if pending.tier.is_some() {
+                t.rec.service_tier = pending.tier;
+            }
+        }
+    }
+
     /// Ignore large output/image fields when observing unwrapped JSON responses.
     pub fn json(&self, bytes: &[u8], tracker: Option<&mut Tracker>) {
         #[derive(serde::Deserialize)]
@@ -750,13 +785,6 @@ impl Tracker {
         }
     }
 
-    /// Keep the incomplete reason when the caller constructs its own response.
-    pub(crate) fn incomplete(&mut self, v: &Value) {
-        if self.outcome != Outcome::Settled {
-            self.rec.incomplete = Some(incomplete_reason(v));
-        }
-    }
-
     pub(crate) fn terminal_event(&mut self, v: &Value) {
         if self.outcome == Outcome::Settled {
             return;
@@ -1123,16 +1151,6 @@ pub(crate) fn incomplete_reason(v: &Value) -> String {
         .chars()
         .take(64)
         .collect()
-}
-
-/// Error code for an incomplete response the client could not use: `content_filter` keeps its
-/// own code, other reasons become `incomplete_<reason>`.
-pub(crate) fn incomplete_code(reason: &str) -> String {
-    if reason == "content_filter" {
-        reason.into()
-    } else {
-        format!("incomplete_{reason}")
-    }
 }
 
 #[cfg(test)]
