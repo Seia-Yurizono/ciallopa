@@ -14,6 +14,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod systemd;
+
 #[derive(Parser)]
 #[command(
     name = "ciallopa",
@@ -178,12 +180,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Serve | Cmd::Healthcheck | Cmd::Init | Cmd::Doctor { .. } => {}
     }
-    let container = ciallopa::host::in_container();
-    if container && cfg.listen.ip().is_loopback() {
-        tracing::warn!(listen = %cfg.listen, "listening on loopback inside a container: unreachable through published ports; set listen = \"0.0.0.0:8317\"");
-    } else if !container && !cfg.listen.ip().is_loopback() {
-        tracing::warn!(listen = %cfg.listen, "binding non-loopback; expected to sit behind Caddy");
-    }
     if cfg.api_keys.is_empty() {
         tracing::warn!("api_keys is empty: every proxied request will get 401");
     }
@@ -266,7 +262,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if known.is_empty() {
         tracing::warn!(auth_dir = %state.config.load().auth_dir.display(), "no accounts yet: proxied requests fail until one is added with `ciallopa login` or on /ui/accounts");
     }
-    let listen = state.config.load().listen;
+    let configured_listen = state.config.load().listen;
     let drain = state.upstream.drain.clone();
     let live_config = state.config.clone();
     // Live settings: file watch (debounced) + SIGHUP + admin API share one apply pipeline.
@@ -277,12 +273,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _watcher = ciallopa::settings::spawn_watcher(settings.clone());
     ciallopa::settings::spawn_sighup(settings.clone());
     let app = ciallopa::build_router(settings);
+    let (ln, activated) = match systemd::take_tcp_listener()? {
+        Some(listener) => (listener, true),
+        None => (
+            tokio::net::TcpListener::bind(configured_listen).await?,
+            false,
+        ),
+    };
+    let listen = ln.local_addr()?;
+    if activated {
+        tracing::info!(fd = 3, %listen, "adopted systemd socket activation listener");
+        if listen != configured_listen {
+            tracing::warn!(%listen, %configured_listen, "systemd socket address differs from configured listen address");
+        }
+    }
+    let warning_listen = if activated { listen } else { configured_listen };
+    let container = ciallopa::host::in_container();
+    if container && warning_listen.ip().is_loopback() {
+        tracing::warn!(listen = %warning_listen, "listening on loopback inside a container: unreachable through published ports; set listen = \"0.0.0.0:8317\"");
+    } else if !container && !warning_listen.ip().is_loopback() {
+        tracing::warn!(listen = %warning_listen, "binding non-loopback; expected to sit behind Caddy");
+    }
     // Streamed responses are many small writes; Nagle would hold each behind the
     // client's delayed ACK (about 40 ms per chunk on a kept-alive connection).
     use axum::serve::ListenerExt;
-    let ln = tokio::net::TcpListener::bind(listen).await?;
-    // The bound address, not the configured one: `listen = "...:0"` picks a free port.
-    let listen = ln.local_addr()?;
     let ln = ln.tap_io(|tcp| {
         if let Err(err) = tcp.set_nodelay(true) {
             tracing::debug!(%err, "TCP_NODELAY not set");

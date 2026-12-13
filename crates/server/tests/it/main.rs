@@ -17,6 +17,7 @@ mod runtime_api;
 mod settings;
 mod shutdown;
 mod support;
+mod systemd;
 mod usage_api;
 mod ws_model_cooldown;
 mod ws_quota_full;
