@@ -10,8 +10,8 @@ page / CSP errors, old paths redirect, names containing markup stay text, the ov
 requests with exact filters (user `dev` lists no `dev-test` rows), a `?range=24h` link survives a
 remembered 7-day range and a reload, request search / problem tabs / filter chips / more filters /
 detail, the 请求内容 failure class and an overview total that matches the list it opens, a failed
-distribution refresh shows no stale chart, both account tabs with reset-card refresh and consume
-answers that used no card, settings `@modified`, save, the leave guard (links and Back) and restart-only
+distribution refresh shows no stale chart, subscription and user maintenance, reset-card
+refresh and consume results, settings `@modified`, save, the leave guard (links and Back) and restart-only
 field names, runtime counters, and no sideways scrolling at 390 px and 1280 px.
 
 `--self-test` also runs a check against a fault injected at a boundary the page does not control (an
@@ -193,6 +193,12 @@ async def check_login(run, fault=None):
     run.step("wrong key")
     await login(run, key="sk-wrong-0000000000000000")
     await page.get_by_role("alert").filter(has_text="API Key 无效").wait_for()
+    if not fault:
+        for status, mime, message in [(403, "application/json", "不是管理员 Key"), (200, "text/html", "网关要求重新登录")]:
+            run.step(f"authentication {status} {mime}")
+            await page.route("**/admin/v1/meta", lambda r: r.fulfill(status=status, content_type=mime, body="{}"), times=1)
+            await page.get_by_role("button", name="登录", exact=True).click()
+            await page.get_by_role("alert").filter(has_text=message).wait_for()
     run.step("demo key")
     await login(run)
     run.check(not await page.get_by_label("API Key", exact=True).is_visible(), "login form still visible")
@@ -345,6 +351,12 @@ async def check_request_search(run, fault=None):
     await login(run, "/ui/requests?range=7d")
     rows = await record_rows(page)
     box = page.get_by_role("combobox", name="搜索请求", exact=True)
+    run.step("inspect an upstream response")
+    async with page.expect_response(lambda r: r.url.endswith("/detail")) as detail:
+        await rows.first.click()
+    run.check((await detail.value).ok, "request detail was not fetched")
+    await page.get_by_text(re.compile("^响应体")).first.click()
+    await page.get_by_role("button", name="关闭详情").click()
     run.step("search a user")
     await box.fill("dev-t")
     async with page.expect_response(lambda r: is_list_reply(r, key="dev-test", exact_key="1")) as reply:
@@ -516,6 +528,15 @@ async def check_accounts(run, fault=None):
     made = page.get_by_role("alert").filter(has_text="已创建「ci-check」")
     run.check((await made.locator("code").text_content()).startswith("sk-"), "the new key is not shown once")
     await table.locator('tbody tr[data-key="ci-check"]').wait_for()
+    run.step("change the new key's share")
+    await table.get_by_role("button", name="编辑份额 ci-check", exact=True).click()
+    edit = page.get_by_role("dialog", name="份额 · ci-check")
+    await edit.get_by_label("每个订阅可用的百分比").fill("15")
+    async with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/keys/ci-check")) as put:
+        await edit.get_by_role("button", name="保存", exact=True).click()
+    response = await put.value
+    run.check(response.ok and response.request.headers.get("if-match"), "share update failed or missing If-Match")
+    await table.locator('tr[data-key="ci-check"]').get_by_text("15%", exact=True).wait_for()
     run.step("delete the key")
     await table.get_by_role("button", name="删除 ci-check", exact=True).click()
     confirm = page.get_by_role("dialog", name="删除 API Key？", exact=True)
@@ -524,6 +545,87 @@ async def check_accounts(run, fault=None):
     await table.locator('tbody tr[data-key="ci-check"]').wait_for(state="detached")
     labels = [k["label"] for k in api(run.base, "/admin/v1/keys/status")["keys"]]
     run.check("ci-check" not in labels, f"the key is still configured: {labels}")
+    await run.assert_clean()
+
+
+async def check_maintenance(run, fault=None):
+    """Intercept provider and file operations. Check the UI's requests without contacting a provider."""
+    page = await run.open()
+    await login(run, "/ui/accounts")
+    writes = []
+    base = "/admin/v1/accounts/"
+    replies = {
+        "import": {"account": "alice", "exists": True},
+        "import-files": {"added": 1, "exists": 0, "skipped": 0, "results": []},
+        "reload": {"added": [], "removed": []},
+        "quota-refresh": {"ok": 1},
+        "alice/quota-refresh": {"ok": True},
+        "frank/clear-cooldown": {"cleared": True},
+    }
+
+    async def intercept(route):
+        req = route.request
+        path = urlsplit(req.url).path.removeprefix(base)
+        writes.append((req.method, path, req.post_data_json))
+        await route.fulfill(json=replies.get(path, {}))
+
+    await page.route("**" + base + "**", intercept)
+
+    def button(label):
+        return page.get_by_role("button", name=label, exact=True)
+
+    async def write(label, path, method="POST", body=None):
+        run.step(label)
+        async with page.expect_response(lambda r: urlsplit(r.url).path == base + path):
+            await button(label).click()
+        run.check(writes[-1] == (method, path, body or {}), f"unexpected write for {path}")
+
+    await write("刷新全部额度", "quota-refresh")
+    await write("重新扫描目录", "reload")
+    await page.get_by_role("article", name="订阅 frank", exact=True).click()
+    await write("清除冷却", "frank/clear-cooldown")
+    await page.keyboard.press("Escape")
+    await page.get_by_role("article", name="订阅 alice", exact=True).click()
+    await write("刷新额度", "alice/quota-refresh")
+    for label, path in [("快到期时自动使用", "reset-credits"), ("自动刷新额度", "quota-refresh")]:
+        run.step(label)
+        switch = page.get_by_role("switch", name=label)
+        enabled = not await switch.is_checked()
+        endpoint = f"alice/{path}/auto"
+        async with page.expect_response(lambda r: r.url.endswith(base + endpoint)):
+            await page.get_by_text(label, exact=True).click()
+        run.check(writes[-1] == ("POST", endpoint, {"enabled": enabled}), "auto switch sent the wrong value")
+    await page.get_by_role("spinbutton", name=re.compile("^优先级")).fill("17")
+    await write("保存调度", "alice", "PATCH", {"priority": 17})
+    await button("删除订阅").click()
+    await page.get_by_role("dialog", name="删除订阅？").get_by_role("textbox").fill("alice")
+    await write("删除", "alice", "DELETE", {"confirm": "alice"})
+    run.step("import with overwrite")
+    await button("添加订阅").click()
+    await page.get_by_text("粘贴 auth.json", exact=True).click()
+    await page.get_by_label("粘贴 auth.json 内容").fill('{"demo":true}')
+    error = {"error": {"message": json.dumps({"error": {"message": "文件格式错误"}})}}
+    await page.route("**/accounts/import", lambda r: r.fulfill(status=400, json=error), times=1)
+    await button("导入粘贴内容").click()
+    await page.locator('[popover="manual"]:popover-open .toast.err').get_by_text("导入失败：文件格式错误", exact=True).wait_for()
+    doc = {"auth_json": {"demo": True}}
+    for choice in ["取消", "替换"]:
+        count = len(writes)
+        await write("导入粘贴内容", "import", body=dict(doc, dry_run=True))
+        await page.get_by_role("dialog", name="替换已有订阅的令牌？").wait_for()
+        if choice == "取消":
+            await button(choice).click()
+            run.check(len(writes) == count + 1, "import committed before confirmation")
+        else:
+            await write(choice, "import", body=doc)
+    run.step("file import")
+    await button("添加订阅").click()
+    await page.get_by_text("批量导入文件", exact=True).click()
+    await page.get_by_label("上传订阅文件").set_input_files(
+        {"name": "demo.json", "mimeType": "application/json", "buffer": b"{}"})
+    await page.get_by_text(re.compile("新增 1 .*已存在 0 .*跳过 0")).wait_for()
+    run.check(writes[-1] == ("POST", "import-files", {"files": [{"name": "demo.json", "content": "{}"}]}),
+              "file name or content lost")
     await run.assert_clean()
 
 
@@ -740,6 +842,7 @@ CHECKS = {
     "detail": (check_detail, ["focus-lost"]),
     "failed-distribution": (check_failed_distribution, []),
     "accounts": (check_accounts, []),
+    "maintenance": (check_maintenance, []),
     "settings": (check_settings, []),
     "widths": (check_widths, ["too-wide"]),
 }
