@@ -2,9 +2,10 @@
 // Requests (/ui/requests). Two clearly separated parts: the distribution of *all* requests in the
 // scope (chart, brush to fix a time span) and the *filtered* result (problem tabs, cause chips,
 // table, paging by before_id, new rows held behind a notice). Filters live in the URL and change
-// through one reducer (rqPatch). The search box has three interactions:
+// through one reducer (rqPatch). Entity filters are multi-valued (the 筛选 panel, one chip per
+// value). The search box has three interactions:
 //   - entity selection: model / user / subscription / instance candidates match loosely, the
-//     chosen one filters exactly (exact_* = 1);
+//     chosen one is added to that dimension and filters exactly (exact_* = 1);
 //   - text conditions: a session id fragment or an error code;
 //   - a local filter over the rows already loaded (no query).
 // Candidates rank as: a 16-hex request id → exact hits in any field → score (no fixed group order).
@@ -24,8 +25,10 @@ function rqPatch(a) {
       return {problem: a.value === "all" ? null : a.value, cause: null, id: null};
     case "cause":
       return {cause: a.value || null, id: null};
-    case "entity":
-      return Object.assign({id: null}, Scope.pick(a.field, a.value));
+    case "entity": {
+      const now = Scope.read(Router.cur().query)[a.field];
+      return Object.assign({id: null}, Scope.pick(a.field, [...new Set(now.concat(a.value))]));
+    }
     case "text":
       return {[a.field]: a.value, id: null};
     case "chip":
@@ -62,9 +65,9 @@ function useCandidates(open, accounts) {
   const [src, set] = useState(null);
   useEffect(() => {
     if (!open || src) return;
-    const ac = new AbortController();
-    Api.get("/usage/v1/scope-values", {signal: ac.signal}).then(set, e => fail(e, "读取候选项"));
-    return () => ac.abort();
+    let live = true;
+    loadScopeValues(0).then(v => live && set(v), e => live && fail(e, "读取候选项"));
+    return () => { live = false; };
   }, [open]);
   return useMemo(() => {
     const out = accounts.map(a => ({field: "account", value: a.id, alt: a.email}));
@@ -127,10 +130,13 @@ function SearchBox({onLocal, accounts}) {
     }
   };
   const show = open && list.length > 0;
-  return html`<div class="search" onFocusOut=${e => !e.currentTarget.contains(e.relatedTarget) && setOpen(false)}>
+  useEffect(() => {
+    if (show) document.getElementById("rq-s-" + act)?.scrollIntoView({block: "nearest"});
+  }, [show, act]);
+  return html`<div class="search rq-search" onFocusOut=${e => !e.currentTarget.contains(e.relatedTarget) && setOpen(false)}>
     <${Icon} name="search" />
     <input class="input" type="search" role="combobox" aria-label="搜索请求" aria-expanded=${show ? "true" : "false"}
-      aria-controls="rq-sugg" aria-autocomplete="list" placeholder="记录 ID、模型、用户、订阅、错误码、会话…" value=${text}
+      aria-controls="rq-sugg" aria-autocomplete="list" aria-describedby="rq-search-hint" placeholder="搜索请求" value=${text}
       aria-activedescendant=${show ? "rq-s-" + act : null}
       onInput=${e => {
         setText(e.currentTarget.value);
@@ -142,6 +148,9 @@ function SearchBox({onLocal, accounts}) {
       onMouseDown=${e => e.preventDefault()} onClick=${() => choose(c)} onMouseEnter=${() => setAct(i)}>
       <span class="sugg-k">${c.label}</span><span class="trunc strong">${c.kind === "local" ? "“" + c.value + "”" : c.value}</span>
       ${c.alt && html`<span class="trunc muted">${c.alt}</span>`}</li>`)}</ul>`}
+    <div class=${cx("sugg sugg-hint small muted", !(open && !text.trim()) && "hide")} id="rq-search-hint">
+      <div>按 <b>记录 ID · 模型 · 用户 · 订阅 · 实例 · 错误码 · 会话</b> 筛选</div>
+      <div>其他文字只在已加载的结果中查找</div></div>
   </div>`;
 }
 
@@ -153,15 +162,16 @@ function MoreFilters({q}) {
   const n = ["tier", "downgraded", "retried", "source", "exclude_prewarm"].filter(v).length;
   const flag = (k, label) => html`<${Switch} label=${label} checked=${v(k) === "1"} onChange=${on => set(k, on)} />`;
   const done = () => open(null);
-  return html`<${Btn} cls=${cx("scope-btn", n && "set")} icon="filter" onClick=${e => open(e.currentTarget)}>
-      更多筛选${n ? " " + n : ""}</${Btn}>
-    ${anchor && html`<${Layer} kind="popup" anchor=${anchor} cls="filters" title="更多筛选" onClose=${done}
+  return html`<${Btn} cls=${cx("scope-btn", n && "set")} size="sm" icon="settings" aria-haspopup="dialog"
+      aria-expanded=${String(!!anchor)} onClick=${e => open(anchor ? null : e.currentTarget)}>
+      请求条件${n > 0 && html`<span class="filter-count num">${n}</span>`}</${Btn}>
+    ${anchor && html`<${Layer} kind="popup" anchor=${anchor} cls="filters" title="请求条件" onClose=${done}
       foot=${html`<${Btn} kind="primary" onClick=${done}>完成</${Btn}>`}>
       <div class="stack">
         <span class="muted small">服务档位</span>
         <${Seg} label="服务档位" value=${v("tier")} options=${TIERS.map(([value, label]) => ({value, label}))} onChange=${k => set("tier", k)} />
         <div class="split">
-          <div class="stack"><span class="muted small">请求条件</span>
+          <div class="stack"><span class="muted small">附加条件</span>
             ${flag("downgraded", "档位降级")}${flag("retried", "重试或换号")}${flag("exclude_prewarm", "不含预热")}</div>
           <div class="stack" role="group" aria-label="错误来源"><span class="muted small">错误来源</span>
             ${Object.entries(SOURCE_LABEL).map(([k, l]) => html`<button class="row check" role="checkbox" aria-checked=${String(src.includes(k))}
@@ -178,7 +188,6 @@ function Requests({route, accounts}) {
   const f = Object.assign(Scope.filters(s), rqParams(q));
   const problem = q.get("problem") || "all";
   const id = q.get("id") || "";
-  const wide = useMedia("(min-width: 1280px)");
   const [local, setLocal] = useState("");
   const listKey = JSON.stringify([s.range, s.from, s.to, f]);
   const list = useRecordList(s, f, listKey);
@@ -201,15 +210,6 @@ function Requests({route, accounts}) {
   const chips = filterChips(q, accounts);
   const rows = local ? list.rows.filter(r => [r.request_id, r.model, r.key, r.account, r.instance, r.error, Meta.err(r.error).label, r.thread_id]
     .some(v => v && String(v).toLowerCase().includes(local.toLowerCase()))) : list.rows;
-  const copyFixed = () => {
-    const w = Scope.span(s);
-    const u = new URL(location.href);
-    u.searchParams.delete("range");
-    u.searchParams.set("from", w.from);
-    u.searchParams.set("to", w.to);
-    copyText(u.toString());
-  };
-  const detail = id && html`<${Detail} id=${id} rows=${rows} onClose=${() => Router.setQuery({id: null})} inline=${wide} />`;
   return html`<section class="page rq" aria-label="筛选结果">
     <div class="stack">
       <div class="toolbar">
@@ -217,49 +217,40 @@ function Requests({route, accounts}) {
           options=${PROBLEMS.map(([v, l]) => ({value: v, label: l, count: c ? c[v] : null}))} />
         <div class="row rq-tools">
           <${SearchBox} accounts=${accounts} onLocal=${setLocal} />
+          <${MultiFilter} s=${s} accounts=${accounts} />
           <${MoreFilters} q=${q} />
         </div>
       </div>
-      <div class="row small muted">
-        <span>${c ? Fmt.exact(c.error) + " 条报错 · " + Fmt.exact(c.unfinished) + " 条未完成" : "正在统计…"}</span>
-        <button class="link" onClick=${() => dispatch({type: "problem", value: problem === "error" ? "all" : "error"})}>
-          ${problem === "error" ? "全部请求" : "只看报错"} ›</button>
-        <${Btn} size="sm" kind="ghost" icon="link" title="复制固定时间链接" onClick=${copyFixed} />
-      </div>
-        ${problem !== "all" && causes.length > 0 && html`<div class="causes" role="group" aria-label="原因">
-          <button type="button" class=${cx("pill", !q.get("cause") && "on")} aria-pressed=${!q.get("cause") ? "true" : "false"}
-            onClick=${() => dispatch({type: "cause", value: null})}>全部原因</button>
-          ${causes.map(([k, n]) => html`<button type="button" key=${k} class=${cx("pill", q.get("cause") === k && "on")}
-            aria-pressed=${q.get("cause") === k ? "true" : "false"} disabled=${!n && q.get("cause") !== k}
-            onClick=${() => dispatch({type: "cause", value: q.get("cause") === k ? null : k})}>${CAUSE_LABEL[problem + "." + k] || k}
-            <span class="num muted">${Fmt.exact(n)}</span></button>`)}</div>`}
-        ${(chips.length > 0 || local) && html`<div class="chips" role="group" aria-label="筛选条件">
-          ${chips.map(ch => html`<${Chip} key=${ch.id} label=${ch.label} value=${ch.value} onRemove=${() => dispatch({type: "chip", chip: ch})} />`)}
-          ${local && html`<${Chip} label="本地过滤" value=${local} onRemove=${() => setLocal("")} />`}
-          <button type="button" class="link small" onClick=${() => {
-            setLocal("");
-            dispatch({type: "reset"});
-          }}>清除全部</button></div>`}
+      ${problem !== "all" && causes.length > 0 && html`<div class="causes" role="group" aria-label="原因">
+        <button type="button" class=${cx("pill", !q.get("cause") && "on")} aria-pressed=${!q.get("cause") ? "true" : "false"}
+          onClick=${() => dispatch({type: "cause", value: null})}>全部原因</button>
+        ${causes.map(([k, n]) => html`<button type="button" key=${k} class=${cx("pill", q.get("cause") === k && "on")}
+          aria-pressed=${q.get("cause") === k ? "true" : "false"} disabled=${!n && q.get("cause") !== k}
+          onClick=${() => dispatch({type: "cause", value: q.get("cause") === k ? null : k})}>${CAUSE_LABEL[problem + "." + k] || k}
+          <span class="num muted">${Fmt.exact(n)}</span></button>`)}</div>`}
+      ${(chips.length > 0 || local) && html`<div class="chips" role="group" aria-label="筛选条件">
+        ${chips.map(ch => html`<${Chip} key=${ch.id} label=${ch.label} value=${ch.value} title=${ch.title}
+          onRemove=${() => dispatch({type: "chip", chip: ch})} />`)}
+        ${local && html`<${Chip} label="本地查找" value=${local} onRemove=${() => setLocal("")} />`}
+        <button type="button" class="link small" onClick=${() => {
+          setLocal("");
+          dispatch({type: "reset"});
+        }}>清除全部</button></div>`}
     </div>
-    <div class=${cx("page", wide && id && "with-aside")}>
-      <div class="page">
-        <section class="card dist" aria-label="范围内全部请求"><${Distribution} f=${dist} /></section>
-        <section class="card flush">
-          <header class="card-h"><h2 class="card-t">${list.total !== null ? "共 " + Fmt.exact(list.total) + " 条" : "请求列表"}</h2>
-            <${Info} text="选择一条请求查看结论、响应和诊断信息" /></header>
-        ${list.pending > 0 && html`<button type="button" class="banner info newrows" onClick=${list.showNew}>
-          <${Icon} name="arrow-up" />有 ${list.pending >= PAGE ? PAGE + "+" : list.pending} 条新请求，点击显示</button>`}
-        ${list.error && html`<${Failed} error=${list.error} onRetry=${list.reload} />`}
-        ${list.loading && !list.rows.length ? html`<${Skeleton} rows=${8} />` : (!list.error || list.rows.length > 0) &&
-          html`<${RecordTable} rows=${rows} active=${id}
-          onRow=${r => Router.setQuery({id: r.request_id})}
-          empty=${html`<${Empty} title=${local ? "已加载结果中没有匹配“" + local + "”的请求" : "没有符合条件的请求"} />`} />`}
-        ${list.next && html`<div class="more"><${Btn} busy=${list.loading} onClick=${list.more}>加载更多</${Btn}>
-          <span class="muted small">已显示 ${Fmt.exact(list.rows.length)} 条</span></div>`}
-      </section>
-      </div>
-      ${detail}
-    </div>
+    <section class="card dist" aria-label="范围内全部请求"><${Distribution} f=${dist} /></section>
+    <section class="card flush rq-list">
+      <header class="card-h"><h2 class="card-t">${list.total !== null ? "共 " + Fmt.exact(list.total) + " 条" : "请求列表"}</h2></header>
+      ${list.pending > 0 && html`<button type="button" class="banner info newrows" onClick=${list.showNew}>
+        <${Icon} name="arrow-up" />有 ${list.pending >= PAGE ? PAGE + "+" : list.pending} 条新请求，点击显示</button>`}
+      ${list.error && html`<${Failed} error=${list.error} onRetry=${list.reload} />`}
+      ${list.loading && !list.rows.length ? html`<${Skeleton} rows=${8} />` : (!list.error || list.rows.length > 0) &&
+        html`<${RecordTable} rows=${rows} active=${id}
+        onRow=${r => Router.setQuery({id: r.request_id}, {replace: !!id})}
+        empty=${html`<${Empty} title=${local ? "已加载结果中没有匹配“" + local + "”的请求" : "没有符合条件的请求"} />`} />`}
+      ${list.next && html`<div class="more"><${Btn} busy=${list.loading} onClick=${list.more}>加载更多</${Btn}>
+        <span class="muted small">已显示 ${Fmt.exact(list.rows.length)} 条</span></div>`}
+    </section>
+    ${id && html`<${Detail} id=${id} rows=${rows} onClose=${() => Router.setQuery({id: null})} />`}
   </section>`;
 }
 
@@ -323,8 +314,9 @@ function Distribution({f}) {
   const t = f.data.summary.total;
   const fix = (i, j) => Router.setQuery({...Scope.bounds(f.data, i, j), range: null, id: null});
   return html`<div class="dist-body stack">
-    <div class="row"><b>请求分布</b><span class="muted small grow">${Scope.bucket(f.data.w) === "day" ? "每天" : "每小时"}</span>
-      <b class="num">${Fmt.exact(t.count + t.prewarm_count)}</b><${Info} text="范围内全部请求，不受问题分组和更多筛选影响。拖动可固定时间段。" /></div>
+    <div class="row"><b>全部请求分布</b><span class="muted small">${Scope.bucket(f.data.w) === "day" ? "按天" : "按小时"}</span>
+      <${Info} text="时间范围与筛选内的全部请求（含预热），不受问题分组与请求条件影响。拖动固定时间段，点击只看该时段。" />
+      <b class="num grow t-right">${Fmt.exact(t.count + t.prewarm_count)}</b></div>
     <${TrendChart} x=${b.map(x => x.start_ms)} kind="bar" height=${110} loading=${stale || f.loading} disabled=${stale}
       label="范围内全部请求分布"
       series=${[{id: "fail", label: "失败", color: "err", values: b.map(x => x.failures)},
@@ -368,37 +360,33 @@ function RecordTable({rows, onRow, active, empty}) {
   return html`<${Table} label="请求列表" cols=${cols} rows=${rows} rowKey=${r => r.request_id} onRow=${onRow} active=${active} empty=${empty} />`;
 }
 
-function Detail({id, rows, onClose, inline}) {
+// One overlay drawer at every width: it never narrows the list. From 768 px it is not modal, so
+// another row switches the record; below that it is a full-screen dialog. Closing returns focus to
+// the row of the record on screen.
+function Detail({id, rows, onClose}) {
+  const phone = useMedia("(max-width: 767px)");
   const idx = rows.findIndex(r => r.request_id === id);
   const move = i => Router.setQuery({id: rows[i].request_id}, {replace: true});
   const title = "请求 " + id;
   const r = rows[idx];
   const heading = r ? (OUTCOME[r.outcome]?.[0] || "请求") + " · " + r.model : title;
+  // The drawer returns focus to the row it was opened from; move it to the row on screen unless
+  // the reader has already gone elsewhere (an input, another control).
   const close = () => {
     onClose();
-    if (inline && isId(id)) requestAnimationFrame(() => document.querySelector(`tr[data-key="${id}"]`)?.focus());
+    if (isId(id)) requestAnimationFrame(() => {
+      const at = document.activeElement;
+      if (!at || at === document.body || at.matches("tr[data-key]")) document.querySelector(`tr[data-key="${id}"]`)?.focus({preventScroll: true});
+    });
   };
-  useEffect(() => {
-    if (!inline) return;
-    const escape = e => {
-      if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented && !layers.length) close();
-    };
-    addEventListener("keydown", escape);
-    return () => removeEventListener("keydown", escape);
-  }, [inline, id]);
   const tools = html`<div class="row detail-tools">
     <${Btn} kind="ghost" size="sm" icon="arrow-up" aria-label="上一条" disabled=${idx <= 0} onClick=${() => move(idx - 1)} />
     <${Btn} kind="ghost" size="sm" icon="arrow-down" aria-label="下一条" disabled=${idx < 0 || idx + 1 >= rows.length} onClick=${() => move(idx + 1)} />
     <span class="muted small num grow">${idx >= 0 ? idx + 1 + " / " + rows.length : "—"}</span>
-    <${Btn} kind="ghost" size="sm" icon="link" title="复制链接" onClick=${() => copyText(location.href)} />
-    <${CopyBtn} text=${id} />
+    <${Btn} kind="ghost" size="sm" icon="link" title="复制链接" aria-label="复制链接" onClick=${() => copyText(location.href)} />
   </div>`;
-  const body = html`<${RecordDetail} key=${id} id=${id} />`;
-  if (!inline) return html`<${Layer} kind="drawer" cls="detail" title=${heading} label=${title} tools=${tools} onClose=${close}>${body}</${Layer}>`;
-  return html`<aside class="rq-aside detail card" aria-label=${title}>
-    <header class="layer-h"><h2 class="layer-t">${heading}</h2>${tools}
-      <${Btn} kind="ghost" icon="x" aria-label="关闭详情" onClick=${close} /></header>
-    <div class="layer-b" key=${id}>${body}</div></aside>`;
+  return html`<${Layer} kind="drawer" modal=${phone} cls="detail" title=${heading} label=${title} tools=${tools} onClose=${close}>
+    <${RecordDetail} key=${id} id=${id} /></${Layer}>`;
 }
 
 function RecordDetail({id}) {
@@ -434,12 +422,13 @@ function DetailBody({d}) {
       </div>
     </div>
     <div class="split timings">${[["TTFT", Fmt.ms(r.ttft_ms)], ["总耗时", Fmt.ms(r.duration_ms)],
-      ["Token 输入 → 输出", Fmt.n(r.input_tokens) + " → " + Fmt.n(r.output_tokens)], ["参考费用", Fmt.usd(r.cost_usd)]]
+      ["Token 输入 → 输出", Fmt.isNum(r.input_tokens) || Fmt.isNum(r.output_tokens) ?
+        Fmt.n(r.input_tokens) + " → " + Fmt.n(r.output_tokens) : Fmt.NONE], ["参考费用", Fmt.usd(r.cost_usd)]]
       .map(([label, v]) => html`<div><div class="small muted">${label}</div><b class="num">${v}</b></div>`)}</div>
     <div class="stack-s small num">
-      <div class="row muted"><span class="grow">0</span>${Fmt.ms(r.duration_ms)}</div>
-      <span class=${cx("timeline", e && "failed")}><i style=${{width: Fmt.pct(part, 1)}} /></span>
-      <div>总耗时 ${Fmt.ms(r.duration_ms)} · ${ttft ? "首字 " + Fmt.ms(r.ttft_ms) : "无 TTFT 记录"}</div>
+      <span class=${cx("timeline", e && "failed")} role="img" aria-label=${ttft ? "首字占总耗时 " + Fmt.pct(part, 0) : "无 TTFT 记录"}>
+        <i style=${{width: Fmt.pct(part, 1)}} /></span>
+      <div class="row muted"><span class="grow">${ttft ? "首字 " + Fmt.ms(r.ttft_ms) : "无 TTFT 记录"}</span>${Fmt.ms(r.duration_ms)}</div>
     </div>
     ${(d.detail || e) && html`<${ErrorDetail} d=${d.detail || {}} e=${e} r=${r} />`}
     <h3>标识与元数据</h3>
@@ -454,9 +443,7 @@ function DetailBody({d}) {
       ["重试 / 换号", r.retries + " / " + r.switches],
       ["Token", "输入 " + Fmt.exact(r.input_tokens) + "（缓存 " + Fmt.exact(r.cached_tokens) + "）· 输出 " + Fmt.exact(r.output_tokens) +
         "（推理 " + Fmt.exact(r.reasoning_tokens) + "）"],
-      ["参考费用", Fmt.usd(r.cost_usd)],
-      ["耗时 / 首字", Fmt.ms(r.duration_ms) + " / " + Fmt.ms(r.ttft_ms)],
-      ["输出速度", Fmt.isNum(r.tps) ? Fmt.n(r.tps) + " tok/s" : null],
+      ["输出速度", Fmt.isNum(r.tps) ? Fmt.tps(r.tps) : null],
       ["会话", r.thread_id && html`<button type="button" class="link mono" onClick=${() => dispatch({type: "text", field: "thread",
         value: r.thread_id})}>${r.thread_id}</button>`],
       ["轮次", r.turn_id],

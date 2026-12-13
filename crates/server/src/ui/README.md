@@ -17,8 +17,8 @@ js/vendor/preact-htm.js    Preact 10.26.9 + preact/hooks + HTM 3.1.1 (official U
 js/core.js                 Store, Fmt, observables, Api, Meta, toasts / ask(), Router, Scope, refresh, hooks
 js/charts.js               Charts.timeSeries (SVG; hover, click, brush, keyboard)
 js/ui.js                   shared components (Btn, Seg, Tabs, Chip, Meter, Table, Layer, KV, TrendChart …)
-js/views/overview.js       概览 + the scope bar and filter chips shared with 请求
-js/views/requests.js       请求 (search, problem tabs, chips reducer, record list, detail)
+js/views/overview.js       概览 (KPIs, trend, pressed subscriptions, group table) + filter chips shared with 请求
+js/views/requests.js       请求 (search, 筛选 / 请求条件, problem tabs, chips reducer, record list, detail drawer)
 js/views/accounts.js       订阅与用户 (quota slots, cycle history, pool shares)
 js/views/settings.js       设置 (schema-driven fields) + 运行状态 (#runtime)
 js/main.js                 login, shell, URL fixups, render
@@ -43,9 +43,17 @@ the same document from disk. A new file must be added there. All scripts share o
 - **Writes** send JSON (the server's CSRF check needs `Content-Type: application/json`, DELETE included) and
   config and key edits send `If-Match` with the config version. Settings review uses the server diff from
   `POST /admin/v1/config/validate`. Subscriptions read the current window from `GET /usage/v1/quota`.
-- The six views share one shell. Request details open in a full-screen dialog below 768 px, a drawer
-  up to 1279 px, and a sticky panel at 1280 px and above. Container queries adapt list columns. Phone
-  layouts reuse the same rows. Settings use a directory on phones and a section rail on larger screens.
+- The six views share one shell. Request details open in a right-hand drawer that overlays the list
+  and never narrows it; from 768 px it is not modal, so another row switches the record, and Esc returns
+  focus to that row. Below 768 px it is a full-screen dialog. Container queries adapt list columns.
+  Phone layouts reuse the same rows. Settings use a directory on phones and a section rail on larger screens.
+- **Little text on screen**: show the value people scan for. Definitions, thresholds, defaults, raw
+  config keys and file paths go in an `Info` (ⓘ) popover, which never moves the layout. Numbers use
+  `Fmt.n` (decimal K / M / B, never 万 / 亿) with exact values in `title` / `data-exact`; speeds use
+  `Fmt.tps`. Neighbouring controls get distinct names (筛选 for entities, 请求条件 for request flags).
+- **Failure colours** ignore small samples: a failure rate is red at ≥ 20 requests and ≥ 10 %; a change
+  is red / green when both periods have ≥ 20 requests and it moves ≥ 2 percentage points.
+- **No jumps**: another 概览 grouping refreshes only the table and keeps the scroll position.
 
 ## Develop and test
 

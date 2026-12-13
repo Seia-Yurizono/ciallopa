@@ -28,9 +28,8 @@ const Charts = (() => {
     return {max: Math.ceil(max / step - 1e-9) * step, step};
   }
 
-  function tickFormat(max) {
-    return v => (max < 10000 ? Fmt.exact(Math.round(v * 100) / 100) : Fmt.n(v));
-  }
+  // Axis ticks use the same decimal K / M / B as the rest of the page.
+  const tickFormat = () => Fmt.n;
 
   // Bar path: square at the baseline, 4px rounded data end (top), r clamped to the bar size.
   function barPath(x, y, w, hgt, rounded) {

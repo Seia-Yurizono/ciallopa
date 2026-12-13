@@ -60,7 +60,16 @@
 .used { background: var(--fg); }
 .cycle .kv { padding: 8px 16px; }
 .axis { display: flex; justify-content: space-between; margin: 4px 134px 0 152px; }
-.pool-legend { padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.pool-legend { gap: 4px 6px; }
+.table-tools.row { flex-wrap: wrap; gap: 8px 16px; }
+.table-tools .search { flex: 1 1 220px; }
+/* 24h usage columns are set apart from the cycle share columns. */
+.users .day-first { box-shadow: inset 1px 0 var(--line); }
+.users .summary .row { align-items: baseline; }
+.setting .ro { display: inline-flex; align-items: center; min-height: var(--h-ctl); }
+.layer-info .kv { margin-top: 4px; }
+.maint { gap: 2px; padding-left: 8px; border-left: 1px solid var(--line-2); }
+.summary .info-tip { top: 0; }
 .users .tbl { table-layout: fixed; }
 .users .tbl td { height: 46px; }
 .key-name { width: 23%; }
@@ -83,6 +92,7 @@
     padding-inline: 12px;
   }
   .users :is(.key-points, .key-fail) { display: none; }
+  .users .key-total { box-shadow: inset 1px 0 var(--line); }
 }
 @media (max-width: 767px) {
   .summary { flex-direction: column; align-items: stretch; gap: 12px; padding: 16px; }
@@ -118,8 +128,8 @@
   .users .tbl .key-total { text-align: left; }
   .key-cap { grid-column: 2/-1; }
   .key-total::before { content: "24h 请求 "; color: var(--fg-2); }
-  .key-cap::before { content: "超额拦截 "; color: var(--fg-2); }
-  .pool-legend .grow { flex-basis: 100%; }
+  .key-cap::before { content: "24h 拦截 "; color: var(--fg-2); }
+  .table-tools.row > .grow { display: none; }
   .action-menu { width: 100%; }
 }
 
@@ -137,8 +147,8 @@
 .fields { container-type: inline-size; }
 .setting {
   display: grid; align-items: start; gap: 12px 20px;
-  grid-template-columns: minmax(0, 1.2fr) minmax(160px, 1fr) minmax(100px, .5fr);
-  padding: 16px 20px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 1fr);
+  padding: 14px 20px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere;
 }
 .setting:first-child { border-radius: 12px 12px 0 0; }
 .setting:last-child { border-bottom: 0; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }
@@ -155,9 +165,9 @@
 }
 .setting .mono { font-size: 12px; }
 .setting .switch { min-height: var(--h-ctl); }
-.choice-row .setting-l { grid-column: 1/3; }
-.choice-row .setting-c { grid-column: 1/3; grid-row: 2; }
-.choice-row .defaults { grid-area: 1/3; }
+.setting-l { gap: 4px 8px; min-height: var(--h-ctl); }
+.setting-l .tag { font-size: 11px; }
+.choice-row .setting-l, .choice-row .setting-c { grid-column: 1/-1; }
 .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 8px; }
 .choices button {
   display: flex; gap: 8px; text-align: left; border: 1px solid var(--line-2);
@@ -193,9 +203,7 @@
 .counters { grid-template-columns: repeat(5, minmax(0,1fr)); }
 .counters b { font-size: 18px; }
 @container (max-width: 680px) {
-  .setting { grid-template-columns: minmax(0, 1fr) minmax(120px, .65fr); padding: 16px; }
-  .setting .defaults { grid-area: auto; grid-column: 1/-1; }
-  .choice-row .setting-c { grid-column: 1/-1; }
+  .setting { grid-template-columns: minmax(0, 1fr) minmax(120px, .8fr); padding: 14px 16px; }
 }
 @media (max-width: 1023px) {
   .rt-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
@@ -209,7 +217,6 @@
   .sec-list button:last-child { border: 0; }
   .sec-list .icon { color: var(--fg-3); }
   .setting, .change, .choices { display: flex; flex-direction: column; align-items: stretch; }
-  .settings .toolbar .mono { order: 3; flex-basis: 100%; }
   .settings .toolbar .btn { margin-left: auto; }
   .savebar { font-size: 13px; padding: 8px 10px; gap: 4px; bottom: calc(var(--bottom) + 6px); }
   .savebar .btn { padding-inline: 8px; }

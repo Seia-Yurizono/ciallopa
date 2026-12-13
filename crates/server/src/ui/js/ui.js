@@ -151,9 +151,10 @@ addEventListener("keydown", e => {
 
 // Keep an inert portal for the exit animation. Close the native dialog and return focus
 // synchronously, even when the owner unmounts directly (route changes, Save, Escape).
-function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown}) {
+// `modal: false` keeps the page behind a drawer usable (request rows switch the detail).
+function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown, modal: wanted}) {
   const phone = useMedia("(max-width: 767px)");
-  const modal = kind !== "info" && (kind !== "popup" || phone);
+  const modal = wanted ?? (kind !== "info" && (kind !== "popup" || phone));
   const host = useMemo(() => document.createElement("div"), [modal]);
   const close = useRef(onClose), outside = useRef(onOutside);
   close.current = onClose;
@@ -198,6 +199,8 @@ function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", chi
     if (modal) {
       node.showModal();
       document.body.classList.add("has-layer");
+    } else if (!anchor) {
+      node.show();
     } else {
       node.show();
       position();

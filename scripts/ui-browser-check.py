@@ -8,7 +8,7 @@ Each check drives the admin pages the way a user does in Chromium and states its
 independently of the page code (from the demo's fixed data or from the API): login, no console /
 page / CSP errors, old paths redirect, names containing markup stay text, the overview drills into
 requests with exact filters (user `dev` lists no `dev-test` rows), a `?range=24h` link survives a
-remembered 7-day range and a reload, request search / problem tabs / filter chips / more filters /
+remembered 7-day range and a reload, request search / problem tabs / filter chips / request conditions /
 detail, the 请求内容 failure class and an overview total that matches the list it opens, a failed
 distribution refresh shows no stale chart, subscription and user maintenance, reset-card
 refresh and consume results, settings `@modified`, save, the leave guard (links and Back) and restart-only
@@ -277,11 +277,12 @@ async def check_overview_drilldown(run, fault=None):
     run.step("KPIs")
     for label in ["请求量", "失败率", "TTFT p50", "耗时 p50", "Token", "参考费用"]:
         await page.locator(".kpi").filter(has=page.get_by_text(label, exact=True)).first.wait_for()
-    await page.get_by_role("link", name=re.compile("^可用容量")).wait_for()
+    await page.get_by_text("可用订阅", exact=True).wait_for()
     await page.get_by_text("性能明细", exact=True).wait_for()
     want = api(run.base, "/usage/v1/summary?group=&from=0&to=%d&exclude_prewarm=1" % (time.time() * 1000 + 6e4))
     run.check(want["summary"]["total"]["count"] > 0, "the demo has no requests")
     run.step("failure classes")
+    await page.get_by_role("button", name="失败率说明与失败分类", exact=True).click()
     classes = page.get_by_role("region", name="失败分类", exact=True)
     request = classes.get_by_role("button", name=re.compile("^请求内容"))
     await request.wait_for()
@@ -356,7 +357,7 @@ async def check_request_search(run, fault=None):
         await rows.first.click()
     run.check((await detail.value).ok, "request detail was not fetched")
     await page.get_by_text(re.compile("^响应体")).first.click()
-    await page.get_by_role("button", name="关闭详情").click()
+    await page.get_by_role("dialog").get_by_role("button", name="关闭", exact=True).click()
     run.step("search a user")
     await box.fill("dev-t")
     async with page.expect_response(lambda r: is_list_reply(r, key="dev-test", exact_key="1")) as reply:
@@ -372,10 +373,10 @@ async def check_request_search(run, fault=None):
     rid = await (await record_rows(page)).nth(3).get_attribute("data-key")
     await box.fill(rid)
     await box.press("Enter")
-    aside = page.get_by_role("complementary", name="请求 " + rid, exact=True)
+    aside = page.get_by_role("dialog", name="请求 " + rid, exact=True)
     await aside.get_by_text("HTTP 状态").wait_for()
     run.check(query(page).get("id") == rid, f"the record id is not in the URL: {page.url}")
-    await aside.get_by_role("button", name="关闭详情").click()
+    await aside.get_by_role("button", name="关闭", exact=True).click()
     await aside.wait_for(state="detached")
     run.step("problem tabs and causes")
     tabs = page.get_by_role("tablist", name="问题分组", exact=True)
@@ -388,13 +389,13 @@ async def check_request_search(run, fault=None):
     await tabs.get_by_role("tab", name=re.compile("^全部")).click()
     await page.wait_for_function("() => !new URLSearchParams(location.search).has('problem')")
     run.check("cause" not in query(page), f"switching to 全部 kept the cause: {page.url}")
-    run.step("more filters")
+    run.step("request conditions")
     async with page.expect_response(lambda r: is_list_reply(r, tier="flex")) as reply:
-        await results(page).get_by_role("button", name="更多筛选", exact=True).click()
+        await results(page).get_by_role("button", name="请求条件", exact=True).click()
         await page.get_by_role("radio", name="Flex").click()
     flex = (await (await reply.value).json())
     await rows_of(page, flex["records"])
-    more = page.get_by_role("dialog", name="更多筛选", exact=True)
+    more = page.get_by_role("dialog", name="请求条件", exact=True)
     async with page.expect_response(lambda r: is_list_reply(r, tier="flex", retried="1", source="upstream")) as reply:
         await more.locator("label.switch", has_text="重试或换号").click()  # the input itself takes no pointer
         await more.get_by_role("checkbox", name="上游").click()

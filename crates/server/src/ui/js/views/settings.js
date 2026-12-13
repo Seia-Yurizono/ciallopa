@@ -134,9 +134,13 @@ function Settings({route}) {
   return html`<div class="page settings">
     ${(!phone || !route.hash) && html`<div class="toolbar">
       <${Tag} tone=${write ? "ok" : "warn"}>${write ? "可编辑" : "只读"}</${Tag}>
-      <span class="mono muted trunc grow">${c.path}</span><span class="small muted">版本 ${c.version}</span>
+      <${Info} title=${write ? "配置文件" : "开启写入"} label=${write ? "配置文件路径与版本" : "只读说明与开启写入方法"}>
+        ${!write && html`<p>管理页不能写入配置。在配置文件中加入下面的设置，然后重新加载配置文件：</p>
+          <pre class="code">${"[ui]\nallow_config_write = true"}</pre>`}
+        <${KV} rows=${[["文件", c.path ? html`<code>${c.path}</code>` : "没有配置文件"], ["版本", html`<code>${c.version}</code>`]]} />
+      </${Info}>
+      <span class="grow" />
       <${Reload} disabled=${!!dirty} onReloaded=${cfg.reload} /></div>`}
-    ${!write && html`<div class="banner warn">管理页只读 · allow_config_write 已关闭，或没有配置文件。</div>`}
     ${c.file_error && html`<div class="banner err">配置文件有错误，显示运行中的值。${c.file_error.message}</div>`}
     ${c.pending_restart?.length > 0 && html`<div class="banner warn">以下修改需重启后生效：
       ${c.pending_restart.map(ch => html`<code>${ch.key}</code> `)}</div>`}
@@ -144,7 +148,8 @@ function Settings({route}) {
     <div class="settings-body">
       ${(!phone || !route.hash || searching) && html`<nav class="sec-nav stack" aria-label="设置分区">
         <${FilterInput} label="搜索设置" value=${query} onChange=${setQuery} />
-        <div class="toolbar"><button class=${cx("pill", onlyModified && "on")} onClick=${() => setQuery(onlyModified ? "" : "@modified")}>只看已修改</button>
+        <div class="toolbar"><button class=${cx("pill", onlyModified && "on")} aria-pressed=${String(onlyModified)}
+          title="只看与默认值不同的设置" onClick=${() => setQuery(onlyModified ? "" : "@modified")}>非默认值</button>
           ${dirty > 0 && html`<button class=${cx("pill", onlyUnsaved && "on")} onClick=${() => setQuery(onlyUnsaved ? "" : "@unsaved")}>未保存 ${dirty}</button>`}</div>
         ${(!phone || index) && [[0, 4, "转发"], [4, 7, "数据与订阅"], [7, 8, "系统"]].map(([start, end, title]) =>
           html`<div><div class="small muted group-label">${title}</div><div class="sec-list">
@@ -158,7 +163,7 @@ function Settings({route}) {
       ${!index && html`<div class="page" key=${sec}>
         ${!searching && html`<div>
           <${Btn} cls="phone-only" kind="ghost" icon="back" onClick=${() => jump("")}>设置</${Btn}>
-          <h2>${label}</h2><p class="muted">${intro}</p></div>`}
+          <h2 class="row">${label}<${Info} title=${label} text=${intro} /></h2></div>`}
         ${!shown.length ? html`<${Empty} title="没有匹配的设置" />` : html`
           ${!searching && sec === "routing" ? ["订阅选择", "会话亲和"].map((title, i) => html`<div class="stack">
             <h3>${title}</h3><section class="card flush fields">
@@ -218,25 +223,27 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   const sub = f.key.startsWith("routing.session_affinity_") || f.key === "proxy_url" ||
     (f.section === "images" && f.key !== "images.enabled");
   const choice = f.kind === "enum" && editable;
-  const help = f.help || "";
-  const brief = help.length > 55 ? help.split(/[；。：]/)[0] : help;
+  const lo = Fmt.isNum(f.min) && !(f.zero_off && f.min === 0) ? f.min : null, hi = Fmt.isNum(f.max) ? f.max : null;
+  const bound = lo !== null && hi !== null ? lo + "–" + hi : lo !== null ? "≥ " + lo : hi !== null ? "≤ " + hi : "";
+  const range = bound && bound + (unit ? " " + unit : "");
+  const limits = [f.zero_off && "0 = 关闭", range].filter(Boolean).join(" · ");
   return html`<div class=${cx("setting", raw !== null && "changed", sub && "child", choice && "choice-row")} data-key=${f.key}>
-    <div class="setting-l stack-s">
-      <div class="row wrap"><label class="strong" for=${id}>${f.desc}</label>
-        ${brief !== help && html`<${Info} text=${help} />`}
-        ${f.effect !== "hot" && html`<${Tag} tone=${tone}>${eff}</${Tag}>`}
-        ${raw !== null && html`<span class="small unsaved">未保存</span>`}
-      </div>
-      <p class="field-h">${brief}${f.zero_off && !brief.includes("0 =") ? "（0 = 关闭 / 不限）" : ""}
-        ${(Fmt.isNum(f.min) || Fmt.isNum(f.max)) && " · 范围 " + (f.min ?? "…") + "–" + (f.max ?? "…") + (unit || "")}</p>
-      <span class="mono muted">${f.key}</span>
+    <div class="setting-l row wrap">
+      <label class="strong" for=${id}>${f.desc}</label>
+      <${Info} title=${f.desc} label=${f.desc + " 的说明"}>
+        ${f.help && html`<p>${f.help}</p>`}
+        <${KV} rows=${[f.kind !== "keys" && ["默认", displayValue(def)], range && ["范围", range], ["配置键", html`<code>${f.key}</code>`]]} />
+      </${Info}>
+      ${f.effect !== "hot" && html`<${Tag} tone=${tone}>${eff}</${Tag}>`}
+      ${raw !== null && html`<span class="small unsaved">未保存</span>`}
     </div>
     <div class="setting-c stack-s">${control}
-      ${state.error && html`<span class="field-e" role="alert">${state.error}</span>`}
+      ${state.error ? html`<span class="field-e" role="alert">${state.error}</span>` : limits && editable && f.kind !== "bool" &&
+        html`<span class="field-h">${limits}</span>`}
       ${f.kind !== "keys" && !same(running, state.value) && raw === null && html`<span class="field-h t-warn">运行中 · ${displayValue(running)}</span>`}
+      ${editable && f.kind !== "keys" && !isDefault && html`<span class="field-h">默认 ${displayValue(def)} · <button type="button"
+        class="link" onClick=${() => onChange(def)}>恢复默认</button></span>`}
     </div>
-    ${f.kind !== "keys" && html`<div class="small muted wrap-any defaults">默认 ${displayValue(def)}
-      ${editable && !isDefault && html` <button type="button" class="link" onClick=${() => onChange(def)}>恢复默认</button>`}</div>`}
   </div>`;
 }
 
@@ -287,15 +294,16 @@ function Runtime() {
   };
   return html`<section class="page" id="runtime" aria-label="运行状态">
     <div class="row"><h2 class="grow card-t">运行状态</h2>
-      ${r && html`<${Tag} tone=${r.draining ? "warn" : "ok"}>${r.draining ? "排空中" : "运行中"}</${Tag}>`}
-      <span class="small muted">每 5 秒采样</span></div>
+      ${r && html`<${Tag} tone=${r.draining ? "warn" : "ok"}>${r.draining ? "排空中" : "运行中"}</${Tag}>`}</div>
     ${rt.error && html`<${Failed} error=${rt.error} onRetry=${rt.reload} />`}
-    ${r && html`<div class="rt-grid">
-      ${tile("进程 RSS", r.rss_bytes, null, Fmt.bytes)}
-      ${tile("请求体缓冲", r.buffered_bytes, r.buffered_limit, Fmt.bytes)}
-      ${tile("WebSocket 连接", r.ws_connections, r.ws_limit)}
-      ${tile("并发", r.inflight, r.limit)}
-    </div>`}
+    ${r && html`<section class="stack-s" aria-label="实时指标">
+      <div class="row small muted"><span class="grow">实时</span><span class="row"><i class="dot ok" />每 5 秒采样</span></div>
+      <div class="rt-grid">
+        ${tile("进程 RSS", r.rss_bytes, null, Fmt.bytes)}
+        ${tile("请求体缓冲", r.buffered_bytes, r.buffered_limit, Fmt.bytes)}
+        ${tile("WebSocket 连接", r.ws_connections, r.ws_limit)}
+        ${tile("并发", r.inflight, r.limit)}
+      </div></section>`}
     <${Card} title="用量记录">
       ${usage.error ? html`<${Failed} error=${usage.error} onRetry=${usage.reload} />` : recorder ?
         html`<div class="counters">${[["已接收", "accepted"], ["已写入", "written"], ["丢弃", "dropped"], ["写入失败", "write_errors"], ["已清理", "purged"]]

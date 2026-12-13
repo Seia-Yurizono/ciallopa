@@ -795,6 +795,7 @@ body.has-layer { overflow: hidden; }
 @keyframes dim-out { to { opacity: 0; } }
 .layer-drawer {
   --enter: translateX(100%);
+  inset: 0 0 0 auto;
   width: min(var(--drawer-w), 100%);
   max-width: 100%;
   height: 100dvh;
