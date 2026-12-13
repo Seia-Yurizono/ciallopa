@@ -16,7 +16,8 @@ const PAGES = new Set(['/ui', '/ui/requests', '/ui/accounts', '/ui/keys', '/ui/s
 const PROXIED = /^\/(usage|admin)\/|^\/(favicon\.ico|healthz)$/;
 
 function assemble() {
-  const files = [...fs.readFileSync(path.join(SRC, 'ui.rs'), 'utf8').matchAll(/include_str!\("(ui\/[^"]+)"\)/g)].map(m => m[1]);
+  const manifest = fs.readFileSync(path.join(SRC, 'ui.rs'), 'utf8').split('#[cfg(test)]', 1)[0];
+  const files = [...manifest.matchAll(/include_str!\("(ui\/[^"]+)"\)/g)].map(m => m[1]);
   const read = rel => fs.readFileSync(path.join(SRC, rel), 'utf8');
   const of = ext => files.filter(f => f.endsWith(ext)).map(read).join('');
   const css = of('.css'), js = of('.js');
@@ -64,7 +65,9 @@ function proxy(req, res) {
   req.pipe(up);
 }
 
-http.createServer((req, res) => {
+if (process.argv[2] === '--print') {
+  process.stdout.write(assemble());
+} else http.createServer((req, res) => {
   const p = new URL(req.url, 'http://x').pathname.replace(/\/+$/, '') || '/';
   if (p === '/') {
     res.writeHead(307, {location: '/ui'});

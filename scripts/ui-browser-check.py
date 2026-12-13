@@ -605,7 +605,88 @@ OUTSIDE_VIEWPORT = """() => { const w = document.documentElement.clientWidth, ou
 TOO_WIDE = "document.addEventListener('DOMContentLoaded', () => document.getElementById('root').style.setProperty('min-width', '1400px'));"
 
 
+async def check_bucket_bounds(run, fault=None):
+    """A partial first/last bucket never expands a fixed window, even on the detail page."""
+    page = await run.open()
+    hour = 3600000
+    base = int(time.time() * 1000) // hour * hour - 4 * hour
+    start, end = base + 123456, base + 3 * hour - 123456
+    await login(run, f"/ui?from={start}&to={end}")
+    for name, key, bounds in [("趋势：请求", "ArrowRight", (start, base + hour - 1)),
+                              ("范围内全部请求分布", "ArrowLeft", (base + 2 * hour, end))]:
+        run.step(name)
+        if key == "ArrowLeft":
+            await page.goto(run.base + f"/ui/requests?from={start}&to={end}")
+        chart = page.get_by_role("img", name=name)
+        await chart.locator("svg .mark-bar").first.wait_for()
+        await chart.press(key)
+        await chart.press("Enter")
+        await settled(page)
+        q = query(page)
+        run.check(urlsplit(page.url).path == "/ui/requests" and (int(q["from"]), int(q["to"])) == bounds,
+                  f"bucket outside window: {q}, want {bounds}")
+    await run.assert_clean()
+
+
+async def check_cap_window(run, fault=None):
+    page = await run.open(init_script=REMEMBER_7D)
+    await login(run, "/ui/accounts?tab=keys")
+    dev = page.get_by_role("table", name="用户份额").locator('[data-key="dev"]')
+    await dev.get_by_role("link", name="3", exact=True).click()
+    await record_rows(page)
+    q = query(page)
+    run.check(all(q.get(k) == v for k, v in dict(range="24h", key="dev", exact_key="1", exclude_prewarm="1",
+                                                  error="key_account_cap").items()), f"wrong cap scope: {q}")
+    run.check(await (await record_rows(page)).count() == 3, "cap count does not reconcile")
+    await run.assert_clean()
+
+
+async def check_readonly(run, fault=None):
+    page = await run.open()
+    accounts = api(run.base, "/admin/v1/accounts")
+    await page.route("**/admin/v1/accounts", answering(dict(accounts, write_enabled=False)))
+    await login(run, "/ui/accounts")
+    await page.get_by_role("article", name="订阅 alice", exact=True).click()
+    for name in ["快到期时自动使用", "自动刷新额度"]:
+        switch = page.get_by_role("switch", name=name, exact=True).first
+        await switch.wait_for(state="attached")
+        run.check(await switch.is_disabled(), f"{name} enabled in read-only mode")
+    await run.assert_clean()
+
+
+async def check_refresh_snapshot(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/accounts")
+    button = page.get_by_role("button", name="刷新重置卡", exact=True)
+    await button.wait_for()
+    snapshot = api(run.base, "/usage/v1/reset-credits")
+    next(a for a in snapshot["accounts"] if a["account"] == "alice")["reset_credits"]["available_count"] = 17
+    await page.route("**/reset-credits/refresh", answering(snapshot))
+    extra = []
+    page.on("request", lambda r: extra.append(r.url) if r.url.endswith("/reset-credits") else None)
+    await button.click()
+    await page.get_by_text("重置卡已刷新", exact=True).wait_for()
+    await settled(page)
+    run.check(not extra, f"redundant GET after refresh: {extra}")
+    await page.get_by_role("article", name="订阅 alice").get_by_text(re.compile(r"^17(?: 张)?$")).wait_for()
+    await run.assert_clean()
+
+
+async def check_dev_document(run, fault=None):
+    script = Path(__file__).with_name("ui-dev.cjs").resolve()
+    doc = subprocess.check_output(["node", str(script), "--print"])
+    vendor = (script.parents[1] / "crates/server/src/ui/js/vendor/preact-htm.js").read_bytes()
+    run.check(doc.count(vendor) == 1, f"dev document contains {doc.count(vendor)} vendor bundles")
+    with urllib.request.urlopen(run.base + "/ui") as r:
+        run.check(doc == r.read(), "dev and embedded documents differ")
+
+
 CHECKS = {
+    "bucket-bounds": (check_bucket_bounds, []),
+    "cap-window": (check_cap_window, []),
+    "readonly": (check_readonly, []),
+    "refresh-snapshot": (check_refresh_snapshot, []),
+    "dev-document": (check_dev_document, []),
     "login": (check_login, ["api-401"]),
     "clean-and-redirects": (check_clean_and_redirects, ["inline-style"]),
     "names-as-text": (check_names_as_text, ["names-as-html", "uncaught"]),
@@ -633,10 +714,11 @@ FAULT_FAILURES = {
 # ---- runner -------------------------------------------------------------------------------------
 
 
-def start_demo(binary, evidence):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+def start_demo(binary, evidence, port):
+    if not port:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
     log = open(evidence / "demo.log", "w")
     proc = subprocess.Popen([str(binary), f"127.0.0.1:{port}", str(evidence / "demo-data")],
                             stdout=subprocess.PIPE, stderr=log, text=True)
@@ -738,6 +820,7 @@ def main():
     ap.add_argument("--check", action="append", choices=list(CHECKS), help="run only this check (repeatable)")
     ap.add_argument("--self-test", action="store_true", help="also require each injected fault to fail its check")
     ap.add_argument("--evidence", type=Path, help="new directory for the demo log, screenshots and results.json")
+    ap.add_argument("--port", type=int, default=0, help="local demo port (default: choose a free port)")
     args = ap.parse_args()
     if not args.demo.is_file() or not os.access(args.demo, os.X_OK):
         ap.error(f"{args.demo} is not an executable; build it with cargo build --locked -p ciallopa --example ui_demo")
@@ -746,7 +829,7 @@ def main():
         evidence = args.evidence
     else:
         evidence = Path(tempfile.mkdtemp(prefix="ciallopa-ui-browser-"))
-    proc, base = start_demo(args.demo.resolve(), evidence)
+    proc, base = start_demo(args.demo.resolve(), evidence, args.port)
     try:
         code, results = asyncio.run(main_async(args, evidence, base))
     finally:

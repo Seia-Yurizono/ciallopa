@@ -300,7 +300,7 @@ function Distribution({f}) {
   const b = f.data.summary.buckets;
   const stale = f.key !== f.depKey;
   const t = f.data.summary.total;
-  const end = x => (x.end_ms || x.start_ms + 36e5) - 1;
+  const fix = (i, j) => Router.setQuery({...Scope.bounds(f.data, i, j), range: null, id: null});
   return html`<div class="dist-body">
     <div class="dist-sum muted small">${Fmt.time(f.data.w.from)} – ${Fmt.time(f.data.w.to)} · 请求 ${Fmt.exact(t.count)} · 失败
       ${Fmt.exact(t.failures)}（${Fmt.pct(t.failure_rate, 1)}）· 未完成 ${Fmt.exact(t.incomplete)}</div>
@@ -309,8 +309,7 @@ function Distribution({f}) {
       series=${[{id: "fail", label: "失败", color: "err", values: b.map(x => x.failures)},
         {id: "ok", label: "其他", color: "s1", values: b.map(x => x.count - x.failures)}]}
       hint="拖动固定时间段，点击只看该时段"
-      onBrush=${(i0, i1) => Router.setQuery({from: b[i0].start_ms, to: end(b[i1]), range: null, id: null})}
-      onClick=${i => Router.setQuery({from: b[i].start_ms, to: end(b[i]), range: null, id: null})} />
+      onBrush=${fix} onClick=${fix} />
   </div>`;
 }
 

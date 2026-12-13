@@ -337,7 +337,13 @@ const Scope = (() => {
   const pick = (field, value) => (field === "account" ? {account: value} : {[field]: value, ["exact_" + field]: value ? 1 : null});
   const clear = field => (field === "account" ? {account: null} : {[field]: null, ["exact_" + field]: null});
   const bucket = w => (w.to - w.from > 8 * 864e5 ? "day" : "hour");
-  return {RANGES, RANGE_LABEL, ENTITY, ENTITY_LABEL, read, setRange, span, filters, pick, clear, bucket};
+  // Buckets are aligned to the clock and end exclusively. URL bounds are inclusive.
+  function bounds(data, first, last = first) {
+    const b = data.summary.buckets, w = data.w;
+    const end = b[last].end_ms ?? b[last].start_ms + (bucket(w) === "day" ? 864e5 : 36e5);
+    return {from: Math.max(w.from, b[first].start_ms), to: Math.min(w.to, end - 1)};
+  }
+  return {bounds, RANGES, RANGE_LABEL, ENTITY, ENTITY_LABEL, read, setRange, span, filters, pick, clear, bucket};
 })();
 
 // ---------- data hooks ----------
@@ -387,7 +393,12 @@ function useFetch(loader, deps, opts) {
     const ac = run(true);
     return () => ac.abort();
   }, [refresh]);
-  return Object.assign({}, st, {reload: () => run(true), depKey});
+  // Installing a write response also supersedes an older in-flight read.
+  const replace = data => {
+    ++seq.current;
+    set({data, error: null, loading: false, key: depKey});
+  };
+  return Object.assign({}, st, {reload: () => run(true), replace, depKey});
 }
 
 // Re-render every `ms` (relative times, countdowns).

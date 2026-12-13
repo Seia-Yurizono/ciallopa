@@ -171,15 +171,14 @@ function Trend({data, loading, metric, setMetric, s}) {
   const b = data ? data.summary.buckets : [];
   const p = data && data.previous ? data.previous.buckets : [];
   const fmt = m.fmt || Fmt.exact;
-  const bucketMs = data && Scope.bucket(data.w) === "day" ? 864e5 : 36e5;
-  const fixRange = (i0, i1) => Router.setQuery({from: b[i0].start_ms, to: (b[i1].end_ms || b[i1].start_ms + bucketMs) - 1, range: null});
+  const fixRange = (i, j) => Router.setQuery({...Scope.bounds(data, i, j), range: null});
   return html`<${Card} title="趋势" cls="span-2" extra=${html`<${Seg} label="趋势指标" value=${metric} onChange=${setMetric}
       options=${METRICS.map(x => ({value: x.value, label: x.label}))} />`}>
     <${TrendChart} x=${b.map(x => x.start_ms)} series=${m.series(b)} kind=${m.kind}
       lines=${m.prev && p.length === b.length ? [m.prev(p)] : []} height=${220} yFormat=${m.fmt} loading=${loading}
       tipValue=${(sr, v) => (v === null || v === undefined ? Fmt.NONE : fmt(v))} label=${"趋势：" + m.label}
       hint="拖动选择时间段，点击查看该时段请求" onBrush=${fixRange}
-      onClick=${i => Router.go(rqHref({from: b[i].start_ms, to: (b[i].end_ms || b[i].start_ms + bucketMs) - 1}, Scope.filters(s)))} />
+      onClick=${i => Router.go(rqHref(Scope.bounds(data, i), Scope.filters(s)))} />
   </${Card}>`;
 }
 

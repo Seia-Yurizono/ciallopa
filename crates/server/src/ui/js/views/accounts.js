@@ -51,9 +51,8 @@ function Subscriptions() {
     reload();
   }, "重新扫描");
   const [refreshCards, busyCards] = useAction(async () => {
-    await Api.send("POST", "/usage/v1/reset-credits/refresh", {});
+    rc.replace(await Api.send("POST", "/usage/v1/reset-credits/refresh", {}));
     toast("重置卡已刷新");
-    rc.reload();
   }, "刷新重置卡");
   if (acc.error && !acc.data) return html`<${Failed} error=${acc.error} onRetry=${reload} />`;
   if (!acc.data) return html`<${Skeleton} rows=${6} />`;
@@ -147,9 +146,9 @@ function AccountCard({a, rc, meta, write, reload, onHistory, onEdit}) {
       <span>重置卡 ${available === null ? html`<span class="muted" title="点「刷新重置卡」获取">未获取</span>` :
         html`<b class="num">${available}</b> 张`}${credits && credits.nearest_expires_at ? " · 最近 " +
         Fmt.rel(Date.parse(credits.nearest_expires_at)) + "到期" : ""}${credits && credits.error ? html` · <span class="t-err">${credits.error}</span>` : ""}</span>
-      ${meta && meta.auto_available && html`<${Switch} label="快到期时自动使用" checked=${rc.auto} busy=${busy}
+      ${meta && meta.auto_available && html`<${Switch} label="快到期时自动使用" disabled=${!write} checked=${rc.auto} busy=${busy}
         onChange=${on => toggle("reset-credits/auto", on, "自动使用重置卡")} />
-        <${Switch} label="自动刷新额度" checked=${rc.quota_auto} busy=${busy} onChange=${on => toggle("quota-refresh/auto", on, "自动刷新额度")} />`}
+        <${Switch} label="自动刷新额度" disabled=${!write} checked=${rc.quota_auto} busy=${busy} onChange=${on => toggle("quota-refresh/auto", on, "自动刷新额度")} />`}
       ${rc.auto && rc.auto_next_ms && html`<span class="muted">下次自动使用 ${Fmt.rel(rc.auto_next_ms)}</span>`}
     </div>`}
     <footer class="acct-f">
@@ -310,7 +309,7 @@ function Users() {
     {key: "req", label: "24 小时请求", num: true, pri: 2, render: k => Fmt.exact(usage.get(k.label) ? usage.get(k.label).count : 0)},
     {key: "cap", label: "超额拦截", num: true, pri: 2, render: k => {
       const n = usage.get(k.label) ? usage.get(k.label).key_cap_count : 0;
-      return n ? html`<a class="link t-err" href=${"/ui/requests?" + new URLSearchParams({key: k.label, exact_key: "1", error: "key_account_cap"})}>${n}</a>` : "0";
+      return n ? html`<a class="link t-err" href=${"/ui/requests?" + new URLSearchParams({key: k.label, exact_key: "1", range: "24h", exclude_prewarm: "1", error: "key_account_cap"})}>${n}</a>` : "0";
     }},
     {key: "act", label: "操作", cls: "nowrap", render: k => html`<${Btn} size="sm" kind="ghost" onClick=${() => setOpen(open === k.label ? null : k.label)}
         aria-expanded=${open === k.label ? "true" : "false"}>各订阅</${Btn}>
