@@ -12,7 +12,11 @@ remembered 7-day range and a reload, request search / problem tabs / filter chip
 detail, the 请求内容 failure class and an overview total that matches the list it opens, a failed
 distribution refresh shows no stale chart, subscription and user maintenance, reset-card
 refresh and consume results, settings `@modified`, save, the leave guard (links and Back) and restart-only
-field names, runtime counters, and no sideways scrolling at 390 px and 1280 px.
+field names, runtime counters, no sideways scrolling at 390 px and 1280 px, two fuzzy-picked models
+whose link, reload and chip removals keep list / counts / distribution totals equal, no main-column
+shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
+switches rows and returns focus, an overview regrouping that keeps the scroll position, a 5h / 7d
+card that opens its subscription, and the read-only settings ⓘ that explains how to enable writing.
 
 `--self-test` also runs a check against a fault injected at a boundary the page does not control (an
 HTTP reply, a DOM API, a style) and requires that run to fail with the expected message, so a check
@@ -60,8 +64,11 @@ class Run:
         self.page_errors, self.server_errors, self.console_errors = [], [], []
         self.expect_5xx = None  # a path whose 5xx replies the check injects itself
 
-    async def open(self, viewport=(1280, 900), init_script=None):
-        self.ctx = await self.browser.new_context(
+    async def open(self, viewport=(1280, 900), init_script=None, scrollbars=False):
+        browser = self.browser
+        if scrollbars:  # headless Chromium hides scrollbars by default; this run gets classic ones
+            browser = self.own_browser = await self.browser.browser_type.launch(ignore_default_args=["--hide-scrollbars"])
+        self.ctx = await browser.new_context(
             viewport={"width": viewport[0], "height": viewport[1]}, locale="zh-CN", has_touch=viewport[0] < 600)
         for script in [CSP_WATCH] + ([init_script] if init_script else []):
             await self.ctx.add_init_script(script)
@@ -98,6 +105,8 @@ class Run:
             await self.page.unroute_all(behavior="ignoreErrors")
         if getattr(self, "ctx", None):
             await self.ctx.close()
+        if getattr(self, "own_browser", None):
+            await self.own_browser.close()
 
     async def assert_clean(self):
         csp = await self.page.evaluate("() => window.__csp || []")
@@ -128,7 +137,11 @@ def nav(page):
 
 
 def query(page):
-    return {k: v[0] for k, v in parse_qs(urlsplit(page.url).query).items()}
+    return {k: v[0] for k, v in query_all(page).items()}
+
+
+def query_all(page):
+    return parse_qs(urlsplit(page.url).query)
 
 
 def results(page):
@@ -318,6 +331,13 @@ async def check_overview_drilldown(run, fault=None):
     await record_rows(page)
     users = await column_texts(page, results(page).get_by_role("table", name="请求列表"), "用户")
     run.check(users and set(users) == {"dev"}, f"rows other than dev: {sorted(set(users) - {'dev'})}")
+    run.step("a 5h / 7d card opens its subscription")
+    await page.goto(run.base + "/ui?range=7d")
+    card = page.locator(".quota-acct").nth(1)
+    account = parse_qs(urlsplit(await card.get_attribute("href")).query)["account"][0]
+    await card.click()
+    await page.get_by_role("dialog", name=re.compile("^" + re.escape(account))).wait_for()
+    run.check(urlsplit(page.url).path == "/ui/accounts", f"the card opened {page.url}")
     await run.assert_clean()
 
 
@@ -798,6 +818,13 @@ async def check_readonly(run, fault=None):
         switch = page.get_by_role("switch", name=name, exact=True).first
         await switch.wait_for(state="attached")
         run.check(await switch.is_disabled(), f"{name} enabled in read-only mode")
+    run.step("settings: how to enable writing")
+    config = api(run.base, "/admin/v1/config")
+    await page.route("**/admin/v1/config", answering(dict(config, write_enabled=False)))
+    await page.keyboard.press("Escape")
+    await nav(page).get_by_role("link", name="设置").click()
+    await page.get_by_role("button", name="只读说明与开启写入方法", exact=True).click()
+    await page.get_by_role("dialog", name="开启写入", exact=True).get_by_text("allow_config_write = true").wait_for()
     await run.assert_clean()
 
 
@@ -816,6 +843,169 @@ async def check_refresh_snapshot(run, fault=None):
     await settled(page)
     run.check(not extra, f"redundant GET after refresh: {extra}")
     await page.get_by_role("article", name="订阅 alice").get_by_text("17", exact=True).wait_for()
+    await run.assert_clean()
+
+
+async def check_multi_model(run, fault=None):
+    """Two models picked from one fuzzy search filter exactly; the link, a reload and each chip removal
+    keep the list, the problem counts and the distribution on the same total."""
+    page = await run.open()
+    picked = ["gpt-5.6-sol", "gpt-5.6-terra"]
+
+    def want(models):  # from the API, one model at a time
+        one = lambda m: api(run.base, "/usage/v1/records?from=0&limit=1&exact_model=1&model=" + m)["total"]
+        return sum(map(one, models)) if models else api(run.base, "/usage/v1/records?from=0&limit=1")["total"]
+
+    def reply(path, models):
+        def match(r):
+            u = urlsplit(r.url)
+            q = parse_qs(u.query)
+            return (u.path == path and "before_id" not in q and sorted(q.get("model", [])) == sorted(models)
+                    and (q.get("exact_model") == ["1"]) == bool(models))
+        return page.expect_response(match)
+
+    async def totals(action, models):
+        async with reply("/usage/v1/records", models) as rec, reply("/usage/v1/records/counts", models) as cnt, \
+                reply("/usage/v1/summary", models) as sm:
+            await action()
+        t = (await (await sm.value).json())["summary"]["total"]
+        got = {"records": (await (await rec.value).json())["total"], "counts": (await (await cnt.value).json())["all"],
+               "summary": t["count"] + t["prewarm_count"]}
+        n = want(models)
+        run.check(set(got.values()) == {n}, f"{models}: totals {got}, the API counts {n}")
+        await results(page).get_by_text("共 %s 条" % format(n, ","), exact=True).wait_for()
+
+    async def pick():
+        await page.get_by_role("button", name="筛选", exact=True).click()
+        panel = page.get_by_role("dialog", name="筛选", exact=True)
+        await panel.get_by_role("searchbox", name="搜索筛选项").fill("5.6")
+        await panel.get_by_role("group", name="筛选维度").get_by_role("button").filter(has_text="模型").click()
+        for m in picked:
+            await panel.locator("label.scope-option").filter(has_text=m).click()
+        await panel.get_by_role("button", name="应用", exact=True).click()
+
+    await login(run, "/ui/requests?range=30d")
+    await record_rows(page)
+    run.step("pick two models")
+    await totals(pick, picked)
+    q = query_all(page)
+    run.check(sorted(q.get("model", [])) == picked and q.get("exact_model") == ["1"], f"filter URL {page.url}")
+    run.step("reload")
+    await totals(page.reload, picked)
+    run.check(sorted(query_all(page).get("model", [])) == picked, f"reload lost a model: {page.url}")
+    chips = results(page).get_by_role("group", name="筛选条件", exact=True)
+    for i, m in enumerate(picked):
+        run.step(f"remove the {m} chip")
+        left = picked[i + 1:]
+        await totals(chips.get_by_role("button", name="移除筛选 模型 " + m, exact=True).click, left)
+        q = query_all(page)
+        run.check(q.get("model", []) == left and (q.get("exact_model") == ["1"]) == bool(left), f"after removing {m}: {page.url}")
+    await run.assert_clean()
+
+
+async def check_no_shift(run, fault=None):
+    """With classic scrollbars, opening an ⓘ, the top-bar filter, a request drawer or a subscription
+    drawer never moves or resizes the main column."""
+    page = await run.open(viewport=(1280, 600), init_script=GUTTER_DROPPED if fault == "gutter-dropped" else None,
+                          scrollbars=True)
+    box = "() => { const r = document.querySelector('main').getBoundingClientRect(); return [r.left, r.width]; }"
+
+    async def steady(what, opener):
+        await opener.wait_for()
+        await page.wait_for_load_state("networkidle")
+        before = await page.evaluate(box)
+        await opener.click()
+        await page.locator("dialog[open]").first.wait_for()
+        await settled(page)
+        after = await page.evaluate(box)
+        run.check(after == before, f"opening {what} moved main from {before} to {after}")
+        await page.keyboard.press("Escape")
+        await page.locator("dialog[open]").first.wait_for(state="detached")
+
+    await login(run, "/ui")
+    await page.locator(".kpi").first.wait_for()
+    run.check(await page.evaluate("() => innerWidth - document.documentElement.clientWidth") > 0,
+              "no classic scrollbar gutter; the check would prove nothing")
+    run.step("ⓘ")
+    await steady("an ⓘ", page.get_by_role("button", name="失败率说明与失败分类", exact=True))
+    run.step("top-bar filter")
+    await steady("the filter", page.get_by_role("button", name="筛选", exact=True))
+    run.step("request drawer")
+    await page.goto(run.base + "/ui/requests?range=7d")
+    await steady("a request drawer", results(page).locator("table tbody tr[data-key]").first)
+    run.step("subscription drawer")
+    await page.goto(run.base + "/ui/accounts")
+    await steady("a subscription drawer", page.get_by_role("article", name="订阅 alice", exact=True))
+    await run.assert_clean()
+
+
+# Through CSSOM: without the stable gutter a modal layer's overflow: hidden takes the scrollbar away.
+GUTTER_DROPPED = ("document.addEventListener('DOMContentLoaded', () =>"
+                  " document.documentElement.style.setProperty('scrollbar-gutter', 'auto'));")
+
+
+async def check_desktop_drawer(run, fault=None):
+    """At 1280 and 1440 px the request drawer overlays the list, another row switches it, Esc returns
+    focus to the row, and a search focused after closing keeps its focus."""
+    page = await run.open()
+    await login(run, "/ui/requests?range=7d")
+    for width in [1280, 1440]:
+        await page.set_viewport_size({"width": width, "height": 900})
+        run.step(f"{width} px: open")
+        rows = await record_rows(page)
+        listing = page.locator(".rq-list")
+        before = await listing.evaluate("e => e.getBoundingClientRect().width")
+        first, second = [await rows.nth(i).get_attribute("data-key") for i in (0, 1)]
+        await rows.first.click()
+        drawer = page.get_by_role("dialog", name="请求 " + first, exact=True)
+        await drawer.get_by_text("HTTP 状态").wait_for()
+        after = await listing.evaluate("e => e.getBoundingClientRect().width")
+        run.check(after == before, f"the drawer narrowed the list from {before} to {after} px")
+        run.step(f"{width} px: switch rows")
+        await rows.nth(1).click()
+        drawer = page.get_by_role("dialog", name="请求 " + second, exact=True)
+        await drawer.get_by_text("HTTP 状态").wait_for()
+        run.check(query(page).get("id") == second, f"another row did not switch the record: {page.url}")
+        run.step(f"{width} px: Escape")
+        await page.keyboard.press("Escape")
+        await drawer.wait_for(state="detached")
+        await settled(page)
+        focused = await page.evaluate("() => document.activeElement?.getAttribute('data-key')")
+        run.check(focused == second, f"focus went to {focused!r}, not the row {second!r}")
+        run.step(f"{width} px: search after closing")
+        await (await record_rows(page)).first.click()
+        drawer = page.get_by_role("dialog", name="请求 " + first, exact=True)
+        await drawer.get_by_text("HTTP 状态").wait_for()
+        await drawer.get_by_role("button", name="关闭", exact=True).click()
+        await page.get_by_role("combobox", name="搜索请求", exact=True).focus()
+        await drawer.wait_for(state="detached")
+        await settled(page)
+        await settled(page)
+        label = await page.evaluate("() => document.activeElement?.getAttribute('aria-label')")
+        run.check(label == "搜索请求", f"closing took focus from the search to {label!r}")
+        await page.keyboard.press("Escape")
+    await run.assert_clean()
+
+
+async def check_group_scroll(run, fault=None):
+    """Switching the overview grouping at the bottom of the page keeps the reader where they were."""
+    page = await run.open(viewport=(1280, 700))
+    await login(run, "/ui?range=7d")
+    groups = page.get_by_role("radiogroup", name="分组", exact=True)
+    table = page.get_by_role("table", name="分组统计", exact=True)
+    await table.wait_for()
+    await page.evaluate("() => scrollTo(0, document.documentElement.scrollHeight)")
+    await settled(page)
+    y = await page.evaluate("() => scrollY")
+    run.check(y > 0, "the overview does not scroll; the check would prove nothing")
+    for name in ["用户", "订阅", "实例", "模型"]:
+        run.step(f"group by {name}")
+        await groups.get_by_role("radio", name=name, exact=True).click()
+        await table.locator("thead th").first.filter(has_text=name).wait_for()
+        await page.wait_for_function("() => !document.querySelector('.group-box[aria-busy]')")
+        await settled(page)
+        now = await page.evaluate("() => scrollY")
+        run.check(abs(now - y) <= 1, f"scrollY moved from {y} to {now}")
     await run.assert_clean()
 
 
@@ -846,6 +1036,10 @@ CHECKS = {
     "maintenance": (check_maintenance, []),
     "settings": (check_settings, []),
     "widths": (check_widths, ["too-wide"]),
+    "multi-model": (check_multi_model, []),
+    "no-shift": (check_no_shift, ["gutter-dropped"]),
+    "desktop-drawer": (check_desktop_drawer, []),
+    "group-scroll": (check_group_scroll, []),
 }
 FAULT_FAILURES = {
     "api-401": "demo key: main navigation never appeared after login",
@@ -856,6 +1050,7 @@ FAULT_FAILURES = {
     "range-dropped": "range=24h did not survive",
     "focus-lost": "close with Escape: focus went to",
     "too-wide": "px wide in a 390 px viewport",
+    "gutter-dropped": "subscription drawer: opening a subscription drawer moved main",
 }
 
 

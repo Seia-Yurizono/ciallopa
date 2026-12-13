@@ -226,7 +226,7 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   const lo = Fmt.isNum(f.min) && !(f.zero_off && f.min === 0) ? f.min : null, hi = Fmt.isNum(f.max) ? f.max : null;
   const bound = lo !== null && hi !== null ? lo + "–" + hi : lo !== null ? "≥ " + lo : hi !== null ? "≤ " + hi : "";
   const range = bound && bound + (unit ? " " + unit : "");
-  const limits = [f.zero_off && "0 = 关闭", range].filter(Boolean).join(" · ");
+  const limits = range;
   return html`<div class=${cx("setting", raw !== null && "changed", sub && "child", choice && "choice-row")} data-key=${f.key}>
     <div class="setting-l row wrap">
       <label class="strong" for=${id}>${f.desc}</label>

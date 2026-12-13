@@ -265,8 +265,9 @@ do not use production credentials or accounts. Stop only the process you created
 
 `scripts/ui-browser-check.py` starts `ui_demo` on loopback with a fresh data directory.
 It checks login, legacy redirects, CSP, names containing markup, overview drill-down,
-time ranges, request search and details, chart failures, subscriptions, user shares,
-settings and layout at phone and desktop widths.
+time ranges, request search and details, multi-model filters, chart failures, subscriptions,
+user shares, settings, and layout at phone and desktop widths (including overlay shifts under classic
+scrollbars and the scroll position when regrouping the overview).
 
 Install Chromium once with
 `uv run --no-project --with playwright==1.65.2 playwright install --only-shell chromium`.
