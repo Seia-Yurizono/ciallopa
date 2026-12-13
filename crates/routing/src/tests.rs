@@ -88,6 +88,198 @@ fn pick(r: &CpaRouter, req: &RouteRequest, a: &[Account]) -> String {
 }
 
 #[test]
+fn image_limit_blocks_only_images_and_preserves_support_evidence() {
+    let (r, _) = router(aff(RebindOn::Any, true));
+    let accounts = [acct("a"), acct("b")];
+    let [a, b] = accounts.each_ref().map(|a| &a.id);
+    let text = rq_s("m", "session");
+    let mut images = RouteRequest {
+        images: true,
+        ..text.clone()
+    };
+    assert_eq!(pick(&r, &text, &accounts), "a");
+    r.content_ok(a, "m");
+    let before = r.affinity_generation();
+    assert!(r.select(&images, &accounts).unwrap().from_binding);
+    let limit = Outcome::ImageRateLimited {
+        retry_after: Some(Duration::from_secs(90)),
+    };
+    r.report(&images, a, &limit);
+    assert_eq!(r.cooling_until(a), None);
+    assert_eq!(r.model_cooling_until(a, "m"), None);
+    assert!(r.model_cooldowns(a).is_empty());
+    assert!(r.quota_snapshot(a).is_none());
+    assert!(r.cycle_share_baselines().is_empty());
+    assert!(!r.clear_quota_cooldown(a));
+    assert_eq!(r.affinity_generation(), before);
+    r.report(&text, a, &Outcome::Success { quota: None });
+    assert!(r.usable_other(&text, b, &accounts));
+    assert!(!r.usable_other(&images, b, &accounts));
+    assert!(r.has_usable_supporter(&text, b, &accounts));
+    assert!(!r.has_usable_supporter(&images, b, &accounts));
+    let before = r.affinity_generation();
+    assert_eq!(pick(&r, &images, &accounts), "b");
+    r.report(&images, b, &Outcome::Success { quota: None });
+    assert_eq!(r.affinity_generation(), before);
+    assert_eq!(
+        r.select(&text, &accounts).unwrap(),
+        Selection {
+            account: a.clone(),
+            from_binding: true
+        }
+    );
+    mark(&r, b, 100.);
+    assert!(r.prefer_other(&text, b, &accounts));
+    assert!(!r.prefer_other(&images, b, &accounts));
+    images.exclude.push(a.clone());
+    assert!(r.has_eligible_supporter(&images, b, &accounts));
+    r.report(&images, b, &limit);
+    assert_eq!(
+        r.select(
+            &RouteRequest {
+                images: true,
+                ..rq("other")
+            },
+            &accounts
+        ),
+        Err(RouteError::AllCoolingDown {
+            retry_after: Duration::from_secs(90),
+            quota: true,
+            reason: ErrKind::UsageLimit,
+        })
+    );
+    assert!(r.clear_cooldown(a));
+    images.exclude.clear();
+    assert_eq!(pick(&r, &images, &accounts), "a");
+}
+
+#[test]
+fn image_failover_keeps_text_and_ws_affinity_read_only() {
+    for rebind in [RebindOn::Any, RebindOn::Quota] {
+        let (r, _) = router(aff(rebind, true));
+        let accounts = [acct("a"), acct("b")];
+        let request = |model| RouteRequest {
+            client_key_label: Some("key".into()),
+            ..rq_s(model, "session")
+        };
+        let handshake = request("");
+        let text = request("gpt-6.1-sol");
+        let images = RouteRequest {
+            images: true,
+            ..request("gpt-image-2")
+        };
+        assert_eq!(pick(&r, &handshake, &accounts), "a");
+        assert_eq!(pick(&r, &text, &accounts), "a");
+        let before = r.affinity_generation();
+        let first = pick(&r, &images, &accounts);
+        assert_eq!(first, "a");
+        r.report(
+            &images,
+            &first,
+            &Outcome::ImageRateLimited {
+                retry_after: Some(Duration::from_secs(90)),
+            },
+        );
+        let second = pick(&r, &images, &accounts);
+        assert_eq!(second, "b");
+        r.report(&images, &second, &Outcome::Success { quota: None });
+        assert_eq!(r.affinity_generation(), before, "{rebind:?}");
+        assert_eq!(pick(&r, &handshake, &accounts), "a", "{rebind:?}");
+        assert_eq!(pick(&r, &text, &accounts), "a", "{rebind:?}");
+    }
+}
+
+#[test]
+fn image_attempts_leave_the_unbound_ws_model_hint_alone() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let accounts = [acct("a"), acct_p("b", 5)];
+    let text = RouteRequest {
+        client_key_label: Some("key".into()),
+        ..rq("gpt-6.1-sol")
+    };
+    let images = RouteRequest {
+        images: true,
+        model: "gpt-image-2".into(),
+        ..text.clone()
+    };
+    let handshake = RouteRequest {
+        model: String::new(),
+        ..text.clone()
+    };
+    let unsupported = Outcome::ModelUnsupported { retry_after: None };
+    r.report(&text, &accounts[1].id, &unsupported);
+    assert_eq!(pick(&r, &images, &accounts), "b");
+    assert_eq!(pick(&r, &handshake, &accounts), "a");
+    r.report(&images, &accounts[1].id, &Outcome::Success { quota: None });
+    assert_eq!(pick(&r, &handshake, &accounts), "a");
+    r.report(&images, &accounts[0].id, &unsupported);
+    assert_eq!(pick(&r, &handshake, &accounts), "a");
+}
+
+#[test]
+fn only_newer_image_success_resets_image_backoff() {
+    let (r, clk) = router(RoutingConfig::default());
+    let accounts = [acct("a")];
+    let a = &accounts[0].id;
+    let images = RouteRequest {
+        images: true,
+        ..rq("m")
+    };
+    let limit = Outcome::ImageRateLimited { retry_after: None };
+    let success = Outcome::Success { quota: None };
+    for (secs, successful) in [(1, &rq("m")), (2, &images), (1, &images)] {
+        r.report(&images, a, &limit);
+        let stale = RouteRequest {
+            attempt_at: Some(t0()),
+            ..images.clone()
+        };
+        r.report(&stale, a, &success);
+        assert_eq!(
+            r.select(&images, &accounts),
+            Err(RouteError::AllCoolingDown {
+                retry_after: Duration::from_secs(secs),
+                quota: true,
+                reason: ErrKind::UsageLimit,
+            })
+        );
+        clk.advance(Duration::from_secs(secs));
+        assert_eq!(pick(&r, &images, &accounts), "a");
+        r.report(successful, a, &success);
+    }
+}
+
+#[test]
+fn repeated_image_limit_supersedes_in_flight_success_without_shortening_the_deadline() {
+    let (r, clk) = router(RoutingConfig::default());
+    let accounts = [acct("a")];
+    let a = &accounts[0].id;
+    let mut images = RouteRequest {
+        images: true,
+        ..rq("m")
+    };
+    let limit = |secs| Outcome::ImageRateLimited {
+        retry_after: Some(Duration::from_secs(secs)),
+    };
+    r.report(&images, a, &limit(90));
+    clk.advance(Duration::from_secs(2));
+    r.report(&images, a, &limit(20));
+    images.attempt_at = Some(t0() + Duration::from_secs(1));
+    r.report(&images, a, &Outcome::Success { quota: None });
+    assert_eq!(
+        r.select(&images, &accounts),
+        Err(RouteError::AllCoolingDown {
+            retry_after: Duration::from_secs(88),
+            quota: true,
+            reason: ErrKind::UsageLimit,
+        })
+    );
+    clk.advance(Duration::from_secs(1));
+    images.attempt_at = Some(t0() + Duration::from_secs(3));
+    r.report(&images, a, &Outcome::Success { quota: None });
+    assert_eq!(pick(&r, &images, &accounts), "a");
+}
+
+#[test]
 fn clear_cooldown_and_reason() {
     let (r, _) = router(RoutingConfig::default());
     let a: AccountId = "a".into();
