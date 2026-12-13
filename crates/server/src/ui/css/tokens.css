@@ -20,7 +20,7 @@
 
   --fg: #1c2024;
   --fg-2: #60646c;
-  --fg-3: #8b8d98; /* icons, placeholders, axis ticks only — not body text */
+  --fg-3: #8b8d98; /* icons and placeholders only — not body text; chart ticks use --chart-tick */
 
   --accent: #0d74ce;
   --accent-solid: #0090ff;
@@ -43,6 +43,7 @@
   --primary-fg: #ffffff;
 
   --focus: #0d74ce;
+  --danger-bg: #ce2c31; /* solid danger button: white text 5.2:1 */
   --scrim: rgba(17, 19, 24, 0.36);
   --shadow-pop: 0 12px 32px -12px rgba(16, 24, 40, 0.22), 0 2px 6px -2px rgba(16, 24, 40, 0.08);
   --shadow-sheet: 0 -8px 32px -12px rgba(16, 24, 40, 0.24);
@@ -58,21 +59,25 @@
   --chart-grid: #f0f0f3;
   --chart-axis: #d9d9e0;
   --chart-cursor: #b9bbc6;
+  --chart-tick: #80838d;
   --hatch: rgba(13, 116, 206, 0.28);
+  /* stripes over a solid fill (estimated meters): one value, so light and dark read the same */
+  --hatch-on-fill: rgba(255, 255, 255, 0.4);
   --hatch-neutral: rgba(96, 100, 108, 0.22);
 
   /* type */
   --font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
     "Noto Sans SC", "Noto Sans CJK SC", sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
-  --fs-11: 11px;
-  --fs-12: 12px;
-  --fs-13: 13px;
-  --fs-14: 14px;
-  --fs-16: 16px;
-  --fs-20: 20px;
-  --fs-28: 28px;
+  /* six text steps; 12px is the floor for any CJK text. --fs-tick is for ASCII axis ticks only */
+  --fs-tick: 11px;
+  --fs-xs: 12px;
   --fs-body: 13px;
+  --fs-title: 14px;
+  --fs-layer: 15px;
+  --fs-section: 16px;
+  --fs-page: 18px;
+  --fs-kpi: 24px;
   --fs-input: 13px;
   --lh: 1.6;
 
@@ -97,7 +102,7 @@
   --t-fast: 100ms;
   --t-med: 160ms;
   --t-slow: 200ms;
-  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
 
   /* shell geometry */
@@ -145,6 +150,7 @@
     --primary-hover: #d5d7da;
     --primary-fg: #111113;
     --focus: #70b8ff;
+    --danger-bg: #e5484d;
     --scrim: rgba(0, 0, 0, 0.56);
     --shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.06);
     --shadow-sheet: 0 -8px 32px -8px rgba(0, 0, 0, 0.7);
@@ -158,6 +164,7 @@
     --chart-grid: #232528;
     --chart-axis: #363a3f;
     --chart-cursor: #5a6169;
+    --chart-tick: #8f939b;
     --hatch: rgba(112, 184, 255, 0.3);
     --hatch-neutral: rgba(176, 180, 186, 0.22);
   }
@@ -195,6 +202,7 @@
   --primary-hover: #d5d7da;
   --primary-fg: #111113;
   --focus: #70b8ff;
+  --danger-bg: #e5484d;
   --scrim: rgba(0, 0, 0, 0.56);
   --shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --shadow-sheet: 0 -8px 32px -8px rgba(0, 0, 0, 0.7);
@@ -208,6 +216,7 @@
   --chart-grid: #232528;
   --chart-axis: #363a3f;
   --chart-cursor: #5a6169;
+  --chart-tick: #8f939b;
   --hatch: rgba(112, 184, 255, 0.3);
   --hatch-neutral: rgba(176, 180, 186, 0.22);
 }
@@ -217,6 +226,7 @@
   :root {
     --fs-body: 14px;
     --fs-input: 16px;
+    --fs-kpi: 22px;
     --h-ctl: 44px;
     --h-ctl-sm: 36px;
     --hit: 44px;

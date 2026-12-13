@@ -31,10 +31,23 @@ function Seg({label, value, options, onChange, cls}) {
   </div>`;
 }
 
+// Tab list with roving focus (arrows / Home / End select, like Seg). options: [{value, label, count?, tone?}];
+// tone "danger" colours the count.
 function Tabs({label, value, options, onChange}) {
+  const move = (e, i) => {
+    const n = options.length, k = e.key;
+    const j = k === "ArrowRight" ? i + 1 : k === "ArrowLeft" ? i - 1 : k === "Home" ? 0 : k === "End" ? n - 1 : null;
+    if (j === null) return;
+    e.preventDefault();
+    onChange(options[(j + n) % n].value);
+    const list = e.currentTarget.parentNode;
+    requestAnimationFrame(() => list.querySelector("[aria-selected='true']")?.focus());
+  };
+  const known = options.some(o => o.value === value);
   return html`<div class="tabs" role="tablist" aria-label=${label}>
-    ${options.map(o => html`<button type="button" role="tab" aria-selected=${o.value === value ? "true" : "false"}
-      onClick=${() => onChange(o.value)}>${o.label}${o.count !== undefined && o.count !== null && html`<span class="tab-n num">${Fmt.n(o.count)}</span>`}</button>`)}
+    ${options.map((o, i) => html`<button type="button" role="tab" aria-selected=${o.value === value ? "true" : "false"}
+      tabindex=${o.value === value || (!known && i === 0) ? 0 : -1} onClick=${() => onChange(o.value)} onKeyDown=${e => move(e, i)}>
+      ${o.label}${o.count !== undefined && o.count !== null && html`<span class=${cx("tab-n num", o.tone)}>${Fmt.n(o.count)}</span>`}</button>`)}
   </div>`;
 }
 
@@ -44,7 +57,7 @@ function Tag({tone, children, title}) {
 
 // Removable filter chip.
 function Chip({label, value, onRemove, title}) {
-  return html`<span class="chip" title=${title || null}><span class="chip-k">${label}</span><span class="chip-v">${value}</span>
+  return html`<span class="chip" title=${title || null}><span class="chip-k">${label}：</span><span class="chip-v">${value}</span>
     ${onRemove && html`<button type="button" class="chip-x" aria-label=${"移除筛选 " + label + " " + value} onClick=${onRemove}>
       <${Icon} name="x" /></button>`}</span>`;
 }
@@ -64,19 +77,47 @@ function Meter({value, hi, tone, label, text, title}) {
   </div>`;
 }
 
-function Empty({title, children, icon}) {
+// action: {label, onClick, primary?} → a button under the message.
+function Empty({title, children, icon, action}) {
   return html`<div class="empty"><${Icon} name=${icon || "inbox"} /><div class="empty-t">${title}</div>
-    ${children && html`<div class="empty-s">${children}</div>`}</div>`;
+    ${children && html`<div class="empty-s">${children}</div>`}
+    ${action && html`<${Btn} size="sm" kind=${action.primary ? "primary" : null} onClick=${action.onClick}>${action.label}</${Btn}>`}</div>`;
 }
 
+// Network and gateway errors already name themselves; only a server reply gets the 加载失败 prefix.
 function Failed({error, onRetry}) {
-  return html`<div class="banner err" role="alert"><${Icon} name="alert" /><span class="grow">加载失败：${error.message}</span>
+  return html`<div class="banner err" role="alert"><${Icon} name="alert" />
+    <span class="grow">${error.network || error.gate ? "" : "加载失败："}${error.message}</span>
     ${onRetry && html`<${Btn} size="sm" onClick=${onRetry}>重试</${Btn}>`}</div>`;
 }
 
-function Skeleton({rows}) {
-  return html`<div class="skel" aria-busy="true" aria-label="加载中">${Array.from({length: rows || 3}, (_, i) =>
-    html`<span key=${i} class="skel-line" />`)}</div>`;
+// Placeholder shaped like what loads in its place: variant "kpis" (the KPI strip card), "chart" (a
+// 220 px plot, size "sm" for 110 px; goes inside the chart's card), "table" (`rows` row bars), or
+// `rows` text lines by default.
+function Skeleton({rows, variant, size}) {
+  const blocks = k => Array.from({length: k}, (_, i) => html`<span key=${i} class="skel-block" />`);
+  const cls = variant === "kpis" ? "card tint skel skel-kpis" : variant === "chart" ? cx("skel skel-chart", size) :
+    variant === "table" ? "skel skel-table" : "skel";
+  return html`<div class=${cls} role="status" aria-busy="true" aria-label="加载中">${
+    variant === "kpis" ? blocks(6) : variant === "chart" ? [html`<span key="t" class="skel-line w40" />`, ...blocks(1)] :
+    variant === "table" ? blocks(rows || 6) : Array.from({length: rows || 3}, (_, i) => html`<span key=${i} class="skel-line" />`)}</div>`;
+}
+
+// Remaining quota of one subscription window, shared by Overview and Subscriptions: red < 10 %, amber
+// < 25 %; 无观测 without a reading, 待刷新 once the window has reset; hatched while estimated.
+// compact: no visible label (a table column names it), reset time under the bar.
+const quotaTone = left => !Fmt.isNum(left) ? "none" : left < 10 ? "err" : left < 25 ? "warn" : null;
+const quotaWhen = s => !s ? "" : s.expired || (s.resets_at_ms && s.resets_at_ms <= Date.now()) ? "待刷新" :
+  s.resets_at_ms ? Fmt.rel(s.resets_at_ms) + "重置" : "";
+function QuotaMeter({slot, label, compact}) {
+  const left = slot?.remaining_pct, known = Fmt.isNum(left);
+  const est = slot?.expired || (slot?.estimate?.status === "ok" && slot.estimate.coverage_gap);
+  const title = label + " 剩余额度" + (slot?.resets_at_ms ? " · " + Fmt.full(slot.resets_at_ms) + " 重置" : "");
+  return html`<div class=${cx("qm", compact && "compact")}>
+    <${Meter} label=${compact ? null : label} title=${title} value=${known ? left / 100 : null} tone=${cx(quotaTone(left), est && "est")}
+      text=${known ? Fmt.pts(left, 0) : "无观测"} />
+    <span class="qm-when small muted num" title=${slot?.resets_at_ms ? Fmt.full(slot.resets_at_ms) : null}>${quotaWhen(slot)}</span>
+  </div>`;
 }
 
 function Card({title, extra, children, cls, id}) {
@@ -152,13 +193,17 @@ addEventListener("keydown", e => {
 // Keep an inert portal for the exit animation. Close the native dialog and return focus
 // synchronously, even when the owner unmounts directly (route changes, Save, Escape).
 // `modal: false` keeps the page behind a drawer usable (request rows switch the detail).
-function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown, modal: wanted}) {
+// `dismissible: false` drops the ✕ and ignores Escape and outside clicks: only the layer's own
+// buttons close it (e.g. a secret shown once that must be saved first).
+function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown,
+  modal: wanted, dismissible = true}) {
   const phone = useMedia("(max-width: 767px)");
   const modal = wanted ?? (kind !== "info" && (kind !== "popup" || phone));
   const host = useMemo(() => document.createElement("div"), [modal]);
   const close = useRef(onClose), outside = useRef(onOutside);
-  close.current = onClose;
-  outside.current = onOutside;
+  const ignore = () => {};
+  close.current = dismissible ? onClose : ignore;
+  outside.current = dismissible ? onOutside : ignore;
   const back = kind === "drawer" || kind === "add";
   useLayoutEffect(() => {
     render(html`<dialog class=${cx("layer-box", "layer-" + kind, cls)} aria-label=${label || title}
@@ -166,15 +211,15 @@ function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", chi
         onLink(e);
         if (e.target !== e.currentTarget) return;
         const r = e.currentTarget.getBoundingClientRect();
-        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) onOutside();
+        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) outside.current();
       }}>
       ${title && html`<header class="layer-h">
-        ${back && html`<${Btn} cls="phone-only" kind="ghost" icon="back" aria-label="返回" onClick=${onClose} />`}
+        ${back && dismissible && html`<${Btn} cls="phone-only" kind="ghost" icon="back" aria-label="返回" onClick=${onClose} />`}
         <h2 class="layer-t">${title}</h2>${tools}
-        <${Btn} kind="ghost" cls=${back && "desktop"} icon="x" aria-label="关闭" onClick=${onClose} />
+        ${dismissible && html`<${Btn} kind="ghost" cls=${back && "desktop"} icon="x" aria-label="关闭" onClick=${onClose} />`}
       </header>`}
       <div class="layer-b">${children}</div>
-      ${foot && html`<footer class="layer-f">${foot}</footer>`}
+      ${foot && html`<footer class=${cx("layer-f", kind === "popup" && "pop-foot")}>${foot}</footer>`}
     </dialog>`, host);
   });
   useLayoutEffect(() => {
@@ -254,11 +299,13 @@ function Info({text, title = "说明", code, children, label}) {
     </${Layer}>`}`;
 }
 
-function FilterChips({s, accounts, chips = Scope.chips(s, accounts), label = "当前筛选", children}) {
+// onClearAll: a trailing 清除筛选 link while any chip is shown.
+function FilterChips({s, accounts, chips = Scope.chips(s, accounts), label = "当前筛选", children, onClearAll}) {
   if (!chips.length && !children) return null;
   return html`<div class="chips" role="group" aria-label=${label}>
     ${chips.map(chip => html`<${Chip} key=${chip.id} ...${chip}
       onRemove=${() => Router.setQuery({id: null, ...chip.clear})} />`)}${children}
+    ${onClearAll && chips.length > 0 && html`<button type="button" class="link small" onClick=${onClearAll}>清除筛选</button>`}
   </div>`;
 }
 
@@ -300,12 +347,14 @@ function FilterPanel({s, accounts, refreshTick, anchor, close}) {
       apply();
     }
   };
+  // Outside clicks, Esc and ✕ all discard the draft; only 应用 or Enter commits it.
   return html`<${Layer} kind="popup" cls="multi-filter" label="筛选" anchor=${anchor} onClose=${close}
-    onOutside=${apply} onKeyDown=${key} foot=${html`
-      <span class="muted small grow num" aria-live="polite">已选 ${total}</span>
-      <${Btn} kind="ghost" size="sm" disabled=${!picked.size} onClick=${() => setDraft({...draft, [dim]: []})}>清空本维</${Btn}>
+    onKeyDown=${key} foot=${html`
+      <span class="sr-only" aria-live="polite">已选 ${total}</span>
+      <${Btn} kind="ghost" size="sm" disabled=${!picked.size} onClick=${() => setDraft({...draft, [dim]: []})}>清空当前</${Btn}>
       <${Btn} kind="ghost" size="sm" disabled=${!total}
         onClick=${() => setDraft(Scope.read(new URLSearchParams()))}>全部清空</${Btn}>
+      <span class="grow" />
       <${Btn} kind="primary" size="sm" onClick=${apply}>应用</${Btn}>`}>
     <div class="row">
       <div class="search grow"><${Icon} name="search" />
@@ -340,12 +389,13 @@ function DialogHost() {
 }
 
 // One instance per ask(): typed confirmation text never carries over or resets after a keystroke.
+// Initial focus: the typed confirmation, else 取消 for a destructive action, else the confirm button.
 function ConfirmDialog({d}) {
   const [text, setText] = useState("");
   const blocked = d.confirmText && text !== d.confirmText;
   return html`<${Layer} title=${d.title} onClose=${() => d.resolve(false)} foot=${html`
-      <${Btn} onClick=${() => d.resolve(false)}>${d.cancel || "取消"}</${Btn}>
-      <${Btn} kind=${d.danger ? "danger" : "primary"} disabled=${blocked} data-autofocus=${d.confirmText ? null : true}
+      <${Btn} data-autofocus=${d.danger && !d.confirmText ? true : null} onClick=${() => d.resolve(false)}>${d.cancel || "取消"}</${Btn}>
+      <${Btn} kind=${d.danger ? "danger" : "primary"} disabled=${blocked} data-autofocus=${d.danger || d.confirmText ? null : true}
         onClick=${() => d.resolve(true)}>${d.ok || "确定"}</${Btn}>`}>
     ${d.body && html`<p class="muted">${d.body}</p>`}
     ${d.confirmText && html`<label class="field"><span class="field-l">输入 <code>${d.confirmText}</code> 确认</span>
@@ -361,13 +411,16 @@ function ToastHost() {
     node.hidePopover?.();
     if (list.length) node.showPopover?.();
   }, [list]);
-  return html`<div ref=${box} popover="manual" class="toasts" role="status" aria-live="polite">${list.map(t => html`<div key=${t.id} class=${cx("toast", t.kind)}>
-    <${Icon} name=${t.kind === "ok" ? "check" : t.kind === "err" ? "alert" : "info"} /><span>${t.text}</span></div>`)}</div>`;
+  // Errors interrupt (role alert); the rest is polite. The ✕ holds no text, so a toast's text is its message.
+  return html`<div ref=${box} popover="manual" class="toasts" aria-live="polite">${list.map(t => html`<div key=${t.id}
+    class=${cx("toast", t.kind)} role=${t.kind === "err" ? "alert" : null}>
+    <${Icon} name=${t.kind === "ok" ? "check" : t.kind === "err" ? "alert" : "info"} /><span class="grow">${t.text}</span>
+    <button type="button" class="toast-x" aria-label="关闭提示" onClick=${() => dismissToast(t.id)}><${Icon} name="x" /></button></div>`)}</div>`;
 }
 
-// Key/value grid (detail panes).
-function KV({rows}) {
-  return html`<dl class="kv">${rows.filter(Boolean).map(([k, v]) => html`<div class="kv-row" key=${k}><dt>${k}</dt><dd>${v === null ||
+// Key/value grid (detail panes). cls: "kv-end" (values flush right) or "kv-grid" ("kv-grid kv-2") counter tiles.
+function KV({rows, cls}) {
+  return html`<dl class=${cx("kv", cls)}>${rows.filter(Boolean).map(([k, v]) => html`<div class="kv-row" key=${k}><dt>${k}</dt><dd>${v === null ||
     v === undefined || v === "" ? Fmt.NONE : v}</dd></div>`)}</dl>`;
 }
 

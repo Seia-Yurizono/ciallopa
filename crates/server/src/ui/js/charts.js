@@ -16,6 +16,9 @@ const Charts = (() => {
   const clear = el => el.replaceChildren();
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const SLOTS = ["s1", "s2", "s3", "s4"];
+  // Last tooltip line of a clickable chart. Touch drags scrub instead of brushing, so the hint follows
+  // the pointer that showed the tooltip.
+  const HINT = {mouse: "拖动框选时间段，点击柱体查看请求", touch: "再点一次查看该时段请求"};
   const colorOf = (s, i) => s.color || SLOTS[i % SLOTS.length];
 
   // Round axis maximum and step: ~4 gridlines.
@@ -41,7 +44,7 @@ const Charts = (() => {
 
   function legend(items) {
     return h("div", "chart-legend", items.map(it => h("span", "legend-item",
-      h("span", "legend-key sw-" + (it.color || "s1") + (it.line ? " line" : "")), it.label)));
+      h("span", "legend-key sw-" + (it.color || "s1") + (it.line ? " line" : "") + (it.dashed ? " dashed" : "")), it.label)));
   }
 
   // ---------- time series ----------
@@ -50,18 +53,21 @@ const Charts = (() => {
   // opts.kind: "bar" (series stacked bottom → top, e.g. failed then ok) | "line" | "area";
   // opts.height (px, includes the x-axis band; default 200); opts.yFormat(v); opts.xFormat(ms, i);
   // opts.tipTitle(i); opts.tipValue(series, v, i); opts.tipExtra(i) → string[]; opts.lines (bar charts: line series
-  // on the same axis, e.g. the previous period; colour slots continue after the bars); opts.hint (last tooltip line, e.g. "click to …");
+  // on the same axis, drawn over the bars, e.g. the previous period with `dashed: true`; colour slots continue
+  // after the bars); opts.hint (last tooltip line of a clickable chart: default HINT, a string, or false);
   // opts.onClick(i) — bucket click / Enter / second tap; opts.onBrush(i0, i1) — mouse drag over
   // buckets (touch drag scrubs instead); opts.legend (default: shown for 2+ series); opts.label.
+  // Keyboard: ←/→ step through buckets, read out by a polite live region; Enter = onClick.
   function timeSeries(container, opts) {
     let o = opts;
-    const root = h("div", {class: "chart", tabindex: "0", role: "img"});
+    const root = h("div", {class: "chart", tabindex: "0", role: "region"});
     const tip = h("div", {class: "chart-tip hide", "aria-hidden": "true"});
+    const live = h("span", {class: "sr-only", "aria-live": "polite"});
     const legendBox = h("div");
-    const wrap = h("div", "stack", root, legendBox);
+    const wrap = h("div", "stack", root, legendBox, live);
     root.appendChild(tip);
     container.appendChild(wrap);
-    let geo = null, hover = -1, brush = null, lastTap = {i: -1, at: 0}, width = 0;
+    let geo = null, hover = -1, brush = null, lastTap = {i: -1, at: 0}, width = 0, lastPointer = "mouse", readout = "";
 
     function draw() {
       width = Math.floor(root.clientWidth);
@@ -97,9 +103,9 @@ const Charts = (() => {
       });
       // x labels
       const xFmt = o.xFormat || defaultXFormat(o.x);
-      for (const {i, text, start} of xTicks(o.x, xFmt, band, plotW)) {
+      for (const {i, text, anchor} of xTicks(o.x, xFmt, band, plotW, !o.xFormat && hoursOverDays(o.x))) {
         s.appendChild(svg("text", {class: "chart-tick", x: left + band * (i + 0.5), y: top + plotH + 16,
-          "text-anchor": start ? "start" : "middle"}, text));
+          "text-anchor": anchor}, text));
       }
       if (!n || dataMax <= 0) {
         s.appendChild(svg("text", {class: "chart-empty", x: left + plotW / 2, y: top + plotH / 2, "text-anchor": "middle"},
@@ -155,6 +161,7 @@ const Charts = (() => {
         });
       };
       if (kind !== "bar") series.forEach((sr, si) => drawLine(sr, si, kind === "area"));
+      // after the bars, so the comparison line stays visible on top of them
       lines.forEach((sr, si) => drawLine(sr, series.length + si, false));
       s.appendChild(marks);
       s.appendChild(svg("g", {class: "chart-overlay"}));
@@ -162,7 +169,8 @@ const Charts = (() => {
       clear(legendBox);
       const showLegend = o.legend !== undefined ? o.legend : series.length + lines.length > 1;
       if (showLegend) legendBox.appendChild(legend(series.map((sr, si) => ({label: sr.label, color: colorOf(sr, si),
-        line: kind !== "bar"})).concat(lines.map((sr, si) => ({label: sr.label, color: colorOf(sr, series.length + si), line: true})))));
+        line: kind !== "bar", dashed: sr.dashed})).concat(lines.map((sr, si) => ({label: sr.label, color: colorOf(sr, series.length + si),
+        line: true, dashed: sr.dashed})))));
       if (hover >= 0 && hover < n) showHover(hover, false);
     }
 
@@ -207,23 +215,23 @@ const Charts = (() => {
       clear(tip);
       const title = o.tipTitle ? o.tipTitle(i) : defaultTipTitle(o.x, i);
       tip.appendChild(h("div", "chart-tip-title", title));
-      const rows = o.series.slice().reverse();
-      rows.forEach(sr => {
-        const si = o.series.indexOf(sr);
-        const v = sr.values[i];
-        const text = o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Fmt.NONE : Fmt.exact(v);
-        tip.appendChild(h("div", "chart-tip-row", h("span", "legend-key sw-" + colorOf(sr, si)),
-          h("span", "chart-tip-name", sr.label), h("span", "chart-tip-value", text)));
+      const valueOf = (sr, v) => o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Fmt.NONE : Fmt.exact(v);
+      const rows = o.series.slice().reverse().map(sr => ({sr, key: "legend-key sw-" + colorOf(sr, o.series.indexOf(sr))}))
+        .concat((o.kind || "bar") === "bar" ? (o.lines || []).map((sr, li) => ({sr,
+          key: "legend-key line sw-" + colorOf(sr, o.series.length + li) + (sr.dashed ? " dashed" : "")})) : []);
+      const said = [];
+      rows.forEach(({sr, key}) => {
+        const text = valueOf(sr, sr.values[i]);
+        said.push(sr.label + " " + text);
+        tip.appendChild(h("div", "chart-tip-row", h("span", key), h("span", "chart-tip-name", sr.label), h("span", "chart-tip-value", text)));
       });
-      (o.kind || "bar") === "bar" && (o.lines || []).forEach((sr, li) => {
-        const v = sr.values[i];
-        const text = o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Fmt.NONE : Fmt.exact(v);
-        tip.appendChild(h("div", "chart-tip-row", h("span", "legend-key line sw-" + colorOf(sr, o.series.length + li)),
-          h("span", "chart-tip-name", sr.label), h("span", "chart-tip-value", text)));
-      });
+      readout = title + "：" + said.join("，");
       // opts.tipExtra(i) → extra lines (strings) under the series rows
       for (const line of o.tipExtra ? o.tipExtra(i) || [] : []) tip.appendChild(h("div", "chart-tip-extra", line));
-      if (o.hint && o.onClick) tip.appendChild(h("div", "chart-tip-hint", o.hint));
+      const hint = o.hint === undefined ? HINT : o.hint;
+      if (hint && o.onClick) {
+        tip.appendChild(h("div", "chart-tip-hint", typeof hint === "string" ? hint : lastPointer === "mouse" ? hint.mouse : hint.touch));
+      }
       tip.classList.remove("hide");
       const tw = tip.offsetWidth;
       let x = px + 12;
@@ -262,6 +270,7 @@ const Charts = (() => {
     }
 
     root.addEventListener("pointermove", e => {
+      lastPointer = e.pointerType;
       const i = indexAt(e.clientX);
       if (brush && e.pointerType === "mouse") {
         if (i >= 0) brush.b = i;
@@ -277,6 +286,7 @@ const Charts = (() => {
       if (e.pointerType === "mouse" && !brush) hideHover();
     });
     root.addEventListener("pointerdown", e => {
+      lastPointer = e.pointerType;
       const i = indexAt(e.clientX);
       if (i < 0) return;
       if (e.pointerType === "mouse") {
@@ -316,6 +326,7 @@ const Charts = (() => {
         const step = e.key === "ArrowRight" ? 1 : -1;
         const i = hover < 0 ? (step > 0 ? 0 : geo.n - 1) : clamp(hover + step, 0, geo.n - 1);
         showHover(i, false);
+        live.textContent = readout;
       } else if (e.key === "Enter" && hover >= 0 && o.onClick) {
         e.preventDefault();
         o.onClick(hover);
@@ -370,15 +381,17 @@ const Charts = (() => {
   // X-axis labels: every `stride`-th bucket when each bucket has its own label (hours of a day, days
   // of a month); when consecutive buckets share a label (hourly bars over several days labelled by
   // date) only the buckets where the label changes, so a date sits at its midnight. Labels that would
-  // overlap the previous one are skipped. → [{i, text, start}]
-  function xTicks(xs, xFmt, band, plotW) {
+  // overlap the previous one are skipped; edge labels anchor inwards. `dated` (hourly labels spanning
+  // two calendar days): the first visible tick and each one on another day than the previous visible
+  // tick read "MM-DD HH:MM". → [{i, text, anchor}]
+  function xTicks(xs, xFmt, band, plotW, dated) {
     const n = xs.length;
     if (!n) return [];
     const texts = xs.map((x, i) => xFmt(x, i));
     const changes = texts.map((tx, i) => i).filter(i => i === 0 || texts[i] !== texts[i - 1]);
     let picks;
     if (changes.length === n) {
-      const stride = Math.max(1, Math.ceil((n * 72) / plotW));
+      const stride = Math.max(1, Math.ceil((n * (dated ? 76 : 72)) / plotW));
       picks = [];
       for (let i = 0; i < n; i += stride) picks.push(i);
     } else {
@@ -389,16 +402,21 @@ const Charts = (() => {
     const out = [];
     let right = -Infinity;
     for (const i of picks) {
-      const start = i === 0 && band < 36;
-      const w = width(texts[i]);
+      const prev = out.at(-1);
+      const text = dated && (!prev || Fmt.day(xs[i]) !== Fmt.day(xs[prev.i])) ? Fmt.day(xs[i]) + " " + texts[i] : texts[i];
+      const w = width(text);
       const cx = band * (i + 0.5);
-      const l = start ? cx : cx - w / 2;
+      let anchor = "middle", l = cx - w / 2;
+      if (l < 0) [anchor, l] = ["start", cx];
+      else if (l + w > plotW + 3) [anchor, l] = ["end", cx - w];
       if (l < right + 10 || l + w > plotW + 3) continue;
-      out.push({i, text: texts[i], start});
+      out.push({i, text, anchor});
       right = l + w;
     }
     return out;
   }
+
+  const hoursOverDays = xs => xs.length > 1 && xs[xs.length - 1] - xs[0] <= 2 * 864e5 && Fmt.day(xs[0]) !== Fmt.day(xs[xs.length - 1]);
 
   function defaultXFormat(xs) {
     const span = xs.length > 1 ? xs[xs.length - 1] - xs[0] : 0;
@@ -409,5 +427,5 @@ const Charts = (() => {
     return Fmt.time(xs[i], true);
   }
 
-  return {timeSeries};
+  return {timeSeries, HINT};
 })();

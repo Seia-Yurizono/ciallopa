@@ -26,7 +26,7 @@
   flex: none;
   min-width: 4.5em;
   color: var(--fg-2);
-  font-size: var(--fs-12);
+  font-size: var(--fs-xs);
 }
 .attempts { display: flex; flex-direction: column; gap: var(--s2); }
 .attempts li {
@@ -44,15 +44,18 @@
 .kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); row-gap: 20px; padding-inline: 0; }
 .kpis .kpi { background: none; justify-content: flex-start; border: 0; border-radius: 0; padding-block: 0; }
 .kpis .kpi + .kpi { border-left: 1px solid var(--line-2); }
-.kpi-l { font-size: 13px; }
-.kpi button { background: none; border: 0; padding: 0; text-align: left; white-space: nowrap; }
-.kpi button:hover { text-decoration: underline; text-decoration-thickness: 1px; }
-.kpi-v small { margin-left: 2px; font-size: 14px; font-weight: 400; color: var(--fg-2); }
+.kpi-l { font-size: var(--fs-body); }
+/* the same box for a clickable value (button) and a plain one (span); the row keeps the sparkline's height */
+.kpi > .row { min-height: 20px; }
+.kpi .kpi-v { display: block; padding: 0; border: 0; background: none; color: inherit; text-align: left; white-space: nowrap; }
+.kpi button.kpi-v { cursor: pointer; }
+.kpi button.kpi-v:hover { text-decoration: underline; text-decoration-thickness: 1px; }
+.kpi-v small { margin-left: 2px; font-size: var(--fs-title); font-weight: 400; color: var(--fg-2); }
 .kpi-s { display: flex; flex-wrap: wrap; gap: 0 8px; }
 .spark { color: var(--accent-solid); width: 56px; max-width: 36%; margin-left: auto; }
 .bad .spark { color: var(--err-solid); }
 .overview .seg { align-self: flex-start; }
-.card-hint { margin-left: 8px; color: var(--fg-2); font-size: 12px; font-weight: 400; }
+.card-hint { margin-left: 8px; color: var(--fg-2); font-size: var(--fs-xs); font-weight: 400; }
 .trend .card-h { flex-wrap: nowrap; }
 .trend .card-h .switch { flex: none; }
 /* Narrow screens scroll the metric switch sideways instead of wrapping it. */
@@ -76,18 +79,11 @@
 }
 .quota-acct:hover { border-color: var(--accent-line); background: var(--surface-2); }
 .quota-acct b.trunc { font-weight: 600; }
-.qw { display: grid; grid-template-columns: 28px minmax(0, 1fr) 46px 104px; align-items: center; gap: 10px; }
-.qw-l { color: var(--fg-2); font-size: 12px; }
-.qw-bar { height: 6px; overflow: hidden; border-radius: 4px; background: var(--surface-4); }
-.qw-bar i { display: block; height: 100%; border-radius: inherit; background: var(--accent-solid); }
-.qw-bar.warn i { background: var(--warn-solid); }
-.qw-bar.err i { background: var(--err-solid); }
-.qw b { font-size: 13px; font-weight: 600; text-align: right; }
-.qw b.none { color: var(--fg-3); font-size: 12px; font-weight: 400; }
-.overview .split { align-items: start; }
+/* 负载与额度 and 性能明细 share a row height; 性能明细's rows spread over it (KV kv-end) */
+.overview .split { align-items: stretch; }
+.overview .perf { display: flex; flex-direction: column; }
 .grp-name { flex-wrap: wrap; gap: 2px 6px; }
 .grp-name .trunc { max-width: 100%; }
-.qw-t { overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 .live-load { padding-top: 12px; border-top: 1px solid var(--line); }
 .group-box { transition: opacity .15s; }
 .group-box.is-stale { opacity: .5; pointer-events: none; }
@@ -116,27 +112,28 @@
   color: transparent;
 }
 .check[aria-checked=true] .icon { background: var(--primary); color: var(--primary-fg); }
-.sugg-hint { padding: 8px 10px; line-height: 1.7; }
+.sugg-hint { padding: 8px 10px; line-height: 1.5; }
 .sugg-hint.hide { display: none; }
-.sugg-hint b { font-weight: 500; color: var(--fg); }
-.t-right { text-align: right; }
+.dist-h .card-t { flex: none; }
 /* The detail drawer overlays the list from the right and never narrows it. */
-.detail { --drawer-w: 520px; border-left: 1px solid var(--line); }
+.detail { --drawer-w: 540px; border-left: 1px solid var(--line); }
 .detail .layer-h { gap: 4px; padding-block: 10px; }
 .detail-tools { gap: 4px; }
 .detail-tools .num { margin-inline: 4px; white-space: nowrap; }
 .conclusion { padding: 16px; }
 .conclusion.err { border-left: 3px solid var(--err-solid); }
-.timings > :nth-child(-n+2) b { font-size: 18px; }
+.timings > :nth-child(-n+2) b { font-size: var(--fs-page); }
+/* TTFT share of the total: one restrained blue on success; a failure is neutral grey ending in a red cap */
 .timeline {
   display: flex;
-  height: 10px;
-  border-radius: 8px;
+  height: 8px;
+  border-radius: 4px;
   overflow: hidden;
-  background: var(--accent-solid);
+  background: color-mix(in srgb, var(--accent-solid) 30%, var(--surface-4));
 }
-.timeline i { background: var(--series-1); }
-.timeline.failed { border-right: 5px solid var(--err-solid); }
+.timeline i { background: var(--accent-solid); }
+.timeline.failed { background: var(--surface-4); box-shadow: inset -3px 0 var(--err-solid); }
+.timeline.failed i { background: var(--line-3); }
 .detail details { padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r1); }
 .detail .kv-row { grid-template-columns: 100px 1fr; padding: 3px 0; }
 .more { padding: 12px 16px; display: flex; align-items: center; gap: 10px; }
@@ -145,13 +142,20 @@
 .rq .row { gap: 6px; }
 .rq-tools .scope-btn { flex: none; }
 .status { min-width: 0; }
-.rq .stamp { width: 82px; }
+.rq .stamp { width: 82px; white-space: nowrap; }
+.rq .stamp.wide { width: 124px; }
 .rq .model { width: 17%; }
 .rq .result { width: 15%; }
 .rq .elapsed { width: 118px; }
 .elapsed .mini { vertical-align: middle; }
+.rq-bar i {
+  background: linear-gradient(to right, color-mix(in srgb, var(--accent-solid) 35%, var(--surface-4)) var(--ttft, 0%),
+    var(--accent-solid) 0);
+}
+.rq-bar.failed i { background: color-mix(in srgb, var(--err-solid) 45%, var(--surface-4)); }
 .rq .volume { width: 124px; }
 .rq .retry { width: 56px; }
+.rq .user { width: 112px; }
 .rq .latency, .rq .cost { width: 74px; }
 .rq .next { width: 96px; text-align: right; }
 @container (max-width: 1090px) {
@@ -182,17 +186,19 @@
   .overview .tbl { table-layout: fixed; }
   .overview .tbl tr > :first-child { width: 36%; }
   .failure { min-height: 40px; }
-  .qw { grid-template-columns: 26px minmax(0, 1fr) 40px 84px; gap: 8px; }
   .rq-tools, .rq .tabs { width: 100%; }
   .rq .sugg { right: auto; width: calc(100vw - 32px); }
   .rq .sugg li, .check { min-height: var(--hit); }
   .rq .causes { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
-  .detail .layer-t { display: none; }
-  .detail-tools { flex: 1; }
+  /* four fixed problem tabs fit 360–390 px: no overflow, so no fade mask */
+  .rq .tabs { mask-image: none; padding-right: 3px; }
+  .rq .tabs button { flex: 1 1 auto; min-width: 0; gap: 4px; padding-inline: 8px; }
+  /* the title (model) takes the free space and ellipsizes; the tools keep their size */
+  .detail-tools { flex: none; }
   .rq .tbl thead { display: none; }
   .rq .tbl, .rq tbody { display: block; }
   .rq .tbl tr {
-    display: grid; grid-template-columns: minmax(0, 1fr) 84px 86px; gap: 4px 6px;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 8px;
     padding: 12px 16px; border-bottom: 1px solid var(--line);
     grid-template-areas: "model model duration" "result stamp next" "account account account";
   }
@@ -204,9 +210,9 @@
     max-width: none;
     border: 0;
     box-shadow: none;
-    font-size: 12px;
+    font-size: var(--fs-xs);
   }
-  .rq .tbl .model { grid-area: model; font-size: 14px; font-weight: 600; }
+  .rq .tbl .model { grid-area: model; font-size: var(--fs-title); font-weight: 600; }
   .rq .stamp { grid-area: stamp; text-align: right; }
   .rq .elapsed { grid-area: duration; }
   .rq .result { grid-area: result; }

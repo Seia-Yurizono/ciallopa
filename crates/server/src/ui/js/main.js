@@ -5,7 +5,7 @@ const NAV = [
   {url: "/ui/accounts", icon: "layers", label: "订阅", view: Subscriptions},
   {url: "/ui/accounts?tab=keys", icon: "users", label: "用户", view: Users},
   {url: "/ui/settings", icon: "settings", label: "设置", view: Settings},
-  {url: "/ui/settings#runtime", icon: "activity", label: "系统", view: Runtime},
+  {url: "/ui/settings#runtime", icon: "activity", label: "运行状态", view: Runtime},
   {url: "/ui#more", icon: "more", label: "更多", view: More},
 ];
 function currentScreen({path, query, hash}) {
@@ -55,7 +55,7 @@ function Login() {
       Api.notice.set("");
       Api.setKey(key);
     } catch (x) {
-      setErr(x.status === 401 ? "API Key 无效" : x.status === 403 ? "该 API Key 不是管理员 Key，无法使用管理页" : x.message);
+      setErr(x.status === 401 ? "API Key 无效" : x.status === 403 ? "需要管理员 API Key" : x.message);
     } finally {
       setBusy(false);
     }
@@ -63,13 +63,13 @@ function Login() {
   return html`<div class="login"><form class="login-card" onSubmit=${submit} novalidate>
     <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg>ciallopa</div>
     <h1 class="login-t">登录管理面板</h1>
-    <p class="muted">输入配置文件中 admin = true 的 API Key。</p>
+    <p class="muted">请输入管理员 API Key</p>
     ${notice && html`<div class="banner warn">${notice}</div>`}
     <input class="input" name="key" type="password" aria-label="API Key" placeholder="sk-…" autocomplete="current-password"
-      spellcheck="false" autocapitalize="off" autofocus />
+      spellcheck="false" autocapitalize="off" autofocus aria-invalid=${err ? "true" : null} aria-describedby="login-err" />
+    <div class="login-err" id="login-err" role="alert">${err}</div>
     <${Btn} kind="primary" type="submit" busy=${busy}>登录</${Btn}>
-    <div class="login-err" role="alert">${err}</div>
-    <p class="muted small">API Key 只保存在当前标签页，关闭标签页后清除。</p>
+    <p class="muted small">仅保存在当前标签页</p>
   </form></div>`;
 }
 
@@ -100,14 +100,13 @@ function TopBar({nav, scope, accounts}) {
   return html`<header class=${cx("topbar", scrolled && "scrolled")}>
     ${refresh.n > 0 && html`<div class="progress" key=${refresh.n} />`}
     <h1 class="page-t">${nav.label}</h1>
-    <span class="egress" title="当前出口"><i class=${cx("dot", direct != null && "on")} />
-      ${direct == null ? "—" : direct ? "直连" : "代理"}</span>
+    <span class="egress" title="当前出口">出口：${direct == null ? "—" : direct ? "直连" : "代理"}</span>
     ${scope && html`<${Seg} cls="time-range" label="时间范围" value=${scope.from === null ? scope.range : ""}
       onChange=${Scope.setRange} options=${TIME_OPTIONS} />`}
     ${nav.view === Overview && html`<${MultiFilter} s=${scope} accounts=${accounts} />`}
     <div class="row refresh-group">
       <button class="desktop" aria-pressed=${String(auto)} title=${auto ? "每 30 秒自动刷新，点击暂停" : "自动刷新已暂停，点击恢复"} onClick=${toggle}>
-        <span class=${cx("dot", auto && "on")} />自动刷新</button>
+        ${auto ? "自动刷新" : "已暂停"}</button>
       <${Btn} kind="ghost" size="sm" icon="refresh" title="刷新" aria-label="刷新" onClick=${() => refreshNow(true)} />
     </div>
   </header>`;
@@ -115,14 +114,14 @@ function TopBar({nav, scope, accounts}) {
 
 async function logout() {
   if (Router.guard() && !(await Router.guard()())) return;
-  if (await ask({title: "退出登录？", body: "将清除当前标签页保存的 API Key。", ok: "退出"})) Api.setKey("");
+  if (await ask({title: "退出登录？", body: "退出后需重新输入 API Key。", ok: "退出登录", danger: true})) Api.setKey("");
 }
 
 function More() {
   const theme = useObservable(Theme);
   const auto = useObservable(AutoRefresh);
   return html`<div class="page more-page">
-    <div class="card flush">${[4, 3, 5].map(i => html`<a class="row" href=${NAV[i].url}>
+    <div class="card flush">${[3, 4, 5].map(i => html`<a class="row" href=${NAV[i].url}>
       <${Icon} name=${NAV[i].icon} /><span class="grow">${NAV[i].label}</span><${Icon} name="chevron-right" /></a>`)}</div>
     <div class="card stack"><span class="muted small">主题</span>
       <${Seg} label="主题" value=${theme} onChange=${Theme.set} options=${THEMES.map(value => ({value, label: THEME_LABEL[value]}))} />
@@ -163,9 +162,9 @@ function Shell() {
       <nav class="side-nav" aria-label="主导航">
         ${[0, 1, 2, 3, 4, 5].map(i => item(i))}
         <div class="side-foot">
-          <button type="button" class="side-link" title=${"主题 · " + THEME_LABEL[theme]}
+          <button type="button" class="side-link" title=${"主题：" + THEME_LABEL[theme]}
             onClick=${() => Theme.set(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length])}>
-            <${Icon} name=${THEME_ICON[theme]} /><span class="nav-t">主题 · ${THEME_LABEL[theme]}</span></button>
+            <${Icon} name=${THEME_ICON[theme]} /><span class="nav-t">主题：${THEME_LABEL[theme]}</span></button>
           <button type="button" class="side-link" title="退出登录" onClick=${logout}>
             <${Icon} name="logout" /><span class="nav-t">退出</span></button>
         </div>

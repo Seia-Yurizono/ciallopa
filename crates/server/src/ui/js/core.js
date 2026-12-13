@@ -35,21 +35,25 @@ const Fmt = (() => {
   const isNum = v => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
   const nf = new Intl.NumberFormat("zh-CN");
   const decimal = new Intl.NumberFormat("en-US", {maximumFractionDigits: 1, useGrouping: false});
+  const fixed2 = new Intl.NumberFormat("zh-CN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const p2 = v => String(v).padStart(2, "0");
   const exact = v => (isNum(v) ? nf.format(Number(v)) : NONE);
-  function n(v) {
+  // fixed: always two decimals below 1000 ("115.50"), so a column of points lines up
+  function n(v, fixed) {
     if (!isNum(v)) return NONE;
-    if (Math.abs(v) < 1000) return nf.format(Math.round(v * 100) / 100);
+    if (Math.abs(v) < 1000) return fixed ? fixed2.format(v) : nf.format(Math.round(v * 100) / 100);
     // Promote at the rounding boundary so 999.95K renders as 1M.
     const [scale, suffix] = Math.abs(v) >= 999.95e6 ? [1e9, "B"] : Math.abs(v) >= 999.95e3 ? [1e6, "M"] : [1e3, "K"];
     return decimal.format(v / scale) + suffix;
   }
-  const tps = v => isNum(v) ? decimal.format(v) + " tok/s" : NONE;
-  // ratio 0..1 → "12.3%"
+  const tps = v => isNum(v) ? decimal.format(v) + " Token/s" : NONE;
+  // ratio 0..1 → "12%" / "4.5%"; fixed `digits` keep a column aligned ("12.0%", "<0.1%", "0.0%")
   function pct(v, digits) {
     if (!isNum(v)) return NONE;
+    v = Number(v);
     const d = digits === undefined ? (Math.abs(v) < 0.1 && v !== 0 ? 1 : 0) : digits;
-    return (Number(v) * 100).toFixed(d) + "%";
+    if (d === 1 && v > 0 && v < 0.0005) return "<0.1%";
+    return (v * 100).toFixed(d) + "%";
   }
   // percentage points (0..100) → "42%"
   const pts = (v, digits) => (isNum(v) ? pct(Number(v) / 100, digits) : NONE);
@@ -59,12 +63,17 @@ const Fmt = (() => {
     if (v > 0 && v < 0.01) return "<$0.01";
     return "$" + (v >= 1000 ? nf.format(Math.round(v)) : v.toFixed(2));
   }
+  // milliseconds → "<1 ms" / "850 ms" / "12.3 s" / "1m 05s" / "2h 10m" / "3d 4h". Whole seconds are
+  // rounded first, so 3599.6 s reads "1h 00m", never "60m 00s".
   function ms(v) {
     if (!isNum(v)) return NONE;
     v = Number(v);
-    if (v < 1000) return Math.round(v) + " ms";
-    if (v < 60000) return (v / 1000).toFixed(v < 10000 ? 2 : 1) + " s";
-    return Math.floor(v / 60000) + " 分 " + Math.round((v % 60000) / 1000) + " 秒";
+    if (v < 999.5) return (v > 0 && v < 1 ? "<1" : Math.round(v)) + " ms";
+    if (v < 59950) return (v / 1000).toFixed(v < 9995 ? 2 : 1) + " s";
+    const s = Math.round(v / 1000);
+    if (s < 3600) return Math.floor(s / 60) + "m " + p2(s % 60) + "s";
+    if (s < 86400) return Math.floor(s / 3600) + "h " + p2(Math.floor((s % 3600) / 60)) + "m";
+    return Math.floor(s / 86400) + "d " + Math.floor((s % 86400) / 3600) + "h";
   }
   // seconds → "3 天 2 小时" / "2 小时 5 分" / "4 分 10 秒"
   function dur(s) {
@@ -162,7 +171,7 @@ const Api = (() => {
         body: method === "GET" ? undefined : JSON.stringify(body === undefined ? {} : body)});
     } catch (e) {
       if (e && e.name === "AbortError") throw failure("aborted", {aborted: true});
-      throw failure("网络错误：" + e.message, {network: true});
+      throw failure("网络错误（" + e.message + "）", {network: true});
     }
     // Behind an access gateway an expired login answers with a redirect or an HTML page.
     if (r.type === "opaqueredirect" || r.status === 0 || (r.headers.get("content-type") || "").includes("text/html")) {
@@ -180,7 +189,7 @@ const Api = (() => {
     }
     if (!r.ok) {
       const admin = j && j.error && j.error.type === "admin_required";
-      const msg = admin ? "需要管理员 API Key" : (j && j.error && j.error.message) || path.split("?")[0] + " → HTTP " + r.status;
+      const msg = admin ? "需要管理员 API Key" : (j && j.error && j.error.message) || "请求失败（HTTP " + r.status + "）";
       throw failure(msg, {status: r.status, body: j});
     }
     return j;
@@ -230,7 +239,7 @@ function readableError(text) {
   if (i < 0) return s;
   try {
     const body = JSON.parse(s.slice(i));
-    return s.slice(0, i) + (body.error?.message || body.message || "服务返回异常，请稍后再试");
+    return s.slice(0, i) + (body.error?.message || body.message || "服务响应异常");
   } catch {
     return s;
   }
@@ -240,8 +249,9 @@ function toast(text, kind) {
   if (kind === "err") text = readableError(text);
   const id = ++toastSeq;
   Toasts.set(list => list.concat({id, text, kind: kind || "ok"}).slice(-4));
-  setTimeout(() => Toasts.set(list => list.filter(t => t.id !== id)), kind === "err" ? 7000 : 3500);
+  setTimeout(() => dismissToast(id), kind === "err" ? 7000 : 3500);
 }
+const dismissToast = id => Toasts.set(list => list.filter(t => t.id !== id));
 const fail = (e, what) => {
   if (e && !e.aborted) toast((what ? what + "失败：" : "") + e.message, "err");
 };

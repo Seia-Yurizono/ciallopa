@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Real-browser user flows against the synthetic ui_demo (no provider account, no network).
+"""Real-browser user flows against the synthetic ui_demo without contacting a provider.
 
     uv run --no-project --with playwright==1.65.2 python scripts/ui-browser-check.py \
-        --demo target/debug/examples/ui_demo [--self-test] [--check NAME] [--evidence DIR]
+        [--demo target/debug/examples/ui_demo | --url http://127.0.0.1:8787] \
+        [--self-test] [--check NAME] [--evidence DIR]
 
 Each check drives the admin pages the way a user does in Chromium and states its expected result
 independently of the page code (from the demo's fixed data or from the API): login, no console /
@@ -207,7 +208,7 @@ async def check_login(run, fault=None):
     await login(run, key="sk-wrong-0000000000000000")
     await page.get_by_role("alert").filter(has_text="API Key 无效").wait_for()
     if not fault:
-        for status, mime, message in [(403, "application/json", "不是管理员 Key"), (200, "text/html", "网关要求重新登录")]:
+        for status, mime, message in [(403, "application/json", "需要管理员"), (200, "text/html", "网关要求重新登录")]:
             run.step(f"authentication {status} {mime}")
             await page.route("**/admin/v1/meta", lambda r: r.fulfill(status=status, content_type=mime, body="{}"), times=1)
             await page.get_by_role("button", name="登录", exact=True).click()
@@ -295,7 +296,7 @@ async def check_overview_drilldown(run, fault=None):
     want = api(run.base, "/usage/v1/summary?group=&from=0&to=%d&exclude_prewarm=1" % (time.time() * 1000 + 6e4))
     run.check(want["summary"]["total"]["count"] > 0, "the demo has no requests")
     run.step("failure classes")
-    await page.get_by_role("button", name="失败率说明与失败分类", exact=True).click()
+    await page.get_by_role("button", name="失败率与分类", exact=True).click()
     classes = page.get_by_role("region", name="失败分类", exact=True)
     request = classes.get_by_role("button", name=re.compile("^请求内容"))
     await request.wait_for()
@@ -317,7 +318,7 @@ async def check_overview_drilldown(run, fault=None):
     await page.go_back()
     run.step("group by user")
     await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
-    groups = page.get_by_role("table", name="分组统计", exact=True)
+    groups = page.get_by_role("table", name="分组明细", exact=True)
     row = groups.locator('tbody tr[data-key="dev"]')
     caps = await row.locator("td").last.text_content()
     run.check(caps.strip() == "3", f"超额拦截 for dev shows {caps!r}, the demo has 3")
@@ -383,8 +384,15 @@ async def check_request_search(run, fault=None):
     async with page.expect_response(lambda r: is_list_reply(r, key="dev-test", exact_key="1")) as reply:
         await page.get_by_role("listbox", name="搜索建议").get_by_role("option").filter(has_text="dev-test").first.click()
     run.check(query(page).get("exact_key") == "1", f"choosing a user did not filter exactly: {page.url}")
-    users = await rows_of(page, (await (await reply.value).json())["records"])
+    records = (await (await reply.value).json())["records"]
+    users = await rows_of(page, records)
     run.check(set(users) == {"dev-test"}, f"rows other than dev-test: {sorted(set(users))}")
+    run.step("multi-day request timestamps")
+    run.check(min(r["ts_ms"] for r in records) < (time.time() - 86400) * 1000,
+              "the demo did not supply a record from an earlier day")
+    stamps = [s.strip() for s in await results(page).locator("td.stamp").all_text_contents()]
+    run.check(len(stamps) == len(records) and all(re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}", s) for s in stamps),
+              f"expected MM-DD HH:MM:SS throughout the timestamp column, got {stamps}")
     run.step("remove the chip")
     await page.get_by_role("button", name="移除筛选 用户 dev-test", exact=True).click()
     await page.wait_for_function("() => !new URLSearchParams(location.search).has('key')")
@@ -400,31 +408,59 @@ async def check_request_search(run, fault=None):
     await aside.wait_for(state="detached")
     run.step("problem tabs and causes")
     tabs = page.get_by_role("tablist", name="问题分组", exact=True)
-    await tabs.get_by_role("tab", name=re.compile("^报错")).click()
+    await tabs.get_by_role("tab", name=re.compile("^失败")).click()
     causes = results(page).get_by_role("group", name="原因", exact=True)
     pill = causes.locator("button:not([disabled])").nth(1)
     await pill.click()
     await page.wait_for_function("() => new URLSearchParams(location.search).has('cause')")
     run.check(query(page).get("problem") == "error", f"problem tab not in the URL: {page.url}")
-    await tabs.get_by_role("tab", name=re.compile("^全部")).click()
+    async with page.expect_response(lambda r: is_list_reply(r) and "problem" not in parse_qs(urlsplit(r.url).query)) as reply:
+        await tabs.get_by_role("tab", name=re.compile("^全部")).click()
     await page.wait_for_function("() => !new URLSearchParams(location.search).has('problem')")
     run.check("cause" not in query(page), f"switching to 全部 kept the cause: {page.url}")
-    run.step("request conditions")
-    async with page.expect_response(lambda r: is_list_reply(r, tier="flex")) as reply:
-        await results(page).get_by_role("button", name="请求条件", exact=True).click()
-        await page.get_by_role("radio", name="Flex").click()
-    flex = (await (await reply.value).json())
-    await rows_of(page, flex["records"])
+    await rows_of(page, (await (await reply.value).json())["records"])
+    run.step("request conditions draft")
+    trigger = results(page).get_by_role("button", name="请求条件", exact=True)
     more = page.get_by_role("dialog", name="请求条件", exact=True)
+    requests = []
+
+    def track_list(request):
+        if urlsplit(request.url).path == "/usage/v1/records":
+            requests.append(request.url)
+
+    page.on("request", track_list)
+    before = page.url
+    await trigger.click()
+    await more.get_by_role("radio", name="Flex", exact=True).click()
+    await page.locator("main").click(position={"x": 4, "y": 4})
+    await more.wait_for(state="hidden")
+    await settled(page)
+    run.check(page.url == before and await trigger.is_visible() and not requests,
+              f"canceling request conditions changed the URL or fetched records: {page.url}, {requests}")
+    await trigger.click()
+    flex_option = more.get_by_role("radio", name="Flex", exact=True)
+    run.check(not await flex_option.is_checked(), "the canceled Flex draft was kept")
+    await flex_option.click()
+    await settled(page)
+    run.check(page.url == before and not requests, f"editing request conditions fetched records: {requests}")
+    page.remove_listener("request", track_list)
+    run.step("apply request conditions")
+    async with page.expect_response(lambda r: is_list_reply(r, tier="flex")) as reply:
+        await more.get_by_role("button", name="应用", exact=True).click()
+    flex = await (await reply.value).json()
+    await rows_of(page, flex["records"])
+    await more.wait_for(state="hidden")
+    await results(page).get_by_role("button", name=re.compile("^请求条件")).click()
+    await more.locator("label.switch", has_text="重试 / 换订阅").click()
+    await more.get_by_role("checkbox", name="上游", exact=True).click()
     async with page.expect_response(lambda r: is_list_reply(r, tier="flex", retried="1", source="upstream")) as reply:
-        await more.locator("label.switch", has_text="重试或换号").click()  # the input itself takes no pointer
-        await more.get_by_role("checkbox", name="上游").click()
-    both = (await (await reply.value).json())
+        await more.get_by_role("button", name="应用", exact=True).click()
+    both = await (await reply.value).json()
     await rows_of(page, both["records"])
     run.check(both["total"] < flex["total"], f"retried + upstream source did not narrow {flex['total']} Flex rows")
-    await more.get_by_role("button", name="完成").click()
+    await more.wait_for(state="hidden")
     chips = results(page).get_by_role("group", name="筛选条件", exact=True)
-    for chip in ["服务档位 Flex", "重试或换号 是", "错误来源 上游"]:
+    for chip in ["服务档位 Flex", "重试 / 换订阅 是", "错误来源 上游"]:
         run.check(await chips.get_by_role("button", name="移除筛选 " + chip, exact=True).count() == 1, f"no chip for {chip}")
     run.step("D4: one removal clears one filter")
     await page.goto(run.base + "/ui/requests?range=7d&failure_class=quota&model=gpt-5.5")
@@ -470,7 +506,7 @@ async def check_failed_distribution(run, fault=None):
     """D6: when the distribution for a new range fails, the old chart is gone and nothing can be brushed."""
     page = await run.open()
     await login(run, "/ui/requests?range=24h")
-    dist = page.get_by_role("region", name="范围内全部请求", exact=True)
+    dist = page.get_by_role("region", name="请求分布", exact=True)
     await dist.locator(".chart-box svg").first.wait_for()
     run.step("switch to 7 days while the summary fails")
     run.expect_5xx = "/usage/v1/summary"
@@ -517,15 +553,15 @@ async def check_accounts(run, fault=None):
     for code, text, kind in [
         ("no_credit", "没有可用的重置卡", "err"),
         ("already_redeemed", "该重置卡已被使用", "err"),
-        ("nothing_to_reset", "当前没有需要重置的额度窗口，未使用重置卡", "info"),
-        ("reset", "已使用重置卡，额度窗口已重置", "ok"),
+        ("nothing_to_reset", "无需重置，未用卡", "info"),
+        ("reset", "已用卡重置", "ok"),
     ]:
         run.step(f"consume answered {code}")
         # 200 like the real route; no card is used
         await page.route("**/reset-credits/consume", answering({"code": code, "windows_reset": 0}))
         await drawer.get_by_role("button", name="使用重置卡", exact=True).click()
         await page.get_by_role("dialog", name="使用重置卡？", exact=True).get_by_role("button", name="使用", exact=True).click()
-        shown = page.locator(".toast").filter(has_text=re.compile(text + "|已使用"))
+        shown = page.locator(".toast").filter(has_text=re.compile("^" + re.escape(text) + "$"))
         said = (await shown.text_content()).strip()
         run.check(said == text, f"{code} was reported as {said!r}")
         run.check(kind in (await shown.get_attribute("class")).split(), f"{code} is not shown as {kind}")
@@ -541,18 +577,26 @@ async def check_accounts(run, fault=None):
     run.check(query(page).get("tab") == "keys", f"the users tab is not in the URL: {page.url}")
     run.check(await table.get_by_role("button", name="删除 laptop", exact=True).is_disabled(), "login key can be removed")
     run.step("add a key")
-    await page.get_by_role("button", name="新增 API Key", exact=True).click()
-    dialog = page.get_by_role("dialog", name="新增 API Key", exact=True)
+    await page.get_by_role("button", name="添加用户", exact=True).click()
+    dialog = page.get_by_role("dialog", name="添加用户", exact=True)
     await dialog.get_by_label("名称").fill("ci-check")
     await dialog.get_by_label("份额（%）").fill("10")
-    await dialog.get_by_role("button", name="生成", exact=True).click()
-    made = page.get_by_role("alert").filter(has_text="已创建「ci-check」")
+    await dialog.get_by_role("button", name="添加", exact=True).click()
+    made = page.get_by_role("dialog", name="已添加用户「ci-check」", exact=True)
     run.check((await made.locator("code").text_content()).startswith("sk-"), "the new key is not shown once")
+    await page.keyboard.press("Escape")
+    await settled(page)
+    run.check(await made.is_visible(), "Escape dismissed the one-time key")
+    await page.mouse.click(5, 5)
+    await settled(page)
+    run.check(await made.is_visible(), "clicking the backdrop dismissed the one-time key")
+    await made.get_by_role("button", name="我已保存", exact=True).click()
+    await made.wait_for(state="hidden")
     await table.locator('tbody tr[data-key="ci-check"]').wait_for()
     run.step("change the new key's share")
     await table.get_by_role("button", name="编辑份额 ci-check", exact=True).click()
-    edit = page.get_by_role("dialog", name="份额 · ci-check")
-    await edit.get_by_label("每个订阅可用的百分比").fill("15")
+    edit = page.get_by_role("dialog", name="编辑份额：ci-check")
+    await edit.get_by_label("份额（%）").fill("15")
     async with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/keys/ci-check")) as put:
         await edit.get_by_role("button", name="保存", exact=True).click()
     response = await put.value
@@ -560,7 +604,7 @@ async def check_accounts(run, fault=None):
     await table.locator('tr[data-key="ci-check"]').get_by_text("15%", exact=True).wait_for()
     run.step("delete the key")
     await table.get_by_role("button", name="删除 ci-check", exact=True).click()
-    confirm = page.get_by_role("dialog", name="删除 API Key？", exact=True)
+    confirm = page.get_by_role("dialog", name="删除用户？", exact=True)
     await confirm.get_by_role("textbox").fill("ci-check")
     await confirm.get_by_role("button", name="删除", exact=True).click()
     await table.locator('tbody tr[data-key="ci-check"]').wait_for(state="detached")
@@ -608,7 +652,7 @@ async def check_maintenance(run, fault=None):
     await page.keyboard.press("Escape")
     await page.get_by_role("article", name="订阅 alice", exact=True).click()
     await write("刷新额度", "alice/quota-refresh")
-    for label, path in [("快到期时自动使用", "reset-credits"), ("自动刷新额度", "quota-refresh")]:
+    for label, path in [("快到期时自动使用", "reset-credits"), ("自动查额度", "quota-refresh")]:
         run.step(label)
         switch = page.get_by_role("switch", name=label)
         enabled = not await switch.is_checked()
@@ -689,15 +733,15 @@ async def check_settings(run, fault=None):
         if status != 200:
             await page.route("**/admin/v1/config", lambda r: r.fulfill(status=status, json={}), times=1)
         await bar.get_by_role("button", name="检查并保存").click()
-        review = page.get_by_role("dialog", name="复核配置变更")
+        review = page.get_by_role("dialog", name="确认配置变更")
         await review.get_by_text(re.compile("→")).first.wait_for()
         async with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/config")) as reply:
-            await review.get_by_role("button", name="写入配置文件并应用").click()
+            await review.get_by_role("button", name="保存并应用").click()
         response = await reply.value
         run.check(response.status == status and response.request.headers.get("if-match"), f"expected {status} with If-Match")
         if status != 200:
             await review.wait_for(state="detached")
-            await page.get_by_text(re.compile("配置版本已失效")).last.wait_for()
+            await page.get_by_text(re.compile("配置文件已在外部更新")).last.wait_for()
             run.check(await bar.is_visible() and await box.input_value() == "7", "conflict lost the draft")
             return
         await bar.wait_for(state="detached")
@@ -729,12 +773,24 @@ async def check_settings(run, fault=None):
     await rbox.fill(str(before))
     await save()
     await pending.wait_for(state="detached")
+    run.step("discard confirms and focuses cancel")
+    await rbox.fill(str(before + 1))
+    discard = bar.get_by_role("button", name="放弃", exact=True)
+    await discard.click()
+    cancel = guard.get_by_role("button", name="取消", exact=True)
+    run.check(await cancel.evaluate("e => document.activeElement === e"), "the danger dialog did not focus 取消")
+    await cancel.click()
+    run.check(await rbox.input_value() == str(before + 1), "canceling the dialog lost the draft")
+    await discard.click()
+    await guard.get_by_role("button", name="放弃修改", exact=True).click()
+    await bar.wait_for(state="detached")
+    run.check(await rbox.input_value() == str(before), "discarding did not restore the saved value")
     run.step("reload settings")
     async with page.expect_response(lambda r: r.url.endswith("/config/reload")) as reload:
-        await page.get_by_role("button", name="重新加载配置文件").click()
+        await page.get_by_role("button", name="重新加载配置").click()
     run.check((await reload.value).ok, "config reload failed")
     run.step("runtime counters")
-    await nav(page).get_by_role("link", name="系统").click()
+    await nav(page).get_by_role("link", name="运行状态", exact=True).click()
     runtime = page.get_by_role("region", name="运行状态", exact=True)
     await runtime.get_by_text("2 / 64", exact=True).wait_for()
     run.check(await runtime.get_by_text("1 / 24").count() == 1, "WebSocket connections are not 1 / 24")
@@ -745,7 +801,7 @@ async def check_settings(run, fault=None):
 
 async def check_widths(run, fault=None):
     """At 390 px and 1280 px no page scrolls sideways; wide tables scroll inside their own container."""
-    page = await run.open(viewport=(390, 844), init_script=TOO_WIDE if fault == "too-wide" else None)
+    page = await run.open(viewport=(390, 844), init_script={"too-wide": TOO_WIDE, "tabs-overflow": TABS_OVERFLOW}.get(fault))
     await login(run)
     for width in [390, 1280]:
         await page.set_viewport_size({"width": width, "height": 900})
@@ -757,6 +813,11 @@ async def check_widths(run, fault=None):
             page_w, view_w, outside = await page.evaluate(OUTSIDE_VIEWPORT)
             run.check(page_w <= view_w, f"page is {page_w} px wide in a {view_w} px viewport")
             run.check(not outside, f"cut off at the right edge (not in a horizontal scroller): {outside}")
+            if width == 390 and path == "/ui/requests":
+                tabs = page.locator(".rq .tabs")
+                run.check(await tabs.get_by_role("tab").count() == 4, "expected four request problem tabs")
+                scroll_w, client_w = await tabs.evaluate("t => [t.scrollWidth, t.clientWidth]")
+                run.check(scroll_w <= client_w, f"request tabs scroll {scroll_w} px inside {client_w} px")
     await run.assert_clean()
 
 
@@ -770,6 +831,8 @@ OUTSIDE_VIEWPORT = """() => { const w = document.documentElement.clientWidth, ou
   return [document.documentElement.scrollWidth, w, out.slice(0, 5)]; }"""
 # Through CSSOM: the pages' CSP blocks an injected <style> element.
 TOO_WIDE = "document.addEventListener('DOMContentLoaded', () => document.getElementById('root').style.setProperty('min-width', '1400px'));"
+TABS_OVERFLOW = """document.addEventListener('DOMContentLoaded', () =>
+  document.styleSheets[0].insertRule('.rq .tabs [role=tab] { min-width: 100px !important; }'));"""
 
 
 async def check_bucket_bounds(run, fault=None):
@@ -780,11 +843,11 @@ async def check_bucket_bounds(run, fault=None):
     start, end = base + 123456, base + 3 * hour - 123456
     await login(run, f"/ui?from={start}&to={end}")
     for name, key, bounds in [("趋势：请求", "ArrowRight", (start, base + hour - 1)),
-                              ("范围内全部请求分布", "ArrowLeft", (base + 2 * hour, end))]:
+                              ("请求分布图", "ArrowLeft", (base + 2 * hour, end))]:
         run.step(name)
         if key == "ArrowLeft":
             await page.goto(run.base + f"/ui/requests?from={start}&to={end}")
-        chart = page.get_by_role("img", name=name)
+        chart = page.get_by_role("region", name=name, exact=True)
         await chart.locator("svg .mark-bar").first.wait_for()
         await chart.press(key)
         await chart.press("Enter")
@@ -814,7 +877,7 @@ async def check_readonly(run, fault=None):
     await page.route("**/admin/v1/accounts", answering(dict(accounts, write_enabled=False)))
     await login(run, "/ui/accounts")
     await page.get_by_role("article", name="订阅 alice", exact=True).click()
-    for name in ["快到期时自动使用", "自动刷新额度"]:
+    for name in ["快到期时自动使用", "自动查额度"]:
         switch = page.get_by_role("switch", name=name, exact=True).first
         await switch.wait_for(state="attached")
         run.check(await switch.is_disabled(), f"{name} enabled in read-only mode")
@@ -875,17 +938,29 @@ async def check_multi_model(run, fault=None):
         run.check(set(got.values()) == {n}, f"{models}: totals {got}, the API counts {n}")
         await results(page).get_by_text("共 %s 条" % format(n, ","), exact=True).wait_for()
 
-    async def pick():
-        await page.get_by_role("button", name="筛选", exact=True).click()
-        panel = page.get_by_role("dialog", name="筛选", exact=True)
+    trigger = page.get_by_role("button", name="筛选", exact=True)
+    panel = page.get_by_role("dialog", name="筛选", exact=True)
+
+    async def draft(models):
+        await trigger.click()
         await panel.get_by_role("searchbox", name="搜索筛选项").fill("5.6")
         await panel.get_by_role("group", name="筛选维度").get_by_role("button").filter(has_text="模型").click()
-        for m in picked:
+        for m in models:
             await panel.locator("label.scope-option").filter(has_text=m).click()
+
+    async def pick():
+        await draft(picked)
         await panel.get_by_role("button", name="应用", exact=True).click()
 
     await login(run, "/ui/requests?range=30d")
     await record_rows(page)
+    run.step("outside click cancels the model draft")
+    before = page.url
+    await draft(picked[:1])
+    await page.locator("main").click(position={"x": 4, "y": 4})
+    await panel.wait_for(state="hidden")
+    run.check(page.url == before and await trigger.is_visible(),
+              f"canceling the draft changed the URL or filter count: {page.url}")
     run.step("pick two models")
     await totals(pick, picked)
     q = query_all(page)
@@ -927,7 +1002,7 @@ async def check_no_shift(run, fault=None):
     run.check(await page.evaluate("() => innerWidth - document.documentElement.clientWidth") > 0,
               "no classic scrollbar gutter; the check would prove nothing")
     run.step("ⓘ")
-    await steady("an ⓘ", page.get_by_role("button", name="失败率说明与失败分类", exact=True))
+    await steady("an ⓘ", page.get_by_role("button", name="失败率与分类", exact=True))
     run.step("top-bar filter")
     await steady("the filter", page.get_by_role("button", name="筛选", exact=True))
     run.step("request drawer")
@@ -992,7 +1067,7 @@ async def check_group_scroll(run, fault=None):
     page = await run.open(viewport=(1280, 700))
     await login(run, "/ui?range=7d")
     groups = page.get_by_role("radiogroup", name="分组", exact=True)
-    table = page.get_by_role("table", name="分组统计", exact=True)
+    table = page.get_by_role("table", name="分组明细", exact=True)
     await table.wait_for()
     await page.evaluate("() => scrollTo(0, document.documentElement.scrollHeight)")
     await settled(page)
@@ -1035,7 +1110,7 @@ CHECKS = {
     "accounts": (check_accounts, []),
     "maintenance": (check_maintenance, []),
     "settings": (check_settings, []),
-    "widths": (check_widths, ["too-wide"]),
+    "widths": (check_widths, ["too-wide", "tabs-overflow"]),
     "multi-model": (check_multi_model, []),
     "no-shift": (check_no_shift, ["gutter-dropped"]),
     "desktop-drawer": (check_desktop_drawer, []),
@@ -1050,6 +1125,7 @@ FAULT_FAILURES = {
     "range-dropped": "range=24h did not survive",
     "focus-lost": "close with Escape: focus went to",
     "too-wide": "px wide in a 390 px viewport",
+    "tabs-overflow": "request tabs scroll",
     "gutter-dropped": "subscription drawer: opening a subscription drawer moved main",
 }
 
@@ -1158,25 +1234,30 @@ async def main_async(args, evidence, base):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--demo", type=Path, default=Path("target/debug/examples/ui_demo"),
-                    help="built ui_demo executable (cargo build --locked -p ciallopa --example ui_demo)")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--demo", type=Path, default=Path("target/debug/examples/ui_demo"),
+                        help="built ui_demo executable (cargo build --locked -p ciallopa --example ui_demo)")
+    source.add_argument("--url", help="base URL of an already running synthetic ui_demo (use fresh demo data)")
     ap.add_argument("--check", action="append", choices=list(CHECKS), help="run only this check (repeatable)")
     ap.add_argument("--self-test", action="store_true", help="also require each injected fault to fail its check")
     ap.add_argument("--evidence", type=Path, help="new directory for the demo log, screenshots and results.json")
     ap.add_argument("--port", type=int, default=0, help="local demo port (default: choose a free port)")
     args = ap.parse_args()
-    if not args.demo.is_file() or not os.access(args.demo, os.X_OK):
+    if args.url and args.port:
+        ap.error("--port applies only when starting a local demo")
+    if not args.url and (not args.demo.is_file() or not os.access(args.demo, os.X_OK)):
         ap.error(f"{args.demo} is not an executable; build it with cargo build --locked -p ciallopa --example ui_demo")
     if args.evidence:
         args.evidence.mkdir(parents=True, exist_ok=False)
         evidence = args.evidence
     else:
         evidence = Path(tempfile.mkdtemp(prefix="ciallopa-ui-browser-"))
-    proc, base = start_demo(args.demo.resolve(), evidence, args.port)
+    proc, base = (None, args.url.rstrip("/")) if args.url else start_demo(args.demo.resolve(), evidence, args.port)
     try:
         code, results = asyncio.run(main_async(args, evidence, base))
     finally:
-        stop(proc)
+        if proc is not None:
+            stop(proc)
     (evidence / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n")
     print(f"evidence: {evidence}")
     sys.exit(code)

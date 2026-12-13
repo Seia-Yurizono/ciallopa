@@ -21,17 +21,16 @@
 .acct.active { background: var(--accent-bg); box-shadow: inset 2px 0 var(--accent); }
 .headings { padding-block: 8px; background: var(--surface-2); }
 .identity { align-items: flex-start; gap: 12px; }
-.identity b, .key-name b { font-size: 14px; font-weight: 600; }
+.identity b, .key-name b { font-size: var(--fs-title); font-weight: 600; }
 .identity .dot { margin-top: 7px; }
-.slot .mini i, .estimate-bar { background: color-mix(in srgb, var(--accent-solid) 50%, var(--surface)); }
-.slot .mini i.low { background-color: var(--err-solid); }
-.slot .mini i.estimate, .interval {
-  background-image: repeating-linear-gradient(135deg, var(--hatch) 0 2px, transparent 2px 5px);
-}
-.slot b { font-size: 12px; }
-.slot.card b { font-size: 16px; }
-.slot.card .mini { height: 8px; }
-.steps { display: block; width: 100%; height: 36px; }
+.slot-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.slot { gap: var(--s2); }
+.slot .info-tip { flex: none; }
+.status-banner { align-items: center; }
+.status-banner > .icon { margin-top: 0; }
+.status-banner .link { flex: none; }
+.interval { background-image: repeating-linear-gradient(135deg, var(--hatch) 0 2px, transparent 2px 5px); }
+.steps { display: block; width: 100%; height: 36px; overflow: visible; }
 .daily { display: flex; flex-direction: column; text-align: right; }
 .headings span:nth-child(5) { text-align: right; }
 .card-count, .headings span:nth-child(6) { justify-content: center; text-align: center; }
@@ -42,12 +41,21 @@
 .file-picker input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .file-picker:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
 .action-menu { width: 208px; }
-.account-detail { --drawer-w: 680px; }
-.key-detail { --drawer-w: 620px; }
+.account-detail { --drawer-w: 640px; }
+.key-share { display: grid; grid-template-columns: minmax(0, 1fr) 6.5em 9em; align-items: baseline; gap: 12px; }
+.key-share .num { text-align: right; }
+.key-detail { --drawer-w: 540px; }
+/* Cycle history: rows and the scale share one column template; legend and bars share one fill. */
+.history {
+  --cyc-cols: 128px minmax(0, 1fr) 110px;
+  --est-fill: color-mix(in srgb, var(--accent-solid) 50%, var(--surface));
+}
+.estimate-bar { background: var(--est-fill); }
+.legend-key.est { --sw: var(--est-fill); }
 .cycle { border-bottom: 1px solid var(--line); }
+.cycle button, .axis { display: grid; gap: 16px; grid-template-columns: var(--cyc-cols); }
 .cycle button {
-  display: grid; align-items: center; gap: 16px; grid-template-columns: 128px 1fr 110px;
-  padding: 12px 8px; width: 100%; border: 0; text-align: left; background: none;
+  align-items: center; padding: 12px 8px; width: 100%; border: 0; text-align: left; background: none;
 }
 .cycle button:hover, .cycle button[aria-expanded=true] { background: var(--surface-2); }
 .cycle .small { display: block; }
@@ -59,12 +67,20 @@
 .bullet .used { top: 6px; height: 6px; box-shadow: 0 0 0 1px var(--surface); }
 .used { background: var(--fg); }
 .cycle .kv { padding: 8px 16px; }
-.axis { display: flex; justify-content: space-between; margin: 4px 134px 0 152px; }
+.axis { padding: 4px 8px 0; }
+.axis-ticks { grid-column: 2; display: flex; justify-content: space-between; }
 .pool-legend { gap: 4px 6px; }
 .table-tools.row { flex-wrap: wrap; gap: 8px 16px; }
 .table-tools .search { flex: 1 1 220px; }
-/* 24h usage columns are set apart from the cycle share columns. */
+/* 24h usage columns are set apart from the cycle share columns; their caption spans them in the toolbar. */
 .users .day-first { box-shadow: inset 1px 0 var(--line); }
+.users .card.flush { container-type: inline-size; }
+.day-cap {
+  --day-w: 330px;
+  flex: none; width: var(--day-w); margin: 0 calc(54px - var(--s4)) 0 auto; padding-left: var(--s2);
+  white-space: nowrap; align-self: stretch; display: flex; align-items: center;
+  box-shadow: inset 1px 0 var(--line);
+}
 .users .summary .row { align-items: baseline; }
 .setting .ro { display: inline-flex; align-items: center; min-height: var(--h-ctl); }
 .layer-info .kv { margin-top: 4px; }
@@ -73,12 +89,20 @@
 .users .tbl { table-layout: fixed; }
 .users .tbl td { height: 46px; }
 .key-name { width: 23%; }
-.admin { background: var(--accent-solid); }
-.share-edit { font-size: 14px; font-weight: 600; }
+.key-name .row { gap: 6px; }
+.key-name .tag, .key-title .tag { flex: none; }
+.key-title { gap: var(--s2); min-width: 0; }
+.share-edit { font-size: var(--fs-title); font-weight: 600; }
 .share-edit .icon { width: 12px; color: var(--fg-2); }
 .key-budget, .key-points, .key-total, .key-cap { width: 90px; }
 .key-fail { width: 60px; }
 .key-remove { width: 54px; }
+.legend-key.solid-key { --sw: var(--accent-solid); }
+.pool-state { font-size: var(--fs-body); font-weight: 500; }
+.key-reveal {
+  gap: var(--s2); padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r2); background: var(--surface-2);
+}
+.key-reveal code { padding: 0; background: none; font-size: var(--fs-body); user-select: all; }
 .share-track { position: relative; height: 6px; border-radius: 4px; background: var(--surface-4); }
 .share-track.missing { background: none; border: 1px dashed var(--line-3); }
 .solid { display: block; height: 100%; background: var(--accent-solid); border-radius: 4px; }
@@ -93,6 +117,7 @@
   }
   .users :is(.key-points, .key-fail) { display: none; }
   .users .key-total { box-shadow: inset 1px 0 var(--line); }
+  .day-cap { --day-w: 180px; }
 }
 @media (max-width: 767px) {
   .summary { flex-direction: column; align-items: stretch; gap: 12px; padding: 16px; }
@@ -108,14 +133,16 @@
   .acct .identity { grid-area: name; padding-right: 86px; gap: 8px; }
   .acct .actions { position: absolute; top: 8px; right: 4px; }
   .acct .card-count { position: absolute; top: 18px; right: 48px; }
-  .history-cell { display: flex; align-items: center; grid-area: history; }
-  .history-cell::before { content: "历史"; margin-right: 10px; }
+  .history-cell { display: flex; align-items: center; gap: 10px; grid-area: history; }
+  .history-cell .phone-only { flex: none; }
   .steps { width: 80%; }
   .daily { grid-area: daily; flex-direction: row; gap: 12px; }
   .account-detail .split { grid-template-columns: 1fr; }
   .cycle button { grid-template-columns: 1fr auto; gap: 8px; }
   .bullet { grid-column: 1/-1; grid-row: 2; }
-  .axis { margin: 4px 8px; }
+  .axis { grid-template-columns: minmax(0, 1fr); padding-bottom: 4px; }
+  .axis > span:first-child { display: none; }
+  .axis-ticks { grid-column: 1; }
   .users .tbl, .users tbody { display: block; }
   .users thead { display: none; }
   .users .tbl tr {
@@ -127,9 +154,8 @@
   .key-pool { grid-column: 1 / -1; }
   .users .tbl .key-total { text-align: left; }
   .key-cap { grid-column: 2/-1; }
-  .key-total::before { content: "24h 请求 "; color: var(--fg-2); }
-  .key-cap::before { content: "24h 拦截 "; color: var(--fg-2); }
-  .table-tools.row > .grow { display: none; }
+  .users .tbl td .phone-only { margin-right: 4px; }
+  .day-cap { width: auto; margin: 0; padding: 0; box-shadow: none; }
   .action-menu { width: 100%; }
 }
 
@@ -143,7 +169,7 @@
 }
 .sec-list button:hover, .sec-list button[aria-current] { background: var(--surface-3); }
 .sec-list button[aria-current] { font-weight: 600; }
-.settings-body h2 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+.settings-body h2 { font-size: var(--fs-section); font-weight: 600; margin: 0 0 4px; }
 .fields { container-type: inline-size; }
 .setting {
   display: grid; align-items: start; gap: 12px 20px;
@@ -154,19 +180,21 @@
 .setting:last-child { border-bottom: 0; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }
 .setting.changed { background: var(--accent-tint); box-shadow: inset 2px 0 var(--accent); }
 .unsaved { color: var(--accent); }
-.setting.child .setting-l { position: relative; padding-left: 18px; }
-.setting.child .setting-l::before { content: "└"; position: absolute; left: 0; color: var(--fg-3); }
+/* Child settings: an indented 1px rule instead of a tree glyph. */
+.setting.child .setting-l { margin-left: 6px; padding-left: 12px; border-left: 1px solid var(--line-2); }
 .setting .input-unit { max-width: 100%; }
 .setting .input { min-width: 0; }
-.setting input[inputmode=decimal] {
-  max-width: 108px;
+/* Numbers and durations share one compact width; addresses, paths and secrets stay wide. */
+.setting .input.compact {
+  flex: none;
+  width: 112px;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.setting .mono { font-size: 12px; }
+.setting .mono { font-size: var(--fs-xs); }
 .setting .switch { min-height: var(--h-ctl); }
 .setting-l { gap: 4px 8px; min-height: var(--h-ctl); }
-.setting-l .tag { font-size: 11px; }
+.setting-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; }
 .choice-row .setting-l, .choice-row .setting-c { grid-column: 1/-1; }
 .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 8px; }
 .choices button {
@@ -201,7 +229,8 @@
 }
 .rt-grid, .counters { display: grid; gap: 16px; grid-template-columns: repeat(4, minmax(0,1fr)); }
 .counters { grid-template-columns: repeat(5, minmax(0,1fr)); }
-.counters b { font-size: 18px; }
+.counters b { font-size: var(--fs-page); }
+.rt-head { gap: var(--s2); }
 @container (max-width: 680px) {
   .setting { grid-template-columns: minmax(0, 1fr) minmax(120px, .8fr); padding: 14px 16px; }
 }
@@ -218,7 +247,7 @@
   .sec-list .icon { color: var(--fg-3); }
   .setting, .change, .choices { display: flex; flex-direction: column; align-items: stretch; }
   .settings .toolbar .btn { margin-left: auto; }
-  .savebar { font-size: 13px; padding: 8px 10px; gap: 4px; bottom: calc(var(--bottom) + 6px); }
+  .savebar { font-size: var(--fs-body); padding: 8px 10px; gap: 4px; bottom: calc(var(--bottom) + 6px); }
   .savebar .btn { padding-inline: 8px; }
   .counters { grid-template-columns: repeat(2, minmax(0,1fr)); }
 }
@@ -230,11 +259,9 @@
 .layer-b .card:not(.method) { padding: 12px; border-radius: var(--r2); }
 @media (min-width: 768px) {
   .summary > .row:last-child { margin-left: auto; }
-  .cycle button { grid-template-columns: 128px 1fr 134px; }
-  .axis { margin-right: 158px; }
+  .history { --cyc-cols: 128px minmax(0, 1fr) 134px; }
 }
 @media (max-width: 767px) {
-  .acct .slot .row { gap: 4px; }
   .account-detail .section .row .num { flex: none; }
   .account-detail .section .link { min-width: 4.5em; }
   .setting .field-h { line-height: 1.55; }

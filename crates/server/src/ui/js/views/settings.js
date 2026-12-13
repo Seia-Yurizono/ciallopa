@@ -11,7 +11,7 @@ const SECTIONS = [
   ["images", "图片接口", "设置图片请求使用的主模型。"],
   ["usage", "用量", "管理本地用量明细与写入队列。"],
   ["prices", "模型价格", "本地价格表与近 30 天的未定价模型。"],
-  ["ui", "订阅与重置卡", "管理页权限、额度刷新和重置卡。"],
+  ["ui", "管理页与重置卡", "管理页权限、额度刷新和重置卡。"],
   ["general", "常规", "监听地址、实例名、订阅目录与日志。"],
 ];
 const EFFECT = {hot: ["立即生效", "ok"], restart: ["重启后生效", "warn"], new_connection: ["新连接生效", "info"],
@@ -19,6 +19,7 @@ const EFFECT = {hot: ["立即生效", "ok"], restart: ["重启后生效", "warn"
 const UNIT = {s: "秒", ms: "毫秒", min: "分钟", days: "天", count: "个", times: "次"};
 const NUMERIC = ["int", "float"];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const STALE = "配置文件已在外部更新，请重新加载后再修改";
 
 // Draft text → typed value, or {error}.
 function parseField(f, raw) {
@@ -38,14 +39,20 @@ function Settings({route}) {
   const cfg = useFetch(signal => Api.get("/admin/v1/config", {signal}), [], {noAuto: true});
   const [draft, setDraft] = useState({});
   const [query, setQuery] = useState("");
+  // Pill filters are their own state; typing @modified / @unsaved in the search box still works.
+  const [pill, setPill] = useState({modified: false, unsaved: false});
   const phone = useMedia("(max-width: 767px)");
   const prices = useFetch(signal => Api.get("/admin/v1/prices", {signal}), []);
   const [review, setReview] = useState(null);
   const section = SECTIONS.find(([k]) => k === route.hash) || SECTIONS[0];
-  const [sec, label, intro] = section;
+  const [sec, label] = section;
   const category = f => f.key === "usage.prices" ? "prices" : f.section;
-  const jump = k => {
+  const clearFilters = () => {
     setQuery("");
+    setPill({modified: false, unsaved: false});
+  };
+  const jump = k => {
+    clearFilters();
     Router.go("/ui/settings" + (k ? "#" + k : ""));
     scrollTo(0, 0);
   };
@@ -54,7 +61,7 @@ function Settings({route}) {
   const dirtyRef = useRef(0);
   dirtyRef.current = dirty;
   useEffect(() => {
-    Router.setGuard(async () => !dirtyRef.current || ask({title: "放弃未保存的修改？", body: `有 ${dirtyRef.current} 项修改还没有保存。`,
+    Router.setGuard(async () => !dirtyRef.current || ask({title: "放弃未保存的修改？", body: `将丢弃 ${dirtyRef.current} 项未保存的修改。`,
       ok: "放弃并离开", danger: true}));
     const unload = e => {
       if (dirtyRef.current) {
@@ -68,6 +75,10 @@ function Settings({route}) {
       removeEventListener("beforeunload", unload);
     };
   }, []);
+  // The 未保存 pill disappears with the last draft; do not leave its filter on behind it.
+  useEffect(() => {
+    if (!dirty && pill.unsaved) setPill(p => ({...p, unsaved: false}));
+  }, [dirty]);
   const c = cfg.data;
   const values = c ? c.values || c.running : {};
   const write = !!(c && c.write_enabled);
@@ -81,11 +92,12 @@ function Settings({route}) {
   });
   // "@modified": differs from the default, recomputed from the draft on every change.
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const onlyModified = tokens.includes("@modified");
-  const onlyUnsaved = tokens.includes("@unsaved");
+  const onlyModified = pill.modified || tokens.includes("@modified");
+  const onlyUnsaved = pill.unsaved || tokens.includes("@unsaved");
   const words = tokens.filter(t => t !== "@modified" && t !== "@unsaved");
+  const searching = tokens.length > 0 || pill.modified || pill.unsaved;
   const visible = f => {
-    if (!tokens.length && category(f) !== sec) return false;
+    if (!searching && category(f) !== sec) return false;
     if (onlyUnsaved && !(f.key in draft)) return false;
     if (onlyModified && (cur(f).error || same(cur(f).value, c.defaults[f.key]))) return false;
     const hay = [f.key, f.desc, f.help, ...(f.choices || []).map(x => x.label)].join(" ").toLowerCase();
@@ -98,7 +110,7 @@ function Settings({route}) {
     for (const f of meta.schema) if (f.key in sent) changes[f.key] = parseField(f, sent[f.key]).value;
     setErrors(null);
     const r = await Api.send("POST", "/admin/v1/config/validate", {changes});
-    if (r.version !== c.version) throw new Error("配置文件已被其他人修改，请放弃修改后重新加载");
+    if (r.version !== c.version) throw new Error(STALE);
     if (!r.ok) return setErrors(r.errors);
     setReview({sent, changes, diff: r.diff, version: r.version});
   }, "检查配置");
@@ -114,7 +126,7 @@ function Settings({route}) {
       toast("已保存" + (r.pending_restart?.length ? "，部分修改需重启后生效" : ""));
       cfg.reload();
     } catch (e) {
-      if (e.status === 412 || e.status === 428) throw new Error("配置版本已失效，请核对修改后重新加载");
+      if (e.status === 412 || e.status === 428) throw new Error(STALE);
       if (e.body?.errors?.length) setErrors(e.body.errors);
       throw e;
     } finally {
@@ -125,17 +137,22 @@ function Settings({route}) {
   if (meta.error) return html`<${Failed} error=${{message: meta.error}} onRetry=${Meta.load} />`;
   if (!c || !meta.loaded) return html`<${Skeleton} rows=${10} />`;
   const shown = meta.schema.filter(visible);
-  const searching = tokens.length > 0;
   const advanced = shown.filter(f => f.advanced);
   const index = phone && !route.hash && !searching;
   const count = prices.data?.unpriced?.length;
+  const discard = async () => {
+    if (!(await ask({title: "放弃未保存的修改？", body: `将丢弃 ${dirty} 项未保存的修改。`, ok: "放弃修改", danger: true}))) return;
+    setDraft({});
+    setErrors(null);
+    cfg.reload();
+  };
   const row = f => html`<${SettingRow} key=${f.key} f=${f} c=${c} write=${write} raw=${f.key in draft ? draft[f.key] : null}
     state=${cur(f)} onChange=${raw => setField(f, raw)} />`;
   return html`<div class="page settings">
     ${(!phone || !route.hash) && html`<div class="toolbar">
       <${Tag} tone=${write ? "ok" : "warn"}>${write ? "可编辑" : "只读"}</${Tag}>
       <${Info} title=${write ? "配置文件" : "开启写入"} label=${write ? "配置文件路径与版本" : "只读说明与开启写入方法"}>
-        ${!write && html`<p>管理页不能写入配置。在配置文件中加入下面的设置，然后重新加载配置文件：</p>
+        ${!write && html`<p>管理页不能写入配置。在配置文件中加入下面的设置，然后重新加载配置：</p>
           <pre class="code">${"[ui]\nallow_config_write = true"}</pre>`}
         <${KV} rows=${[["文件", c.path ? html`<code>${c.path}</code>` : "没有配置文件"], ["版本", html`<code>${c.version}</code>`]]} />
       </${Info}>
@@ -148,14 +165,15 @@ function Settings({route}) {
     <div class="settings-body">
       ${(!phone || !route.hash || searching) && html`<nav class="sec-nav stack" aria-label="设置分区">
         <${FilterInput} label="搜索设置" value=${query} onChange=${setQuery} />
-        <div class="toolbar"><button class=${cx("pill", onlyModified && "on")} aria-pressed=${String(onlyModified)}
-          title="只看与默认值不同的设置" onClick=${() => setQuery(onlyModified ? "" : "@modified")}>非默认值</button>
-          ${dirty > 0 && html`<button class=${cx("pill", onlyUnsaved && "on")} onClick=${() => setQuery(onlyUnsaved ? "" : "@unsaved")}>未保存 ${dirty}</button>`}</div>
-        ${(!phone || index) && [[0, 4, "转发"], [4, 7, "数据与订阅"], [7, 8, "系统"]].map(([start, end, title]) =>
+        <div class="toolbar"><button type="button" class=${cx("pill", pill.modified && "on")} aria-pressed=${String(pill.modified)}
+          title="只看与默认值不同的设置" onClick=${() => setPill(p => ({...p, modified: !p.modified}))}>非默认值</button>
+          ${dirty > 0 && html`<button type="button" class=${cx("pill", pill.unsaved && "on")} aria-pressed=${String(pill.unsaved)}
+            title="只看未保存的设置" onClick=${() => setPill(p => ({...p, unsaved: !p.unsaved}))}>未保存 <span class="num">${dirty}</span></button>`}</div>
+        ${(!phone || index) && [[0, 4, "转发"], [4, 7, "数据与订阅"], [7, 8, "实例"]].map(([start, end, title]) =>
           html`<div><div class="small muted group-label">${title}</div><div class="sec-list">
             ${SECTIONS.slice(start, end).map(([k, l, desc]) => html`<button class="row" aria-current=${!searching && !index && k === sec ? "page" : null}
               onClick=${() => jump(k)}><span class="stack-s grow">${l}<span class="phone-only small muted">${desc}</span></span>
-              ${meta.schema.some(f => category(f) === k && f.key in draft) && html`<i class="dot admin" title="未保存" />`}
+              ${meta.schema.some(f => category(f) === k && f.key in draft) && html`<i class="dot dirty" title="未保存" />`}
               ${k === "prices" && count > 0 && html`<${Tag} tone="warn">${count}</${Tag}>`}
               <${Icon} cls="phone-only" name="chevron-right" /></button>`)}
           </div></div>`)}
@@ -163,27 +181,27 @@ function Settings({route}) {
       ${!index && html`<div class="page" key=${sec}>
         ${!searching && html`<div>
           <${Btn} cls="phone-only" kind="ghost" icon="back" onClick=${() => jump("")}>设置</${Btn}>
-          <h2 class="row">${label}<${Info} title=${label} text=${intro} /></h2></div>`}
-        ${!shown.length ? html`<${Empty} title="没有匹配的设置" />` : html`
+          <h2>${label}</h2></div>`}
+        ${!shown.length ? html`<${Empty} title="没有匹配的设置" action=${searching ? {label: "清除筛选", onClick: clearFilters} : null} />` : html`
           ${!searching && sec === "routing" ? ["订阅选择", "会话亲和"].map((title, i) => html`<div class="stack">
             <h3>${title}</h3><section class="card flush fields">
               ${shown.filter(f => !f.advanced && f.key.startsWith("routing.session_affinity") === Boolean(i)).map(row)}
             </section></div>`) : html`<section class="card flush fields">${shown.filter(f => searching || !f.advanced).map(row)}</section>`}
           ${!searching && advanced.length > 0 && html`<details class="advanced" open=${advanced.some(f => f.key in draft)}>
-            <summary>高级 · ${advanced.length} 项</summary><section class="card flush fields">${advanced.map(row)}</section></details>`}
+            <summary>高级设置（<span class="num">${advanced.length}</span>）</summary><section class="card flush fields">${advanced.map(row)}</section></details>`}
           ${!searching && sec === "prices" && html`<${Prices} prices=${prices} />`}`}
       </div>`}
     </div>
     ${dirty > 0 && html`<div class="savebar row" role="region" aria-label="未保存的修改">
-      <span class="grow">${dirty} 项未保存${invalid.length ? " · " + invalid.length + " 项有误" : ""}</span>
-      <${Btn} kind="ghost" onClick=${() => { setDraft({}); setErrors(null); cfg.reload(); }}>放弃</${Btn}>
+      <span class="grow num">${dirty} 项未保存${invalid.length ? " · " + invalid.length + " 项有误" : ""}</span>
+      <${Btn} kind="ghost" onClick=${discard}>放弃</${Btn}>
       <${Btn} busy=${checking || saving} disabled=${invalid.length > 0 || !write} onClick=${check}>检查并保存</${Btn}></div>`}
-    ${review && html`<${Layer} cls="review" title="复核配置变更" onClose=${() => !saving && setReview(null)}
+    ${review && html`<${Layer} cls="review" title="确认配置变更" onClose=${() => !saving && setReview(null)}
       foot=${html`<${Btn} disabled=${saving} onClick=${() => setReview(null)}>取消</${Btn}>
-        <${Btn} kind="primary" busy=${saving} onClick=${save}>写入配置文件并应用</${Btn}>`}>
-      <div class="stack"><div class="banner info"><${Icon} name="info" />已通过检查，请确认 ${review.diff.length} 项变更及生效范围。</div>
+        <${Btn} kind="primary" busy=${saving} onClick=${save}>保存并应用</${Btn}>`}>
+      <div class="stack"><div class="banner info"><${Icon} name="info" />共 ${review.diff.length} 项变更，确认后写入配置文件并应用</div>
         ${review.diff.map(item => html`<div class="change"><code>${item.key}</code>
-          <span>${displayValue(item.old)} → <b>${displayValue(item.new)}</b></span><span class="small muted">${EFFECT[item.effect]?.[0] || item.effect}</span></div>`)}
+          <span class="num">${displayValue(item.old)} → <b>${displayValue(item.new)}</b></span><span class="small muted">${EFFECT[item.effect]?.[0] || item.effect}</span></div>`)}
       </div></${Layer}>`}
   </div>`;
 }
@@ -215,9 +233,11 @@ function SettingRow({f, c, write, raw, state, onChange}) {
           <b>${o.label}</b>${o.help && html`<span class="small muted">${o.help}</span>`}</span></button>`)}
     </div>`;
   } else {
-    control = html`<div class="input-unit"><input class=${cx("input", state.error && "bad")} id=${id}
+    // Numbers and durations share one compact, right-aligned width; paths, URLs and secrets stay wide.
+    const compact = NUMERIC.includes(f.kind) || f.kind === "duration";
+    control = html`<div class="input-unit"><input class=${cx("input", compact && "compact", state.error && "bad")} id=${id}
       inputmode=${NUMERIC.includes(f.kind) ? "decimal" : null} spellcheck="false" autocomplete="off"
-      value=${value === null || value === undefined ? "" : String(value)} placeholder=${f.secret ? "已隐藏；输入新值以替换" : null}
+      value=${value === null || value === undefined ? "" : String(value)} placeholder=${f.secret ? "已隐藏" : null}
       aria-invalid=${state.error ? "true" : null} onInput=${e => onChange(e.currentTarget.value)} />${unit && html`<span class="unit">${unit}</span>`}</div>`;
   }
   const sub = f.key.startsWith("routing.session_affinity_") || f.key === "proxy_url" ||
@@ -226,11 +246,16 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   const lo = Fmt.isNum(f.min) && !(f.zero_off && f.min === 0) ? f.min : null, hi = Fmt.isNum(f.max) ? f.max : null;
   const bound = lo !== null && hi !== null ? lo + "–" + hi : lo !== null ? "≥ " + lo : hi !== null ? "≤ " + hi : "";
   const range = bound && bound + (unit ? " " + unit : "");
-  const limits = range;
+  const meta = [
+    range && editable && f.kind !== "bool" && html`<span class="num">范围 ${range}</span>`,
+    f.kind !== "keys" && !same(running, state.value) && raw === null && html`<span class="t-warn">运行中：${displayValue(running)}</span>`,
+    editable && f.kind !== "keys" && !isDefault && html`<span>默认：${displayValue(def)} <button type="button" class="link"
+      onClick=${() => onChange(def)}>恢复默认</button></span>`,
+  ].filter(Boolean);
   return html`<div class=${cx("setting", raw !== null && "changed", sub && "child", choice && "choice-row")} data-key=${f.key}>
     <div class="setting-l row wrap">
       <label class="strong" for=${id}>${f.desc}</label>
-      <${Info} title=${f.desc} label=${f.desc + " 的说明"}>
+      <${Info} title=${f.desc} label=${f.desc + "说明"}>
         ${f.help && html`<p>${f.help}</p>`}
         <${KV} rows=${[f.kind !== "keys" && ["默认", displayValue(def)], range && ["范围", range], ["配置键", html`<code>${f.key}</code>`]]} />
       </${Info}>
@@ -238,11 +263,8 @@ function SettingRow({f, c, write, raw, state, onChange}) {
       ${raw !== null && html`<span class="small unsaved">未保存</span>`}
     </div>
     <div class="setting-c stack-s">${control}
-      ${state.error ? html`<span class="field-e" role="alert">${state.error}</span>` : limits && editable && f.kind !== "bool" &&
-        html`<span class="field-h">${limits}</span>`}
-      ${f.kind !== "keys" && !same(running, state.value) && raw === null && html`<span class="field-h t-warn">运行中 · ${displayValue(running)}</span>`}
-      ${editable && f.kind !== "keys" && !isDefault && html`<span class="field-h">默认 ${displayValue(def)} · <button type="button"
-        class="link" onClick=${() => onChange(def)}>恢复默认</button></span>`}
+      ${state.error && html`<span class="field-e" role="alert">${state.error}</span>`}
+      ${meta.length > 0 && html`<div class="field-h setting-meta">${meta}</div>`}
     </div>
   </div>`;
 }
@@ -265,7 +287,7 @@ function Reload({disabled, onReloaded}) {
     toast("配置已重新加载" + (r.pending_restart && r.pending_restart.length ? "，部分修改需重启后生效" : ""));
     if (onReloaded) onReloaded();
   }, "重新加载配置");
-  return html`<${Btn} size="sm" icon="refresh" disabled=${disabled} busy=${busy} onClick=${reload}>重新加载配置文件</${Btn}>`;
+  return html`<${Btn} size="sm" icon="refresh" disabled=${disabled} busy=${busy} onClick=${reload}>重新加载配置</${Btn}>`;
 }
 
 function Capacity({r}) {
@@ -292,17 +314,17 @@ function Runtime() {
       ${ratio !== null && html`<${Meter} value=${ratio} tone=${ratio >= .9 ? "err" : ratio >= .7 ? "warn" : ""} title=${label} />`}
     </div>`;
   };
+  // The topbar already reads 运行状态: one status bar, no repeated heading.
   return html`<section class="page" id="runtime" aria-label="运行状态">
-    <div class="row"><h2 class="grow card-t">运行状态</h2>
-      ${r && html`<${Tag} tone=${r.draining ? "warn" : "ok"}>${r.draining ? "排空中" : "运行中"}</${Tag}>`}</div>
     ${rt.error && html`<${Failed} error=${rt.error} onRetry=${rt.reload} />`}
     ${r && html`<section class="stack-s" aria-label="实时指标">
-      <div class="row small muted"><span class="grow">实时</span><span class="row"><i class="dot ok" />每 5 秒采样</span></div>
+      <div class="row rt-head"><${Tag} tone=${r.draining ? "warn" : "ok"}><i class=${cx("dot", r.draining ? "warn" : "ok")} />${
+        r.draining ? "排空中" : "运行中"}</${Tag}><span class="grow" /><span class="small muted">每 5 秒更新</span></div>
       <div class="rt-grid">
-        ${tile("进程 RSS", r.rss_bytes, null, Fmt.bytes)}
+        ${tile("内存占用", r.rss_bytes, null, Fmt.bytes)}
         ${tile("请求体缓冲", r.buffered_bytes, r.buffered_limit, Fmt.bytes)}
         ${tile("WebSocket 连接", r.ws_connections, r.ws_limit)}
-        ${tile("并发", r.inflight, r.limit)}
+        ${tile("并发请求", r.inflight, r.limit)}
       </div></section>`}
     <${Card} title="用量记录">
       ${usage.error ? html`<${Failed} error=${usage.error} onRetry=${usage.reload} />` : recorder ?
@@ -310,7 +332,7 @@ function Runtime() {
           .map(([label, key]) => html`<div class="stack-s"><span class="muted">${label}</span><b class="num">${Fmt.exact(recorder[key])}</b></div>`)}</div>` :
         html`<span class="small muted">${usage.loading ? "读取中…" : "不可用"}</span>`}
     </${Card}>
-    ${r && html`<${Card} title="启动以来的拒绝次数"><${KV} rows=${[
+    ${r && html`<${Card} title="拒绝次数" extra=${html`<span class="card-hint">启动以来</span>`}><${KV} cls="kv-grid" rows=${[
       ["并发上限", Fmt.exact(r.refused_by_reason.inflight)], ["WebSocket 连接上限", Fmt.exact(r.refused_by_reason.ws)],
       ["请求体缓冲", Fmt.exact(r.refused_by_reason.body)], ["WebSocket 消息缓冲", Fmt.exact(r.refused_by_reason.ws_msg)]]} /></${Card}>`}
   </section>`;

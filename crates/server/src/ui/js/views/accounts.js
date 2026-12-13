@@ -9,16 +9,27 @@ const STATUS = {normal: ["正常", "ok"], cooling: ["冷却中", "warn"], disabl
 const CLOSE_KIND = {natural: "自然重置", early_reset: "提前重置", manual_card: "手动用卡", auto_card: "自动用卡", external_card: "外部用卡",
   limit_change: "额度调整"};
 // POST …/reset-credits/consume answers 200 with one of these codes; only `reset` used a card.
-const CONSUME = {reset: ["已使用重置卡，额度窗口已重置", "ok"], nothing_to_reset: ["当前没有需要重置的额度窗口，未使用重置卡", "info"],
+const CONSUME = {reset: ["已用卡重置", "ok"], nothing_to_reset: ["无需重置，未用卡", "info"],
   no_credit: ["没有可用的重置卡", "err"], already_redeemed: ["该重置卡已被使用", "err"]};
+// Window length in the compact 5h / 7d notation.
 function winLabel(m) {
-  if (m === 300) return "5 小时";
-  if (m === 10080) return "每周";
   if (!m) return "额度";
-  if (m % 1440 === 0) return m / 1440 + " 天";
-  return m % 60 === 0 ? m / 60 + " 小时" : m + " 分钟";
+  if (m % 1440 === 0) return m / 1440 + "d";
+  return m % 60 === 0 ? m / 60 + "h" : m + "m";
 }
 const enc = encodeURIComponent;
+
+// Shared by the row menu and the drawer; the caller reloads.
+async function quotaRefresh(id) {
+  const r = await Api.send("POST", `/admin/v1/accounts/${enc(id)}/quota-refresh`);
+  if (r.ok) toast("额度已刷新");
+  else toast("刷新额度失败：" + ((r.error && r.error.message) || "未知错误"), "err");
+}
+async function clearCooldown(id) {
+  const r = await Api.send("POST", `/admin/v1/accounts/${enc(id)}/clear-cooldown`);
+  toast(r.cleared ? "已清除冷却" : "该订阅没有冷却");
+}
+const cooling = a => a.status === "cooling" || a.model_cooldowns?.length > 0;
 
 function Subscriptions({route, acc, accounts}) {
   const [q, search] = useState("");
@@ -68,19 +79,25 @@ function Subscriptions({route, acc, accounts}) {
   });
   const selected = accounts.find(a => a.id === open);
   const rows = accounts.filter(a => [a.id, a.email, a.plan, STATUS[a.status]?.[0]].some(v => v && score(v, q.trim())) || !q.trim());
+  // Status banners toggle the directory search between that status and everything.
+  const only = label => html`<button type="button" class="link small" onClick=${() => search(q.trim() === label ? "" : label)}>
+    ${q.trim() === label ? "显示全部" : "筛选" + label}</button>`;
+  const relogin = counts.find(c => c.k === "token_invalid").n, cool = counts.find(c => c.k === "cooling").n;
   const menuActions = html`
     <${Btn} size="sm" kind="ghost" busy=${busyScan} onClick=${rescan}>重新扫描目录</${Btn}>
     ${rc.data?.is_admin && html`<${Btn} size="sm" kind="ghost" busy=${busyCards} onClick=${() => refreshCards()}>刷新重置卡</${Btn}>`}`;
   return html`<div class="page">
-    ${counts[1].n > 0 && html`<div class="banner warn"><${Icon} name="alert" /><span><b>${counts[1].n} 个订阅冷却中</b>
-      <span class="muted"> · 到时自动恢复，也可在详情里手动解除</span></span></div>`}
-    ${skipped.length > 0 && html`<div class="banner warn"><${Icon} name="alert" /><div>${skipped.length} 个文件未加载：
+    ${skipped.length > 0 && html`<div class="banner err"><${Icon} name="alert" /><div>${skipped.length} 个文件未加载：
       ${skipped.map(s => html`<code>${s.name || s.file}</code> `)}（目录 <code>${d.auth_files.dir}</code>）</div></div>`}
-    ${rc.data?.error && html`<div class="banner warn">重置卡状态不可用：${rc.data.error}</div>`}
+    ${relogin > 0 && html`<div class="banner err status-banner"><${Icon} name="alert" /><b class="grow">${relogin} 个订阅需重新登录</b>
+      ${only(STATUS.token_invalid[0])}</div>`}
+    ${rc.data?.error && html`<div class="banner err"><${Icon} name="alert" /><span>重置卡状态不可用：${rc.data.error}</span></div>`}
+    ${cool > 0 && html`<div class="banner warn status-banner"><${Icon} name="alert" /><b class="grow">${cool} 个订阅冷却中</b>
+      ${only(STATUS.cooling[0])}</div>`}
     ${acc.error && html`<${Failed} error=${acc.error} onRetry=${reload} />`}
     <section class="card tint summary" aria-label="订阅概况">
       <div class="row nowrap"><span class="muted"><b class="kpi-v num">${counts[0].n}</b> / ${accounts.length} 可用</span>
-        <${Info} title="订阅" label="订阅选择策略与更新时间">
+        <${Info} title="订阅" label="调度策略">
           <${KV} rows=${[["选择策略", html`<code>${d.strategy}</code>`], ["配置", d.write_enabled ? "可编辑" : "只读"],
             ["更新于", loadedAt && Fmt.time(loadedAt, true)]]} />
         </${Info}>
@@ -93,18 +110,19 @@ function Subscriptions({route, acc, accounts}) {
         <${Btn} size="sm" icon="refresh" busy=${busyAll} onClick=${refreshAll}>刷新全部额度</${Btn}>
         <span class="row desktop maint" role="group" aria-label="订阅维护">${menuActions}</span>
         <${Btn} cls="phone-only" size="sm" icon="dots" aria-label="订阅维护" onClick=${e => showMenu(e.currentTarget)} />
-        <${Btn} size="sm" kind="primary" icon="plus" disabled=${!d.write_enabled} onClick=${() => setAdding(true)}>添加订阅</${Btn}>
+        <${Btn} kind="primary" icon="plus" disabled=${!d.write_enabled} onClick=${() => setAdding(true)}>添加订阅</${Btn}>
       </div>
     </section>
     ${menu && html`<${Layer} title="订阅维护" kind="popup" anchor=${menu} onClose=${() => showMenu(null)}>
       <div class="stack">${menuActions}</div></${Layer}>`}
     <section class="card flush directory">
       <div class="table-tools"><${FilterInput} label="搜索订阅" value=${q} onChange=${search} /></div>
-      <div class="acct headings muted small"><span>订阅</span><span>5h</span><span>7d / 30d</span><span>30 天周期容量</span>
-        <span>近 24h</span><span>重置卡</span></div>
+      <div class="acct headings muted small"><span>订阅</span><span>5h 剩余</span><span>长窗口剩余</span><span>30 天容量</span>
+        <span>近 24 小时</span><span>重置卡</span></div>
       ${rows.map(a => html`<${AccountRow} key=${a.id} ...${info(a)} active=${a === selected} onOpen=${() => select(a.id)}
-        historyError=${history.error} />`)}
-      ${!rows.length && html`<${Empty} title=${accounts.length ? "没有匹配的订阅" : "还没有订阅"} />`}
+        historyError=${history.error} reload=${reload} />`)}
+      ${!rows.length && (accounts.length ? html`<${Empty} title="没有匹配的订阅" action=${{label: "清除筛选", onClick: () => search("")}} />` :
+        html`<${Empty} title="还没有订阅" action=${d.write_enabled ? {label: "添加订阅", primary: true, onClick: () => setAdding(true)} : null} />`)}
     </section>
     ${selected && html`<${AccountDetail} ...${info(selected)} write=${d.write_enabled} meta=${rc.data} history=${history}
       onClose=${() => select(null)} reload=${reload} refreshCards=${refreshCards} busyCards=${busyCards} />`}
@@ -112,23 +130,13 @@ function Subscriptions({route, acc, accounts}) {
   </div>`;
 }
 
-function Slot({slot, label, full}) {
-  const left = slot?.remaining_pct;
-  const est = slot?.estimate;
-  const when = slot?.expired ? "已重置，等待刷新" : slot?.resets_at_ms ? Fmt.rel(slot.resets_at_ms) + "重置" : "";
-  const name = slot ? winLabel(slot.window_minutes) : label;
-  return html`<div class=${cx("slot stack-s", full && "card")}>
-    ${full && html`<div class="row"><b>${name}</b>${est && html`<${Info} title=${name + " 容量估算"}
-      text=${estimateText(est) + (Fmt.isNum(est.remaining_credits) ? " · 约剩 " + Fmt.n(est.remaining_credits) + " 点" : "") +
-        "。按已用点数与额度变化估算，斜纹表示估算值。"} />`}<span class="grow" /><span class="small muted">${when}</span></div>`}
-    <div class="row">
-      ${!full && html`<span class="phone-only muted small">${label}</span>`}
-      <span class=${cx("mini grow", !Fmt.isNum(left) && "hatched")} title=${name}>
-        ${Fmt.isNum(left) && html`<i class=${cx(left < 5 && "low", (slot.expired || (est?.status === "ok" && est.coverage_gap)) && "estimate")}
-          style=${{width: left + "%"}} />`}</span>
-      <b class="num">${Fmt.pts(left, 0)}</b>
-    </div>
-    ${!full && html`<span class="small muted">${when}</span>`}
+// Drawer quota window: the shared QuotaMeter plus the capacity estimate behind an ⓘ.
+function Slot({slot}) {
+  const name = winLabel(slot.window_minutes), est = slot.estimate;
+  return html`<div class="row slot">
+    <div class="grow"><${QuotaMeter} slot=${slot} label=${name} /></div>
+    ${est && html`<${Info} title=${name + " 容量估算"} label=${name + " 容量估算"}
+      text=${estimateText(est) + (Fmt.isNum(est.remaining_credits) ? " · 约剩 " + Fmt.n(est.remaining_credits) + " 点" : "")} />`}
   </div>`;
 }
 
@@ -139,8 +147,13 @@ function estimateText(c) {
   return Fmt.isNum(c.capacity_lo) ? "容量至少 " + Fmt.n(c.capacity_lo) + " 点" : "容量估算中";
 }
 
-function AccountRow({a, hist, q, rc, onOpen, active, historyError}) {
+function AccountRow({a, hist, rc, onOpen, active, historyError, reload}) {
   const [menu, show] = useState(null);
+  const [act, busy] = useAction(async fn => {
+    show(null);
+    await fn(a.id);
+    reload();
+  });
   const [label, tone] = STATUS[a.status];
   const u = a.usage_24h;
   const credits = rc?.reset_credits;
@@ -154,23 +167,28 @@ function AccountRow({a, hist, q, rc, onOpen, active, historyError}) {
     <div class="row identity"><i class=${cx("dot", tone)} title=${label} />
       <div class="stack-s grow"><b class="trunc" title=${a.email || a.id}>${a.email || a.id}</b>
         <span class="muted small trunc">${a.id}${a.plan && " · " + a.plan}
-          ${a.status !== "normal" && html` <span class=${"t-" + tone}>${label} ${a.cooling_until_ms && Fmt.rel(a.cooling_until_ms)}</span>`}</span>
+          ${a.status !== "normal" && html` · <span class=${"t-" + tone}>${label} ${a.cooling_until_ms && Fmt.rel(a.cooling_until_ms)}</span>`}</span>
         ${a.model_cooldowns?.length > 0 && html`<span class="t-warn small trunc">部分模型冷却中</span>`}</div>
     </div>
-    <${Slot} slot=${a.quota_slots.short} label="5h" /><${Slot} slot=${a.quota_slots.long} label="7d" />
-    <div class="history-cell muted small">${historyError ? "历史不可用" : html`<${Steps} hist=${hist} />`}</div>
+    ${[["short", "5h"], ["long", "长窗口"]].map(([k, fallback]) => {
+      const slot = a.quota_slots[k], name = slot ? winLabel(slot.window_minutes) : fallback;
+      return html`<div class="slot-cell"><span class="phone-only muted small">${name} 剩余</span>
+        <${QuotaMeter} slot=${slot} label=${name} compact /></div>`;
+    })}
+    <div class="history-cell muted small"><span class="phone-only">30 天容量</span>
+      ${historyError ? "历史不可用" : html`<${Steps} hist=${hist} />`}</div>
     <div class="small num daily">${u ? html`<span>${Fmt.exact(u.requests)} 次</span>
-      <span class="muted">${Fmt.n(tokens(u))} Token</span>${u.errors > 0 && html`<span class="t-err">${u.errors} 错误</span>`}` : "无请求"}</div>
+      <span class="muted">${Fmt.n(tokens(u))} Token</span>${u.errors > 0 && html`<span class="t-err">${Fmt.exact(u.errors)} 失败</span>`}` : "无请求"}</div>
     <div class=${cx("row card-count", soon(credits?.nearest_expires_at) && "t-warn")} title="可用重置卡">
-      ${credits?.nearest_expires_at && html`<${Icon} name="clock" />`}<b>${Fmt.exact(credits?.available_count)}</b></div>
-    <${Btn} kind="ghost" cls="actions" icon="dots" aria-label=${"操作 " + a.id} onClick=${e => show(e.currentTarget)} />
+      ${credits?.nearest_expires_at && html`<${Icon} name="clock" />`}<b class="num">${Fmt.exact(credits?.available_count)}</b></div>
+    <${Btn} kind="ghost" cls="actions" icon="dots" aria-label=${"操作 " + a.id} busy=${busy} onClick=${e => show(e.currentTarget)} />
     ${menu && html`<${Layer} title="订阅操作" cls="action-menu" kind="popup" anchor=${menu} onClose=${() => show(null)}>
-      ${[["状态与额度", "status"], ["周期历史", "cycles"], ["重置卡", "credits"], ["调度与维护", "schedule"]].map(([name, id]) =>
-        html`<button class="menu-item" onClick=${() => {
-          show(null);
-          onOpen();
-          requestAnimationFrame(() => document.getElementById("acct-" + id)?.scrollIntoView());
-        }}>${name}</button>`)}
+      <button type="button" class="menu-item" onClick=${() => act(quotaRefresh)}>刷新额度</button>
+      ${cooling(a) && html`<button type="button" class="menu-item" onClick=${() => act(clearCooldown)}>清除冷却</button>`}
+      <button type="button" class="menu-item" onClick=${() => {
+        show(null);
+        onOpen();
+      }}>查看详情</button>
     </${Layer}>`}
   </article>`;
 }
@@ -183,7 +201,7 @@ function Steps({hist}) {
   const groups = ["primary", "secondary"].map(w => (hist?.cycles || []).filter(c => c.window === w && Fmt.isNum(capacity(c))));
   const list = groups.sort((a, b) => b.length - a.length)[0].sort((a, b) => a.started_ms - b.started_ms);
   if (!list.length) return "暂无记录";
-  const time = t => Math.max(0, (t - hist.from_ms) / (hist.to_ms - hist.from_ms)) * 180;
+  const time = t => Math.min(1, Math.max(0, (t - hist.from_ms) / (hist.to_ms - hist.from_ms))) * 180;
   const max = Math.max(1, ...list.map(capacity));
   let d = "", bridge = "", dots = [], end, lastY;
   for (const c of list) {
@@ -195,10 +213,12 @@ function Steps({hist}) {
     d += "H" + end;
     if (!c.open) dots.push(html`<circle cx=${end} cy=${y} r="2.5" />`);
   }
-  return html`<svg class="steps" role="img" aria-label="30 天周期容量" viewBox="0 0 180 30">
+  const last = list.at(-1);
+  return html`<svg class="steps" role="img" aria-label="30 天周期容量" viewBox="-4 0 188 30">
     <path d=${bridge} stroke="var(--accent)" stroke-dasharray="3 2" fill="none" />
     <path d="M0 26H180" stroke="var(--line)" /><path d=${d} stroke="var(--accent-solid)" stroke-width="1.5" fill="none" />
-    <g stroke="var(--fg-2)" fill="var(--surface)" stroke-width="1.5">${dots}</g></svg>`;
+    <g stroke="var(--fg-2)" fill="var(--surface)" stroke-width="1.5">${dots}</g>
+    ${last.open && html`<circle cx=${end} cy=${lastY} r="2.5" fill="var(--accent-solid)" />`}</svg>`;
 }
 
 function History({hist, q, history}) {
@@ -217,10 +237,10 @@ function History({hist, q, history}) {
   const top = Math.ceil(max / (step * 3)) * step * 3;
   const pct = v => Fmt.pct(v / top, 2);
   const size = v => ({width: pct(v)});
-  return html`<div class="stack">
-    <div class="row"><h3 class="grow">配额周期 · 30 天</h3>
+  return html`<div class="stack history">
+    <div class="row"><h3 class="grow">30 天额度周期</h3>
       <${Seg} label="周期窗口" value=${w} onChange=${select} options=${windows.map(value => ({
-        value, label: q?.[value]?.window_minutes ? winLabel(q[value].window_minutes) : value === "primary" ? "主窗口" : "副窗口",
+        value, label: q?.[value]?.window_minutes ? winLabel(q[value].window_minutes) + " 窗口" : value === "primary" ? "短窗口" : "长窗口",
       }))} /></div>
     <div role="group" aria-label="周期历史">
       ${list.map(c => {
@@ -244,14 +264,15 @@ function History({hist, q, history}) {
           ${id === expanded && html`<${KV} rows=${[
             ["周期", Fmt.time(c.started_ms) + " – " + Fmt.time(end)], ["请求", Fmt.exact(c.requests)],
             ["已用点数", Fmt.n(c.credits_used)], ["容量", estimateText(c)], ["API 价值", Fmt.usd(c.api_cost_usd)],
-            ["快照", Fmt.exact(c.snapshots) + (c.coverage_gap ? " · 采样有缺口" : "")],
+            ["快照", Fmt.exact(c.snapshots) + (c.coverage_gap ? "（采样有缺口）" : "")],
             Fmt.isNum(c.over_credits) && ["加购点数", Fmt.n(c.over_credits)],
           ]} />`}</div>`;
       })}
-      <div class="axis muted small">${[0, 1, 2, 3].map(i => html`<span>${Fmt.n(i * top / 3)}</span>`)}</div>
+      <div class="axis muted small num" aria-hidden="true"><span />
+        <div class="axis-ticks">${[0, 1, 2, 3].map(i => html`<span>${Fmt.n(i * top / 3)}</span>`)}</div></div>
     </div>
-    <div class="toolbar muted small"><span class="legend-key sw-s1" />估计容量 <i class="legend-key interval" />估计范围
-      <i class="legend-key used" />已用点数 · ≥ 仅有下限</div>
+    <div class="toolbar muted small"><span class="legend-key est" />估计容量 <i class="legend-key interval" />估计范围
+      <i class="legend-key used" />已用点数（≥ 为下限）</div>
   </div>`;
 }
 
@@ -262,17 +283,13 @@ function AccountDetail({a, rc, q, hist, write, meta, history, reload, onClose, r
   const credits = rc && rc.reset_credits;
   // null until the first listing succeeds (cache is empty after a restart), unlike a real 0.
   const available = credits && Fmt.isNum(credits.available_count) ? credits.available_count : null;
+  // One busy lock for every write in the drawer, so switches never race each other.
   const [act, busy] = useAction(async fn => {
     await fn();
     reload();
   });
-  const refresh = () => act(async () => {
-    const r = await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/quota-refresh`);
-    if (r.ok) toast("额度已刷新");
-    else toast("刷新额度失败：" + ((r.error && r.error.message) || "未知错误"), "err");
-  });
   const consume = () => act(async () => {
-    if (!(await ask({title: "使用重置卡？", body: `将为 ${a.email || a.id} 使用最早到期的一张重置卡，立即重置额度窗口。`, ok: "使用"}))) return;
+    if (!(await ask({title: "使用重置卡？", body: `将为 ${a.email || a.id} 使用最早到期的一张重置卡，立即重置额度窗口。`, ok: "使用", danger: true}))) return;
     const r = await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/reset-credits/consume`, {confirm: a.id});
     const [text, kind] = Object.hasOwn(CONSUME, r?.code) ? CONSUME[r.code] : ["未能确认用卡结果，请手动核对额度", "err"];
     toast(text, kind);
@@ -281,100 +298,105 @@ function AccountDetail({a, rc, q, hist, write, meta, history, reload, onClose, r
     await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/${path}`, {enabled: on});
     toast(what + (on ? "已开启" : "已关闭"));
   });
+  const enable = on => act(async () => {
+    await Api.send("PATCH", "/admin/v1/accounts/" + enc(a.id), {disabled: !on});
+    toast(on ? "已启用订阅" : "已停用订阅");
+  });
   const remove = () => act(async () => {
     if (!(await ask({title: "删除订阅？", body: "会删除订阅文件，正在使用该订阅的会话将换到其他订阅。", ok: "删除", danger: true, confirmText: a.id}))) return;
     await Api.send("DELETE", "/admin/v1/accounts/" + enc(a.id), {confirm: a.id});
     toast("已删除 " + a.id);
     onClose();
   });
-  const clearCool = () => act(async () => {
-    const r = await Api.send("POST", `/admin/v1/accounts/${enc(a.id)}/clear-cooldown`);
-    toast(r.cleared ? "已清除冷却" : "该订阅没有冷却");
-  });
   const purchased = q?.credits;
-  const cost = purchased?.unlimited ? "不限" : !purchased ? "—" : purchased.has_credits ? Fmt.n(purchased.balance) : "没有";
+  const cost = purchased?.unlimited ? "不限" : !purchased ? "—" : purchased.has_credits ? Fmt.n(purchased.balance) : "无";
+  const slots = [a.quota_slots.short, a.quota_slots.long].filter(Boolean);
   return html`<${Layer} kind="drawer" cls="account-detail" title=${a.email || a.id} onClose=${onClose}>
     <div class="section row mono muted">${a.id} ${a.plan && html`<${Tag} tone="outline">${a.plan}</${Tag}>`}</div>
     <section class="section stack" id="acct-status">
       <${KV} rows=${[
         ["状态", html`<${Tag} tone=${tone}><i class=${cx("dot", tone)} />${label}</${Tag}> ${a.cooling_reason}`],
-        ["近 24h", u ? html`<a class="link" href=${rqHref({range: "24h", from: null}, {account: a.id})}>
-          ${Fmt.exact(u.requests)} 次 · ${Fmt.n(tokens(u))} Token · ${Fmt.usd(u.cost_usd)} · ${u.errors} 错误 ›</a>` : "无请求"],
-        a.overload_24h?.overloaded > 0 && ["过载", a.overload_24h.overloaded + " / " + a.overload_24h.attempts + " 次尝试"],
+        ["近 24 小时", u ? html`<a class="link num" href=${rqHref({range: "24h", from: null}, {account: a.id})}>
+          ${Fmt.exact(u.requests)} 次 · ${Fmt.n(tokens(u))} Token · ${Fmt.usd(u.cost_usd)} · ${Fmt.exact(u.errors)} 失败 ›</a>` : "无请求"],
+        a.overload_24h?.overloaded > 0 && ["过载", html`<span class="num">${a.overload_24h.overloaded} / ${a.overload_24h.attempts} 次尝试</span>`],
       ]} />
       ${a.model_cooldowns.filter(m => m.model).map(m => html`<div class="t-warn">${m.model} 冷却 · ${Fmt.rel(m.until_ms)}恢复</div>`)}
-      ${(a.status === "cooling" || a.model_cooldowns.length > 0) && html`<div><${Btn} size="sm" busy=${busy} onClick=${clearCool}>清除冷却</${Btn}></div>`}
+      <div class="row wrap"><${Switch} label="启用订阅" checked=${!a.disabled} disabled=${!write} busy=${busy} onChange=${enable} />
+        <span class="grow" />
+        ${cooling(a) && html`<${Btn} size="sm" busy=${busy} onClick=${() => act(() => clearCooldown(a.id))}>清除冷却</${Btn}>`}</div>
     </section>
     <section class="section stack">
-      <div class="row"><h3 class="grow">订阅额度</h3><${Btn} size="sm" icon="refresh" busy=${busy} onClick=${refresh}>刷新额度</${Btn}></div>
-      <div class="split">${[a.quota_slots.short, a.quota_slots.long].filter(Boolean).map(slot => html`<${Slot} slot=${slot} full />`)}</div>
-      ${!q && !a.quota_slots.short && !a.quota_slots.long && html`<span class="muted">还没有额度观测</span>`}
-      <${KV} rows=${[["加购点数", cost], ["读取", q && Fmt.rel(q.observed_at_ms) + " · " + (q.observed_by || "—")]]} />
+      <div class="row"><h3>订阅额度</h3><span class="card-hint grow">剩余比例</span>
+        <${Btn} size="sm" icon="refresh" busy=${busy} onClick=${() => act(() => quotaRefresh(a.id))}>刷新额度</${Btn}></div>
+      ${slots.map(slot => html`<${Slot} slot=${slot} />`)}
+      ${!q && !slots.length && html`<span class="muted">还没有额度观测</span>`}
+      <${KV} rows=${[["加购点数", html`<span class="num">${cost}</span>`],
+        ["读取", q && Fmt.rel(q.observed_at_ms) + " · " + (q.observed_by || "—")]]} />
+      ${rc && meta?.auto_available && html`<${Switch} label="自动查额度" disabled=${!write} checked=${rc.quota_auto} busy=${busy}
+        onChange=${on => toggle("quota-refresh/auto", on, "自动查额度")} />`}
     </section>
-    ${a.cycle_share && html`<section class="section stack"><div class="row"><h3 class="grow">本周期按用户</h3>
+    ${a.cycle_share && html`<section class="section stack"><div class="row"><h3 class="grow">各用户用量</h3>
         <a class="link small" href="/ui/accounts?tab=keys">全部用户 ›</a></div>
-      ${a.cycle_share.keys.map(k => html`<div class="row"><span class="trunc grow">${k.label}</span>
-        <span class="num">${Fmt.n(k.credits)} 点 · 占订阅额度 ${Fmt.pts(k.used_pct, 1)}</span></div>`)}
+      ${a.cycle_share.keys.map(k => html`<div class="key-share"><span class="trunc">${k.label}</span>
+        <span class="num">${Fmt.n(k.credits, 2)} 点</span><span class="num muted">占订阅额度 ${Fmt.pts(k.used_pct, 1)}</span></div>`)}
     </section>`}
     <section class="section" id="acct-cycles"><${History} hist=${hist} q=${q} history=${history} /></section>
     <section class="section stack" id="acct-credits">
       <div class="row"><h3 class="grow">重置卡</h3>${meta?.is_admin &&
-        html`<${Btn} size="sm" busy=${busyCards} onClick=${() => refreshCards(a.id)}>刷新卡</${Btn}>`}</div>
-      <div class="row"><span class="grow">${available === null ? "未获取" : available + " 张可用"}</span>
+        html`<${Btn} size="sm" busy=${busyCards} onClick=${() => refreshCards(a.id)}>刷新重置卡</${Btn}>`}</div>
+      <div class="row"><span class="grow num">${available === null ? "未获取" : available + " 张可用"}</span>
         ${meta?.can_consume && available > 0 && html`<${Btn} size="sm" busy=${busy} onClick=${consume}>使用重置卡</${Btn}>`}</div>
       ${credits?.error && html`<span class="t-err">${readableError(credits.error)}</span>`}
       ${(credits?.credits || []).filter(c => c.status === "available").sort((a, b) =>
         (Date.parse(a.expires_at) || Infinity) - (Date.parse(b.expires_at) || Infinity)).map(c => html`
         <div class=${cx("row banner", soon(c.expires_at) && "warn")}>
           <${Icon} name="clock" /><span class="grow">${c.title || "重置卡"}</span>
-          <span>${c.expires_at ? Fmt.time(Date.parse(c.expires_at)) + " 到期" : "无到期时间"}</span></div>`)}
+          <span class="num">${c.expires_at ? Fmt.time(Date.parse(c.expires_at)) + " 到期" : "无到期时间"}</span></div>`)}
       ${rc && meta?.auto_available && html`<${Switch} label="快到期时自动使用" disabled=${!write} checked=${rc.auto} busy=${busy}
-        onChange=${on => toggle("reset-credits/auto", on, "自动使用重置卡")} />
-        <${Switch} label="自动刷新额度" disabled=${!write} checked=${rc.quota_auto} busy=${busy}
-          onChange=${on => toggle("quota-refresh/auto", on, "自动刷新额度")} />`}
+        onChange=${on => toggle("reset-credits/auto", on, "自动使用重置卡")} />`}
       ${rc?.auto && rc.auto_next_ms && html`<span class="muted">下次自动使用 ${Fmt.rel(rc.auto_next_ms)}</span>`}
     </section>
-    <${Schedule} a=${a} write=${write} reload=${reload} />
-    <section class="section stack"><h3>维护与危险操作</h3><div class="row">
-      <span class="grow muted">删除后，使用该订阅的会话将切换到其他订阅。</span>
+    <${Schedule} key=${a.id + ":" + a.weight + ":" + a.priority} a=${a} write=${write} reload=${reload} />
+    <section class="section danger-zone">
       <${Btn} cls="t-err" icon="trash" disabled=${!write || busy} onClick=${remove}>删除订阅</${Btn}>
-    </div></section>
+    </section>
   </${Layer}>`;
 }
 
+// Weight and priority are a draft saved together; remounted (key) only when the server values change.
 function Schedule({a, write, reload}) {
-  const [v, set] = useState({weight: a.weight, priority: a.priority, disabled: a.disabled});
+  const [v, set] = useState({weight: a.weight, priority: a.priority});
   const num = k => e => set({...v, [k]: e.currentTarget.value});
   const patch = {};
-  for (const k of Object.keys(v)) {
-    const value = k === "disabled" ? v[k] : Number(v[k]);
-    if (value !== a[k]) patch[k] = value;
-  }
+  for (const k of Object.keys(v)) if (Number(v[k]) !== a[k]) patch[k] = Number(v[k]);
   const [save, busy] = useAction(async () => {
     await Api.send("PATCH", "/admin/v1/accounts/" + enc(a.id), patch);
     toast("调度已保存");
     reload();
   }, "保存");
   return html`<form class="section stack" id="acct-schedule" onSubmit=${e => { e.preventDefault(); save(); }}>
-    <div class="row"><h3 class="grow">调度</h3>
-      <${Switch} label="启用订阅" disabled=${!write} checked=${!v.disabled} onChange=${on => set({...v, disabled: !on})} /></div>
+    <h3>调度</h3>
     <div class="split">${[["weight", "权重", "0 不参与加权轮询"], ["priority", "优先级", "数值大的订阅优先"]].map(([k, label, help]) =>
-      html`<${Field} label=${label} help=${help}><input class="input" type="number" required disabled=${!write}
+      html`<${Field} label=${label} help=${help}><input class="input num" type="number" required disabled=${!write}
         min=${k === "weight" ? 0 : null} step="1" value=${v[k]} onInput=${num(k)} /></${Field}>`)}</div>
     <div><${Btn} type="submit" kind="primary" busy=${busy} disabled=${!write || !Object.keys(patch).length}>保存调度</${Btn}></div>
   </form>`;
 }
 
+const AUTH_JSON_EXAMPLE = '{\n  "tokens": { … }\n}';
+
 function AddAccount({onClose, reload}) {
   const [mode, choose] = useState("");
   const [text, setText] = useState("");
+  const [jsonErr, setJsonErr] = useState("");
   const [result, setResult] = useState(null);
   const [paste, busy] = useAction(async () => {
     let doc;
     try {
       doc = JSON.parse(text);
     } catch (_) {
-      throw new Error("不是有效的 JSON");
+      setJsonErr("JSON 格式无效，请粘贴完整的 auth.json 内容");
+      return;
     }
     const dry = await Api.send("POST", "/admin/v1/accounts/import", {auth_json: doc, dry_run: true});
     if (dry.exists && !(await ask({title: "替换已有订阅的令牌？", body: `订阅 ${dry.account} 已存在，导入会替换它的令牌。`, ok: "替换", danger: true}))) return;
@@ -400,22 +422,25 @@ function AddAccount({onClose, reload}) {
   return html`<${Layer} kind="add" title="添加订阅" onClose=${onClose} foot=${html`<${Btn} onClick=${() => choose("")}>上一步</${Btn}>
       ${mode === "paste" && html`<${Btn} kind="primary" busy=${busy} disabled=${!text.trim()} onClick=${paste}>导入粘贴内容</${Btn}>`}`}>
     <div class="stack">
-      ${mode === "upload" ? html`<${Field} label="上传订阅文件" help="Codex 的 auth.json 或 CPA 订阅文件，可多选；已存在的订阅保持不变">
+      ${mode === "upload" ? html`<${Field} label="上传订阅文件">
         <span class="btn file-picker"><${Icon} name="file" />${busyUp ? "正在导入…" : "选择一个或多个 JSON 文件"}
           <input type="file" aria-label="上传订阅文件" accept=".json,application/json" multiple disabled=${busyUp}
             onChange=${e => {
               upload(e.currentTarget.files);
               e.currentTarget.value = "";
             }} /></span></${Field}>
-      ${result && html`<div class="banner ok">新增 ${result.added} · 已存在 ${result.exists} · 跳过 ${result.skipped}
+      ${result && html`<div class="banner ok num">新增 ${result.added} · 已存在 ${result.exists} · 跳过 ${result.skipped}
         ${result.results.filter(r => r.status === "skipped").map(r => html`<div class="small" key=${r.name}><code>${r.name}</code>：${r.reason}</div>`)}</div>`}
       ` : html`<${Field} label="粘贴 auth.json 内容"><textarea class="input mono" rows="6" spellcheck="false" value=${text}
-        onInput=${e => setText(e.currentTarget.value)} /></${Field}>`}
+        placeholder=${AUTH_JSON_EXAMPLE} aria-invalid=${jsonErr ? "true" : null} onInput=${e => {
+          setText(e.currentTarget.value);
+          setJsonErr("");
+        }} />${jsonErr && html`<span class="field-e" role="alert">${jsonErr}</span>`}</${Field}>`}
     </div></${Layer}>`;
 }
 
 // ---------- users (API keys) ----------
-const POOL_ICON = {lock: ["lock", "err", "份额已封顶"], alert: ["alert", "warn", "部分订阅受限"], clock: ["clock", "", "有订阅暂不可用"]};
+const POOL_ICON = {lock: ["lock", "err", "已达份额"], alert: ["alert", "warn", "部分订阅受限"], clock: ["clock", "", "有订阅暂不可用"]};
 function poolText(p) {
   switch (p.kind) {
     case "unlimited":
@@ -423,7 +448,7 @@ function poolText(p) {
     case "none":
       return "没有可用订阅";
     case "zero_budget":
-      return "预算为 0";
+      return "份额为 0";
     case "open":
       return p.open + " 个订阅尚无当前周期";
     case "unknown":
@@ -432,6 +457,12 @@ function poolText(p) {
       return "已用 " + Fmt.pct(p.ratio, 0) + (Fmt.isNum(p.reachable) ? " · 最多可达 " + Fmt.pct(p.reachable, 0) : p.reach ?
         " · 可达 " + Fmt.pct(p.reach[0], 0) + "–" + Fmt.pct(p.reach[1], 0) : "") + (p.weighted ? "（按点数加权）" : "");
   }
+}
+
+// 管理员 and the session's own user, beside the name in the table and the drawer header.
+function KeyTags({k, current}) {
+  return html`${k.admin && html`<${Tag} tone="info">管理员</${Tag}>`}${current === k.label &&
+    html`<${Tag} tone="outline" title="当前登录使用的 Key">当前</${Tag}>`}`;
 }
 
 function Users({accounts}) {
@@ -454,9 +485,10 @@ function Users({accounts}) {
   if (!st.data) return html`<${Skeleton} rows=${5} />`;
   const c = cfg.data;
   const write = !!(c && c.write_enabled);
+  const current = c?.current_key_label;
   const usage = new Map((sum.data ? sum.data.summary.groups : []).map(g => [g.group.key, g]));
   const remove = async k => {
-    if (!(await ask({title: "删除 API Key？", body: `使用「${k.label}」的客户端将立即无法访问。`, ok: "删除", danger: true, confirmText: k.label}))) return;
+    if (!(await ask({title: "删除用户？", body: `使用「${k.label}」的客户端将立即无法访问。`, ok: "删除", danger: true, confirmText: k.label}))) return;
     try {
       await Api.send("DELETE", "/admin/v1/config/keys/" + enc(k.label), {}, {ifMatch: c.version});
       toast("已删除 " + k.label);
@@ -467,7 +499,8 @@ function Users({accounts}) {
   };
   const keys = st.data.keys;
   const capped = keys.filter(k => k.quota_share_percent != null).length;
-  const filtered = keys.filter(k => [k.label, k.admin ? "管理员" : "", k.quota_share_percent ?? "不限"].join(" ").includes(filter.trim()));
+  const filtered = keys.filter(k => [k.label, k.admin ? "管理员" : "", current === k.label ? "当前 当前登录" : "",
+    k.quota_share_percent ?? "不限"].join(" ").includes(filter.trim()));
   const detail = keys.find(k => k.label === open);
   const value = (k, field) => sum.data ? usage.get(k.label)?.[field] ?? 0 : null;
   const requests = (k, cap) => rqHref({range: "24h", from: null}, {...Scope.pick("key", k.label), error: cap ? "key_account_cap" : null});
@@ -475,52 +508,53 @@ function Users({accounts}) {
     const n = value(k, cap ? "key_cap_count" : "count");
     return n ? html`<a class=${cx("link", cap && "t-err")} href=${requests(k, cap)}>${Fmt.exact(n)}</a>` : Fmt.exact(n);
   };
-  const edit = k => html`<${Btn} cls="share-edit" size="sm" kind="ghost" disabled=${!write} aria-label=${"编辑份额 " + k.label}
+  const edit = k => html`<${Btn} cls="share-edit num" size="sm" kind="ghost" disabled=${!write} aria-label=${"编辑份额 " + k.label}
     onClick=${e => setShare({k, anchor: e.currentTarget, version: c.version})}>
-    ${k.quota_share_percent == null ? "∞" : k.quota_share_percent + "%"}<${Icon} name="edit" /></${Btn}>`;
+    ${k.quota_share_percent == null ? "不限" : k.quota_share_percent + "%"}<${Icon} name="edit" /></${Btn}>`;
   const cols = [
     {label: "用户", cls: "key-name", render: k => html`<div class="row"><b class="trunc" title=${k.label}>${k.label}</b>
-      ${k.admin && html`<span class="dot admin" title="管理员" />`}
-      ${c?.current_key_label === k.label && html`<span class="dot ok" title="当前登录" />`}</div>`},
-    {label: "份额上限", cls: "key-budget", render: edit},
+      <${KeyTags} k=${k} current=${current} /></div>`},
+    {label: "份额", cls: "key-budget", render: edit},
     {label: "本周期已用", cls: "key-pool", render: k => html`<${ShareMeter} p=${k.pool_share} />`},
-    {label: "24h 点数", num: true, cls: "key-points day-first", render: k => Fmt.n(usage.get(k.label)?.credits)},
-    {label: "24h 请求", num: true, cls: "key-total", render: k => count(k)},
-    {label: "24h 失败", num: true, cls: "key-fail", render: k => Fmt.exact(value(k, "failures"))},
-    {label: "24h 拦截", num: true, cls: "key-cap", render: k => count(k, true)},
+    {label: "点数", num: true, cls: "key-points day-first", render: k => Fmt.n(usage.get(k.label)?.credits, 2)},
+    {label: "请求", num: true, cls: "key-total", render: k => html`<span class="phone-only muted">近 24 小时请求</span>${count(k)}`},
+    {label: "失败", num: true, cls: "key-fail", render: k => Fmt.exact(value(k, "failures"))},
+    {label: "超额拦截", num: true, cls: "key-cap", render: k => html`<span class="phone-only muted">超额拦截</span>${count(k, true)}`},
     {label: "", cls: "key-remove", render: k => html`<${Btn} size="sm" kind="ghost" icon="trash" aria-label=${"删除 " + k.label}
-      title=${c?.current_key_label === k.label ? "不能删除当前登录的 Key" : "删除"}
-      disabled=${!write || c?.current_key_label === k.label} onClick=${() => remove(k)} />`},
+      title=${current === k.label ? "不能删除当前登录用户" : "删除"}
+      disabled=${!write || current === k.label} onClick=${() => remove(k)} />`},
   ];
   return html`<div class="page users">
     <section class="card tint summary" aria-label="用户概况">
       <span class="row nowrap"><span><b class="kpi-v num">${keys.length}</b> 个用户</span>
         <${Info} title="用户" label="用户份额与拦截口径">
           <${KV} rows=${[["设有份额", capped + " 个"], ["不限份额", keys.length - capped + " 个"],
-            ["近 24h 超额拦截", Fmt.exact(sum.data?.summary.total.key_cap_count) + " 次"]]} />
-          <p class="small">份额按各订阅当前长周期快照计算；24h 列不含预热。</p>
+            ["近 24 小时超额拦截", Fmt.exact(sum.data?.summary.total.key_cap_count) + " 次"]]} />
+          <p class="small">按各订阅当前长窗口计算；近 24 小时统计不含预热</p>
         </${Info}>
         ${!write && html`<${Tag} tone="outline">只读</${Tag}>`}</span>
       <span class="grow" />
-      <${Btn} kind="primary" icon="plus" disabled=${!write} onClick=${() => setAdding(true)}>新增 API Key</${Btn}>
+      <${Btn} kind="primary" icon="plus" disabled=${!write} onClick=${() => setAdding(true)}>添加用户</${Btn}>
     </section>
     ${[cfg, st, sum].map(f => f.error && html`<${Failed} error=${f.error} onRetry=${f.reload} />`)}
-    ${made && html`<div class="banner ok" role="alert"><div class="grow">已创建「${made.label}」，Key 只显示这一次：<code class="wrap-any">${made.key}</code></div>
-      <${CopyBtn} text=${made.key} label="复制 Key" /><${Btn} size="sm" kind="ghost" icon="x" aria-label="关闭" onClick=${() => setMade(null)} /></div>`}
     <section class="card flush">
       <div class="table-tools row"><${FilterInput} label="搜索用户" value=${filter} onChange=${search} />
-        <span class="grow" /><span class="toolbar small muted pool-legend">
-          <i class="legend-key sw-s1" />本人已用 <i class="limit" />可达上限 <i class="legend-key hatched" />暂不可达</span></div>
+        <span class="toolbar small muted pool-legend">
+          <i class="legend-key solid-key" />已用 <i class="limit" />可达 <i class="legend-key hatched" />不可达</span>
+        <span class="card-hint day-cap">近 24 小时（不含预热）</span></div>
       <${Table} label="用户份额" cols=${cols} rows=${filtered} rowKey=${k => k.label} active=${open} onRow=${k => setOpen(k.label)}
-        empty=${html`<${Empty} title="没有匹配的用户" />`} />
+        empty=${keys.length ? html`<${Empty} title="没有匹配的用户" action=${{label: "清除筛选", onClick: () => search("")}} />` :
+          html`<${Empty} title="还没有用户" action=${write ? {label: "添加用户", primary: true, onClick: () => setAdding(true)} : null} />`} />
     </section>
-    ${detail && html`<${Layer} kind="drawer" cls="key-detail" title=${detail.label} onClose=${() => setOpen(null)}>
+    ${detail && html`<${Layer} kind="drawer" cls="key-detail" label=${detail.label} onClose=${() => setOpen(null)}
+      title=${html`<span class="row key-title"><span class="trunc">${detail.label}</span><${KeyTags} k=${detail} current=${current} /></span>`}>
       <section class="section stack"><h3>份额</h3>
-        <div class="row">上限 ${edit(detail)}${detail.admin && html`<${Tag}>管理员</${Tag}>`}</div>
-        <${ShareMeter} p=${detail.pool_share} verbose />
+        <div class="row">当前份额 ${edit(detail)}</div>
+        ${detail.quota_share_percent != null && html`<${ShareMeter} p=${detail.pool_share} />`}
+        <${PoolKV} p=${detail.pool_share} />
       </section>
       <${KeyAccounts} k=${detail} accounts=${accounts} />
-      <section class="section stack"><h3>近 24h · 不含预热</h3>
+      <section class="section stack"><h3>近 24 小时（不含预热）</h3>
         <${KV} rows=${[["请求", count(detail)], ["失败", Fmt.exact(value(detail, "failures"))],
           ["点数", Fmt.n(usage.get(detail.label)?.credits)], ["超额拦截", count(detail, true)]]} />
       </section>
@@ -530,30 +564,55 @@ function Users({accounts}) {
       setMade(r);
       reload();
     }} />`}
+    ${made && html`<${KeyReveal} made=${made} onDone=${() => setMade(null)} />`}
   </div>`;
 }
 
+// The new Key is shown once: no ✕, and Escape or the backdrop do nothing; only 我已保存 closes it.
+function KeyReveal({made, onDone}) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(made.key);
+      setCopied(true);
+    } catch (_) {
+      toast("无法写入剪贴板", "err");
+    }
+  };
+  return html`<${Layer} title=${"已添加用户「" + made.label + "」"} dismissible=${false} onClose=${onDone}
+    foot=${html`<${Btn} kind="primary" onClick=${onDone}>我已保存</${Btn}>`}>
+    <div class="stack">
+      <p class="muted">API Key 仅显示一次，关闭后无法再次查看</p>
+      <div class="row key-reveal"><code class="grow wrap-any">${made.key}</code>
+        <${Btn} size="sm" icon=${copied ? "check" : "copy"} data-autofocus onClick=${copy}>${copied ? "已复制" : "复制 Key"}</${Btn}></div>
+    </div>
+  </${Layer}>`;
+}
+
 // Pool fractions are computed by the server. Unknown intervals are not point estimates.
-function ShareMeter({p, verbose}) {
+function ShareMeter({p}) {
   const icon = POOL_ICON[p.icon];
   const has = Fmt.isNum(p.ratio), bound = Fmt.isNum(p.reachable);
   const info = poolText(p);
   const used = p.ratio < 1 && p.ratio >= .9995 ? "<100%" : Fmt.pct(p.ratio, 1);
-  return html`<div class="stack-s">
-    <div class="row" title=${info}>
-      ${p.kind !== "unlimited" && html`<div class=${cx("share-track grow", !has && "missing")} role="img" aria-label=${info}>
-        ${has && html`<i class="solid" style=${{width: p.ratio * 100 + "%"}} />`}
-        ${bound && html`<i class="unreachable hatched" style=${{left: p.reachable * 100 + "%"}} />`}
-      </div>`}
-      <span class="num small">${p.kind === "unknown" && p.range ? info : used}</span>
-      ${icon && html`<span class=${"t-" + icon[1]} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`}
-    </div>
-    ${verbose && html`<span class="muted small">${info} · 可用 ${p.available} / ${p.n} · 暂不可用 ${p.temp} · 封顶 ${p.out}</span>`}
+  return html`<div class="row" title=${info}>
+    ${p.kind !== "unlimited" && html`<div class=${cx("share-track grow", !has && "missing")} role="img" aria-label=${info}>
+      ${has && html`<i class="solid" style=${{width: p.ratio * 100 + "%"}} />`}
+      ${bound && html`<i class="unreachable hatched" style=${{left: p.reachable * 100 + "%"}} />`}
+    </div>`}
+    <span class="num small">${p.kind === "unknown" && p.range ? info : used}</span>
+    ${icon && html`<span class=${"t-" + icon[1]} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`}
   </div>`;
 }
 
+function PoolKV({p}) {
+  return html`<${KV} cls="kv-grid kv-2" rows=${[["池状态", html`<span class="pool-state">${poolText(p)}</span>`],
+    ["可用订阅", html`<span class="num">${p.available} / ${p.n}</span>`], ["暂不可用", html`<span class="num">${p.temp}</span>`],
+    ["已达份额", html`<span class="num">${p.out}</span>`]]} />`;
+}
+
 function KeyAccounts({k, accounts}) {
-  return html`<section class="section stack"><h3>各订阅本周期</h3>
+  return html`<section class="section stack"><div class="row"><h3>各订阅本周期</h3><span class="card-hint">当前用户已用</span></div>
     ${!k.accounts.length && html`<${Empty} title="没有可路由的订阅" />`}
     ${k.accounts.map(r => {
       const state = r.available ? ["可用", "ok"] : r.spent ? ["份额用尽", "err"] : r.full ? ["窗口已满", "warn"] :
@@ -563,9 +622,10 @@ function KeyAccounts({k, accounts}) {
         <div class="row"><b class="grow trunc" title=${email}>${email}</b><${Tag} tone=${state[1]}>${state[0]}</${Tag}></div>
         ${r.current == null ? html`<span class="muted">尚无当前周期</span>` : html`
           <div class="row"><div class="share-track grow"><i class="solid" style=${{width: r.used + "%"}} />
-            ${Fmt.isNum(r.budget) && html`<i class="limit" style=${{left: r.budget + "%"}} />`}</div>${Fmt.pts(r.used, 1)}</div>
-          <span class="small muted">预算 ${r.budget == null ? "不限" : Fmt.pts(r.budget, 1)} · 订阅已用 ${Fmt.pts(r.current)}
-            · ${Fmt.time(r.resets_at_ms)} 重置</span>`}
+            ${Fmt.isNum(r.budget) && html`<i class="limit" style=${{left: r.budget + "%"}} />`}</div>
+            <span class="num small">已用 ${Fmt.pts(r.used, 1)}</span></div>
+          <span class="small muted num" title=${Fmt.full(r.resets_at_ms)}>${"份额 " + (r.budget == null ? "不限" : Fmt.pts(r.budget, 1)) +
+            " · 订阅已用 " + Fmt.pts(r.current) + " · " + Fmt.rel(r.resets_at_ms) + "重置"}</span>`}
       </div>`;
     })}
   </section>`;
@@ -581,13 +641,13 @@ function ShareEdit({k, anchor, version, onClose, reload}) {
     onClose();
     reload();
   }, "保存份额");
-  return html`<${Layer} kind="popup" anchor=${anchor} title=${"份额 · " + k.label} onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
+  return html`<${Layer} kind="popup" anchor=${anchor} title=${"编辑份额：" + k.label} onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
       <${Btn} kind="primary" busy=${busy} disabled=${bad || n === k.quota_share_percent} onClick=${save}>保存</${Btn}>`}>
-    <${Field} label="每个订阅可用的百分比" help="1–100，留空为不限。按各订阅长周期计算，修改后本周期已用量仍计入新上限。"
-      error=${bad ? "请输入 1 到 100 的整数，或留空" : null}>
-      <input class="input" inputmode="numeric" value=${v} onInput=${e => set(e.currentTarget.value)} data-autofocus /></${Field}>
-    <div class="share-preview stack">
-      <${ShareMeter} p=${k.pool_share} verbose />
+    <${Field} label="份额（%）" help="1–100 的整数，留空为不限" error=${bad ? "超出范围或不是整数" : null}>
+      <input class="input num" inputmode="numeric" value=${v} onInput=${e => set(e.currentTarget.value)} data-autofocus /></${Field}>
+    <div class="share-preview stack-s">
+      <${ShareMeter} p=${k.pool_share} />
+      <span class="small muted">修改后本周期已用量仍计入新份额</span>
     </div>
   </${Layer}>`;
 }
@@ -602,13 +662,13 @@ function NewKey({version, onClose, onMade}) {
     const r = await Api.send("POST", "/admin/v1/config/keys", {label: label.trim(), quota_share_percent: n}, {ifMatch: version});
     onMade(r);
     onClose();
-  }, "新增 API Key");
-  return html`<${Layer} kind="add" title="新增 API Key" onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
-      <${Btn} kind="primary" busy=${busy} disabled=${!label.trim() || badLabel || badShare} onClick=${save}>生成</${Btn}>`}>
+  }, "添加用户");
+  return html`<${Layer} kind="add" title="添加用户" onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
+      <${Btn} kind="primary" busy=${busy} disabled=${!label.trim() || badLabel || badShare} onClick=${save}>添加</${Btn}>`}>
     <div class="stack">
-      <${Field} label="名称" help="1–64 个字母、数字或 - _ . @" error=${badLabel ? "名称格式不对" : null}>
+      <${Field} label="名称" help="1–64 位字母、数字或 - _ . @" error=${badLabel ? "含不支持的字符" : null}>
         <input class="input" value=${label} onInput=${e => setLabel(e.currentTarget.value)} data-autofocus spellcheck="false" /></${Field}>
-      <${Field} label="份额（%）" help="1–100；留空 = 不限" error=${badShare ? "请输入 1 到 100 的整数，或留空" : null}>
-        <input class="input" inputmode="numeric" value=${share} onInput=${e => setShare(e.currentTarget.value)} /></${Field}>
+      <${Field} label="份额（%）" help="1–100 的整数，留空为不限" error=${badShare ? "超出范围或不是整数" : null}>
+        <input class="input num" inputmode="numeric" value=${share} onInput=${e => setShare(e.currentTarget.value)} /></${Field}>
     </div></${Layer}>`;
 }

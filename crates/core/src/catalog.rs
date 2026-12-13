@@ -91,8 +91,8 @@ catalog! {
     AllCooling, "all_cooling", "local", [is_local, is_account], "全部订阅冷却中", "every account is cooling down after upstream errors";
     AllQuotaExhausted, "all_quota_exhausted", "local", [is_local, is_quota], "额度用尽", "every account is out of usage quota";
     FirstQuotaReset, "first_quota_reset", "local", [is_local, is_quota], "额度用尽", "every account is cooling down; the first to recover is out of usage quota";
-    ModelCooldown, "model_cooldown", "local", [is_local], "模型冷却，交客户端重放", "the requested model is cooling down", "该订阅对此模型冷却中，网关关闭本轮 WS 让 Codex 重放到其他订阅";
-    QuotaFull, "quota_full", "local", [is_local], "额度已满，换号重放", "the account's usage window is full", "该订阅的重置窗口已满，上游会继续扣加购点数。还有别的订阅有额度，网关关闭本轮 WS，让 Codex 重放到有额度的订阅";
+    ModelCooldown, "model_cooldown", "local", [is_local], "模型冷却（客户端重放）", "the requested model is cooling down", "该模型在此订阅冷却中，已交客户端换订阅重放";
+    QuotaFull, "quota_full", "local", [is_local], "额度已满，换订阅重放", "the account's usage window is full", "该订阅窗口已满，已交客户端换订阅重放以保护加购点数";
     KeyAccountCap, "key_account_cap", "local", [is_local, is_quota], "超额拦截", "API key cycle quota share reached. Review the key limit at /ui/keys.";
     UsageLimit, "usage_limit", "upstream", [is_local, is_quota], "额度用尽", "upstream usage limit reached";
     RateLimitExceeded, "rate_limit_exceeded", "upstream", [is_local, is_rate_limit], "限流", "upstream rate limit reached";
@@ -106,26 +106,26 @@ catalog! {
     ProxyTimeout, "proxy_timeout", "network", [is_local, is_egress], "经出口代理连接超时", "egress proxy connection timed out";
     HeaderTimeout, "header_timeout", "network", [is_local], "等待响应头超时", "upstream did not return response headers within the attempt timeout";
     PreparationTimeout, "preparation_timeout", "local", [is_local], "准备等待超时", "preparation budget exhausted across retries/account switches; no further attempt started";
-    IdleTimeout, "idle_timeout", "network", [is_local], "上游流空闲超时", "upstream stream idle timeout", "上游流在空闲超时内没有任何数据；超过 Codex 客户端 300s 空闲超时时会先被记为 client_closed";
+    IdleTimeout, "idle_timeout", "network", [is_local], "上游流空闲超时", "upstream stream idle timeout", "上游流超时无数据（阈值大于 300 秒时客户端会先断开）";
     ErrorBodyTimeout, "error_body_timeout", "network", [is_local], "读取错误响应超时", "timed out reading the upstream error body";
     ErrorBodyTooLarge, "error_body_too_large", "local", [is_local], "错误响应过大", "upstream error body exceeded the size limit";
     ErrorBodyRead, "error_body_read", "network", [is_local], "错误响应中断", "could not read the upstream error body";
-    CfBlocked, "cf_blocked", "network", [is_local, is_egress], "CF 拦截出口", "Cloudflare blocked the upstream request", "上游前置的 Cloudflare 返回拦截页（如 1010），拦截的是本机出口，不是订阅：不换订阅、不冷却订阅，客户端收到中性的 502";
-    Challenge, "challenge", "network", [is_local, is_egress], "Cloudflare 质询", "Cloudflare returned a challenge instead of the upstream response", "上游前置的 Cloudflare 返回质询页，拦截的是本机出口，不是订阅：不换订阅、不冷却订阅，客户端收到中性的 502";
+    CfBlocked, "cf_blocked", "network", [is_local, is_egress], "Cloudflare 拦截出口", "Cloudflare blocked the upstream request", "本机出口被 Cloudflare 拦截，不换订阅、不冷却";
+    Challenge, "challenge", "network", [is_local, is_egress], "Cloudflare 质询", "Cloudflare returned a challenge instead of the upstream response", "本机出口触发 Cloudflare 质询，不换订阅、不冷却";
     StreamReadError, "stream_read_error", "network", [is_local], "流读取中断", "upstream stream read error before a terminal event";
     ResponseDecodeError, "response_decode_error", "stream", [is_local], "上游压缩响应损坏", "upstream gzip response is invalid or incomplete";
     UnsupportedResponseEncoding, "unsupported_response_encoding", "stream", [is_local], "上游响应编码不受支持", "upstream response used an unsupported content encoding";
     StreamTruncated, "stream_truncated", "stream", [is_local], "流被截断", "upstream stream ended without a terminal event";
     UpstreamErrorEvent, "upstream_error_event", "stream", [is_local], "上游错误事件", "upstream sent an error event without a code";
-    ResponseFailed, "response_failed", "stream", [is_local], "上游 response.failed", "upstream reported a failed response without a code";
+    ResponseFailed, "response_failed", "stream", [is_local], "上游响应失败", "upstream reported a failed response without a code";
     ImageOutputMissing, "image_output_missing", "stream", [is_local], "未返回图片", "upstream finished without an image";
     ImageOutputTooLarge, "image_output_too_large", "stream", [is_local], "图片输出超出上限", "image output exceeded the size limit";
-    UpstreamWsClose, "upstream_ws_close", "stream", [is_local], "上游关闭 WS", "upstream websocket sent a close frame before a terminal event";
-    UpstreamWsEof, "upstream_ws_eof", "network", [is_local], "上游 WS 断开", "upstream websocket ended without a close frame";
-    UpstreamWsReadError, "upstream_ws_read_error", "network", [is_local], "上游 WS 读取中断", "upstream websocket read error before a terminal event";
+    UpstreamWsClose, "upstream_ws_close", "stream", [is_local], "上游关闭 WebSocket", "upstream websocket sent a close frame before a terminal event";
+    UpstreamWsEof, "upstream_ws_eof", "network", [is_local], "上游 WebSocket 断开", "upstream websocket ended without a close frame";
+    UpstreamWsReadError, "upstream_ws_read_error", "network", [is_local], "上游 WebSocket 读取中断", "upstream websocket read error before a terminal event";
     UpstreamWsSendError, "upstream_ws_send_error", "network", [is_local], "发往上游失败", "could not forward the client frame to the upstream websocket";
-    UpstreamWsTooBig, "upstream_ws_too_big", "upstream", [is_local, is_request], "消息超过上游上限", "upstream websocket closed with 1009: the message is over the upstream size limit", "上游以 1009 关闭：这条 WS 消息超过上游的大小上限（目前约 16 MiB）。不算订阅故障，不冷却也不换号；新版 Codex 会改走 HTTP";
-    ObservationIncomplete, "observation_incomplete", "local", [is_local], "观测不完整", "response observation did not finish", "响应已透传，但事件超过网关的有界观测范围，无法确认最终业务结果。未报告的用量不是零，未知结果不计为失败或客户端取消";
+    UpstreamWsTooBig, "upstream_ws_too_big", "upstream", [is_local, is_request], "消息超过上游上限", "upstream websocket closed with 1009: the message is over the upstream size limit", "消息超上游上限（1009），不冷却；客户端将回退 HTTP";
+    ObservationIncomplete, "observation_incomplete", "local", [is_local], "观测不完整", "response observation did not finish", "事件超出观测缓冲，无法确认最终结果（不计入失败率）";
     GatewayBusy, "gateway_busy", "local", [is_local], "网关繁忙", "Gateway is busy; retry shortly.";
     ModelsTimeout, "models_timeout", "local", [is_local], "模型目录超时", "model catalog refresh timed out";
     ModelsUnavailable, "models_unavailable", "local", [is_local], "模型目录不可用", "no model catalog available";
@@ -136,21 +136,21 @@ catalog! {
     Internal, "internal", "local", [is_local], "网关内部错误", "internal forwarding error";
     // Upstream
     UsageLimitReached, "usage_limit_reached", "upstream", [is_quota], "额度用尽", "Quota exhausted";
-    InvalidEncryptedContent, "invalid_encrypted_content", "upstream", [], "加密推理被拒", "Encrypted reasoning rejected", "上游拒绝了对话历史里的加密推理内容（通常在其他订阅或组织下生成）。属于请求内容问题：不换订阅、不冷却、不重试，需新开会话";
+    InvalidEncryptedContent, "invalid_encrypted_content", "upstream", [], "加密推理被拒", "Encrypted reasoning rejected", "历史含其他订阅的加密推理被拒，不重试，请新建会话";
     ContextLengthExceeded, "context_length_exceeded", "upstream", [is_request], "上下文过长", "Context too long";
     InvalidRequestError, "invalid_request_error", "upstream", [is_request], "请求无效", "Invalid request";
-    WebsocketConnectionLimitReached, "websocket_connection_limit_reached", "upstream", [is_lifecycle], "WS 连接到期", "WS connection expired";
+    WebsocketConnectionLimitReached, "websocket_connection_limit_reached", "upstream", [is_lifecycle], "WebSocket 连接到期", "WS connection expired";
     PreviousResponseNotFound, "previous_response_not_found", "upstream", [is_lifecycle], "上一轮响应失效", "Previous response gone";
     ServerIsOverloaded, "server_is_overloaded", "upstream", [], "上游过载", "Upstream overloaded";
     PolicyCapacityUnavailable, "policy_capacity_unavailable", "upstream", [], "上游容量不足", "Upstream capacity unavailable";
     TurnRateLimitExceeded, "turn_rate_limit_exceeded", "upstream", [is_rate_limit], "容量不足", "Capacity exceeded";
-    InferenceHookDenied, "inference_hook_denied", "upstream", [], "inference hook 被拒", "Inference hook denied";
+    InferenceHookDenied, "inference_hook_denied", "upstream", [], "推理钩子拒绝", "Inference hook denied";
     ContentPolicyViolation, "content_policy_violation", "upstream", [], "内容策略拒绝", "Content policy refusal";
-    InvalidAccessProgram, "invalid_access_program", "upstream", [], "access program 无效", "Invalid access program";
-    UnsupportedAccessProgram, "unsupported_access_program", "upstream", [], "access program 不受支持", "Unsupported access program";
-    AccessProgramNotEnabled, "access_program_not_enabled", "upstream", [], "access program 未启用", "Access program not enabled";
-    InvalidWorkspaceSelected, "invalid_workspace_selected", "upstream", [], "workspace 选择无效", "Invalid workspace";
-    CodexWorkspaceAccessDenied, "codex_workspace_access_denied", "upstream", [], "workspace 无权限", "Workspace access denied";
+    InvalidAccessProgram, "invalid_access_program", "upstream", [], "访问计划无效", "Invalid access program";
+    UnsupportedAccessProgram, "unsupported_access_program", "upstream", [], "访问计划不受支持", "Unsupported access program";
+    AccessProgramNotEnabled, "access_program_not_enabled", "upstream", [], "访问计划未启用", "Access program not enabled";
+    InvalidWorkspaceSelected, "invalid_workspace_selected", "upstream", [], "工作区无效", "Invalid workspace";
+    CodexWorkspaceAccessDenied, "codex_workspace_access_denied", "upstream", [], "工作区无权限", "Workspace access denied";
     BudgetReached, "budget_reached", "upstream", [], "会话预算用尽", "Session budget reached";
     AudioTooLarge, "audio_too_large", "upstream", [], "音频过大", "Audio too large";
     AudioTooShort, "audio_too_short", "upstream", [], "音频太短", "Audio too short";
@@ -165,7 +165,7 @@ catalog! {
     UnsupportedValue, "unsupported_value", "upstream", [is_request], "参数值不受支持", "Unsupported value";
     StringAboveMaxLength, "string_above_max_length", "upstream", [is_request], "字符串过长", "String exceeds the maximum length";
     // Historical records
-    UpstreamClosed, "upstream_closed", "stream", [], "上游断开（旧记录）", "Upstream closed (old record)", "旧版本记录的上游断开，现已细分为 upstream_ws_close、upstream_ws_eof、upstream_ws_read_error、upstream_ws_send_error";
+    UpstreamClosed, "upstream_closed", "stream", [], "上游断开（旧记录）", "Upstream closed (old record)", "旧版记录的上游断开，新版已细分为具体关闭原因";
 }
 
 pub fn is_quota_error(code: &str) -> bool {
