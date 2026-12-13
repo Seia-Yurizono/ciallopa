@@ -93,9 +93,32 @@ full history. Account-bound encrypted context is never stripped to make a failov
 
 Models caching, passthrough and images have separate handlers. The current upstream adapter
 is protocol-specific; the planned provider boundary is not implemented by these traits yet.
-The Images wrapper returns HTTP 502 with `error.type=image_output_too_large` when an upstream
-event, retained image bytes, image count, or serialized output exceeds its limit. In streaming
-mode it ends the HTTP 200 body with a single `event: error` whose message identifies the limit.
+
+### Native Codex Images
+
+| Method and client path | Upstream path |
+| --- | --- |
+| `POST /v1/images/generations` | `/codex/images/generations` |
+| `POST /v1/images/edits` | `/codex/images/edits` |
+| `POST /backend-api/codex/images/generations` | `/codex/images/generations` |
+| `POST /backend-api/codex/images/edits` | `/codex/images/edits` |
+
+`images.enabled` controls all four routes. Non-POST requests to the two
+`/backend-api/codex/images/*` routes and other generic `/backend-api/*` traffic
+continue through passthrough. The image routes accept a JSON object and forward
+its original bytes without reserialization. Non-JSON bodies and multipart requests
+return HTTP 400 with `error.type=invalid_request_error`. Upstream validates explicit model
+names. A missing, null or blank `model` uses `gpt-image-2` for routing and attribution only.
+The default client headers apply only to `/v1/images/*`, as described in [Settings](SETTINGS.md).
+Use `POST /v1/responses` directly for the Responses `image_generation` tool.
+
+The in-memory `AccountState.images: Health` applies cooldowns for `image_gen` and
+`imagegen_premium` 429s only to image routing. Text model health and account-wide
+health are independent of those cooldowns. Image moderation or policy client errors and
+non-model 404/405 responses pass through without account switches or cooldowns.
+Image routing reads session affinity without creating, refreshing the TTL of, replacing
+or deleting bindings used by text requests and model-less WS handshakes.
+See [image response observation and usage](USAGE.md#native-images-lifecycle).
 
 ## Invariants
 
@@ -108,8 +131,8 @@ mode it ends the HTTP 200 body with a single `event: error` whose message identi
 - Retry/failover eligibility must account for already committed output and retained state.
 - Record queues, captured errors, models bodies/cache and Responses preamble inspection have
   bounds. Forwarding admission counts operations, while HTTP preparation and shutdown have
-  time budgets. These do not constitute a byte/RSS limit: Images collection and large request
-  inspection still have separate costs documented in the architecture review.
+  time budgets. Image response observation and large request inspection have separate
+  memory costs documented in the architecture review.
 - Management writes retain validation, revision checks and audit behavior. The UI cannot
   enable its own file-controlled write privilege.
 

@@ -45,7 +45,7 @@ flowchart LR
 | 层 | 实现入口 | 保持的职责 |
 | --- | --- | --- |
 | 服务装配 | `server/src/{lib,main}.rs` | 监听、客户端鉴权、控制面、静态 UI、进程生命周期 |
-| 请求编排 | `forward/src/{lib,reqbody,classify,sse,response_body}.rs`、`forward/src/attempt/mod.rs`、`forward/src/http/{exchange,pump}.rs`、`forward/src/ws/{mod,connect,session,frames}.rs`、`forward/src/images/{mod,request,wrapper}.rs` | 协议检查、响应解码、尝试与重放、输出提交、取消及记录 |
+| 请求编排 | `forward/src/{lib,reqbody,classify,sse,response_body}.rs`、`forward/src/attempt/mod.rs`、`forward/src/http/{exchange,pump}.rs`、`forward/src/ws/{mod,connect,session,frames}.rs`、`forward/src/images/mod.rs` | 协议检查、响应解码、尝试与重放、输出提交、取消及记录 |
 | 准入与停机 | `forward/src/admission.rs`、`upstream/src/drain.rs` | 一次操作的共享租约、运行状态、结束等待与强制取消 |
 | 路由 | `routing`，`core::Router` | 无网络/磁盘 I/O 的账号选择与结果反馈；绑定、权重、冷却 |
 | 上游传输 | `upstream` | 每账号连接池、HTTP/WS、TLS 兼容、出口代理和有限 cookie 状态 |
@@ -66,7 +66,7 @@ HTTP 租约跟随响应 Body。WS 连接和活动 turn 分别计数，握手和�
 `upstream_opts.gzip_responses`（默认true），向上游明确协商gzip；关闭则请求identity。
 客户端传入的Accept-Encoding不决定上游这一段，上传zstd与响应gzip是独立策略。
 同一请求的重试及输出前重放保留已捕获的值；热更新不重建共享连接池。
-compact、models、Images包装、透传、OAuth与WS不使用这项响应策略。
+此策略仅适用于上述两个 Responses HTTP 入口。
 
 Responses的成功和错误正文都先通过转发层的gzip流式解码，再交给既有业务判断。
 下游保持明文，移除压缩长度、编码及与原表示绑定的校验头；未知、叠加或重复编码拒绝为
@@ -105,6 +105,14 @@ Responses的成功和错误正文都先通过转发层的gzip流式解码，再�
 不能解读为所有401、429、账号切换及WS尝试的统一总次数。
 无输出也不证明操作没有副作用；加密上下文、增量历史和工具调用仍须保留现有约束。
 
+### 原生图片调度
+
+四个原生 JSON POST 入口将请求原始字节转发到对应的 `/codex/images/{generations,edits}`。
+图片路由使用纯内存的 `AccountState.images: Health` 隔离 `image_gen` 和 `imagegen_premium`
+的 429 冷却，文本模型和账号主健康态独立。图片审核或策略类客户端错误及非模型 404/405
+原样返回，切号与冷却次数均为零。图片请求只读会话亲和绑定，已有文本和空模型 WS 握手绑定
+的值与 TTL 保持原样，也不会由图片请求创建或删除绑定。
+
 ### 进程准入
 
 `max_inflight_requests` 是可热更新的转发操作上限，默认64，是保守的产品护栏，未由一次压测推导。
@@ -129,7 +137,8 @@ health、UI、admin 和 usage 查询不占请求槽。模型列表与用量查�
 这一预算不限制WS的峰值内存：每个连接的接收与解压缓冲在消息可被计数之前就已存在，上界是 `ws_max_connections`（默认24，超出时握手回503）× `ws_max_message_mb`（默认16MiB，超出时以1009关闭）。
 WS握手时还不知道模型，因此选号不带模型；每一轮 `response.create` 到达后按该轮模型重新检查所选账号的按模型冷却：可重放的轮次改连另一个可用账号（或等短冷却），依赖 `previous_response_id` 的轮次以1012关闭让客户端重放，都无可用账号时回一个与HTTP相同的错误帧，连接保持。
 图像结果不计入这一预算，SSE通道的16个槽按chunk计数。
-Images wrapper对单个请求有上限：单个SSE事件20MiB，保留结果18MiB且最多16项，单个输出响应或帧20MiB，超出时以 `image_output_too_large` 失败。这些上限不计入 `max_buffered_body_mb`，gpt-image-* 直连 `/codex/images/*` 的透传路径也不经这一收集器，因此仍不能把整个进程描述为已具有严格内存界限。
+原生图片 JSON 与 SSE 观察使用有界缓冲，借用反序列化检查最终图片是否非空，避免为 Base64
+内容另行分配大字符串。观察缓冲独立于请求体预算。
 
 ### WS 消息大小上限
 
@@ -160,7 +169,7 @@ usage writer收到Stop会立即结束批次等待并写出已排队内容；较�
 
 ### 记录与页面
 
-usage v25 在写入时记录请求结果和原因，并维护小时汇总、延迟直方图和周期修订号。
+usage v26 在写入时记录请求结果和原因，并维护小时汇总、延迟直方图和周期修订号。
 首次升级时，服务端先用已加载账号和旧密钥还原匹配的账号记录，再恢复路由份额并开始监听。
 数据库保存原始账号 ID。非管理员查询使用进程内随机密钥生成的展示标识，重启后需重新获取。
 升级条件与数据边界见 [USAGE.md](USAGE.md#schema)。
@@ -177,10 +186,14 @@ HTTP与初始WS握手选中账号后即更新现有Tracker；头前取消保留�
 成功WS握手丢弃临时记录，业务仍按turn记录；失败握手不再用排除账号列表猜最终候选。
 这不证明凭据已取得或HTTP已发出，也不为未完成的尝试伪造状态码或attempt；
 中途取消的尝试链仍受现有返回边界限制，`status=0`在页面显示为未记录状态。
-直通Images SSE保留原始事件，仅观察明确的 `event:error` / 顶层 `type:error`，不套用Responses终止规则；
-观察缓冲每事件最多64KiB，超限跳到真实事件边界再恢复，转换路径使用自身的结果与错误规则。
-Images的Token与首输出仍为未知，不把内部文本模型计量或工具调用次数冒充图像用量。
-直通图像事件的业务成功语义尚未逐类解析，传输完成不等于验证每一种图像事件成功。
+原生图片 SSE 保留上游事件并持续观察至 EOF。多图的累计用量快照须单调，避免重复累计，
+流末错误会作废先前观察到的成功结果。实时 Key 份额在确认响应已交付至下游 Body 后结算。
+取消、断连或观察超限的请求不增加份额，SQLite 重启回放沿用同一结算条件。
+
+图片用量随请求写入 `requests` 的整数列 `img_in`、`img_cached`、`img_out` 和 `img_state`。
+三个计数可空，状态默认 0。图片用量直接进入 `hourly_rollup`，正常图片记录对
+`raw_pricing` 的贡献为 0，无需退回扫描原始请求表。分模态订阅点数、份额权重和 API
+等价费用的规则见 [USAGE.md](USAGE.md#native-image-pricing)。
 
 ## 应保留的设计边界
 
@@ -202,7 +215,7 @@ Images的Token与首输出仍为未知，不把内部文本模型计量或工具
 | 边界 | 当前耦合 | 第二个上游必须明确的事情 |
 | --- | --- | --- |
 | 凭据与账号 | OAuth/导入和刷新围绕Codex；`Account/Credentials`含`chatgpt_account_id`，`AccountStore`包含登录文件语义 | 区分本地客户端key与供应商凭据；支持真实API-key凭据而不伪装成可刷新OAuth账号 |
-| 路径与请求 | `/v1/responses`映射到`/codex/responses`，另有wham透传；Images会转为Codex图像路径或Responses工具 | 明确支持的原生端点和必要转换，未支持路径应明确拒绝 |
+| 路径与请求 | `/v1/responses`映射到`/codex/responses`，另有wham透传和原生Codex图片路径 | 明确支持的原生端点和必要转换，未支持路径应明确拒绝 |
 | 流与会话 | Responses/Codex终止、额度事件、`previous_response_id`和账号绑定加密内容 | 定义该协议的首输出、终止、错误与重放条件；不能只复用HTTP状态判断 |
 | 路由与容量 | 通用权重/冷却可复用，但quota窗口、套餐、重置卡带当前供应商语义 | 只向策略提供该上游实际有的状态；缺quota应显示不支持或未知 |
 | 模型、用量和费用 | 请求模型/档位用于定价；models缓存以路径/查询为键；token字段来自当前事件格式 | 模型与缓存要有provider身份，用量来源和价格单位逐项映射，不以同名模型假定可互换 |

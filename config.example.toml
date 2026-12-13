@@ -84,8 +84,9 @@ reset_credits_auto_lead_mins = 10 # accounts with 快到期时自动使用 on: u
 allow_config_write = false        # true = allow settings / key / account changes from /ui/settings and /ui/accounts (file only)
 
 [images]
-enabled = true
-main_model = "gpt-6.1-sol"        # wrapper model for non-gpt-image-* Images requests
+enabled = true                         # enable both native JSON POST paths under each prefix
+default_originator = "codex_exec"       # /v1/images/* only, when originator is absent
+default_user_agent = "codex_exec/0.177.3" # /v1/images/* only, when no codex-prefixed User-Agent is supplied
 
 [upstream_opts]
 # Independent upload and response compression policies for direct HTTP POST /responses.
