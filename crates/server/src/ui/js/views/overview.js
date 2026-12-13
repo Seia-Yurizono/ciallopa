@@ -1,5 +1,5 @@
 "use strict";
-// Overview (/ui) and the scope bar shared with Requests. Six headline KPIs, the trend chart with a
+// Overview (/ui) and the filter chips shared with Requests. Six headline KPIs, the trend chart with a
 // metric switch, failure classes, a grouped table whose rows drill into Requests with exact
 // filters, performance detail and the latest errors. Every number comes from the backend.
 
@@ -20,15 +20,11 @@ const GROUPS = [["model", "模型"], ["key", "用户"], ["account", "订阅"], [
 
 // Every active filter of a URL as a removable chip; every removal goes through the request-filter
 // reducer (rqPatch, requests.js), which clears every field the chip stands for.
-function filterChips(q) {
+function filterChips(q, accounts) {
   const s = Scope.read(q);
   const out = [];
   if (s.from !== null) out.push({id: "time", label: "固定时间", value: Fmt.time(s.from) + " – " + Fmt.time(s.to), clear: {from: null, to: null}});
-  for (const k of Scope.ENTITY) {
-    if (!s[k]) continue;
-    const exact = k === "account" || s["exact_" + k];
-    out.push({id: k, label: Scope.ENTITY_LABEL[k] + (exact ? "" : "（包含）"), value: s[k], clear: Scope.clear(k)});
-  }
+  out.push(...Scope.chips(s, accounts));
   const v = k => q.get(k) || "";
   if (v("failure_class")) out.push({id: "failure_class", label: "失败", value: FAILURE_LABEL[v("failure_class")] || v("failure_class"),
     clear: {failure_class: null}});
@@ -44,59 +40,8 @@ function filterChips(q) {
 }
 // Overview numbers exclude prewarm, so every drill-down into Requests does too (totals reconcile).
 function rqHref(s, patch) {
-  const q = new URLSearchParams();
-  if (s.from !== null) {
-    q.set("from", s.from);
-    q.set("to", s.to);
-  } else q.set("range", s.range);
-  const base = Object.assign({exclude_prewarm: 1}, Scope.filters(s), patch);
-  for (const k in base) if (base[k] !== null && base[k] !== undefined && base[k] !== "") q.set(k, base[k]);
-  return "/ui/requests?" + q.toString();
-}
-
-function ScopeBar({route, accounts}) {
-  const s = Scope.read(route.query);
-  const [open, setOpen] = useState(null);
-  const fields = Scope.ENTITY;
-  const options = Object.keys(Scope.RANGES).map(value => ({value, label: Scope.RANGE_LABEL[value]}));
-  const choose = field => e => setOpen({field, anchor: e.currentTarget});
-  const active = fields.filter(k => s[k]).length;
-  const phone = useMedia("(max-width: 767px)");
-  const fixed = s.from !== null;
-  return html`
-    ${phone ? html`<${Btn} icon="clock" onClick=${choose("time")}>${fixed ? "固定时间" : s.range}</${Btn}>` :
-      html`<${Seg} label="时间范围" value=${fixed ? "" : s.range} onChange=${Scope.setRange} options=${options} />`}
-    <div class="row scope-wide">${fields.map(k => html`<${Btn} size="sm" cls=${cx("scope-btn", s[k] && "set")}
-      title=${s[k] || Scope.ENTITY_LABEL[k]} onClick=${choose(k)}>
-      <span class="trunc">${Scope.ENTITY_LABEL[k]} ${s[k] || "全部"}</span><${Icon} name="chevron-down" /></${Btn}>`)}</div>
-    <${Btn} cls=${cx("scope-compact scope-btn", active && "set")} size="sm" icon="filter" onClick=${choose("account")}>
-      筛选${active || ""}</${Btn}>
-    ${open && html`<${ScopePicker} ...${open} options=${options} s=${s} accounts=${accounts} onClose=${() => setOpen(null)} />`}`;
-}
-
-function ScopePicker({field, anchor, options, s, accounts, onClose}) {
-  const [k, set] = useState(field);
-  const [q, search] = useState("");
-  const time = field === "time";
-  const src = useCandidates(!time, accounts);
-  const label = Scope.ENTITY_LABEL[k];
-  const pick = v => {
-    if (time) Scope.setRange(v);
-    else dispatch({type: "entity", field: k, value: v});
-    onClose();
-  };
-  const choices = time ? options : [{value: "", label: "全部" + label}, ...src.filter(c => c.field === k &&
-    (!q || score(c.value, q) || (c.alt && score(c.alt, q))))];
-  return html`<${Layer} kind="popup" title=${time ? "时间范围" : "范围筛选"} anchor=${anchor} onClose=${onClose}>
-    <div class="stack">
-      ${!time && html`<${Seg} label="筛选维度" options=${Scope.ENTITY.map(value => ({value, label: Scope.ENTITY_LABEL[value]}))}
-        value=${k} onChange=${v => { set(v); search(""); }} />
-        <${FilterInput} label=${"搜索" + label} value=${q} onChange=${search} />`}
-      <div class="scope-options">${choices.map(c => html`<button class="row" aria-pressed=${String((time ? s.range : s[k]) === c.value)}
-        onClick=${() => pick(c.value)}><span class="grow stack-s"><b class="trunc">${c.label || c.value}</b>
-        ${c.alt && html`<span class="muted small trunc">${c.alt}</span>`}</span>
-        ${c.count > 0 && html`<span class="num muted small">${Fmt.exact(c.count)}</span>`}</button>`)}</div>
-    </div></${Layer}>`;
+  const time = s.from !== null ? {from: s.from, to: s.to} : {range: s.range};
+  return "/ui/requests" + Api.qs({...time, exclude_prewarm: 1, ...Scope.filters(s), ...patch});
 }
 
 const tzOffset = () => -new Date().getTimezoneOffset();
@@ -135,7 +80,7 @@ function Summary({d, go}) {
     const diff = Fmt.isNum(old) && Fmt.isNum(v) && (old || i === 1) ? v - old : null;
     const change = diff === null ? "" : diff === 0 ? "持平" : (diff > 0 ? "+" : "−") +
       (i === 1 ? (Math.abs(diff) * 100).toFixed(1) + "pt" : Fmt.pct(Math.abs(diff / old), 0));
-    const [number, unit] = fmt(v).split(/\s*(ms|s|万|亿|万亿)$/);
+    const [number, unit] = fmt(v).split(/\s*(ms|s|K|M|B)$/);
     return html`<div class=${cx("kpi", bad && "bad")}>
       <div class="row"><span class="kpi-l">${label}</span><${Info} text=${help} /><${Spark} points=${d.summary.buckets.map(read)} /></div>
       <button class="kpi-v num" aria-label=${label + " " + fmt(v)} onClick=${() => go(i === 1 ? {problem: "error"} : {})}>
@@ -188,12 +133,11 @@ function Overview({route, acc, accounts}) {
   const d = sum.key === sum.depKey ? sum.data : null;
   const t = d?.summary.total;
   const go = patch => Router.go(rqHref(s, patch));
-  const chips = filterChips(route.query);
+  const chips = filterChips(route.query, accounts);
   const failures = FAILURE_CLASSES.map(([k, label]) => [k, label, t?.failure_classes[k] || 0]).filter(x => x[2]);
   const peak = Math.max(...failures.map(x => x[2]));
   return html`<div class="page overview">
-    ${chips.length > 0 && html`<div class="chips" role="group" aria-label="当前筛选">
-      ${chips.map(chip => html`<${Chip} ...${chip} onRemove=${() => dispatch({type: "chip", chip})} />`)}</div>`}
+    <${FilterChips} chips=${chips} />
     ${sum.error ? html`<${Failed} error=${sum.error} onRetry=${sum.reload} />` : !d ? html`<${Skeleton} rows=${10} />` : html`
     <${Summary} d=${d} go=${go} />
     <${Trend} data=${d} metric=${metric} setMetric=${setMetric} s=${s} />

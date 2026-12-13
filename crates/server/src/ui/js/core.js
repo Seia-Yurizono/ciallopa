@@ -34,10 +34,17 @@ const Fmt = (() => {
   const NONE = "—";
   const isNum = v => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
   const nf = new Intl.NumberFormat("zh-CN");
-  const compact = new Intl.NumberFormat("zh-CN", {notation: "compact", maximumFractionDigits: 1});
+  const decimal = new Intl.NumberFormat("en-US", {maximumFractionDigits: 1, useGrouping: false});
   const p2 = v => String(v).padStart(2, "0");
   const exact = v => (isNum(v) ? nf.format(Number(v)) : NONE);
-  const n = v => (!isNum(v) ? NONE : Math.abs(Number(v)) < 1e4 ? nf.format(Math.round(Number(v) * 100) / 100) : compact.format(Number(v)));
+  function n(v) {
+    if (!isNum(v)) return NONE;
+    if (Math.abs(v) < 1000) return nf.format(Math.round(v * 100) / 100);
+    // Promote at the rounding boundary so 999.95K renders as 1M.
+    const [scale, suffix] = Math.abs(v) >= 999.95e6 ? [1e9, "B"] : Math.abs(v) >= 999.95e3 ? [1e6, "M"] : [1e3, "K"];
+    return decimal.format(v / scale) + suffix;
+  }
+  const tps = v => isNum(v) ? decimal.format(v) + " tok/s" : NONE;
   // ratio 0..1 → "12.3%"
   function pct(v, digits) {
     if (!isNum(v)) return NONE;
@@ -99,7 +106,7 @@ const Fmt = (() => {
     if (Math.abs(s) < 45) return "刚刚";
     return s < 0 ? dur(-s) + "前" : dur(s) + "后";
   }
-  return {NONE, isNum, exact, n, pct, pts, usd, ms, dur, bytes, day, hm, time, full, rel};
+  return {NONE, isNum, exact, n, tps, pct, pts, usd, ms, dur, bytes, day, hm, time, full, rel};
 })();
 
 // ---------- tiny observable ----------
@@ -181,13 +188,18 @@ const Api = (() => {
 
   const get = (path, opts) => req("GET", path, undefined, opts);
   const send = (method, path, body, opts) => req(method, path, body, opts);
+  function append(q, k, value) {
+    for (const v of Array.isArray(value) ? value : [value]) {
+      if (v !== "" && v != null && v !== false) q.append(k, v === true ? "1" : v);
+    }
+  }
   function qs(o) {
     const u = new URLSearchParams();
-    for (const k in o) if (o[k] !== "" && o[k] !== null && o[k] !== undefined && o[k] !== false) u.set(k, o[k] === true ? "1" : o[k]);
+    for (const k in o) append(u, k, o[k]);
     const s = u.toString();
     return s ? "?" + s : "";
   }
-  return {auth, notice, setKey, req, get, send, qs};
+  return {auth, notice, setKey, req, get, send, append, qs};
 })();
 
 // ---------- meta: error catalog and settings schema (GET /admin/v1/meta) ----------
@@ -286,15 +298,16 @@ const Router = (() => {
     if (moved) scrollTo(0, 0);
     return true;
   }
-  // setQuery({k: v}) — "" / null / false removes; keeps the path and hash.
+  const queryAll = k => cur().query.getAll(k);
+  // Each patch replaces the whole list for its key. Empty values remove it.
   function setQuery(patch, opts) {
     const c = cur();
     const q = new URLSearchParams(c.query);
     for (const k in patch) {
-      const v = patch[k];
-      if (v === null || v === undefined || v === "" || v === false) q.delete(k);
-      else q.set(k, v === true ? "1" : String(v));
+      q.delete(k);
+      Api.append(q, k, patch[k]);
     }
+    for (const k of ["model", "key", "instance"]) if (!q.has(k)) q.delete("exact_" + k);
     const s = q.toString();
     return go(c.path + (s ? "?" + s : "") + (c.hash ? "#" + c.hash : ""), Object.assign({force: true}, opts));
   }
@@ -302,7 +315,7 @@ const Router = (() => {
     useObservable(loc);
     return cur();
   }
-  return {guard: () => guard, cur, normalize, go, setQuery, useRoute, setGuard: g => (guard = g), onChange: f => (fix = f)};
+  return {guard: () => guard, cur, normalize, go, queryAll, setQuery, useRoute, setGuard: g => (guard = g), onChange: f => (fix = f)};
 })();
 
 // Internal links: <a href="/ui/..."> navigate without a reload.
@@ -319,7 +332,7 @@ function onLink(e) {
 // the URL always wins over the one remembered in this browser (which only fills a URL without one).
 const Scope = (() => {
   const RANGES = {"24h": 864e5, "7d": 7 * 864e5, "30d": 30 * 864e5};
-  const RANGE_LABEL = {"24h": "24 小时", "7d": "7 天", "30d": "30 天"};
+  const RANGE_LABEL = {"24h": "24h", "7d": "7d", "30d": "30d"};
   const ENTITY = ["account", "model", "key", "instance"];
   const ENTITY_LABEL = {account: "订阅", model: "模型", key: "用户", instance: "实例"};
   const STORE = "ciallopa_range";
@@ -329,8 +342,10 @@ const Scope = (() => {
     const from = int(q.get("from")), to = int(q.get("to"));
     const fixed = from !== null && to !== null && from <= to;
     const s = {range: RANGES[q.get("range")] ? q.get("range") : "24h", from: fixed ? from : null, to: fixed ? to : null};
-    for (const k of ENTITY) s[k] = q.get(k) || "";
-    for (const k of ["model", "key", "instance"]) s["exact_" + k] = q.get("exact_" + k) === "1";
+    for (const k of ENTITY) {
+      s[k] = [...new Set(q.getAll(k).filter(Boolean))];
+      if (k !== "account") s["exact_" + k] = !!s[k].length && q.get("exact_" + k) === "1";
+    }
     return s;
   }
   function setRange(r) {
@@ -343,16 +358,38 @@ const Scope = (() => {
     const to = now || Date.now();
     return {from: to - RANGES[s.range], to, fixed: false};
   }
-  // API filter params of the entity fields.
+  // Keep the original substring semantics of legacy links until that dimension is edited.
   function filters(s) {
     const o = {};
-    for (const k of ENTITY) if (s[k]) o[k] = s[k];
-    for (const k of ["model", "key", "instance"]) if (s[k] && s["exact_" + k]) o["exact_" + k] = 1;
+    for (const k of ENTITY) {
+      if (!s[k]?.length) continue;
+      o[k] = s[k];
+      if (k !== "account" && s["exact_" + k] !== false) o["exact_" + k] = 1;
+    }
     return o;
   }
-  // Selecting an entity: account ids are always exact; the others become exact on request.
-  const pick = (field, value) => (field === "account" ? {account: value} : {[field]: value, ["exact_" + field]: value ? 1 : null});
-  const clear = field => (field === "account" ? {account: null} : {[field]: null, ["exact_" + field]: null});
+  const pick = (k, value) => k === "account" ? {account: value} : {[k]: value, ["exact_" + k]: value?.length ? 1 : null};
+  const clear = k => pick(k, null);
+  const count = s => ENTITY.reduce((n, k) => n + (s[k]?.length || 0), 0);
+  const without = (s, k, value) => pick(k, s[k].filter(v => v !== value));
+  const removeOne = (s, k, value) => Router.setQuery({id: null, ...without(s, k, value)});
+  function chips(s, accounts = []) {
+    const names = new Map(accounts.map(a => [a.id, a.email || a.id]));
+    return ENTITY.flatMap(k => s[k].map(raw => ({
+      id: k + ":" + raw, dim: k, raw, label: ENTITY_LABEL[k] + (s["exact_" + k] === false ? "（包含）" : ""),
+      value: k === "account" ? names.get(raw) || raw : raw, title: raw, clear: without(s, k, raw),
+    })));
+  }
+  function applyDraft(draft) {
+    const current = read(Router.cur().query);
+    const patch = {};
+    for (const k of ENTITY) {
+      const values = draft[k] || [];
+      if (values.length !== current[k].length || values.some((v, i) => v !== current[k][i])) Object.assign(patch, pick(k, values));
+    }
+    if (Object.keys(patch).length) return Router.setQuery({id: null, ...patch});
+  }
+  const clearAll = () => Router.setQuery(Object.assign({id: null}, ...ENTITY.map(clear)));
   const bucket = w => (w.to - w.from > 8 * 864e5 ? "day" : "hour");
   // Buckets are aligned to the clock and end exclusively. URL bounds are inclusive.
   function bounds(data, first, last = first) {
@@ -360,13 +397,19 @@ const Scope = (() => {
     const end = b[last].end_ms ?? b[last].start_ms + (bucket(w) === "day" ? 864e5 : 36e5);
     return {from: Math.max(w.from, b[first].start_ms), to: Math.min(w.to, end - 1)};
   }
-  return {bounds, RANGES, RANGE_LABEL, ENTITY, ENTITY_LABEL, read, setRange, span, filters, pick, clear, bucket};
+  return {bounds, RANGES, RANGE_LABEL, ENTITY, ENTITY_LABEL, read, setRange, span, filters, pick, clear, bucket,
+    count, chips, removeOne, applyDraft, clearAll};
 })();
 
 // ---------- data hooks ----------
 // Bumped by the top bar refresh button (manual) and every 30 s by auto refresh.
 const Refresh = observable({n: 0, manual: false});
-const refreshNow = manual => Refresh.set(r => ({n: r.n + 1, manual}));
+let scopeCache;
+Api.auth.sub(() => { scopeCache = null; });
+function refreshNow(manual) {
+  if (manual) scopeCache = null;
+  Refresh.set(r => ({n: r.n + 1, manual}));
+}
 const AutoRefresh = observable(Store.get("ciallopa_auto") !== "0");
 setInterval(() => {
   if (AutoRefresh.get() && document.visibilityState === "visible" && !Dialogs.get() && !document.body.classList.contains("has-layer")) {
@@ -416,6 +459,46 @@ function useFetch(loader, deps, opts) {
     set({data, error: null, loading: false, key: depKey});
   };
   return Object.assign({}, st, {reload: () => run(true), replace, depKey});
+}
+
+// Share in-flight reads across pickers. A rejected request is retryable immediately.
+function loadScopeValues(tick) {
+  if (!scopeCache || scopeCache.tick !== tick || Date.now() >= scopeCache.expires) {
+    const request = Api.get("/usage/v1/scope-values?all=1");
+    scopeCache = {tick, expires: Date.now() + 30000, request};
+    request.catch(() => { if (scopeCache?.request === request) scopeCache = null; });
+  }
+  return scopeCache.request;
+}
+
+function useScopeOptions(accounts = [], refreshTick = 0) {
+  const {data, loading, error, reload} = useFetch(() => loadScopeValues(refreshTick), [refreshTick]);
+  const options = useMemo(() => {
+    const byId = new Map(accounts.map(a => [a.id, a]));
+    return Object.fromEntries(Scope.ENTITY.map(k => [k, (data?.[k] || []).map(item => {
+      const a = k === "account" && byId.get(item.value);
+      const secondary = a ? [a.email && a.id, a.plan, STATUS[a.status]?.[0] || a.status].filter(Boolean).join(" · ") : "";
+      return {...item, primary: a?.email || item.value, secondary};
+    })]));
+  }, [accounts, data]);
+  return {options, loading, error, reload};
+}
+
+// Numeric score, descending. Equal scores retain the server's frequency order.
+function fuzzyMatch(query, primary, secondary = "") {
+  const q = query.trim().toLowerCase();
+  if (!q) return 1;
+  const rank = text => {
+    const v = text.toLowerCase();
+    if (v === q) return 1000;
+    if (v.startsWith(q)) return 600 - Math.min(100, v.length - q.length);
+    const i = v.indexOf(q);
+    if (i >= 0) return 400 - Math.min(100, i);
+    let j = 0;
+    for (const c of v) if (c === q[j] && ++j === q.length) return 100;
+    return 0;
+  };
+  return Math.max(rank(primary), rank(secondary));
 }
 
 // Re-render every `ms` (relative times, countdowns).

@@ -330,7 +330,7 @@ async def check_range_survives(run, fault=None):
         await record_rows(page)
         run.check(query(page).get("range") == "24h", f"range=24h did not survive: {page.url}")
         checked = await seg.get_by_role("radio", checked=True).text_content()
-        run.check(checked.strip() == "24 小时", f"the range control shows {checked!r}")
+        run.check(checked.strip() == "24h", f"the range control shows {checked!r}")
         await page.reload()
     run.step("no range in the link")
     await page.goto(run.base + "/ui/requests")

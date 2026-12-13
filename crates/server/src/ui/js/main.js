@@ -15,6 +15,8 @@ function currentScreen({path, query, hash}) {
   return NAV.find(n => n.url === path) || NAV[0];
 }
 const SCOPED = ["/ui", "/ui/requests"];
+const TIME_OPTIONS = [["24h", "24 小时"], ["7d", "7 天"], ["30d", "30 天"]]
+  .map(([value, ariaLabel]) => ({value, label: Scope.RANGE_LABEL[value], ariaLabel}));
 
 // URL fixups before a render: legacy paths, and a time range for pages that use the scope.
 function fixUrl() {
@@ -71,14 +73,17 @@ function Login() {
   </form></div>`;
 }
 
-function NavItem({item, nav, count, tab}) {
+function NavItem({item, nav, count, tab, scopeQuery}) {
+  const href = SCOPED.includes(item.url) ? item.url + scopeQuery : item.url;
   const active = nav === item || (tab && item.view === More && NAV.indexOf(nav) > 2);
-  return html`<a class=${tab ? "tab-link" : "side-link"} href=${item.url} aria-current=${active ? "page" : null}
+  return html`<a class=${tab ? "tab-link" : "side-link"} href=${href} aria-current=${active ? "page" : null}
     aria-label=${item.label} title=${item.label}><${Icon} name=${item.icon} /><span class="nav-t">${item.label}</span>
     ${item.view === Subscriptions && count > 0 && html`<span class="badge num">${count}</span>`}</a>`;
 }
 
-function TopBar({nav, route, accounts}) {
+function TopBar({nav, scope, accounts}) {
+  const egress = useFetch(async signal => (await Api.get("/admin/v1/config", {signal})).egress, []);
+  const direct = egress.data?.direct;
   const auto = useObservable(AutoRefresh);
   const refresh = useObservable(Refresh);
   const [scrolled, setScrolled] = useState(false);
@@ -95,10 +100,14 @@ function TopBar({nav, route, accounts}) {
   return html`<header class=${cx("topbar", scrolled && "scrolled")}>
     ${refresh.n > 0 && html`<div class="progress" key=${refresh.n} />`}
     <h1 class="page-t">${nav.label}</h1>
-    ${SCOPED.includes(nav.url) && html`<${ScopeBar} route=${route} accounts=${accounts} />`}
+    <span class="egress" title="当前出口"><i class=${cx("dot", direct != null && "on")} />
+      ${direct == null ? "—" : direct ? "直连" : "代理"}</span>
+    ${scope && html`<${Seg} cls="time-range" label="时间范围" value=${scope.from === null ? scope.range : ""}
+      onChange=${Scope.setRange} options=${TIME_OPTIONS} />`}
+    ${nav.view === Overview && html`<${MultiFilter} s=${scope} accounts=${accounts} />`}
     <div class="row refresh-group">
-      <button class="desktop" aria-pressed=${String(auto)} title="每 30 秒自动刷新" onClick=${toggle}>
-        <span class=${cx("dot", auto && "on")} />自动刷新${auto ? "开" : "关"}</button>
+      <button class="desktop" aria-pressed=${String(auto)} title=${auto ? "每 30 秒自动刷新，点击暂停" : "自动刷新已暂停，点击恢复"} onClick=${toggle}>
+        <span class=${cx("dot", auto && "on")} />自动刷新</button>
       <${Btn} kind="ghost" size="sm" icon="refresh" title="刷新" aria-label="刷新" onClick=${() => refreshNow(true)} />
     </div>
   </header>`;
@@ -130,11 +139,17 @@ function Shell() {
   const route = Router.useRoute();
   const theme = useObservable(Theme);
   const nav = currentScreen(route);
+  const scope = SCOPED.includes(nav.url) ? Scope.read(route.query) : null;
+  const lastQuery = useRef("");
+  if (scope) {
+    const time = scope.from === null ? {range: scope.range} : {from: scope.from, to: scope.to};
+    lastQuery.current = Api.qs({...time, ...Scope.filters(scope)});
+  }
   const [rail, setRail] = useState(Store.get("ciallopa_rail") === "1");
   const acc = useFetch(signal => Api.get("/admin/v1/accounts", {signal}), []);
   const accounts = acc.data?.accounts || [];
   const count = accounts.filter(a => a.status === "token_invalid").length;
-  const item = (i, tab) => html`<${NavItem} item=${NAV[i]} nav=${nav} tab=${tab} count=${count} />`;
+  const item = (i, tab) => html`<${NavItem} item=${NAV[i]} nav=${nav} tab=${tab} count=${count} scopeQuery=${lastQuery.current} />`;
   const collapse = () => {
     Store.set("ciallopa_rail", rail ? null : "1");
     setRail(!rail);
@@ -146,10 +161,8 @@ function Shell() {
       <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span class="nav-t grow">ciallopa</span>
         <${Btn} kind="ghost" size="sm" cls="collapse" aria-label=${rail ? "展开侧栏" : "折叠侧栏"} icon="panel" onClick=${collapse} /></div>
       <nav class="side-nav" aria-label="主导航">
-        <span class="nav-t group-label">运维</span>${item(0)}${item(1)}${item(2)}
-        <span class="nav-t group-label">配置</span>${item(3)}${item(4)}
+        ${[0, 1, 2, 3, 4, 5].map(i => item(i))}
         <div class="side-foot">
-          ${item(5)}
           <button type="button" class="side-link" title=${"主题 · " + THEME_LABEL[theme]}
             onClick=${() => Theme.set(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length])}>
             <${Icon} name=${THEME_ICON[theme]} /><span class="nav-t">主题 · ${THEME_LABEL[theme]}</span></button>
@@ -159,7 +172,7 @@ function Shell() {
       </nav>
     </aside>
     <div class="main">
-      <${TopBar} nav=${nav} route=${route} accounts=${accounts} />
+      <${TopBar} nav=${nav} scope=${scope} accounts=${accounts} />
       <main id="view" class="view" tabindex="-1">
         <${nav.view} key=${nav.url} route=${route} acc=${acc} accounts=${accounts} />
       </main>

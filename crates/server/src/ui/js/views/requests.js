@@ -198,7 +198,7 @@ function Requests({route, accounts}) {
   }, [s.range, s.from, s.to, countsQ]);
   const c = counts.key === counts.depKey ? counts.data : null;
   const causes = c && c.causes && c.causes[problem] ? Object.entries(c.causes[problem]) : [];
-  const chips = filterChips(q);
+  const chips = filterChips(q, accounts);
   const rows = local ? list.rows.filter(r => [r.request_id, r.model, r.key, r.account, r.instance, r.error, Meta.err(r.error).label, r.thread_id]
     .some(v => v && String(v).toLowerCase().includes(local.toLowerCase()))) : list.rows;
   const copyFixed = () => {

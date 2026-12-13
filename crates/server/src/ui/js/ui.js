@@ -13,7 +13,7 @@ function Btn({kind, size, icon, children, busy, cls, disabled, ...rest}) {
     !children && "btn-icon")} aria-busy=${busy ? "true" : null} disabled=${!!(disabled || busy)} ...${rest}>${icon && html`<${Icon} name=${icon} />`}${children}</button>`;
 }
 
-// Segmented single choice (radiogroup). options: [{value, label, title?}]
+// Segmented single choice (radiogroup). options: [{value, label, title?, ariaLabel?}]
 function Seg({label, value, options, onChange, cls}) {
   const move = (e, i) => {
     const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
@@ -26,7 +26,7 @@ function Seg({label, value, options, onChange, cls}) {
   };
   return html`<div class=${cx("seg", cls)} role="radiogroup" aria-label=${label}>
     ${options.map((o, i) => html`<button type="button" role="radio" aria-checked=${o.value === value ? "true" : "false"}
-      tabindex=${o.value === value ? 0 : -1} title=${o.title || null} onClick=${() => onChange(o.value)}
+      aria-label=${o.ariaLabel || null} tabindex=${o.value === value || (!value && i === 0) ? 0 : -1} title=${o.title || null} onClick=${() => onChange(o.value)}
       onKeyDown=${e => move(e, i)}>${o.label}${o.count !== undefined && html` <span class="num muted">${o.count}</span>`}</button>`)}
   </div>`;
 }
@@ -149,53 +149,91 @@ addEventListener("keydown", e => {
   if (!e.isComposing) layers.at(-1).current();
 });
 
-function Layer({title, label, onClose, kind = "dialog", children, foot, tools, cls, anchor}) {
-  const box = useRef(null);
-  const close = useRef(onClose);
+// Keep an inert portal for the exit animation. Close the native dialog and return focus
+// synchronously, even when the owner unmounts directly (route changes, Save, Escape).
+function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown}) {
+  const phone = useMedia("(max-width: 767px)");
+  const modal = kind !== "info" && (kind !== "popup" || phone);
+  const host = useMemo(() => document.createElement("div"), [modal]);
+  const close = useRef(onClose), outside = useRef(onOutside);
   close.current = onClose;
+  outside.current = onOutside;
+  const back = kind === "drawer" || kind === "add";
   useLayoutEffect(() => {
-    const node = box.current, before = document.activeElement;
+    render(html`<dialog class=${cx("layer-box", "layer-" + kind, cls)} aria-label=${label || title}
+      onKeyDown=${onKeyDown} onCancel=${e => e.preventDefault()} onClick=${e => {
+        onLink(e);
+        if (e.target !== e.currentTarget) return;
+        const r = e.currentTarget.getBoundingClientRect();
+        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) onOutside();
+      }}>
+      ${title && html`<header class="layer-h">
+        ${back && html`<${Btn} cls="phone-only" kind="ghost" icon="back" aria-label="返回" onClick=${onClose} />`}
+        <h2 class="layer-t">${title}</h2>${tools}
+        <${Btn} kind="ghost" cls=${back && "desktop"} icon="x" aria-label="关闭" onClick=${onClose} />
+      </header>`}
+      <div class="layer-b">${children}</div>
+      ${foot && html`<footer class="layer-f">${foot}</footer>`}
+    </dialog>`, host);
+  });
+  useLayoutEffect(() => {
+    const node = host.firstElementChild, before = anchor || document.activeElement;
+    (anchor?.closest("dialog:modal") || document.body).append(host);
     layers.push(close);
-    node.showModal();
-    (node.querySelector("[data-autofocus]") || node).focus({preventScroll: true});
-    document.body.classList.add("has-layer");
     const position = () => {
-      if (!anchor || innerWidth < 768) return;
       const r = anchor.getBoundingClientRect();
       const w = node.offsetWidth, h = node.offsetHeight;
-      node.style.setProperty("--x", Math.max(8, Math.min(innerWidth - w - 8, r.left)) + "px");
-      node.style.setProperty("--y", Math.max(8, Math.min(innerHeight - h - 8, r.bottom + 6)) + "px");
+      const right = document.documentElement.clientWidth - w - 8;
+      const bottom = innerHeight - h - 8;
+      const top = r.bottom + 6 > bottom && r.top > h + 14 ? r.top - h - 6 : r.bottom + 6;
+      node.style.setProperty("--x", Math.max(8, Math.min(right, r.left)) + "px");
+      node.style.setProperty("--y", Math.max(8, Math.min(bottom, top)) + "px");
     };
-    const observer = new ResizeObserver(position);
-    observer.observe(node);
-    addEventListener("resize", position);
-    position();
+    const dismiss = e => {
+      if (layers.at(-1) === close && !node.contains(e.target) && !anchor.contains(e.target)) outside.current();
+    };
+    let observer;
+    const initial = node.querySelector("[data-autofocus]") || node;
+    initial.autofocus = true;
+    if (modal) {
+      node.showModal();
+      document.body.classList.add("has-layer");
+    } else {
+      node.show();
+      position();
+      observer = new ResizeObserver(position);
+      observer.observe(node);
+      addEventListener("resize", position);
+      addEventListener("scroll", position, true);
+      addEventListener("pointerdown", dismiss, true);
+    }
+    initial.focus({preventScroll: true});
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
       removeEventListener("resize", position);
+      removeEventListener("scroll", position, true);
+      removeEventListener("pointerdown", dismiss, true);
       layers.splice(layers.indexOf(close), 1);
       node.close();
-      if (!document.querySelector("dialog[open]")) document.body.classList.remove("has-layer");
+      if (!document.querySelector("dialog:modal")) document.body.classList.remove("has-layer");
       if (before?.isConnected) before.focus({preventScroll: true});
+      host.inert = true;
+      host.setAttribute("aria-hidden", "true");
+      host.className = modal ? "layer-exit dim" : "layer-exit";
+      const remove = () => {
+        render(null, host);
+        host.remove();
+      };
+      const animation = node.getAnimations().find(a => a.animationName === "layer-out");
+      if (animation) animation.finished.then(remove, remove);
+      else remove();
     };
-  }, []);
-  const back = kind === "drawer" || kind === "add";
-  return html`<dialog class=${cx("layer-box", "layer-" + kind, cls)} aria-label=${label || title}
-    ref=${box} onCancel=${e => e.preventDefault()} onClick=${e => {
-      onLink(e);
-      e.stopPropagation();
-      if (e.target !== box.current) return;
-      const r = box.current.getBoundingClientRect();
-      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) onClose();
-    }}>
-    <header class="layer-h">
-      ${back && html`<${Btn} cls="phone-only" kind="ghost" icon="back" aria-label="返回" onClick=${onClose} />`}
-      <h2 class="layer-t">${title}</h2>${tools}
-      <${Btn} kind="ghost" cls=${back && "desktop"} icon="x" aria-label="关闭" onClick=${onClose} />
-    </header>
-    <div class="layer-b">${children}</div>
-    ${foot && html`<footer class="layer-f">${foot}</footer>`}
-  </dialog>`;
+  }, [host]);
+  return null;
+}
+
+function Drawer(props) {
+  return html`<${Layer} ...${props} kind="drawer" />`;
 }
 
 function FilterInput({value, onChange, label}) {
@@ -204,11 +242,93 @@ function FilterInput({value, onChange, label}) {
       onInput=${e => onChange(e.currentTarget.value)} /></div>`;
 }
 
-function Info({text}) {
+function Info({text, title = "说明", code, children, label}) {
   const [anchor, show] = useState(null);
-  return html`<button class="info-tip" title=${text} aria-label=${text}
-    onClick=${e => show(e.currentTarget)}><${Icon} name="info" /></button>
-    ${anchor && html`<${Layer} kind="popup" title="说明" anchor=${anchor} onClose=${() => show(null)}>${text}</${Layer}>`}`;
+  return html`<button type="button" class="info-tip" aria-label=${label || text || title} aria-expanded=${String(!!anchor)}
+    aria-haspopup="dialog" onClick=${e => show(anchor ? null : e.currentTarget)}><${Icon} name="info" /></button>
+    ${anchor && html`<${Layer} kind="info" title=${title} anchor=${anchor} onClose=${() => show(null)}>
+      ${text && html`<p>${text}</p>`}${children}${code && html`<pre class="code">${code}</pre>`}
+    </${Layer}>`}`;
+}
+
+function FilterChips({s, accounts, chips = Scope.chips(s, accounts), label = "当前筛选", children}) {
+  if (!chips.length && !children) return null;
+  return html`<div class="chips" role="group" aria-label=${label}>
+    ${chips.map(chip => html`<${Chip} key=${chip.id} ...${chip}
+      onRemove=${() => Router.setQuery({id: null, ...chip.clear})} />`)}${children}
+  </div>`;
+}
+
+function MultiFilter({s, accounts, refreshTick}) {
+  const [anchor, open] = useState(null);
+  const n = Scope.count(s);
+  return html`<${Btn} cls=${cx("scope-btn", n && "set")} size="sm" icon="filter" aria-haspopup="dialog"
+    aria-expanded=${String(!!anchor)} onClick=${e => open(anchor ? null : e.currentTarget)}>
+    筛选${n > 0 && html`<span class="filter-count num">${n}</span>`}</${Btn}>
+    ${anchor && html`<${FilterPanel} s=${s} accounts=${accounts} refreshTick=${refreshTick} anchor=${anchor} close=${() => open(null)} />`}`;
+}
+
+function FilterPanel({s, accounts, refreshTick, anchor, close}) {
+  const phone = useMedia("(max-width: 767px)");
+  const [draft, setDraft] = useState(s);
+  const [dim, select] = useState("account");
+  const [query, search] = useState("");
+  const {options, loading, error, reload} = useScopeOptions(accounts, refreshTick);
+  const matches = useMemo(() => Object.fromEntries(Scope.ENTITY.map(k => {
+    const rows = options[k];
+    if (!query.trim()) return [k, rows];
+    return [k, rows.map(row => ({...row, score: fuzzyMatch(query, row.primary, row.secondary)}))
+      .filter(row => row.score).sort((a, b) => b.score - a.score)];
+  })), [query, options]);
+  const picked = new Set(draft[dim]);
+  const toggle = value => {
+    if (picked.has(value)) picked.delete(value);
+    else picked.add(value);
+    setDraft({...draft, [dim]: [...picked]});
+  };
+  const apply = () => {
+    Scope.applyDraft(draft);
+    close();
+  };
+  const total = Scope.count(draft);
+  const key = e => {
+    if (e.key === "Enter" && !e.isComposing && !e.target.closest("button")) {
+      e.preventDefault();
+      apply();
+    }
+  };
+  return html`<${Layer} kind="popup" cls="multi-filter" label="筛选" anchor=${anchor} onClose=${close}
+    onOutside=${apply} onKeyDown=${key} foot=${html`
+      <span class="muted small grow num" aria-live="polite">已选 ${total}</span>
+      <${Btn} kind="ghost" size="sm" disabled=${!picked.size} onClick=${() => setDraft({...draft, [dim]: []})}>清空本维</${Btn}>
+      <${Btn} kind="ghost" size="sm" disabled=${!total}
+        onClick=${() => setDraft(Scope.read(new URLSearchParams()))}>全部清空</${Btn}>
+      <${Btn} kind="primary" size="sm" onClick=${apply}>应用</${Btn}>`}>
+    <div class="row">
+      <div class="search grow"><${Icon} name="search" />
+        <input type="search" class="input" aria-label="搜索筛选项" placeholder="搜索订阅、模型、用户或实例"
+          value=${query} onInput=${e => search(e.currentTarget.value)} spellcheck="false" autocomplete="off"
+          data-autofocus=${!phone || null} />
+      </div>
+      <${Btn} kind="ghost" icon="x" aria-label="取消筛选更改" data-autofocus=${phone || null} onClick=${close} />
+    </div>
+    <div class="filter-dims" role="group" aria-label="筛选维度">
+      ${Scope.ENTITY.map(k => html`<button type="button" aria-pressed=${String(dim === k)} onClick=${() => select(k)}>
+        ${Scope.ENTITY_LABEL[k]}${draft[k].length > 0 && html`<span class="filter-count num" aria-label=${"已选 " + draft[k].length}>${draft[k].length}</span>`}
+        <span class="muted num" aria-label=${"匹配 " + matches[k].length}>${Fmt.n(matches[k].length)}</span>
+      </button>`)}
+    </div>
+    <div class="scope-options" key=${dim + query} role="group" aria-label=${Scope.ENTITY_LABEL[dim]}>
+      ${error ? html`<${Failed} error=${error} onRetry=${reload} />` : loading ? html`<${Skeleton} />` :
+        !matches[dim].length ? html`<${Empty} title="无匹配项" />` :
+        matches[dim].map(row => html`<label class="scope-option" key=${row.value} title=${row.value}>
+          <input type="checkbox" checked=${picked.has(row.value)} onChange=${() => toggle(row.value)} />
+          <span class="grow"><b class="trunc">${row.primary}</b>
+            ${row.secondary && html`<span class="trunc small muted">${row.secondary}</span>`}</span>
+          <span class="muted num small">${row.configured ? "已配置" : Fmt.n(row.count) + " 次"}</span>
+        </label>`)}
+    </div>
+  </${Layer}>`;
 }
 
 function DialogHost() {
