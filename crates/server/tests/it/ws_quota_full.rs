@@ -288,6 +288,11 @@ reset_credits_refresh_mins = 0
         assert_eq!(row["used"], 60.0);
         assert_eq!(row["spent"], true);
         assert_eq!(row["available"], false);
+        // Use above the limit still reads as exactly the whole limit.
+        assert_eq!(row["ratio"], 1.0);
+        assert_eq!(row["reachable"], 1.0);
+        let current = row["current"].as_f64().unwrap();
+        assert_eq!(row["remaining_pct"], (100.0 - current).clamp(0.0, 100.0));
     }
     let config = get("/admin/v1/config")
         .send()
@@ -432,12 +437,19 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
         .await
         .unwrap();
     assert_eq!(status["keys"][0]["pool_share"]["kind"], "unlimited");
-    assert_eq!(status["keys"][0]["accounts"][0]["available"], true);
+    let unlimited = &status["keys"][0]["accounts"][0];
+    assert_eq!(unlimited["available"], true);
+    assert!(unlimited["ratio"].is_null() && unlimited["reachable"].is_null());
+    assert_eq!(unlimited["remaining_pct"], 70.0);
     for key in &status["keys"].as_array().unwrap()[1..] {
         let row = &key["accounts"][0];
         assert_eq!(row["full"], true);
         assert_eq!(row["temp"], true);
         assert_eq!(row["spent"], false);
+        // Nothing used yet; the long window's 70 points left cover the whole limit.
+        assert_eq!(row["ratio"], 0.0);
+        assert_eq!(row["reachable"], 1.0);
+        assert_eq!(row["remaining_pct"], 70.0);
         assert_eq!(key["pool_share"]["icon"], "clock");
     }
     assert_eq!(

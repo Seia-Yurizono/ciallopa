@@ -230,11 +230,16 @@ async fn keys_status(State(s): State<S>) -> Json<Value> {
                     let spent = budget
                         .zip(used)
                         .is_some_and(|(b, u)| u >= b && (b > 0.0 || !full));
+                    let fractions = limit_fractions(budget, used, current);
                     KeyRow {
                         account: id,
                         used,
                         budget,
                         current,
+                        ratio: fractions.map(|f| f.0),
+                        reachable: fractions.map(|f| f.1),
+                        remaining_pct: current.map(|c| (100.0 - c).clamp(0.0, 100.0)),
+                        baseline_used_pct: cycle.map(|c| c.baseline_used_pct),
                         spent,
                         full,
                         temp: *cooling || (full && !long_full),
@@ -257,6 +262,12 @@ struct KeyRow<'a> {
     used: Option<f64>,
     budget: Option<f64>,
     current: Option<f64>,
+    /// Own use / own limit, capped at 1.
+    ratio: Option<f64>,
+    /// The most of the own limit this cycle can still reach, given the subscription's remaining headroom.
+    reachable: Option<f64>,
+    remaining_pct: Option<f64>,
+    baseline_used_pct: Option<f64>,
     spent: bool,
     full: bool,
     temp: bool,
@@ -264,6 +275,18 @@ struct KeyRow<'a> {
     resets_at_ms: Option<i64>,
     #[serde(skip)]
     capacity: Option<f64>,
+}
+
+/// `(used, reachable)` as fractions of a positive limit, both in `[0, 1]`.
+fn limit_fractions(
+    budget: Option<f64>,
+    used: Option<f64>,
+    current: Option<f64>,
+) -> Option<(f64, f64)> {
+    let (b, u, current) = (budget.filter(|b| *b > 0.0)?, used?, current?);
+    let own = u.min(b);
+    let reachable = own + (b - own).min((100.0 - current).max(0.0));
+    Some((own / b, reachable / b))
 }
 
 // Percentages describe each individual window. Only comparable credit capacities
@@ -280,20 +303,15 @@ fn pool_share(rows: &[KeyRow<'_>], capped: bool) -> Value {
     let mut ratios = vec![];
     let mut totals = Some([0.0; 3]);
     for r in rows {
-        let (Some(b), Some(u), Some(current)) = (r.budget, r.used, r.current) else {
+        let (Some(ratio), Some(reachable), Some(b)) = (r.ratio, r.reachable, r.budget) else {
             continue;
         };
-        if b <= 0.0 {
-            continue;
-        }
-        let own = u.min(b);
-        let reachable = own + (b - own).min((100.0 - current).max(0.0));
-        ratios.push([own / b, reachable / b]);
+        ratios.push([ratio, reachable]);
         totals = totals.zip(r.capacity).map(|([d, a, h], c)| {
             [
                 d + c * b / 100.0,
-                a + c * own / 100.0,
-                h + c * reachable / 100.0,
+                a + c * ratio * b / 100.0,
+                h + c * reachable * b / 100.0,
             ]
         });
     }
@@ -891,12 +909,44 @@ mod login_tests {
 }
 
 #[test]
+fn limit_fractions_cap_squeeze_and_skip_open_limits() {
+    let close = |got: Option<(f64, f64)>, want: (f64, f64)| {
+        let (r, t) = got.unwrap();
+        assert!(
+            (r - want.0).abs() < 1e-12 && (t - want.1).abs() < 1e-12,
+            "{got:?}"
+        );
+    };
+    // The subscription has 20 points left, so 10 + 20 of a 50-point limit is reachable.
+    close(
+        limit_fractions(Some(50.0), Some(10.0), Some(80.0)),
+        (0.2, 0.6),
+    );
+    // A lowered share leaves use above the limit.
+    close(
+        limit_fractions(Some(20.0), Some(30.0), Some(40.0)),
+        (1.0, 1.0),
+    );
+    close(
+        limit_fractions(Some(50.0), Some(0.0), Some(10.0)),
+        (0.0, 1.0),
+    );
+    assert_eq!(limit_fractions(Some(0.0), Some(0.0), Some(10.0)), None);
+    assert_eq!(limit_fractions(None, Some(5.0), Some(10.0)), None);
+    assert_eq!(limit_fractions(Some(50.0), Some(5.0), None), None);
+}
+
+#[test]
 fn pool_requires_capacity_for_unequal_shares() {
     let row = |used, capacity| KeyRow {
         account: "example",
         used: Some(used),
         budget: Some(50.0),
         current: Some(60.0),
+        ratio: limit_fractions(Some(50.0), Some(used), Some(60.0)).map(|f| f.0),
+        reachable: limit_fractions(Some(50.0), Some(used), Some(60.0)).map(|f| f.1),
+        remaining_pct: Some(40.0),
+        baseline_used_pct: Some(0.0),
         spent: used >= 50.0,
         full: false,
         temp: false,

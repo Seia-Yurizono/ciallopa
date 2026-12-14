@@ -338,7 +338,7 @@ function AccountDetail({a, rc, q, hist, write, meta, history, reload, onClose, r
     ${a.cycle_share && html`<section class="section stack"><div class="row"><h3 class="grow">各用户用量</h3>
         <a class="link small" href="/ui/accounts?tab=keys">全部用户 ›</a></div>
       ${a.cycle_share.keys.map(k => html`<div class="key-share"><span class="trunc">${k.label}</span>
-        <span class="num">${Fmt.n(k.credits, 2)} 点</span><span class="num muted">占订阅额度 ${Fmt.pts(k.used_pct, 1)}</span></div>`)}
+        <span class="num">${Fmt.n(k.credits, 2)} 点</span><span class="num muted">占订阅 ${Fmt.pts(k.used_pct, 1)}</span></div>`)}
     </section>`}
     <section class="section" id="acct-cycles"><${History} hist=${hist} q=${q} history=${history} /></section>
     <section class="section stack" id="acct-credits">
@@ -440,15 +440,15 @@ function AddAccount({onClose, reload}) {
 }
 
 // ---------- users (API keys) ----------
-const POOL_ICON = {lock: ["lock", "err", "已达份额"], alert: ["alert", "warn", "部分订阅受限"], clock: ["clock", "", "有订阅暂不可用"]};
+const POOL_ICON = {lock: ["lock", "err", "已达配额"], alert: ["alert", "warn", "部分订阅受限"], clock: ["clock", "", "有订阅暂不可用"]};
 function poolText(p) {
   switch (p.kind) {
     case "unlimited":
-      return "不限份额";
+      return "不限配额";
     case "none":
       return "没有可用订阅";
     case "zero_budget":
-      return "份额为 0";
+      return "配额为 0";
     case "open":
       return p.open + " 个订阅尚无当前周期";
     case "unknown":
@@ -508,14 +508,14 @@ function Users({accounts}) {
     const n = value(k, cap ? "key_cap_count" : "count");
     return n ? html`<a class=${cx("link", cap && "t-err")} href=${requests(k, cap)}>${Fmt.exact(n)}</a>` : Fmt.exact(n);
   };
-  const edit = k => html`<${Btn} cls="share-edit num" size="sm" kind="ghost" disabled=${!write} aria-label=${"编辑份额 " + k.label}
+  const edit = k => html`<${Btn} cls="share-edit num" size="sm" kind="ghost" disabled=${!write} aria-label=${"编辑配额 " + k.label}
     onClick=${e => setShare({k, anchor: e.currentTarget, version: c.version})}>
     ${k.quota_share_percent == null ? "不限" : k.quota_share_percent + "%"}<${Icon} name="edit" /></${Btn}>`;
   const cols = [
     {label: "用户", cls: "key-name", render: k => html`<div class="row"><b class="trunc" title=${k.label}>${k.label}</b>
       <${KeyTags} k=${k} current=${current} /></div>`},
-    {label: "份额", cls: "key-budget", render: edit},
-    {label: "本周期已用", cls: "key-pool", render: k => html`<${ShareMeter} p=${k.pool_share} />`},
+    {label: "配额", cls: "key-budget", render: edit},
+    {label: "配额已用", cls: "key-pool", render: k => html`<${ShareMeter} p=${k.pool_share} />`},
     {label: "点数", num: true, cls: "key-points day-first", render: k => Fmt.n(usage.get(k.label)?.credits, 2)},
     {label: "请求", num: true, cls: "key-total", render: k => html`<span class="phone-only muted">近 24 小时请求</span>${count(k)}`},
     {label: "失败", num: true, cls: "key-fail", render: k => Fmt.exact(value(k, "failures"))},
@@ -527,8 +527,8 @@ function Users({accounts}) {
   return html`<div class="page users">
     <section class="card tint summary" aria-label="用户概况">
       <span class="row nowrap"><span><b class="kpi-v num">${keys.length}</b> 个用户</span>
-        <${Info} title="用户" label="用户份额与拦截口径">
-          <${KV} rows=${[["设有份额", capped + " 个"], ["不限份额", keys.length - capped + " 个"],
+        <${Info} title="用户" label="用户配额与拦截口径">
+          <${KV} rows=${[["设有配额", capped + " 个"], ["不限配额", keys.length - capped + " 个"],
             ["近 24 小时超额拦截", Fmt.exact(sum.data?.summary.total.key_cap_count) + " 次"]]} />
           <p class="small">按各订阅当前长窗口计算；近 24 小时统计不含预热</p>
         </${Info}>
@@ -542,14 +542,14 @@ function Users({accounts}) {
         <span class="toolbar small muted pool-legend">
           <i class="legend-key solid-key" />已用 <i class="limit" />可达 <i class="legend-key hatched" />不可达</span>
         <span class="card-hint day-cap">近 24 小时（不含预热）</span></div>
-      <${Table} label="用户份额" cols=${cols} rows=${filtered} rowKey=${k => k.label} active=${open} onRow=${k => setOpen(k.label)}
+      <${Table} label="用户配额" cols=${cols} rows=${filtered} rowKey=${k => k.label} active=${open} onRow=${k => setOpen(k.label)}
         empty=${keys.length ? html`<${Empty} title="没有匹配的用户" action=${{label: "清除筛选", onClick: () => search("")}} />` :
           html`<${Empty} title="还没有用户" action=${write ? {label: "添加用户", primary: true, onClick: () => setAdding(true)} : null} />`} />
     </section>
     ${detail && html`<${Layer} kind="drawer" cls="key-detail" label=${detail.label} onClose=${() => setOpen(null)}
       title=${html`<span class="row key-title"><span class="trunc">${detail.label}</span><${KeyTags} k=${detail} current=${current} /></span>`}>
-      <section class="section stack"><h3>份额</h3>
-        <div class="row">当前份额 ${edit(detail)}</div>
+      <section class="section stack"><h3>配额</h3>
+        <div class="row">当前配额 ${edit(detail)}</div>
         ${detail.quota_share_percent != null && html`<${ShareMeter} p=${detail.pool_share} />`}
         <${PoolKV} p=${detail.pool_share} />
       </section>
@@ -589,43 +589,61 @@ function KeyReveal({made, onDone}) {
   </${Layer}>`;
 }
 
+// One limit's server fractions: solid is used, the hatch runs from the reachable mark to 100%.
+// One decimal keeps 0.996 from reading 100%; null draws the dashed empty track.
+function ShareBar({ratio, reachable, label, text, title, children}) {
+  const has = Fmt.isNum(ratio), bound = Fmt.isNum(reachable);
+  const used = has && ratio < 1 && ratio >= .9995 ? "<100%" : Fmt.pct(ratio, 1);
+  return html`<div class="row" title=${title || null}>
+    <div class=${cx("share-track grow", !has && "missing")} role="img"
+      aria-label=${label || "已用 " + used + (bound ? " · 最多可达 " + Fmt.pct(reachable, 1) : "")}>
+      ${has && html`<i class="solid" style=${{width: ratio * 100 + "%"}} />`}
+      ${bound && html`<i class="unreachable hatched" style=${{left: reachable * 100 + "%"}} />`}
+    </div>
+    <span class="num small">${text || used}</span>${children}
+  </div>`;
+}
+
 // Pool fractions are computed by the server. Unknown intervals are not point estimates.
 function ShareMeter({p}) {
   const icon = POOL_ICON[p.icon];
-  const has = Fmt.isNum(p.ratio), bound = Fmt.isNum(p.reachable);
   const info = poolText(p);
-  const used = p.ratio < 1 && p.ratio >= .9995 ? "<100%" : Fmt.pct(p.ratio, 1);
-  return html`<div class="row" title=${info}>
-    ${p.kind !== "unlimited" && html`<div class=${cx("share-track grow", !has && "missing")} role="img" aria-label=${info}>
-      ${has && html`<i class="solid" style=${{width: p.ratio * 100 + "%"}} />`}
-      ${bound && html`<i class="unreachable hatched" style=${{left: p.reachable * 100 + "%"}} />`}
-    </div>`}
-    <span class="num small">${p.kind === "unknown" && p.range ? info : used}</span>
-    ${icon && html`<span class=${"t-" + icon[1]} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`}
-  </div>`;
+  const mark = icon && html`<span class=${"t-" + icon[1]} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`;
+  // The 配额 column already reads 不限.
+  if (p.kind === "unlimited") return html`<div class="row" title=${info}><span class="num small">${Fmt.NONE}</span>${mark}</div>`;
+  return html`<${ShareBar} ratio=${p.ratio} reachable=${p.reachable} label=${info} title=${info}
+    text=${p.kind === "unknown" && p.range ? info : null}>${mark}</${ShareBar}>`;
 }
 
 function PoolKV({p}) {
   return html`<${KV} cls="kv-grid kv-2" rows=${[["池状态", html`<span class="pool-state">${poolText(p)}</span>`],
     ["可用订阅", html`<span class="num">${p.available} / ${p.n}</span>`], ["暂不可用", html`<span class="num">${p.temp}</span>`],
-    ["已达份额", html`<span class="num">${p.out}</span>`]]} />`;
+    ["已达配额", html`<span class="num">${p.out}</span>`],
+    ...p.credits ? [["估算点数", html`<span class="num">≈ ${Fmt.n(p.credits.used)} / ${Fmt.n(p.credits.budget)} 点</span>`]] : []]} />`;
 }
 
+// Availability first; 订阅已满 only when the long window is really at 0%, so it never contradicts 订阅剩.
+const accountState = r => r.available ? ["可用", "ok"] : r.spent ? ["配额用尽", "err"] :
+  r.full && r.remaining_pct === 0 ? ["订阅已满", "err"] : r.temp ? ["暂不可用", "warn", "短窗口已满或冷却中"] : ["订阅已满", "err"];
+
 function KeyAccounts({k, accounts}) {
-  return html`<section class="section stack"><div class="row"><h3>各订阅本周期</h3><span class="card-hint">当前用户已用</span></div>
+  const capped = k.quota_share_percent != null;
+  return html`<section class="section stack"><div class="row"><h3>各订阅本周期</h3>
+      <${Info} title="各订阅本周期" text="进度条以本人在该订阅的上限为 100%；竖线为订阅余量允许的最多可达；上限 = 配额 × 周期起点订阅剩余" /></div>
     ${!k.accounts.length && html`<${Empty} title="没有可路由的订阅" />`}
     ${k.accounts.map(r => {
-      const state = r.available ? ["可用", "ok"] : r.spent ? ["份额用尽", "err"] : r.full ? ["窗口已满", "warn"] :
-        r.temp ? ["暂不可用", "warn"] : ["不可用", ""];
+      const state = accountState(r);
       const email = accounts.find(a => a.id === r.account)?.email || r.account;
+      const tone = quotaTone(r.remaining_pct);
+      const limit = r.baseline_used_pct > 0 ?
+        "周期起点订阅已用 " + Fmt.pts(r.baseline_used_pct, 0) + "，上限按剩余部分的 " + k.quota_share_percent + "% 计" : null;
       return html`<div class="card stack-s">
-        <div class="row"><b class="grow trunc" title=${email}>${email}</b><${Tag} tone=${state[1]}>${state[0]}</${Tag}></div>
+        <div class="row"><b class="grow trunc" title=${email}>${email}</b><${Tag} tone=${state[1]} title=${state[2]}>${state[0]}</${Tag}></div>
         ${r.current == null ? html`<span class="muted">尚无当前周期</span>` : html`
-          <div class="row"><div class="share-track grow"><i class="solid" style=${{width: r.used + "%"}} />
-            ${Fmt.isNum(r.budget) && html`<i class="limit" style=${{left: r.budget + "%"}} />`}</div>
-            <span class="num small">已用 ${Fmt.pts(r.used, 1)}</span></div>
-          <span class="small muted num" title=${Fmt.full(r.resets_at_ms)}>${"份额 " + (r.budget == null ? "不限" : Fmt.pts(r.budget, 1)) +
-            " · 订阅已用 " + Fmt.pts(r.current) + " · " + Fmt.rel(r.resets_at_ms) + "重置"}</span>`}
+          ${capped && html`<${ShareBar} ratio=${r.ratio} reachable=${r.reachable} />`}
+          <span class="small muted num">占订阅 ${Fmt.pts(r.used, 1)}${capped && html` / <span title=${limit}>上限 ${Fmt.pts(r.budget, 1)}</span>`}
+            ${" · "}<span class=${tone && tone !== "none" ? "t-" + tone : null}>订阅剩 ${Fmt.pts(r.remaining_pct, 0)}</span>
+            ${" · "}<span title=${Fmt.full(r.resets_at_ms)}>${Fmt.rel(r.resets_at_ms)}重置</span></span>`}
       </div>`;
     })}
   </section>`;
@@ -637,18 +655,15 @@ function ShareEdit({k, anchor, version, onClose, reload}) {
   const bad = n !== null && !(Number.isInteger(n) && n >= 1 && n <= 100);
   const [save, busy] = useAction(async () => {
     await Api.send("PUT", "/admin/v1/config/keys/" + enc(k.label), {quota_share_percent: n}, {ifMatch: version});
-    toast("份额已保存");
+    toast("配额已保存");
     onClose();
     reload();
-  }, "保存份额");
-  return html`<${Layer} kind="popup" anchor=${anchor} title=${"编辑份额：" + k.label} onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
+  }, "保存配额");
+  return html`<${Layer} kind="popup" anchor=${anchor} title=${"编辑配额：" + k.label} onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
       <${Btn} kind="primary" busy=${busy} disabled=${bad || n === k.quota_share_percent} onClick=${save}>保存</${Btn}>`}>
-    <${Field} label="份额（%）" help="1–100 的整数，留空为不限" error=${bad ? "超出范围或不是整数" : null}>
+    <${Field} label="配额（%）" help="1–100 的整数，留空为不限" error=${bad ? "超出范围或不是整数" : null}>
       <input class="input num" inputmode="numeric" value=${v} onInput=${e => set(e.currentTarget.value)} data-autofocus /></${Field}>
-    <div class="share-preview stack-s">
-      <${ShareMeter} p=${k.pool_share} />
-      <span class="small muted">修改后本周期已用量仍计入新份额</span>
-    </div>
+    <span class="small muted">修改后本周期已用量仍计入新配额</span>
   </${Layer}>`;
 }
 
@@ -668,7 +683,7 @@ function NewKey({version, onClose, onMade}) {
     <div class="stack">
       <${Field} label="名称" help="1–64 位字母、数字或 - _ . @" error=${badLabel ? "含不支持的字符" : null}>
         <input class="input" value=${label} onInput=${e => setLabel(e.currentTarget.value)} data-autofocus spellcheck="false" /></${Field}>
-      <${Field} label="份额（%）" help="1–100 的整数，留空为不限" error=${badShare ? "超出范围或不是整数" : null}>
+      <${Field} label="配额（%）" help="1–100 的整数，留空为不限" error=${badShare ? "超出范围或不是整数" : null}>
         <input class="input num" inputmode="numeric" value=${share} onInput=${e => setShare(e.currentTarget.value)} /></${Field}>
     </div></${Layer}>`;
 }

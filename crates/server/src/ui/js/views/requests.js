@@ -458,7 +458,7 @@ function DetailBody({d}) {
         ${e && r.failure_class && html`<span>计入失败率（${FAILURE_LABEL[r.failure_class] || r.failure_class}）</span>`}
         ${r.incomplete && html`<span>未完成（${r.incomplete}）</span>`}
         ${r.rescued && html`<span>${r.switches > 0 ? "上游曾出错，已换订阅救回" : "上游曾出错，已重试救回"}</span>`}
-        ${r.next?.includes("/ui/keys") && html`<a class="link" href="/ui/accounts?tab=keys">查看用户份额 ›</a>`}
+        ${r.next?.includes("/ui/keys") && html`<a class="link" href="/ui/accounts?tab=keys">查看用户配额 ›</a>`}
         ${r.next?.includes("egress") && html`<a class="link" href="/ui/settings#network">检查网络与出口 ›</a>`}
       </div>
     </div>

@@ -108,7 +108,7 @@
 .solid { display: block; height: 100%; background: var(--accent-solid); border-radius: 4px; }
 .unreachable { position: absolute; inset: 0 0 0 auto; }
 .limit, .unreachable::before { width: 2px; height: 12px; background: var(--fg); display: inline-block; }
-.share-track .limit, .unreachable::before { content: ""; position: absolute; top: -3px; }
+.unreachable::before { content: ""; position: absolute; top: -3px; }
 @container (max-width: 920px) {
   .acct {
     grid-template-columns: minmax(0,1.7fr) repeat(3, minmax(0,1fr)) 84px 44px 32px;
@@ -252,8 +252,6 @@
   .counters { grid-template-columns: repeat(2, minmax(0,1fr)); }
 }
 
-.share-preview { padding: 12px; margin-top: 12px; border-radius: var(--r2); background: var(--surface-2); }
-.share-preview .row { gap: 8px; }
 .setting .tag.info { background: var(--surface-3); color: var(--fg-2); }
 .setting .input { scroll-margin-block: 110px; }
 .layer-b .card:not(.method) { padding: 12px; border-radius: var(--r2); }
