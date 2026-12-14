@@ -169,6 +169,9 @@ impl Conn {
 }
 
 struct Turn {
+    // An unknown data frame can start a response or be a silent control message.
+    // Keep the prior model until the upstream confirms which it was.
+    provisional_previous_model: Option<String>,
     is_prewarm: bool,
     created: Option<Created>,
     tier: ciallopa_usage::Tier,
@@ -611,7 +614,7 @@ impl Session {
         )
     }
 
-    async fn admit_turn(&mut self, create: bool) -> Result<(), Flow> {
+    async fn admit_turn(&mut self, known_turn: bool) -> Result<(), Flow> {
         let replayable = self.state.turn().and_then(Turn::request).is_some();
         let accounts = self.st.accounts.accounts();
         let router = &self.st.router;
@@ -631,7 +634,7 @@ impl Session {
                 ErrorCode::KeyAccountCap.as_str(),
                 "key quota share reached",
             )
-        } else if create
+        } else if known_turn
             && !self.route.model.is_empty()
             && router.model_cooling_until(id, &self.route.model).is_some()
         {
@@ -645,7 +648,7 @@ impl Session {
                 ErrorCode::ModelCooldown.as_str(),
                 "account cooling down for this model",
             )
-        } else if create && router.prefer_other(&self.route, id, &accounts) {
+        } else if known_turn && router.prefer_other(&self.route, id, &accounts) {
             (
                 Redial::QuotaFull,
                 ErrorCode::QuotaFull.as_str(),
@@ -711,9 +714,20 @@ impl Session {
             Message::Binary(b) => Some(b.len()),
             _ => None,
         };
-        let create = self.state.turn().is_none()
-            && matches!(&message, Message::Text(text) if text.contains("response.create"));
-        let started = if create {
+        if size.is_some() {
+            if let Some(model) = self
+                .state
+                .turn_mut()
+                .and_then(|t| t.provisional_previous_model.take())
+            {
+                if let Flow::Close(reason) = self.flush_held(false).await {
+                    return Flow::Close(reason);
+                }
+                self.route.model = model;
+                self.state = Conn::Idle;
+            }
+        }
+        let started = if size.is_some() && self.state.turn().is_none() {
             crate::usage::Started::capture(&self.st)
         } else {
             None
@@ -757,49 +771,57 @@ impl Session {
                     }
                     _ => None,
                 };
+                let known_turn = head.as_ref().is_some_and(Head::starts_turn);
+                let provisional_previous_model = (!known_turn).then(|| self.route.model.clone());
                 let value = head.as_ref().map(Head::to_value);
                 let is_prewarm = value
                     .as_ref()
                     .and_then(|v| v.get("generate"))
                     .and_then(|g| g.as_bool())
                     == Some(false);
-                let tracker = if create {
-                    if let Some(model) = head
-                        .as_ref()
-                        .and_then(|h| h.model.as_ref())
-                        .and_then(|m| m.as_str())
-                        .filter(|m| !m.is_empty())
-                    {
-                        self.route.model = model.to_owned();
-                    }
-                    endpoint_of(&self.ctx.path)
-                        .and_then(|ep| {
-                            Tracker::start_at(
-                                &self.st,
-                                Transport::Ws,
-                                ep,
-                                self.ctx.key.as_deref(),
-                                started?,
-                            )
-                        })
-                        .map(|mut tr| {
-                            tr.headers(&self.ctx.headers);
-                            tr.meta(value.as_ref());
-                            if is_prewarm {
-                                tr.rec.endpoint = ciallopa_usage::PREWARM_ENDPOINT;
-                            }
-                            tr.accounts(&[], Some(&self.up.account));
-                            tr.rec.status = 200;
-                            tr.obs_upstream_request_id(self.up.request_id.as_deref());
-                            tr
-                        })
-                } else {
-                    None
-                };
+                if let Some(model) = head
+                    .as_ref()
+                    .and_then(|h| h.model.as_ref())
+                    .and_then(|m| m.as_str())
+                    .filter(|m| !m.is_empty())
+                {
+                    self.route.model = model.to_owned();
+                }
+                let tracker = endpoint_of(&self.ctx.path)
+                    .and_then(|ep| {
+                        Tracker::start_at(
+                            &self.st,
+                            Transport::Ws,
+                            ep,
+                            self.ctx.key.as_deref(),
+                            started?,
+                        )
+                    })
+                    .map(|mut tr| {
+                        tr.headers(&self.ctx.headers);
+                        tr.meta(value.as_ref());
+                        if !known_turn {
+                            tr.require_terminal();
+                        }
+                        // Incremental turns may inherit the model used for live pricing.
+                        if tr.rec.model.as_deref().is_none_or(str::is_empty)
+                            && !self.route.model.is_empty()
+                        {
+                            tr.rec.model = Some(self.route.model.clone());
+                        }
+                        if is_prewarm {
+                            tr.rec.endpoint = ciallopa_usage::PREWARM_ENDPOINT;
+                        }
+                        tr.accounts(&[], Some(&self.up.account));
+                        tr.rec.status = 200;
+                        tr.obs_upstream_request_id(self.up.request_id.as_deref());
+                        tr
+                    });
                 // A new turn may use every account again (turn state scoping keeps its own
                 // history in `initial_account`).
                 self.route.exclude.clear();
                 self.state = Conn::Turn(Turn {
+                    provisional_previous_model,
                     is_prewarm,
                     created: None,
                     tier: crate::usage::request_tier(value.as_ref()),
@@ -825,10 +847,10 @@ impl Session {
                     );
                     return self.refuse_turn(response).await;
                 }
-                if let Err(flow) = self.admit_turn(create).await {
+                if let Err(flow) = self.admit_turn(known_turn).await {
                     return flow;
                 }
-                if create {
+                if known_turn {
                     self.st.router.note_attempt(&self.up.account);
                 }
                 // A handshake can predate a reset by many turns. From here onward
@@ -970,6 +992,15 @@ impl Session {
             .map(|c| &c.class)
             .unwrap_or(&Class::Preamble);
         let done = classified.as_ref().is_some_and(|c| c.ends_ws_turn());
+        if (done || matches!(class, Class::Created | Class::Output))
+            && self
+                .state
+                .turn_mut()
+                .and_then(|t| t.provisional_previous_model.take())
+                .is_some()
+        {
+            self.st.router.note_attempt(&self.up.account);
+        }
         if let Class::RateLimits(Some((quota, headers))) = class {
             if let Some(at) = self.route.attempt_at {
                 self.st.router.observe_quota(&self.up.account, quota, at);

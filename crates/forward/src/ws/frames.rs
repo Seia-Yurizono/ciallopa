@@ -109,6 +109,13 @@ impl Head {
         serde_json::from_str(text).ok()
     }
 
+    pub(super) fn starts_turn(&self) -> bool {
+        matches!(
+            self.ty.as_ref().and_then(|t| t.as_str()),
+            Some("response.create" | "response.append")
+        )
+    }
+
     pub(super) fn replayable(&self) -> bool {
         self.ty.as_ref().and_then(|t| t.as_str()) == Some("response.create")
             && self
@@ -131,6 +138,15 @@ pub(crate) fn replayable(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_starts_a_turn_but_cannot_be_replayed() {
+        let append = Head::parse(r#"{"type":"response.append"}"#).unwrap();
+        assert!(append.starts_turn());
+        assert!(!append.replayable());
+        let control = Head::parse(r#"{"type":"session.update","note":"response.create"}"#).unwrap();
+        assert!(!control.starts_turn());
+    }
 
     #[test]
     fn error_frame_keeps_headers_and_renames_the_upstream_id() {

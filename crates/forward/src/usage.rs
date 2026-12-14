@@ -196,6 +196,7 @@ enum Outcome {
 
 enum Emit {
     OnDrop,
+    OnTerminal,
     ViaBody(Arc<crate::downstream::DownLink>),
     Never,
 }
@@ -393,6 +394,11 @@ impl Tracker {
 
     pub(crate) async fn wait(tracker: Option<&mut Self>, delay: Duration) {
         crate::timing::accumulate(tracker.map(|t| &mut t.waits), tokio::time::sleep(delay)).await;
+    }
+
+    /// An unrecognized WS message may be a silent control frame.
+    pub(crate) fn require_terminal(&mut self) {
+        self.emit = Emit::OnTerminal;
     }
 
     /// Discard successful handshakes: turns own usage, but preparation cancellation remains observable.
@@ -1076,7 +1082,9 @@ fn into_record(
 impl Drop for Tracker {
     fn drop(&mut self) {
         let emit = std::mem::replace(&mut self.emit, Emit::Never);
-        if matches!(emit, Emit::Never) {
+        if matches!(emit, Emit::Never)
+            || (matches!(emit, Emit::OnTerminal) && self.outcome != Outcome::Settled)
+        {
             return;
         }
         self.rec.duration_ms = self.frozen_ms.unwrap_or_else(|| elapsed_ms(self.start));
@@ -1098,7 +1106,7 @@ impl Drop for Tracker {
                 let forced = self.drain.phase() == ciallopa_upstream::drain::Phase::Force;
                 link.finish(rec, self.sink.clone(), forced);
             }
-            Emit::OnDrop => {
+            Emit::OnDrop | Emit::OnTerminal => {
                 self.sink.record(rec);
             }
             Emit::Never => {}

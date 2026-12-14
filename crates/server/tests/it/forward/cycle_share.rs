@@ -342,6 +342,9 @@ fn quota_events(account: &str, body: &Value, reset: i64) -> Vec<Value> {
             "rate_limits": {"primary": {"used_percent": pct, "window_minutes": minutes, "reset_at": reset}}
         })
     };
+    if body["type"] == "session.update" {
+        return vec![];
+    }
     let mode = body["instructions"].as_str().unwrap();
     let mut events = Vec::new();
     match mode {
@@ -366,6 +369,9 @@ fn quota_events(account: &str, body: &Value, reset: i64) -> Vec<Value> {
         _ => {}
     }
     let mut response = json!({"id": account});
+    if mode == "served" {
+        response["model"] = json!(MODEL);
+    }
     if !matches!(mode, "switch" | "advance") {
         let input = if mode == "max_output_tokens" || body["generate"] == false {
             1_000_000
@@ -561,14 +567,17 @@ impl ReplayProxy {
 }
 
 async fn ws_event(ws: &mut ClientWs, model: &str, mode: &str, generate: bool) -> Value {
-    ws.send(Message::text(
+    ws_request(
+        ws,
         json!({
             "type": "response.create", "model": model, "instructions": mode, "generate": generate
-        })
-        .to_string(),
-    ))
+        }),
+    )
     .await
-    .unwrap();
+}
+
+async fn ws_request(ws: &mut ClientWs, body: Value) -> Value {
+    ws.send(Message::text(body.to_string())).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let message = ws.next().await.unwrap().unwrap();
@@ -756,6 +765,112 @@ async fn ws_redial_baseline_and_http_first_weight_survive_one_millisecond_replay
     assert_eq!(restored.checkpoint_at_ms, Some(boundary));
     assert_eq!(restored.checkpoint_usage_count, 1);
     assert_eq!(restored.interval_weights, live.interval_weights);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_unknown_event_needs_a_terminal_response_to_record_usage() {
+    let fixture = ReplayFixture::new().await;
+    let e = fixture.start(false).await;
+    let mut ws = e.dial(KEY).await.unwrap();
+    let response = ws_request(
+        &mut ws,
+        json!({"type":"vendor.turn","instructions":"open","model":MODEL}),
+    )
+    .await;
+    assert_eq!(response["type"], "response.completed");
+    ws.send(Message::text(
+        r#"{"type":"session.update","note":"response.create"}"#,
+    ))
+    .await
+    .unwrap();
+    ws.close(None).await.unwrap();
+    let live = e.router.cycle_share_baselines();
+    e.shutdown().await;
+    let (count, id): (i64, Option<i64>) = fixture
+        .db()
+        .query_row("SELECT count(*), max(id) FROM requests", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(live["a"].checkpoint_usage_ids, [id.unwrap()]);
+    assert_eq!(live["a"].key_credits["illya"], 2.0 / 3.0);
+}
+
+#[tokio::test]
+async fn ws_append_matches_requests_rollup_and_replayed_credits() {
+    let fixture = ReplayFixture::new().await;
+    let e = fixture.start(false).await;
+    let mut ws = e.dial(KEY).await.unwrap();
+    assert_eq!(
+        ws_event(&mut ws, MODEL, "open", false).await["type"],
+        "response.completed"
+    );
+    e.usage.flush_blocking().unwrap();
+    let checkpoint = e.usage.kv_get(CHECKPOINT).unwrap().unwrap();
+
+    ws.send(Message::text(
+        r#"{"type":"session.update","model":"ignored"}"#,
+    ))
+    .await
+    .unwrap();
+    for body in [
+        json!({"type":"response.append","instructions":"normal"}),
+        json!({"type":"response.append","instructions":"served","model":"requested","service_tier":"priority"}),
+    ] {
+        assert_eq!(
+            ws_request(&mut ws, body).await["type"],
+            "response.completed"
+        );
+    }
+    ws.close(None).await.unwrap();
+    let live = &e.router.cycle_share_baselines()["a"];
+    e.shutdown().await;
+    let db = fixture.db();
+    let rows = db
+        .prepare(
+            "SELECT r.id, r.attempt_at_ms, m.name, resp.name FROM requests r
+         LEFT JOIN labels m ON m.id=r.model LEFT JOIN labels resp ON resp.id=r.resp_model
+         WHERE r.outcome=0 ORDER BY r.id",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].2, MODEL);
+    assert_eq!(rows[0].3, None);
+    assert_eq!(rows[1].2, "requested");
+    assert_eq!(rows[1].3.as_deref(), Some(MODEL));
+    assert_eq!(live.checkpoint_at_ms, Some(rows[1].1));
+    assert_eq!(live.checkpoint_usage_ids.last(), Some(&rows[1].0));
+    assert_eq!(live.key_credits["illya"], 2.0);
+    let totals: (i64, i64) = db
+        .query_row(
+            "SELECT sum(req_count),sum(in_tok) FROM hourly_rollup WHERE prewarm=0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (2, 20_000));
+
+    // Force hydration to reconstruct both appends from SQL, not the final checkpoint.
+    db.execute("UPDATE kv SET v=?1 WHERE k=?2", (&checkpoint, CHECKPOINT))
+        .unwrap();
+    let restarted = fixture.start(true).await;
+    assert_eq!(
+        restarted.router.cycle_share_baselines()["a"].key_credits,
+        live.key_credits
+    );
     restarted.shutdown().await;
 }
 
