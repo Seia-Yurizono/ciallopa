@@ -1,20 +1,9 @@
-## v1.1.0
-
-### Breaking changes
-
-- Remove the legacy Responses-backed image generation wrapper and `images.main_model` configuration option; `/v1/images/{generations,edits}` and `/backend-api/codex/images/{generations,edits}` now accept only native Codex JSON `POST` image requests. Existing configurations containing `images.main_model` are still accepted silently on reload.
-
-### Notable changes
-
-- Upgrade the usage database automatically to schema v26 to store integer image modality token breakdowns while preserving existing request logs, hourly rollups, cycle estimates, and reset credits.
-- Setting `images.enabled = false` (including hot reload from the Settings page) now disables all native image endpoints and `/backend-api/codex/images/*` or `/api/codex/images/*` passthrough paths immediately with HTTP `404`.
+## v1.1.1
 
 ### New features
 
-- Add native Codex JSON `POST` forwarding for `/v1/images/generations`, `/v1/images/edits`, `/backend-api/codex/images/generations`, and `/backend-api/codex/images/edits` with zero-allocation response observation, image-specific `429` cooldown isolation (`image_gen` / `imagegen_premium`), read-only session affinity, and built-in `gpt-image-2` modality billing and pricing.
-- Add image token breakdowns in the Requests detail drawer (`image_usage` on usage record rows), read-only built-in image pricing in Settings (`builtin_image` on `GET /admin/v1/prices`), and dedicated image cooldown status and manual cooldown clearing in Subscriptions (`image_cooling_until_ms` on `GET /admin/v1/accounts`).
+- Add in-memory HttpOnly cookie sessions (`ciallopa_session`) for the management UI, shared across browser tabs with configurable `[ui].session_idle_ttl` (default `12h`) and `[ui].session_max_ttl` (default `168h`), login failure rate limiting, and same-origin write checks. Explicit `X-Api-Key` and `Authorization: Bearer` headers continue to take precedence, and API forwarding still requires a client key header.
 
 ### Improvements
 
-- Exclude prewarm requests by default in the Requests view and invert the filter toggle to `含预热` (`include_prewarm=1`), keeping Overview drill-down links aligned.
-- Exclude built-in image-priced models from the unpriced model list, distinguish partially unpriced groups (`N 条未定价`) from unpriced models in Overview, hide non-applicable output speed on image requests, and add Chinese labels for upstream image client error codes.
+- Replace the management UI monochrome SVG mark and favicon with a pixel-art Murasame multi-size `favicon.ico` (16/32/48px) and crisp 64px `/ui/logo.png` asset (`image-rendering: pixelated`).
