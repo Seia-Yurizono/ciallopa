@@ -36,13 +36,13 @@ function filterChips(q, accounts) {
   if (v("tier")) out.push({id: "tier", label: "服务档位", value: TIER_LABEL[v("tier")] || v("tier"), clear: {tier: null}});
   if (v("retried") === "1") out.push({id: "retried", label: "重试 / 换订阅", value: "是", clear: {retried: null}});
   if (v("downgraded") === "1") out.push({id: "downgraded", label: "档位降级", value: "是", clear: {downgraded: null}});
-  if (v("exclude_prewarm") === "1") out.push({id: "exclude_prewarm", label: "预热", value: "不含", clear: {exclude_prewarm: null}});
+  if (v("include_prewarm") === "1") out.push({id: "include_prewarm", label: "预热", value: "含", clear: {include_prewarm: null}});
   return out;
 }
-// Overview numbers exclude prewarm, so every drill-down into Requests does too (totals reconcile).
+// Overview numbers and Requests both exclude prewarm by default, so drill-downs reconcile directly.
 function rqHref(s, patch) {
   const time = s.from !== null ? {from: s.from, to: s.to} : {range: s.range};
-  return "/ui/requests" + Api.qs({...time, exclude_prewarm: 1, ...Scope.filters(s), ...patch});
+  return "/ui/requests" + Api.qs({...time, ...Scope.filters(s), ...patch});
 }
 
 const tzOffset = () => -new Date().getTimezoneOffset();

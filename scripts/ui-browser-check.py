@@ -305,7 +305,7 @@ async def check_overview_drilldown(run, fault=None):
     await request.click()
     await page.wait_for_url(re.compile(r"/ui/requests\?"))
     q = query(page)
-    run.check(q.get("failure_class") == "request" and q.get("exclude_prewarm") == "1", f"drill-down URL {page.url}")
+    run.check(q.get("failure_class") == "request" and "include_prewarm" not in q, f"drill-down URL {page.url}")
     run.step("KPI total reconciles with the request list")
     await page.go_back()
     kpi = page.get_by_role("button", name=re.compile("^请求量"))
@@ -463,6 +463,27 @@ async def check_request_search(run, fault=None):
     chips = results(page).get_by_role("group", name="筛选条件", exact=True)
     for chip in ["服务档位 Flex", "重试 / 换订阅 是", "错误来源 上游"]:
         run.check(await chips.get_by_role("button", name="移除筛选 " + chip, exact=True).count() == 1, f"no chip for {chip}")
+    run.step("include_prewarm toggle")
+    await page.goto(run.base + "/ui/requests?range=30d")
+    await record_rows(page)
+    biz_total = api(run.base, "/usage/v1/records?from=0&limit=1&exclude_prewarm=1")["total"]
+    all_total = api(run.base, "/usage/v1/records?from=0&limit=1")["total"]
+    run.check(all_total > biz_total, f"demo should have prewarm rows: all={all_total}, biz={biz_total}")
+    await results(page).get_by_text("共 %s 条" % format(biz_total, ","), exact=True).wait_for()
+    await results(page).get_by_role("button", name="请求条件", exact=True).click()
+    await more.locator("label.switch", has_text="含预热").click()
+    async with page.expect_response(lambda r: is_list_reply(r, limit="50") and "exclude_prewarm" not in parse_qs(urlsplit(r.url).query)) as reply:
+        await more.get_by_role("button", name="应用", exact=True).click()
+    with_prewarm = await (await reply.value).json()
+    run.check(with_prewarm["total"] == all_total and query(page).get("include_prewarm") == "1",
+              f"include_prewarm did not include prewarm rows: got {with_prewarm.get("total")}, want {all_total}, url={page.url}")
+    prewarm_chip = results(page).get_by_role("group", name="筛选条件", exact=True).get_by_role("button", name="移除筛选 预热 含", exact=True)
+    run.check(await prewarm_chip.count() == 1, "no chip for 预热 含")
+    async with page.expect_response(lambda r: is_list_reply(r, exclude_prewarm="1", limit="50")) as reply:
+        await prewarm_chip.click()
+    back_to_biz = await (await reply.value).json()
+    run.check(back_to_biz["total"] == biz_total and "include_prewarm" not in query(page),
+              f"removing 预热 含 chip did not restore default: got {back_to_biz.get("total")}, want {biz_total}, url={page.url}")
     run.step("D4: one removal clears one filter")
     await page.goto(run.base + "/ui/requests?range=7d&failure_class=quota&model=gpt-5.5")
     chip = page.get_by_role("button", name="移除筛选 失败 额度", exact=True)
@@ -875,8 +896,9 @@ async def check_cap_window(run, fault=None):
     await dev.get_by_role("link", name="3", exact=True).click()
     await record_rows(page)
     q = query(page)
-    run.check(all(q.get(k) == v for k, v in dict(range="24h", key="dev", exact_key="1", exclude_prewarm="1",
-                                                  error="key_account_cap").items()), f"wrong cap scope: {q}")
+    run.check(all(q.get(k) == v for k, v in dict(range="24h", key="dev", exact_key="1",
+                                                  error="key_account_cap").items()) and "include_prewarm" not in q,
+              f"wrong cap scope: {q}")
     run.check(await (await record_rows(page)).count() == 3, "cap count does not reconcile")
     await run.assert_clean()
 
@@ -925,9 +947,9 @@ async def check_multi_model(run, fault=None):
     page = await run.open()
     picked = ["gpt-5.6-sol", "gpt-5.6-terra"]
 
-    def want(models):  # from the API, one model at a time
-        one = lambda m: api(run.base, "/usage/v1/records?from=0&limit=1&exact_model=1&model=" + m)["total"]
-        return sum(map(one, models)) if models else api(run.base, "/usage/v1/records?from=0&limit=1")["total"]
+    def want(models):  # from the API, one model at a time (UI excludes prewarm by default)
+        one = lambda m: api(run.base, "/usage/v1/records?from=0&limit=1&exclude_prewarm=1&exact_model=1&model=" + m)["total"]
+        return sum(map(one, models)) if models else api(run.base, "/usage/v1/records?from=0&limit=1&exclude_prewarm=1")["total"]
 
     def reply(path, models):
         def match(r):

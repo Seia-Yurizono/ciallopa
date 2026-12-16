@@ -13,7 +13,7 @@
 const PROBLEMS = [["all", "全部"], ["error", "失败"], ["upstream", "上游出错"], ["unfinished", "未完成"]];
 const OUTCOME = {completed: ["成功", "ok"], failed: ["失败", "err"], cancelled: ["取消", ""], incomplete: ["未完成", "warn"],
   unknown: ["未知", ""], prewarm: ["预热", ""]};
-const RQ_KEYS = ["problem", "cause", "failure_class", "error", "source", "thread", "tier", "retried", "downgraded", "exclude_prewarm"];
+const RQ_KEYS = ["problem", "cause", "failure_class", "error", "source", "thread", "tier", "retried", "downgraded", "include_prewarm"];
 const TIERS = [["", "全部"], ["priority", "Fast"], ["flex", "Flex"], ["standard", "标准"]];
 const PAGE = 50;
 const isId = t => /^[0-9a-f]{16}$/i.test(t);
@@ -43,8 +43,9 @@ const dispatch = a => Router.setQuery(rqPatch(a));
 
 function rqParams(q) {
   const o = {};
-  for (const k of RQ_KEYS) if (q.get(k)) o[k] = q.get(k);
+  for (const k of RQ_KEYS) if (k !== "include_prewarm" && q.get(k)) o[k] = q.get(k);
   if (o.problem === "all") delete o.problem;
+  if (q.get("include_prewarm") !== "1") o.exclude_prewarm = "1";
   return o;
 }
 
@@ -161,21 +162,21 @@ function SearchBox({s, onLocal, accounts}) {
 }
 
 // Edits a draft like 筛选: 应用 or Enter commits it as one URL change; ✕, Esc and outside clicks discard it.
-const NO_CONDITIONS = {tier: "", downgraded: false, retried: false, exclude_prewarm: false, source: []};
+const NO_CONDITIONS = {tier: "", downgraded: false, retried: false, include_prewarm: false, source: []};
 function MoreFilters({q}) {
   const [anchor, open] = useState(null);
   const [d, setD] = useState(NO_CONDITIONS);
   const v = k => q.get(k) || "";
-  const n = ["tier", "downgraded", "retried", "source", "exclude_prewarm"].filter(v).length;
+  const n = ["tier", "downgraded", "retried", "source", "include_prewarm"].filter(v).length;
   const toggle = e => {
     if (anchor) return open(null);
     setD({tier: v("tier"), downgraded: v("downgraded") === "1", retried: v("retried") === "1",
-      exclude_prewarm: v("exclude_prewarm") === "1", source: v("source") ? v("source").split(",") : []});
+      include_prewarm: v("include_prewarm") === "1", source: v("source") ? v("source").split(",") : []});
     open(e.currentTarget);
   };
   const apply = () => {
     Router.setQuery({tier: d.tier || null, downgraded: d.downgraded || null, retried: d.retried || null,
-      exclude_prewarm: d.exclude_prewarm || null, source: d.source.join(",") || null, id: null});
+      include_prewarm: d.include_prewarm || null, source: d.source.join(",") || null, id: null});
     open(null);
   };
   const key = e => {
@@ -184,7 +185,7 @@ function MoreFilters({q}) {
       apply();
     }
   };
-  const blank = !d.tier && !d.downgraded && !d.retried && !d.exclude_prewarm && !d.source.length;
+  const blank = !d.tier && !d.downgraded && !d.retried && !d.include_prewarm && !d.source.length;
   const flag = (k, label) => html`<${Switch} label=${label} checked=${d[k]} onChange=${on => setD({...d, [k]: on})} />`;
   return html`<${Btn} cls=${cx("scope-btn", n && "set")} size="sm" icon="settings" aria-haspopup="dialog"
       aria-expanded=${String(!!anchor)} onClick=${toggle}>
@@ -197,7 +198,7 @@ function MoreFilters({q}) {
         <${Seg} label="服务档位" value=${d.tier} options=${TIERS.map(([value, label]) => ({value, label}))} onChange=${k => setD({...d, tier: k})} />
         <div class="split">
           <div class="stack"><span class="muted small">附加条件</span>
-            ${flag("downgraded", "档位降级")}${flag("retried", "重试 / 换订阅")}${flag("exclude_prewarm", "不含预热")}</div>
+            ${flag("downgraded", "档位降级")}${flag("retried", "重试 / 换订阅")}${flag("include_prewarm", "含预热")}</div>
           <div class="stack" role="group" aria-label="错误来源"><span class="muted small">错误来源</span>
             ${Object.entries(SOURCE_LABEL).map(([k, l]) => html`<button type="button" class="row check" role="checkbox" aria-checked=${String(d.source.includes(k))}
               onClick=${() => setD({...d, source: d.source.includes(k) ? d.source.filter(x => x !== k) : d.source.concat(k)})}>
@@ -216,13 +217,14 @@ function Requests({route, accounts}) {
   const [local, setLocal] = useState("");
   const listKey = JSON.stringify([s.range, s.from, s.to, f]);
   const list = useRecordList(s, f, listKey);
+  const includePrewarm = q.get("include_prewarm") === "1";
   const scopeOnly = Scope.filters(s);
   const dist = useFetch(async signal => {
     const w = Scope.span(s);
     const j = await Api.get("/usage/v1/summary" + Api.qs(Object.assign({from: w.from, to: w.to, group: "", bucket: Scope.bucket(w),
-      tz: -new Date().getTimezoneOffset()}, scopeOnly)), {signal});
+      tz: -new Date().getTimezoneOffset(), exclude_prewarm: includePrewarm ? null : 1}, scopeOnly)), {signal});
     return Object.assign(j, {w});
-  }, [s.range, s.from, s.to, scopeOnly], {clearOnError: true});
+  }, [s.range, s.from, s.to, scopeOnly, includePrewarm], {clearOnError: true});
   const countsQ = Object.assign({}, f);
   delete countsQ.problem;
   delete countsQ.cause;
@@ -263,7 +265,7 @@ function Requests({route, accounts}) {
         ${local && html`<${Chip} label="仅已加载" value=${local} onRemove=${() => setLocal("")} />`}
         <button type="button" class="link small" onClick=${clearAll}>清除筛选</button></div>`}
     </div>
-    <section class="card dist" aria-label="请求分布"><${Distribution} f=${dist} /></section>
+    <section class="card dist" aria-label="请求分布"><${Distribution} f=${dist} includePrewarm=${includePrewarm} /></section>
     <section class="card flush rq-list">
       <header class="card-h"><h2 class="card-t">${list.total !== null ? "共 " + Fmt.exact(list.total) + " 条" : "请求列表"}</h2></header>
       ${list.pending > 0 && html`<button type="button" class="banner info newrows" onClick=${list.showNew}>
@@ -333,7 +335,7 @@ function useRecordList(s, f, listKey) {
 
 // D6: the chart remembers which query its data belongs to; while a new range loads it is dimmed
 // and cannot be brushed, and when that load fails the old chart is not shown.
-function Distribution({f}) {
+function Distribution({f, includePrewarm}) {
   if (f.error && !f.data) return html`<${Failed} error=${f.error} onRetry=${f.reload} />`;
   if (!f.data) return html`<${Skeleton} variant="chart" size="sm" />`;
   const b = f.data.summary.buckets;
@@ -342,7 +344,9 @@ function Distribution({f}) {
   const fix = (i, j) => Router.setQuery({...Scope.bounds(f.data, i, j), range: null, id: null});
   return html`<div class="dist-body stack">
     <div class="row wrap dist-h"><h2 class="card-t">请求分布<span class="card-hint">${Scope.bucket(f.data.w) === "day" ? "按天" : "按小时"}</span></h2>
-      <${Info} title="请求分布" text="柱状图展示时间与实体筛选内的全部流量（含预热），不随下方问题分组变化。" />
+      <${Info} title="请求分布" text=${includePrewarm
+        ? "柱状图展示时间与实体筛选内的全部流量（含预热），不随下方问题分组变化。"
+        : "柱状图展示时间与实体筛选内的业务流量（不含预热），不随下方问题分组变化。"} />
       <span class="grow" />
       <span class="small muted num">${Fmt.exact(t.count)} 条请求${t.prewarm_count > 0 ? " · 另含 " + Fmt.exact(t.prewarm_count) + " 条预热" : ""}</span></div>
     <${TrendChart} x=${b.map(x => x.start_ms)} kind="bar" height=${110} loading=${stale || f.loading} disabled=${stale}
