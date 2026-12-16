@@ -105,6 +105,11 @@ fn image_limit_blocks_only_images_and_preserves_support_evidence() {
         retry_after: Some(Duration::from_secs(90)),
     };
     r.report(&images, a, &limit);
+    assert_eq!(
+        r.image_cooling_until(a),
+        Some(t0() + Duration::from_secs(90))
+    );
+    assert_eq!(r.image_cooling_until(b), None);
     assert_eq!(r.cooling_until(a), None);
     assert_eq!(r.model_cooling_until(a, "m"), None);
     assert!(r.model_cooldowns(a).is_empty());
@@ -149,6 +154,8 @@ fn image_limit_blocks_only_images_and_preserves_support_evidence() {
         })
     );
     assert!(r.clear_cooldown(a));
+    assert_eq!(r.image_cooling_until(a), None);
+    assert!(r.image_cooling_until(b).is_some());
     images.exclude.clear();
     assert_eq!(pick(&r, &images, &accounts), "a");
 }

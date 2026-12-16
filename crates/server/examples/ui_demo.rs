@@ -1,8 +1,8 @@
 //! Local demo for the /ui page: deterministic synthetic usage (two instances, XSS-looking names,
 //! users `dev` and `dev-test` for exact drill-down, every error source, `key_account_cap`,
 //! `image_output_missing` and native image rows with a token split), mock subscriptions with quota
-//! windows, reset cards, a cycle history and a cooling account, and live runtime counters. No
-//! provider traffic.
+//! windows, reset cards, a cycle history, cooling accounts (account-wide, one model, image
+//! endpoints only), and live runtime counters. No provider traffic.
 //! `cargo run --example ui_demo -- 127.0.0.1:8399 [new-data-dir]`
 #![allow(clippy::unwrap_used)]
 use ciallopa_core::{Config, Router};
@@ -140,6 +140,17 @@ async fn main() {
         },
         &"frank".to_string(),
         &ciallopa_core::types::Outcome::ModelUnsupported { retry_after: None },
+    );
+    // Dave stays normal for text while the image endpoints cool down (20 min).
+    state.router.report(
+        &ciallopa_core::types::RouteRequest {
+            images: true,
+            ..Default::default()
+        },
+        &"dave".to_string(),
+        &ciallopa_core::types::Outcome::ImageRateLimited {
+            retry_after: Some(Duration::from_secs(20 * 60)),
+        },
     );
     // Runtime counters: two held requests, one held WebSocket, one refusal of each kind that the
     // admission limits produce (synthetic load, never forwarded).

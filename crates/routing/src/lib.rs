@@ -784,6 +784,10 @@ impl Router for CpaRouter {
         cooldowns.sort_unstable_by(|a, b| a.model.cmp(&b.model));
         cooldowns
     }
+    fn image_cooling_until(&self, id: &AccountId) -> Option<SystemTime> {
+        let now = (self.clock)();
+        self.lock().accounts.get(id)?.images.live_until(now)
+    }
     fn usable_other(&self, req: &RouteRequest, current: &AccountId, accounts: &[Account]) -> bool {
         self.any_other(
             req,

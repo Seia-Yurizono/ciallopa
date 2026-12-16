@@ -107,6 +107,8 @@ async fn list(State(s): State<S>, Query(lq): Query<ListQ>) -> Response {
             "cooling_until_ms": cool.map(ms),
             "cooling_reason": cool.and_then(|_| st.router.cooling_reason(&a.id)),
             "model_cooldowns": st.router.model_cooldowns(&a.id),
+            // Image endpoints only: the account stays usable for text and in the users' pools.
+            "image_cooling_until_ms": st.router.image_cooling_until(&a.id).map(ms),
             "quota_slots": quota_slots(quota.get(&a.id), now),
             "quota_full": st.router.has_full_window(&a.id),
             "cycle_share": st.router.cycle_share_snapshot(&a.id),

@@ -138,6 +138,11 @@ pub trait Router: Send + Sync + 'static {
     fn model_cooldowns(&self, _id: &AccountId) -> Vec<ModelCooldown> {
         vec![]
     }
+    /// End of the active image-endpoint cooldown, kept apart from the account-wide and
+    /// per-model ones (text requests still use the account).
+    fn image_cooling_until(&self, _id: &AccountId) -> Option<std::time::SystemTime> {
+        None
+    }
     /// Another of `accounts` than `current` could serve `req` now (enabled, not in
     /// `req.exclude`, not cooling for `req.model`): failing over to it can succeed.
     /// Implementations with more eligibility rules (weights) must apply them here too.

@@ -18,7 +18,8 @@ whose link, reload and chip removals keep list / counts / distribution totals eq
 candidates limited to the active time range, no main-column
 shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
 switches rows and returns focus, an overview regrouping that keeps the scroll position, a 5h / 7d
-card that opens its subscription, the read-only settings ⓘ that explains how to enable writing, and
+card that opens its subscription, an image-only cooldown that leaves the subscription normal but
+offers 清除冷却, the read-only settings ⓘ that explains how to enable writing, and
 native image rows (built-in image prices, partly unpriced model groups, the image token split and
 its unknown state in request details).
 
@@ -628,6 +629,17 @@ async def check_accounts(run, fault=None):
     await frank.get_by_text(re.compile(r"^gpt-5\.6-sol 冷却")).wait_for()
     run.check(await frank.get_by_role("button", name="清除冷却", exact=True).is_visible(),
               "a normal account with a model cooldown must show the clear button")
+    await page.keyboard.press("Escape")
+    run.step("image-only cooldown")
+    dave = page.get_by_role("article", name="订阅 dave", exact=True)
+    await dave.get_by_text("图片冷却中", exact=True).wait_for()
+    run.check(await dave.get_by_text("冷却中", exact=True).count() == 0, "an image cooldown marks the whole account as cooling")
+    await dave.click()
+    dave = page.get_by_role("dialog", name=re.compile("^dave"))
+    await dave.get_by_text("正常", exact=True).wait_for()
+    await dave.get_by_text(re.compile(r"^图片接口 冷却 · .+后恢复$")).wait_for()
+    run.check(await dave.get_by_role("button", name="清除冷却", exact=True).is_enabled(),
+              "an account with only an image cooldown must offer 清除冷却")
     await page.keyboard.press("Escape")
     run.step("subscription history")
     alice = page.get_by_role("article", name="订阅 alice", exact=True)

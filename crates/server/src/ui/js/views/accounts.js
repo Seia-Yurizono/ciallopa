@@ -29,7 +29,8 @@ async function clearCooldown(id) {
   const r = await Api.send("POST", `/admin/v1/accounts/${enc(id)}/clear-cooldown`);
   toast(r.cleared ? "已清除冷却" : "该订阅没有冷却");
 }
-const cooling = a => a.status === "cooling" || a.model_cooldowns?.length > 0;
+// Account-wide, per-model or image-endpoint cooldowns; 清除冷却 clears all of them.
+const cooling = a => a.status === "cooling" || a.model_cooldowns?.length > 0 || !!a.image_cooling_until_ms;
 
 function Subscriptions({route, acc, accounts}) {
   const [q, search] = useState("");
@@ -168,7 +169,8 @@ function AccountRow({a, hist, rc, onOpen, active, historyError, reload}) {
       <div class="stack-s grow"><b class="trunc" title=${a.email || a.id}>${a.email || a.id}</b>
         <span class="muted small trunc">${a.id}${a.plan && " · " + a.plan}
           ${a.status !== "normal" && html` · <span class=${"t-" + tone}>${label} ${a.cooling_until_ms && Fmt.rel(a.cooling_until_ms)}</span>`}</span>
-        ${a.model_cooldowns?.length > 0 && html`<span class="t-warn small trunc">部分模型冷却中</span>`}</div>
+        ${a.model_cooldowns?.length > 0 && html`<span class="t-warn small trunc">部分模型冷却中</span>`}
+        ${a.image_cooling_until_ms && a.status !== "cooling" && html`<span class="t-warn small trunc">图片冷却中</span>`}</div>
     </div>
     ${[["short", "5h"], ["long", "长窗口"]].map(([k, fallback]) => {
       const slot = a.quota_slots[k], name = slot ? winLabel(slot.window_minutes) : fallback;
@@ -321,6 +323,7 @@ function AccountDetail({a, rc, q, hist, write, meta, history, reload, onClose, r
         a.overload_24h?.overloaded > 0 && ["过载", html`<span class="num">${a.overload_24h.overloaded} / ${a.overload_24h.attempts} 次尝试</span>`],
       ]} />
       ${a.model_cooldowns.filter(m => m.model).map(m => html`<div class="t-warn">${m.model} 冷却 · ${Fmt.rel(m.until_ms)}恢复</div>`)}
+      ${a.image_cooling_until_ms && html`<div class="t-warn">图片接口 冷却 · ${Fmt.rel(a.image_cooling_until_ms)}恢复</div>`}
       <div class="row wrap"><${Switch} label="启用订阅" checked=${!a.disabled} disabled=${!write} busy=${busy} onChange=${enable} />
         <span class="grow" />
         ${cooling(a) && html`<${Btn} size="sm" busy=${busy} onClick=${() => act(() => clearCooldown(a.id))}>清除冷却</${Btn}>`}</div>

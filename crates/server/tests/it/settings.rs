@@ -1341,6 +1341,16 @@ async fn accounts_keep_model_only_cooldowns_healthy() {
             retry_after: None,
         },
     );
+    e.router.report(
+        &RouteRequest {
+            images: true,
+            ..Default::default()
+        },
+        &id,
+        &Outcome::ImageRateLimited {
+            retry_after: Some(Duration::from_secs(90)),
+        },
+    );
     let get = || async {
         let reply: Value = e
             .req(Method::GET, "/admin/v1/accounts")
@@ -1372,6 +1382,9 @@ async fn accounts_keep_model_only_cooldowns_healthy() {
     assert_eq!(models[1]["reason"], "model_unsupported");
     let until = models[1]["until_ms"].as_i64().unwrap();
     assert!(until > ciallopa_usage::now_ms() + 43_000_000);
+    // An image cooldown is reported on its own and leaves the account normal.
+    let image = a["image_cooling_until_ms"].as_i64().unwrap();
+    assert!(image > ciallopa_usage::now_ms() + 80_000, "{a}");
 
     let clear: Value = e
         .req(Method::POST, "/admin/v1/accounts/a/clear-cooldown")
@@ -1383,7 +1396,9 @@ async fn accounts_keep_model_only_cooldowns_healthy() {
         .await
         .unwrap();
     assert_eq!(clear["cleared"], true);
-    assert_eq!(get().await["model_cooldowns"], json!([]));
+    let a = get().await;
+    assert_eq!(a["model_cooldowns"], json!([]));
+    assert!(a["image_cooling_until_ms"].is_null(), "{a}");
 }
 
 #[tokio::test]
