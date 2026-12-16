@@ -7,7 +7,8 @@
 //!
 //! An optional `credits.toml` next to `usage.prices` (e.g. `~/.ciallopa/credits.toml`) can
 //! override or add model rates and aliases without rebuilding and reloads live on edit.
-use crate::prices::{Tier, Usage};
+use crate::prices::{ResolvedPrice, Tier, Usage};
+use crate::{images::Bill, Charge, ImageUsage};
 use arc_swap::ArcSwap;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -62,7 +63,7 @@ impl CreditRates {
 
     fn at(&self, x: f64, u: Usage) -> f64 {
         let cached = u.cached.max(0) as f64;
-        let fresh = (u.input - u.cached).max(0) as f64;
+        let fresh = u.input.saturating_sub(u.cached).max(0) as f64;
         let out = u.output.max(0) as f64;
         (fresh * self.input + cached * self.cached + out * self.output) * x / 1e6
     }
@@ -201,6 +202,27 @@ struct RawModelRates {
 }
 
 impl CreditTable {
+    pub(crate) fn image_model<'a>(&'a self, model: &'a str) -> std::borrow::Cow<'a, str> {
+        let model = crate::strip_snapshot(model.trim());
+        if self.is_empty() {
+            return model.into();
+        }
+        let key = model.to_ascii_lowercase();
+        match self.aliases.get(&key) {
+            Some(target) => target.as_str().into(),
+            None => key.into(),
+        }
+    }
+
+    // An ordinary built-in text rate is never an image override.
+    pub(crate) fn image_override(&self, key: &str, u: Usage, at_ms: i64) -> Option<(f64, f64)> {
+        let rate = self.models.get(key)?;
+        Some((
+            rate.at(rate.included_multiplier(Tier::Standard)?, u),
+            rate.at(rate.purchased_multiplier(Tier::Standard, at_ms)?, u),
+        ))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.models.is_empty() && self.aliases.is_empty()
     }
@@ -333,16 +355,35 @@ impl CreditSnapshot {
         self.rates.insert(model.to_owned(), rate);
         rate
     }
-    pub fn included(&mut self, model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
-        let r = self.get(model)?;
-        Some(r.at(r.included_multiplier(tier)?, u))
+    pub(crate) fn text_charge(
+        &mut self,
+        model: Option<&str>,
+        tier: Tier,
+        at_ms: i64,
+        u: Usage,
+        usd: Option<f64>,
+    ) -> Charge {
+        let rate = self.get(model);
+        let included = rate.and_then(|r| Some(r.at(r.included_multiplier(tier)?, u)));
+        let purchased = rate.and_then(|r| Some(r.at(r.purchased_multiplier(tier, at_ms)?, u)));
+        Charge {
+            usd,
+            included,
+            purchased,
+            weight: included.unwrap_or_else(|| weight(rate, tier, u)),
+        }
     }
-    pub fn bought(&mut self, model: Option<&str>, tier: Tier, at_ms: i64, u: Usage) -> Option<f64> {
-        let r = self.get(model)?;
-        Some(r.at(r.purchased_multiplier(tier, at_ms)?, u))
-    }
-    pub fn weight(&mut self, model: Option<&str>, tier: Tier, u: Usage) -> f64 {
-        weight(self.get(model), tier, u)
+
+    pub fn weight(
+        &mut self,
+        model: Option<&str>,
+        tier: Tier,
+        u: Usage,
+        image: Option<ImageUsage>,
+    ) -> f64 {
+        Bill::new(u, image.unwrap_or_default())
+            .charge(self, model, tier, 0, ResolvedPrice::Unknown)
+            .weight
     }
 }
 
@@ -373,10 +414,6 @@ fn credits_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) 
     Some(r.at(r.included_multiplier(tier)?, u))
 }
 
-fn credits_or_weighted_with(table: &CreditTable, model: Option<&str>, tier: Tier, u: Usage) -> f64 {
-    weight(model.and_then(|m| rates_in(table, m)), tier, u)
-}
-
 fn weight(rate: Option<CreditRates>, tier: Tier, u: Usage) -> f64 {
     const FALLBACK: CreditRates = CreditRates::new(50.0, 5.0, 200.0, Gpt62);
     let r = rate.unwrap_or(FALLBACK);
@@ -404,9 +441,18 @@ pub fn credits(model: Option<&str>, tier: Tier, u: Usage) -> Option<f64> {
     credits_with(&override_slot().load(), model, tier, u)
 }
 
-/// Cycle-share attribution, shared by live forwarding and startup request replay.
+/// Text-only compatibility entry point. Use [`usage_weight`] with native image observations.
 pub fn credits_or_weighted(model: Option<&str>, tier: Tier, u: Usage) -> f64 {
-    credits_or_weighted_with(&override_slot().load(), model, tier, u)
+    usage_weight(model, tier, u, None)
+}
+
+/// Live key attribution. Pass the served model, total tokens and native image subsets.
+pub fn usage_weight(model: Option<&str>, tier: Tier, u: Usage, image: Option<ImageUsage>) -> f64 {
+    CreditSnapshot::new().weight(model, tier, u, image)
+}
+
+pub(crate) fn fallback_weight(u: Usage) -> f64 {
+    weight(None, Tier::Standard, u)
 }
 
 /// Purchased credits (点数) for one request served after the window was full.
@@ -423,7 +469,12 @@ mod tests {
         let mut snapshot = CreditSnapshot::new();
         let usage = u(1_000_000, 0, 0);
         let model = Some("snapshot-test");
-        assert_eq!(snapshot.included(model, Tier::Standard, usage), None);
+        assert_eq!(
+            snapshot
+                .text_charge(model, Tier::Standard, 0, usage, None)
+                .included,
+            None
+        );
         set_override(
             CreditTable::parse(
                 "[models.snapshot-test]\ninput=22\ncached=1\noutput=3\nspeed='standard_fast'",
@@ -433,11 +484,13 @@ mod tests {
         let mut new = CreditSnapshot::new();
         override_slot().store(snapshot.table.clone());
         assert_eq!(
-            snapshot.included(Some("SNAPSHOT-TEST"), Tier::Standard, usage),
+            snapshot
+                .text_charge(Some("SNAPSHOT-TEST"), Tier::Standard, 0, usage, None)
+                .included,
             None
         );
-        assert_eq!(new.included(model, Tier::Standard, usage), Some(22.));
-        assert_eq!(new.bought(model, Tier::Standard, 0, usage), Some(22.));
+        let charge = new.text_charge(model, Tier::Standard, 0, usage, None);
+        assert_eq!((charge.included, charge.purchased), (Some(22.), Some(22.)));
     }
 
     fn u(input: i64, cached: i64, output: i64) -> Usage {

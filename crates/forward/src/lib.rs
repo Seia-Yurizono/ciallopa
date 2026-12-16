@@ -30,7 +30,7 @@ pub use turn_state::forget_account as forget_turn_state;
 
 use axum::{
     body::Bytes,
-    extract::{OriginalUri, State},
+    extract::{FromRequest, OriginalUri, Request, State},
     http::{HeaderMap, Method},
     response::Response,
     routing::{any, get, post},
@@ -64,6 +64,12 @@ pub struct AppState {
 
 pub fn routes(state: AppState) -> Router {
     let cache = models::ModelsCache::default();
+    let v1_image = post(images::handler).fallback(|State(st): State<AppState>| async move {
+        images::v1_fallback(&st, ::http::StatusCode::METHOD_NOT_ALLOWED)
+    });
+    let unknown_image = any(|State(st): State<AppState>| async move {
+        images::v1_fallback(&st, ::http::StatusCode::NOT_FOUND)
+    });
     Router::new()
         .route(
             "/backend-api/codex/responses",
@@ -74,10 +80,21 @@ pub fn routes(state: AppState) -> Router {
         .route("/v1/responses/compact", post(responses))
         .route("/backend-api/codex/models", get(models::handler))
         .route("/v1/models", get(models::handler))
+        .route(
+            "/backend-api/codex/images/generations",
+            any(passthrough).post(images::handler),
+        )
+        .route(
+            "/backend-api/codex/images/edits",
+            any(passthrough).post(images::handler),
+        )
+        .route("/v1/images/generations", v1_image.clone())
+        .route("/v1/images/edits", v1_image)
+        .route("/v1/images", unknown_image.clone())
+        .route("/v1/images/", unknown_image.clone())
+        .route("/v1/images/{*rest}", unknown_image)
         .route("/backend-api/{*rest}", any(passthrough))
         .route("/api/codex/{*rest}", any(passthrough))
-        .route("/v1/images/generations", post(images::generations))
-        .route("/v1/images/edits", post(images::edits))
         .layer(axum::Extension(cache))
         .layer(axum::middleware::map_response_with_state(
             state.config.clone(),
@@ -155,8 +172,23 @@ async fn passthrough(
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-    body: reqbody::ReqBody,
+    request: Request,
 ) -> Response {
+    if !st.config.load().images.enabled
+        && ["/backend-api/codex/images", "/api/codex/images"]
+            .iter()
+            .any(|base| {
+                uri.path()
+                    .strip_prefix(base)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+    {
+        return images::disabled();
+    }
+    let body = match reqbody::ReqBody::from_request(request, &st).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     forward(st, key, method, &uri, headers, body, false).await
 }
 
@@ -256,16 +288,19 @@ pub(crate) fn client_wants_sse(
     if !path.starts_with("/codex/responses") {
         return false;
     }
-    let accept = headers
-        .get_all(::http::header::ACCEPT)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| v.to_ascii_lowercase().contains("text/event-stream"));
-    accept
+    accepts_sse(headers)
         || body
             .and_then(|b| b.get("stream"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
+}
+
+fn accepts_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(::http::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.to_ascii_lowercase().contains("text/event-stream"))
 }
 
 /// Official Codex compression level (`codex-rs/http-client/src/request.rs`).

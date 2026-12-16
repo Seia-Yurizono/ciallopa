@@ -194,10 +194,9 @@ pub const SCHEMA: &[Field] = &[
     f("upstream_opts.compress_requests", "bool", Hot, true, "network", "压缩请求体（zstd）", "以 zstd 压缩发往上游的 HTTP /responses 请求体（其他接口不压缩）").advanced(),
     f("upstream_opts.gzip_responses", "bool", Hot, true, "network", "上游响应压缩（gzip）", "HTTP /responses 向上游协商 gzip 并流式解压后返回；其他接口不变").advanced(),
     f("upstream_opts.cloudflare_cookies", "bool", Hot, true, "network", "按订阅保存 Cloudflare cookie", "在内存中按订阅保存上游基础设施 cookie，仅在该订阅的请求中回放，订阅之间不共享").advanced(),
-    f("images.enabled", "bool", Hot, true, "images", "图片接口", "开放 /v1/images/generations 和 /v1/images/edits"),
-    f("images.main_model", "string", Hot, true, "images", "图片接口主模型", "非 gpt-image-* 的图片请求使用该模型包装，默认 gpt-6.1-sol"),
-    f("images.default_originator", "string", Hot, true, "images", "默认来源标识", "仅用于未发送 originator 的非 Codex 客户端").advanced(),
-    f("images.default_user_agent", "string", Hot, true, "images", "默认 User-Agent", "客户端 User-Agent 不以 codex 开头时使用").advanced(),
+    f("images.enabled", "bool", Hot, true, "images", "图片接口", "启用 /v1/images/* 与 /backend-api/codex/images/* 的四个原生 JSON POST 入口，关闭后立即拒绝所有图片路径"),
+    f("images.default_originator", "string", Hot, true, "images", "默认来源标识", "仅在 /v1/images/* 请求缺少 originator 时补用").advanced(),
+    f("images.default_user_agent", "string", Hot, true, "images", "默认 User-Agent", "仅在 /v1/images/* 请求未提供以 codex 开头的 User-Agent 时补用").advanced(),
     Field { options: &["error", "warn", "info", "debug", "trace"], ..f("log.level", "enum", Hot, true, "general", "日志级别", "设置了环境变量 RUST_LOG 时以其为准") },
     f("log.redact_emails", "bool", Hot, true, "general", "日志隐藏邮箱", "关闭后 stderr 保留邮箱原文；默认开启").advanced(),
     f("usage.enabled", "bool", Restart, true, "usage", "用量日志", "记录每个请求的订阅、模型、Token 和状态；概览页数据均来自此日志"),
@@ -383,8 +382,18 @@ mod tests {
     }
 
     #[test]
-    fn schema_covers_every_config_key() {
-        // Every leaf of the default config is in the schema and vice versa.
+    fn retired_image_main_model_is_read_only_for_compatibility() {
+        let old = Config::parse("[images]\nmain_model = 'legacy'").unwrap();
+        assert_eq!(old.images.main_model, "legacy");
+        assert!(serde_json::to_value(&old).unwrap()["images"]
+            .get("main_model")
+            .is_none());
+        assert!(!SCHEMA.iter().any(|f| f.key == "images.main_model"));
+        assert!(Config::parse("[images]\nmain_modle = 'typo'").is_err());
+    }
+
+    #[test]
+    fn schema_covers_every_serialized_config_key() {
         fn leaves(v: &Value, pre: &str, out: &mut Vec<String>) {
             match v {
                 Value::Object(m) => {

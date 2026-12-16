@@ -45,41 +45,21 @@ writer OS thread "usage-writer":  recv first msg → collect until batch_size or
 - Graceful shutdown (Ctrl-C / SIGTERM) attempts to drain the queue (`Recorder::shutdown`)
   within the process's final flush budget; see the shutdown limits below.
 
-### Images lifecycle and limits of its metrics
+### Native Images lifecycle
 
-Images calls retain one tracker through response-body completion, failure or cancellation;
-receiving HTTP headers alone is not success. Streaming paths use the existing producer-end
-duration (upstream body read and channel sends), not a measurement of the client's final TCP
-acknowledgment. Buffered wrapped JSON retains its tracker in the response Body. Ordinary
-non-stream Responses likewise become complete only after upstream body EOF.
+Native Images responses retain one tracker through response-body completion, failure or
+cancellation. Records keep the requested or defaulted model, chosen account and any retries
+and attempt chain. `transport` follows the actual reply (HTTP or SSE).
 
-Images records keep the requested/default image model, chosen account, retries and attempt
-chain. `transport` follows the actual client reply (SSE or HTTP). The Responses wrapper records
-reported token fields and resolved response model/tier once image output is confirmed. The same
-completion can then contribute to live key quota shares and startup replay. Missing image output
-leaves a failure with no attributed usage. Image counts and payload sizes do not supply token
-values, and the wrapper leaves TTFT unset.
+The observer checks for a nonempty final image in native JSON or SSE using borrowed
+deserialization, which avoids allocating a separate large Base64 string. SSE observation
+continues to EOF. For multiple images, cumulative usage snapshots must be monotonic and are
+counted only once. An error at the end of the stream invalidates earlier success. Image token
+counts come from reported usage. Missing image output is recorded as `image_output_missing`.
 
-Direct `/codex/images/*` replies are byte passthrough with HTTP status, idle-timeout and body
-transport-error accounting. Their successful SSE payload is **not** parsed as Responses:
-an `image_generation.completed` stream is never given a fabricated `response.failed` suffix.
-When usage is enabled, complete `event: error` or top-level JSON `type: "error"` events in an
-explicit SSE reply record the event's own code (as for an in-stream error, below; else
-`upstream_error_event`) / `stream`, preserving HTTP 200 and upstream
-request metadata. They do not trigger replay/cooldown or finalize the record before the Body
-ends. Observation keeps at most 64 KiB per event, skips oversized events to their real delimiter,
-then resumes; bytes are forwarded immediately. Nested fields and literal error text do not count.
-Unknown event schemas, oversized errors and non-SSE JSON remain outside this observation contract;
-a complete transfer is not a claim that every Images event schema has been semantically validated.
-
-The Responses wrapper already knows the events it consumes. It records explicit failure,
-missing image output (`image_output_missing`), a clean EOF before the terminal event
-(`stream_truncated` / `stream`) and a body read error (`stream_read_error` / `network`), and emits
-an error event for a truncated wrapped stream. Cancellation before headers keeps status 0
-with `client_closed`; forced shutdown is `shutdown` / `local` (503 before headers, otherwise
-the status already sent). These changes do not rewrite historical Images records that were
-previously finalized at headers. A non-stream wrapped request whose upstream stream breaks or ends early
-gets 502 (504 only for `idle_timeout`).
+Live key quota shares settle after the downstream response Body confirms delivery of
+validated output. Cancelled or disconnected requests and responses that exceed observation
+limits add no share. SQLite startup replay uses the same eligibility rules.
 
 ## Fields
 | column | meaning |
@@ -98,12 +78,13 @@ gets 502 (504 only for `idle_timeout`).
 | `switches` | account switches (401/402/403/404/429 failover, quota-before-output replay) |
 | `ttft_ms` | Tracker start → first event carrying model output: any `*.delta` (output text, reasoning summary/text, tool-call arguments) or `response.output_item.done`. `response.created`, `in_progress`, `output_item.added`, `codex.*` / `responsesapi.*` metadata and rate-limit frames are not output. Same event rule for SSE and WS. Non-stream: → response headers |
 | `duration_ms` | Tracker start → end of body / stream / turn |
-| `in_tok`, `out_tok`, `cached_tok`, `reasoning_tok` | from `response.usage` or `response.tool_usage.image_gen` when the token fields are supplied |
+| `in_tok`, `out_tok`, `cached_tok`, `reasoning_tok` | reported request totals from `response.usage` or the native Images usage object |
+| `img_in`, `img_cached`, `img_out`, `img_state` | v26: nullable image input, cached input and output token counts, plus modality state (0 absent, 1 known, 2 unknown modality, 3 conflicting snapshots) |
 | `cw_tok` | `input_tokens_details.cache_write_tokens` (part of `in_tok`) |
 | `tier` | `service_tier` actually served: terminal event's `response.service_tier` (wins), else `response.created`'s, else the request body's; `auto` from a response is ignored (`priority` = Fast mode, `flex`, `default`/`auto` = standard). Pricing uses this. |
 | `req_tier` | v5: request body's `service_tier` (`fast` stored as `priority`), kept even when downgraded |
 | `resp_model`, `resp_effort` | v5: `response.model` / `response.reasoning.effort` (terminal event wins over `response.created`; SSE and WS) |
-| `incomplete` | `response.incomplete` reason (`incomplete_details.reason`, else `unknown`). Passed through untouched, tokens recorded, **not** an error and never a cooldown (Codex treats it as a terminal turn and still counts its tokens). `interrupted` is a normal end (outcome `completed`, shown as `interrupted`); `content_filter` is its own 未完成 cause; any other reason is 上游截断, shown as `incomplete_<reason>`. On the images wrapper an incomplete response without an image is a failure (`content_filter` or `incomplete_<reason>`, 502) |
+| `incomplete` | `response.incomplete` reason (`incomplete_details.reason`, else `unknown`). Passed through untouched, tokens recorded, **not** an error and never a cooldown (Codex treats it as a terminal turn and still counts its tokens). `interrupted` is a normal end (outcome `completed`, shown as `interrupted`); `content_filter` is its own 未完成 cause; any other reason is 上游截断, shown as `incomplete_<reason>`. |
 | `thread`, `turn` | Codex thread / turn id from the `thread-id` header, `x-codex-turn-metadata` (JSON `thread_id`, `turn_id`) or body `client_metadata` (WS `response.create`). Stored for a future authoritative cost lookup; nothing queries upstream yet. Values > 128 chars are ignored. |
 | `key` | **label** of the client key that made the request (`[[api_keys]] label`, or `key-<sha256[..8]>` for plain keys). The raw key is never stored. |
 | `instance` | `instance_id` of the ciallopa that wrote the row (default: hostname) |
@@ -417,18 +398,23 @@ the rejected attempt even when no other account could be tried.
 
 ## Schema
 
-[The schema and migration](../crates/usage/src/schema.rs) define `user_version = 25`.
-An empty file starts at v25. Existing databases must be v24 (v0.8.4) or v25.
+[The schema and migration](../crates/usage/src/schema.rs) define `user_version = 26`.
+An empty file starts at v26. Existing databases must be v24 (v0.8.4), v25 or v26.
 Upgrade older databases with v0.8.4 first. Back up the database and ensure all account
 files are present and readable before the first start.
 
-The v24 upgrade backfills `outcome`, `cause`, hourly aggregates and cycle revisions.
+The upgrade from v24 backfills `outcome`, `cause`, hourly aggregates and cycle revisions.
 Before restoring the router or binding the listener, the server checks `kv.alias_key`.
 With the legacy key it reconstructs aliases for currently loaded account IDs and restores
 the matching labels, reset receipts and account keys in `cycle_share_state_v2` and
 `cycle_share_baselines_v1`. A single immediate transaction commits those changes and
 removes the key. A failure aborts startup and leaves the key for retry. An account absent
 at that start cannot be resolved later from its old alias alone.
+
+Schema v26 stores native image usage in four integer columns on `requests`.
+`img_in`, `img_cached` and `img_out` are nullable. `img_state` is `NOT NULL DEFAULT 0`.
+Image usage aggregates directly into `hourly_rollup`. Ordinary native image rows contribute
+zero to `raw_pricing` and do not force fallback to a scan of the raw request table.
 
 - `attempt_at_ms` records the upstream attempt start. For older NULL values, replay uses
   the request ID time plus the available send offset or preparation time. Standalone
@@ -764,6 +750,19 @@ cost = (in − cached − cache_write)·P_in + cached·P_cache + cache_write·P_
   it is a lower bound.
 - Model names match exactly (case-insensitive); add aliases as extra entries.
 
+### Native image pricing
+
+For `gpt-image-2`, included subscription Credits per million tokens are **200 / 50 / 750**
+for image tokens and **125 / 31.25 / 250** for text tokens, in uncached input, cached input and
+output order. An unknown model has unknown Credits and uses **50 / 5 / 200** as the
+Standard key-share weight per million tokens.
+
+The built-in API equivalent for `gpt-image-2` is **$8 / $2 / $30** per million image tokens
+and **$5 / $1.25** per million uncached or cached text input tokens, respectively.
+Built-in image prices require a nonempty price catalog. Price resolution checks the
+`ignore` list first, then a custom price, then the built-in price. If none applies
+the cost is `null`.
+
 ### Local price table
 
 The settings watcher reloads the file on changes. `GET /admin/v1/prices` reports its
@@ -806,9 +805,10 @@ a prior plan do not carry forward.
 
 Both live attribution and replay exclude WS prewarm (`generate:false`) from key usage.
 HTTP SSE and WS `response.incomplete` contribute only for `reason == "interrupted"` with
-valid usage. The Images wrapper also requires confirmed image output. Model and tier use
-the terminal response, then `response.created`, then the request as a fallback. With
-`usage.enabled = false`, enforcement and the user share view still use the in-memory ledger.
+valid usage. Native Images attribution requires confirmed image output and downstream
+delivery. For Responses, model and tier use the terminal response, then `response.created`,
+then the request as a fallback. With `usage.enabled = false`, enforcement and the user share
+view still use the in-memory ledger.
 After restart, the first live long-window observation anchors a new baseline.
 
 Cycle attribution Credits include estimated weights for unknown models. Summary Credits

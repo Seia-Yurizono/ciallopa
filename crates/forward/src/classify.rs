@@ -1,4 +1,4 @@
-use ciallopa_core::catalog::{lookup, ErrorCode};
+use ciallopa_core::catalog::{lookup, ErrorCode, IMAGE_CLIENT_CODES};
 use ciallopa_core::retry_after::{parse as parse_retry_after, Format};
 use ciallopa_core::{AccountId, Outcome};
 use ciallopa_routing::quota::{is_usage_limit_value, retry_after_for_429_value};
@@ -94,12 +94,11 @@ const QUOTA_CODES: [&str; 5] = [
     "credit_balance_exhausted",
 ];
 
-fn quota_code(v: Option<&serde_json::Value>) -> bool {
-    let Some(o) = v else { return false };
+fn has_error_code(o: &serde_json::Value, codes: &[&str]) -> bool {
     ["type", "code"].iter().any(|k| {
         o.get(*k).and_then(|t| t.as_str()).is_some_and(|t| {
             let t = t.trim();
-            QUOTA_CODES.iter().any(|c| t.eq_ignore_ascii_case(c))
+            codes.iter().any(|c| t.eq_ignore_ascii_case(c))
         })
     })
 }
@@ -124,7 +123,7 @@ pub(crate) fn quota_event(v: &serde_json::Value) -> Option<&'static str> {
         "response.failed" => (v.pointer("/response/error"), false),
         _ => return None,
     };
-    if quota_code(error) {
+    if error.is_some_and(|o| has_error_code(o, &QUOTA_CODES)) {
         Some(ErrorCode::UsageLimit.as_str())
     } else {
         rate_limit_code(error).or(status_429.then_some(ErrorCode::RateLimitExceeded.as_str()))
@@ -419,6 +418,82 @@ fn empty_announcement(ty: &str, v: &serde_json::Value) -> bool {
     }
 }
 
+/// Structured image errors take precedence over model and overload wording.
+pub(crate) fn image_error(
+    status: u16,
+    h: &HeaderMap,
+    body: &[u8],
+    now: SystemTime,
+) -> Option<Outcome> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if [
+        Some(&v),
+        v.get("detail"),
+        v.get("error"),
+        v.pointer("/response/error"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|o| has_error_code(o, IMAGE_CLIENT_CODES))
+    {
+        return Some(Outcome::ClientError { status });
+    }
+    if status != 429 || !is_usage_limit_value(&v) {
+        return None;
+    }
+    let active = h.get("x-codex-active-limit")?.to_str().ok()?.trim();
+    let prefix = if active.eq_ignore_ascii_case("image_gen") {
+        "x-image-gen-"
+    } else if active.eq_ignore_ascii_case("imagegen_premium") {
+        "x-imagegen-premium-"
+    } else {
+        return None;
+    };
+
+    // parse_quota_at only accepts x-codex-* names. Reuse six slots per thread
+    // and release all response values before returning to the attempt loop.
+    thread_local! {
+        static WINDOWS: std::cell::RefCell<HeaderMap> = std::cell::RefCell::new(HeaderMap::with_capacity(6));
+    }
+    let retry_after = WINDOWS.with_borrow_mut(|windows| {
+        // Keep HTTP Retry-After out of the body parser until both windows were checked.
+        retry_after_for_429_value(windows, &v, now)
+            .or_else(|| image_window_delay(h, prefix, windows, now))
+            .or_else(|| ciallopa_routing::quota::header_retry_after(h, now))
+    });
+    Some(Outcome::ImageRateLimited { retry_after })
+}
+
+fn image_window_delay(
+    h: &HeaderMap,
+    prefix: &str,
+    windows: &mut HeaderMap,
+    now: SystemTime,
+) -> Option<Duration> {
+    for (name, value) in h {
+        let key = match name.as_str().strip_prefix(prefix) {
+            Some("primary-used-percent") => "x-codex-primary-used-percent",
+            Some("primary-reset-at") => "x-codex-primary-reset-at",
+            Some("primary-reset-after-seconds") => "x-codex-primary-reset-after-seconds",
+            Some("secondary-used-percent") => "x-codex-secondary-used-percent",
+            Some("secondary-reset-at") => "x-codex-secondary-reset-at",
+            Some("secondary-reset-after-seconds") => "x-codex-secondary-reset-after-seconds",
+            _ => continue,
+        };
+        windows.insert(key, value.clone());
+    }
+    let parsed = ciallopa_routing::parse_quota_at(windows, now);
+    windows.clear();
+    let quota = parsed?;
+    [quota.primary, quota.secondary]
+        .into_iter()
+        .flatten()
+        .filter(|w| w.used_percent == 100.0)
+        .filter_map(|w| w.resets_at?.duration_since(now).ok())
+        .filter(|delay| !delay.is_zero())
+        .max()
+}
+
 /// Classify account/model failures using the captured upstream policy.
 pub(crate) fn classify_error(
     status: u16,
@@ -681,6 +756,79 @@ mod quota_tests {
     use crate::attempt::no_more_retry;
     use crate::errors;
     use http::HeaderValue;
+
+    #[test]
+    fn image_limit_prefers_body_then_latest_full_active_window_then_retry_after() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let usage = br#"{"error":{"type":"usage_limit_reached"}}"#;
+        let check = |h: &HeaderMap, body: &[u8], secs: Option<u64>| {
+            assert_eq!(
+                image_error(429, h, body, now),
+                Some(Outcome::ImageRateLimited {
+                    retry_after: secs.map(Duration::from_secs),
+                })
+            );
+        };
+        for (limit, prefix) in [
+            ("image_gen", "x-image-gen"),
+            ("imagegen_premium", "x-imagegen-premium"),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("x-codex-active-limit", HeaderValue::from_static(limit));
+            h.insert("retry-after", HeaderValue::from_static("15"));
+            for (field, value) in [
+                ("primary-used-percent", "100.0"),
+                ("primary-reset-at", "1700000060"),
+                ("secondary-used-percent", "100"),
+                ("secondary-reset-after-seconds", "90"),
+            ] {
+                h.insert(
+                    format!("{prefix}-{field}")
+                        .parse::<http::HeaderName>()
+                        .expect("name"),
+                    HeaderValue::from_static(value),
+                );
+            }
+            check(&h, br#"{"error":{"type":"usage_limit_reached","resets_at":1700000030,"resets_in_seconds":45}}"#, Some(30));
+            check(&h, br#"{"error":{"type":"usage_limit_reached","resets_at":1699999999,"resets_in_seconds":45}}"#, Some(45));
+            check(&h, usage, Some(90));
+            *h.get_mut(format!("{prefix}-secondary-used-percent"))
+                .expect("percent") = HeaderValue::from_static("99");
+            check(&h, usage, Some(60));
+            *h.get_mut(format!("{prefix}-primary-reset-at"))
+                .expect("reset") = HeaderValue::from_static("1699999999");
+            check(&h, usage, Some(15));
+            h.remove("retry-after");
+            check(&h, usage, None);
+        }
+    }
+
+    #[test]
+    fn image_limit_ignores_unrelated_windows_and_invalid_times() {
+        let mut h = HeaderMap::new();
+        for (name, value) in [
+            ("x-codex-active-limit", "image_gen"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-reset-after-seconds", "9000"),
+            ("x-imagegen-premium-primary-used-percent", "100"),
+            ("x-imagegen-premium-primary-reset-after-seconds", "3600"),
+            ("x-image-gen-primary-used-percent", "100"),
+            ("x-image-gen-primary-reset-after-seconds", "1e100"),
+            ("retry-after", "99999999"),
+        ] {
+            h.insert(name, HeaderValue::from_static(value));
+        }
+        let body =
+            br#"{"error":{"code":"usage_limit_reached","resets_in_seconds":9223372036854775807}}"#;
+        let now = SystemTime::now();
+        assert_eq!(image_error(400, &h, body, now), None);
+        assert_eq!(
+            image_error(429, &h, body, now),
+            Some(Outcome::ImageRateLimited {
+                retry_after: Some(ciallopa_routing::quota::MAX_HEADER_RETRY_AFTER)
+            })
+        );
+    }
 
     #[test]
     fn classify_402_and_404() {

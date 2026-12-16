@@ -6,6 +6,7 @@ pub mod detail;
 pub(crate) mod estimate;
 mod filter;
 mod history;
+pub mod images;
 pub mod observation;
 mod pool;
 pub mod prices;
@@ -23,6 +24,7 @@ pub use classify::WindowKind;
 pub use detail::{DetailRow, ErrorDetail};
 pub use filter::{Filters, RecentQuery, ThreadMatch, THREAD_FRAGMENT_MIN};
 pub use history::{AccountHistory, CycleRow, ResetEvent};
+pub use images::{charge, Charge, ImageModalityState, ImagePricingKind, ImageTokens, ImageUsage};
 pub use observation::{Observation, ObservationRow};
 pub use prices::{PriceTable, Tier};
 pub use problem::FAILURE_CLASSES;
@@ -111,6 +113,8 @@ pub struct Record {
     pub reasoning_tokens: Option<i64>,
     /// `input_tokens_details.cache_write_tokens` (part of `input_tokens`).
     pub cache_write_tokens: Option<i64>,
+    /// Native image breakdown within the request's token totals.
+    pub image_usage: Option<ImageUsage>,
     /// Response `service_tier` (else the request's), e.g. `default`, `flex`, `priority`.
     pub service_tier: Option<String>,
     /// `service_tier` the client asked for (`fast` ≡ `priority`), kept even when downgraded.
@@ -301,7 +305,7 @@ pub(crate) struct QuotaSnapshot {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
-    #[error("unsupported usage schema v{0} (expected v24 or v25). For older databases, upgrade via v0.8.4 first or delete the database to rebuild it.")]
+    #[error("unsupported usage schema v{0} (expected v24, v25 or v26). For older databases, upgrade via v0.8.4 first or delete the database to rebuild it.")]
     Schema(i64),
     #[error("sqlite: {0}")]
     Sql(#[from] rusqlite::Error),

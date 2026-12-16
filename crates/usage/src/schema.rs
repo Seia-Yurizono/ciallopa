@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
 /// Schema version this binary migrates to (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 26;
 
 pub(crate) const LATEST: &str = r#"
 CREATE TABLE IF NOT EXISTS labels(
@@ -46,7 +46,9 @@ CREATE TABLE IF NOT EXISTS requests(
   err_source    INTEGER,               -- labels.id: client | local | network | upstream | stream
   up_status     INTEGER,               -- last upstream HTTP status (may differ from status)
   attempt_at_ms INTEGER,
-  outcome INTEGER NOT NULL DEFAULT 0, cause INTEGER
+  outcome INTEGER NOT NULL DEFAULT 0, cause INTEGER,
+  img_in INTEGER, img_cached INTEGER, img_out INTEGER,
+  img_state INTEGER NOT NULL DEFAULT 0
 );
 -- v13: session view (`thread` filter); partial, so rows without a thread cost nothing.
 CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread) WHERE thread IS NOT NULL;
@@ -130,7 +132,11 @@ CREATE TABLE IF NOT EXISTS hourly_rollup(
   prewarm_count INTEGER NOT NULL, raw_pricing INTEGER NOT NULL,
   max_input INTEGER NOT NULL, last_id INTEGER NOT NULL,
   ttft_hist BLOB NOT NULL, stream_ttft_hist BLOB NOT NULL, dur_hist BLOB NOT NULL,
-  PRIMARY KEY(hour_ms, account, model, key, instance, tier, prewarm)
+  img_in INTEGER NOT NULL DEFAULT 0, img_cached INTEGER NOT NULL DEFAULT 0,
+  img_out INTEGER NOT NULL DEFAULT 0,
+  price_model INTEGER NOT NULL DEFAULT 0, -- labels.id, 0 uses the requested model
+  img_state INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(hour_ms, account, model, key, instance, tier, prewarm, price_model, img_state)
 ) WITHOUT ROWID;
 
 -- Small covering projection of hourly_rollup for the newest-N selector.
@@ -204,7 +210,7 @@ pub(crate) fn migrate(c: &mut Connection) -> Result<(), UsageError> {
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match version {
         SCHEMA_VERSION => return Ok(()),
-        0 => tx.execute_batch(LATEST)?,
+        0 => {}
         24 => {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS quota_est_epochs;
@@ -213,21 +219,39 @@ pub(crate) fn migrate(c: &mut Connection) -> Result<(), UsageError> {
                 ALTER TABLE requests ADD COLUMN outcome INTEGER NOT NULL DEFAULT 0;
                 ALTER TABLE requests ADD COLUMN cause INTEGER;",
             )?;
-            tx.execute_batch(LATEST)?;
-            tx.execute_batch(
-                "INSERT INTO request_obs
-                 SELECT id,prep_ms,cred_ms,hold_ms,headers_at_ms,send_to_headers_ms,
-                        response_id,up_req_id,down_incomplete FROM old_obs;
-                 DROP TABLE old_obs;
-                 INSERT INTO cycle_revision
-                 SELECT account,max(id),0 FROM requests WHERE account IS NOT NULL GROUP BY account;
-                 INSERT INTO cycle_revision
-                 SELECT account,max(id),0 FROM quota_obs GROUP BY account
-                 ON CONFLICT(account) DO UPDATE SET last_id=max(last_id,excluded.last_id);",
-            )?;
-            crate::rollup::rebuild(&tx, 0, i64::MAX, true)?;
         }
+        25 => tx.execute_batch("ALTER TABLE hourly_rollup RENAME TO old_rollup;")?,
         _ => return Err(UsageError::Schema(version)),
+    }
+    if version != 0 {
+        tx.execute_batch(
+            "ALTER TABLE requests ADD COLUMN img_in INTEGER;
+             ALTER TABLE requests ADD COLUMN img_cached INTEGER;
+             ALTER TABLE requests ADD COLUMN img_out INTEGER;
+             ALTER TABLE requests ADD COLUMN img_state INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    tx.execute_batch(LATEST)?;
+    if version == 24 {
+        tx.execute_batch(
+            "INSERT INTO request_obs
+             SELECT id,prep_ms,cred_ms,hold_ms,headers_at_ms,send_to_headers_ms,
+                    response_id,up_req_id,down_incomplete FROM old_obs;
+             DROP TABLE old_obs;
+             INSERT INTO cycle_revision
+             SELECT account,max(id),0 FROM requests WHERE account IS NOT NULL GROUP BY account;
+             INSERT INTO cycle_revision
+             SELECT account,max(id),0 FROM quota_obs GROUP BY account
+             ON CONFLICT(account) DO UPDATE SET last_id=max(last_id,excluded.last_id);",
+        )?;
+        crate::rollup::rebuild(&tx, 0, i64::MAX, true)?;
+    } else if version == 25 {
+        // The v25 columns are an unchanged prefix. Older hours may have no raw
+        // rows left, so copy their counters and histograms and keep hourly_scope.
+        tx.execute_batch(
+            "INSERT INTO hourly_rollup SELECT *,0,0,0,0,0 FROM old_rollup;
+             DROP TABLE old_rollup;",
+        )?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;

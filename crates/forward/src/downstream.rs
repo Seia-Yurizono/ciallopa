@@ -76,6 +76,12 @@ impl DownLink {
 
 pub(crate) type ObsTx = tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>;
 
+/// A single producer can reserve the full queue only after Hyper has polled
+/// every chunk. A dropped body closes the receiver instead.
+pub(crate) async fn wait_delivered(tx: &ObsTx) -> bool {
+    tx.reserve_many(tx.max_capacity()).await.is_ok()
+}
+
 struct BodyEnd(Arc<DownLink>);
 impl Drop for BodyEnd {
     fn drop(&mut self) {

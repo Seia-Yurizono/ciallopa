@@ -227,18 +227,6 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"gAAA\"}}\n\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-c\"}}\n\n"
         )),
-        ("image", concat!(
-            "data: {\"type\":\"response.image_generation_call.partial_image\",\"partial_image_b64\":\"UA==\",\"partial_image_index\":0}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\",\"size\":\"1024x1024\"}}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"created_at\":7,\"output\":[],\"tool_usage\":{\"image_gen\":{\"images\":1}}}}\n\n"
-        )),
-        ("image_incomplete", concat!(
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"result\":\"SU1H\",\"output_format\":\"png\"}}\n\n",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
-        )),
-        ("image_content_filter",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"created_at\":7,\"output\":[],\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
-        ),
     ];
     if let Some((_, body)) = FIXTURES.iter().find(|(name, _)| *name == mode) {
         return sse_resp(body);
@@ -324,34 +312,6 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
             let stream = futures::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"{\"id\":")) })
                 .chain(futures::stream::pending());
             return Response::builder().header("content-type", "application/json").body(Body::from_stream(stream)).unwrap();
-        }
-        "image_failed" => {
-            let mut r = sse_resp("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"image_failed\",\"message\":\"image failed locally in fixture\"},\"usage\":{\"input_tokens\":99,\"output_tokens\":30}}}\n\n");
-            r.headers_mut().insert("x-request-id", "image-upstream-id".parse().unwrap());
-            return r;
-        }
-        "image_many_items" => {
-            let item = r#"data: {"type":"response.output_item.done","item":{"type":"image_generation_call","result":"YQ=="}}"#;
-            let body = format!("{item}\n\n").repeat(17) + "data: {\"type\":\"response.completed\"}\n\n";
-            return Response::builder().header("content-type", "text/event-stream").body(Body::from(body)).unwrap();
-        }
-        "image_large_output" => {
-            // Both upstream events fit individually. Joining the image with terminal usage exceeds O.
-            let image = "A".repeat(11 << 20);
-            let usage = "u".repeat(10 << 20);
-            let item = format!(r#"data: {{"type":"response.output_item.done","item":{{"type":"image_generation_call","result":"{image}"}}}}"#);
-            let terminal = format!(r#"data: {{"type":"response.completed","response":{{"tool_usage":{{"image_gen":{{"detail":"{usage}"}}}}}}}}"#);
-            return Response::builder().header("content-type", "text/event-stream")
-                .body(Body::from(format!("{item}\n\n{terminal}\n\n"))).unwrap();
-        }
-        "image_truncated" => return sse_resp("data: {\"type\":\"response.created\"}\n\n"),
-        "image_reset" => {
-            let s = futures::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.created\"}\n\n")) })
-                .chain(futures::stream::once(async {
-                    tokio::time::sleep(millis(50)).await;
-                    Err(std::io::Error::other("connection reset"))
-                }));
-            return Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap();
         }
         "event_literal_truncated" => return sse_resp("data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n"),
         mode @ ("event_large_completed" | "event_large_literal" | "event_large_plain" | "event_large_held" | "event_large_delta_completed") => {
@@ -779,7 +739,13 @@ pub(super) async fn up_compact(State(m): State<Mock>, h: HeaderMap, b: Bytes) ->
 /// Upstream catalog shape (service_tiers is an array; `[]` when a model has none).
 pub(super) const MODELS_BODY: &str = r#"{"models":[{"slug":"gpt-5.5","service_tiers":[{"id":"priority","name":"Fast"}]},{"slug":"gpt-6-luna","service_tiers":[]}]}"#;
 
-pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> Response {
+pub(super) async fn up_images(
+    State(m): State<Mock>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    method: http::Method,
+    h: HeaderMap,
+    b: Bytes,
+) -> Response {
     m.record(&h, &b);
     match h
         .get("x-test-mode")
@@ -805,6 +771,34 @@ pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> 
                 .unwrap();
         }
         "image_direct_sse" => return sse_resp(IMAGE_DIRECT_SSE),
+        "image_negotiate_gzip" => {
+            let response = if uri.path().ends_with("/edits") {
+                sse_resp("data: {\"type\":\"image_edit.completed\",\"b64_json\":\"X\",\"usage\":{\"input_tokens\":7,\"output_tokens\":42}}\n\n")
+            } else {
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"data":[{"b64_json":"X"}],"usage":{"input_tokens":7,"output_tokens":42}}"#))
+                    .unwrap()
+            };
+            return if h.contains_key("accept-encoding") {
+                gzip_fixture(response, "gzip").await
+            } else {
+                response
+            };
+        }
+        mode @ ("image_http_400" | "image_http_500") => {
+            return Response::builder()
+                .status(if mode == "image_http_400" { 400 } else { 500 })
+                .header("content-type", "application/json")
+                .header("x-request-id", "image-http-error")
+                .header("x-codex-imagegen-request-id", "imagegen-id")
+                .header("x-oai-request-id", "oai-id")
+                .header("x-retry-metadata", "NO_MORE_RETRY")
+                .body(Body::from(image_http_error(
+                    h["x-test-error-code"].to_str().unwrap(),
+                )))
+                .unwrap();
+        }
         mode @ ("image_error_event"
         | "image_error_type"
         | "image_error_after_large"
@@ -830,11 +824,23 @@ pub(super) async fn up_images(State(m): State<Mock>, h: HeaderMap, b: Bytes) -> 
     }
     Response::builder()
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"created":1,"data":[{"b64_json":"X"}]}"#))
+        .header(
+            "x-test-upstream-path",
+            uri.path_and_query().unwrap().as_str(),
+        )
+        .header("x-test-upstream-method", method.as_str())
+        .body(Body::from(IMAGE_NATIVE_JSON))
         .unwrap()
 }
 
+pub(super) const IMAGE_NATIVE_JSON: &str = r#"{ "created": 1, "data": [{"b64_json":"X"}] }"#;
 pub(super) const IMAGE_DIRECT_SSE: &str = "event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"X\"}\n\n";
+
+pub(super) fn image_http_error(code: &str) -> String {
+    format!(
+        r#"{{ "error": {{"code":"{code}","message":"fixture failure"}}, "data":[{{"b64_json":"image-content-marker"}}] }}"#
+    )
+}
 
 pub(super) fn image_event_fixture(mode: &str) -> String {
     match mode {
@@ -1299,8 +1305,14 @@ pub(super) async fn env_inner(
         )
         .route("/backend-api/codex/models", get(up_models))
         .route("/backend-api/codex/responses/compact", post(up_compact))
-        .route("/backend-api/codex/images/generations", post(up_images))
-        .route("/backend-api/codex/images/edits", post(up_images))
+        .route(
+            "/backend-api/codex/images/generations",
+            axum::routing::any(up_images),
+        )
+        .route(
+            "/backend-api/codex/images/edits",
+            axum::routing::any(up_images),
+        )
         .route("/backend-api/wham/usage", get(up_models))
         .with_state(mock.clone());
     let mut up_addr = serve(up).await;

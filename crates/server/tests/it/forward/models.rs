@@ -39,6 +39,9 @@ async fn models_cached_and_wham_passthrough() {
 #[tokio::test]
 async fn bounded_models_body_is_not_cached_when_incomplete() {
     let e = env(30).await;
+    let mut cfg = (*e.config.load()).clone();
+    cfg.upstream_opts.time_unit = Duration::from_secs(1);
+    e.config.store(cfg);
     for attempt in 1..=2 {
         let response = e
             .http

@@ -44,6 +44,17 @@ pub(super) enum Refusal {
     Client,
 }
 
+// Ordinary 429s report their snapshot under the cooldown lock. Image-only
+// limits never update the account quota or key-share baseline.
+fn refusal_quota(seen: &Seen, headers: &HeaderMap) -> Option<ciallopa_core::QuotaSnapshot> {
+    match seen {
+        Seen::Refused(Refusal::Account(
+            Outcome::RateLimited { .. } | Outcome::ImageRateLimited { .. },
+        )) => None,
+        _ => ciallopa_routing::parse_quota(headers),
+    }
+}
+
 pub(crate) trait Transport {
     type Conn;
     fn dial(
@@ -259,7 +270,11 @@ impl<T: Transport> Loop<'_, T> {
                         self.tracker.as_deref_mut(),
                     )
                     .await;
-                let mut seen = classify(&dialed, &self.st.config.load().upstream_opts);
+                let mut seen = classify(
+                    &dialed,
+                    &self.st.config.load().upstream_opts,
+                    self.route.images,
+                );
                 // A known supporter confirms the rejection even while it is cooling.
                 if let Seen::Refused(Refusal::ModelUnsupported { retry_after }) = seen {
                     if self
@@ -282,6 +297,7 @@ impl<T: Transport> Loop<'_, T> {
                         )
                 ) && others_usable(self.st, &accounts, self.route, &id);
                 let mut ctx = Ctx {
+                    images: self.route.images,
                     others,
                     transient: self.info.retries,
                     model_unsupported_switches: self.info.model_unsupported_switches,
@@ -291,18 +307,12 @@ impl<T: Transport> Loop<'_, T> {
                     no_more_retry: false,
                 };
                 if let Dialed::Refused { headers, .. } = &dialed {
-                    // RateLimited already carries its snapshot into report under the cooldown lock.
-                    if !matches!(
-                        seen,
-                        Seen::Refused(Refusal::Account(Outcome::RateLimited { .. }))
-                    ) {
-                        if let Some(quota) = ciallopa_routing::parse_quota(headers) {
-                            self.st.router.observe_quota(
-                                &id,
-                                &quota,
-                                self.route.attempt_at.expect("dial started"),
-                            );
-                        }
+                    if let Some(quota) = refusal_quota(&seen, headers) {
+                        self.st.router.observe_quota(
+                            &id,
+                            &quota,
+                            self.route.attempt_at.expect("dial started"),
+                        );
                     }
                     ctx.no_more_retry = matches!(seen, Seen::Refused(Refusal::Server { .. }))
                         && no_more_retry(headers);
@@ -509,7 +519,11 @@ impl<T: Transport> Loop<'_, T> {
                         if transient {
                             self.info.retries += 1;
                         }
-                        if let Seen::Refused(Refusal::ModelUnsupported { retry_after }) = &seen {
+                        if confirmed && self.route.images {
+                            self.info.model_unsupported_switches += 1;
+                        } else if let Seen::Refused(Refusal::ModelUnsupported { retry_after }) =
+                            &seen
+                        {
                             self.info.model_unsupported_switches += 1;
                             if !self.route.model.is_empty() {
                                 self.info
@@ -723,6 +737,43 @@ impl Failed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_limit_does_not_publish_even_a_full_codex_window() {
+        let mut headers = HeaderMap::new();
+        for (key, value) in [
+            ("x-codex-active-limit", "image_gen"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-window-minutes", "10080"),
+            ("x-codex-primary-reset-after-seconds", "3600"),
+        ] {
+            headers.insert(key, value.parse().expect("header"));
+        }
+        let dialed = Dialed::<()>::Refused {
+            status: 429,
+            headers: headers.clone(),
+            body: Bytes::from_static(br#"{"error":{"type":"usage_limit_reached"}}"#),
+        };
+        let opts = Default::default();
+        let image = classify(&dialed, &opts, true);
+        assert_eq!(
+            image,
+            Seen::Refused(Refusal::Account(Outcome::ImageRateLimited {
+                retry_after: None
+            }))
+        );
+        assert!(refusal_quota(&image, &headers).is_none());
+        let text = classify(&dialed, &opts, false);
+        assert!(matches!(
+            text,
+            Seen::Refused(Refusal::Account(Outcome::RateLimited {
+                quota: Some(_),
+                ..
+            }))
+        ));
+        assert!(refusal_quota(&text, &headers).is_none());
+        assert!(refusal_quota(&Seen::Refused(Refusal::Unauthorized), &headers).is_some());
+    }
 
     fn candidate(status: u16, code: &str) -> Candidate {
         Candidate::new(

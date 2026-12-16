@@ -190,7 +190,7 @@ pub(crate) async fn send_tracked(
     st: &AppState,
     ob: Outbound,
     trk: &mut Option<Tracker>,
-) -> Result<Chosen, Response> {
+) -> Result<(Chosen, SendInfo), Response> {
     let mut info = SendInfo::default();
     let result = send_info(st, &ob, &mut info, &mut Preparation::new(st), trk.as_mut()).await;
     if let Some(t) = trk.as_mut() {
@@ -208,7 +208,8 @@ pub(crate) async fn send_tracked(
             t.error_headers(r.headers());
         }
     }
-    result
+    // Streaming image attempts still need the deferred model rejections.
+    result.map(|chosen| (chosen, info))
 }
 
 pub(crate) async fn send_info(
@@ -265,8 +266,9 @@ pub(crate) async fn send_info(
         idle: budget.idle,
         tier: ob.tier,
     })?;
-    // Both streaming and tracked callers pass here. SSE must wait for actual output.
-    if !chosen.route.model.is_empty()
+    // SSE and native images must wait for actual output.
+    if !chosen.route.images
+        && !chosen.route.model.is_empty()
         && chosen.resp.status().is_success()
         && !crate::http::pump::is_sse(chosen.resp.headers(), ob.expect_sse)
     {

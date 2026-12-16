@@ -402,10 +402,9 @@ cloudflare_cookies = false # true = per-account in-memory jar of ChatGPT infrast
                            # never forwarded upstream, enabled or not.
 
 [images]
-enabled = true
-main_model = "gpt-6.1-sol"         # wrapper model for non-gpt-image-* Images requests
-default_originator = "codex_exec"       # only for clients that don't send one
-default_user_agent = "codex_exec/0.177.3"   # used when client UA doesn't start with "codex"
+enabled = true                         # enable all four native Images POST routes
+default_originator = "codex_exec"       # /v1/images/* only, when originator is absent
+default_user_agent = "codex_exec/0.177.3" # /v1/images/* only, when no codex-prefixed User-Agent is supplied
 ```
 
 ## Codex CLI client
@@ -467,8 +466,20 @@ or rewrite history and does not retry or switch accounts for it; the client gets
 `invalid_encrypted_content` error asking to start a new session (see
 [docs/USAGE.md](docs/USAGE.md#encrypted-reasoning-rejected-invalid_encrypted_content)).
 Endpoints: `/backend-api/codex/{responses,responses/compact,models}` (+ WS on `responses`),
-`/backend-api/*` passthrough (`wham/*` …), `/api/codex/*`→`/wham/*`, `/v1/{responses,responses/compact,models}`,
-`/v1/images/{generations,edits}`, `/healthz` (no auth). Everything else 404.
+`/api/codex/*`→`/wham/*`, `/v1/{responses,responses/compact,models}`, and `/healthz` (no auth).
+Other `/backend-api/*` traffic uses generic passthrough (`wham/*` …), including non-POST
+requests to the native Images paths.
+
+### Native Codex Images
+
+POST to `/v1/images/{generations,edits}` or `/backend-api/codex/images/{generations,edits}`.
+All four routes map to the corresponding upstream `/codex/images/{generations,edits}` path
+and share the `images.enabled` switch. Send a JSON object. Non-JSON bodies and multipart
+requests get HTTP 400 with `error.type=invalid_request_error`. The gateway forwards the
+original request bytes without reserializing. Upstream validates explicit model names.
+A missing, null or blank `model` defaults to `gpt-image-2` for routing and usage attribution
+only. To use the Responses `image_generation` tool, call `POST /v1/responses` directly.
+See [Interfaces](docs/INTERFACES.md#native-codex-images).
 
 ## Usage log
 Per-request records (account, model, effort, transport, status/error, retries/failover,
@@ -483,12 +494,12 @@ enabled = true
 path = "~/.ciallopa/usage.db"
 retention_days = 90   # 0 = keep forever
 ```
-Notional cost: records and summaries carry `cost_usd` from the local price table
-`~/.ciallopa/prices.toml` (`[usage] prices`): what the tokens would cost on the API, not what a
-subscription bills. Unpriced models give `cost_usd: null` + `unknown_price`, never 0. A new
-install has no table. Edit the local `prices.toml` file to add or update prices. The service
+Records and summaries carry the API-equivalent `cost_usd` using the local price catalog
+`~/.ciallopa/prices.toml` (`[usage] prices`). Unpriced models give `cost_usd: null` and
+`unknown_price`. A new install has no price table. The service
 hot-reloads the file and uses the current prices when querying historical usage. Records also
 keep `service_tier`, cache-write tokens and the Codex `thread_id` / `turn_id`.
+See [native image pricing](docs/USAGE.md#native-image-pricing).
 
 Web pages: one single-document app at `GET /ui` (`/` redirects) with five views: overview `/ui`,
 requests `/ui/requests`, accounts `/ui/accounts`, settings `/ui/settings` and system `/ui/system`

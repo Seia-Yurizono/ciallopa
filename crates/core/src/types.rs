@@ -116,6 +116,8 @@ pub struct SessionInfo {
 /// Input to `Router::select`.
 #[derive(Debug, Clone, Default)]
 pub struct RouteRequest {
+    /// Native image generation or editing, independent of the model name.
+    pub images: bool,
     pub client_key_label: Option<std::sync::Arc<str>>,
     pub quota_share_percent: Option<u8>,
     pub model: String,
@@ -353,6 +355,10 @@ pub enum Outcome {
         retry_after: Option<Duration>,
         usage_limit: bool,
         quota: Option<QuotaSnapshot>,
+    },
+    /// 429 limited to native image generation and editing.
+    ImageRateLimited {
+        retry_after: Option<Duration>,
     },
     /// 401/403 after a forced refresh also failed.
     AuthFailed,

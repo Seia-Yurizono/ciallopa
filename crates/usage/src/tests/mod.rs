@@ -4,6 +4,7 @@ use crate::problem::failure_class;
 
 mod credits;
 mod cycles;
+mod images;
 mod migrate;
 mod quota;
 mod records;

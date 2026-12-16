@@ -2,14 +2,14 @@
 use crate::{
     filter::LabelNames,
     problem::{self, Facts, Outcome},
-    SEQ_BITS,
+    ImageUsage, SEQ_BITS,
 };
 use rusqlite::{params_from_iter, types::Value, Connection, OptionalExtension, Result, Row};
 use std::collections::HashMap;
 
 pub const HOUR: i64 = 3_600_000;
-pub type Key = [i64; 7];
-pub const KEYS: &str = "hour_ms,account,model,key,instance,tier,prewarm";
+pub type Key = [i64; 9];
+pub const KEYS: &str = "hour_ms,account,model,key,instance,tier,prewarm,price_model,img_state";
 pub const HIST: &str = "ttft_hist,stream_ttft_hist,dur_hist";
 
 // 256 log-linear buckets. Retain two bits of position inside each bucket: one
@@ -213,13 +213,15 @@ counters!(
     fresh,
     credit_fresh,
     prewarm_count,
-    raw_pricing
+    raw_pricing,
+    img_in,
+    img_cached,
+    img_out
 );
 
 pub struct Sample {
     pub id: i64,
     pub key: Key,
-    pub served: i64,
     pub counts: Counts,
     pub latency: [Option<u32>; 3],
 }
@@ -236,6 +238,7 @@ impl Sample {
         ttft: Option<u32>,
         dur: u32,
         tokens: [Option<i64>; 5],
+        image: ImageUsage,
         count_cap: bool,
     ) -> Self {
         let [account, model, key, instance, tier] = labels.map(Option::unwrap_or_default);
@@ -248,10 +251,15 @@ impl Sample {
             instance,
             tier,
             prewarm as i64,
+            served.filter(|&id| id != model).unwrap_or_default(),
+            image.state as i64,
         ];
         let [input, output, cached, reasoning, write] = tokens;
         let has_usage = input.is_some() || output.is_some();
         let mut c = Counts {
+            img_in: image.tokens.img_in.unwrap_or_default(),
+            img_cached: image.tokens.img_cached.unwrap_or_default(),
+            img_out: image.tokens.img_out.unwrap_or_default(),
             in_tok: input.unwrap_or(0),
             out_tok: output.unwrap_or(0),
             cached_tok: cached.unwrap_or(0),
@@ -262,14 +270,14 @@ impl Sample {
             key_cap_count: (f.error == Some("key_account_cap")) as i64,
             ..Default::default()
         };
-        let served = served.unwrap_or(model);
-        c.raw_pricing = (served != model
-            || c.cached_tok < 0
-            || c.cw_tok < 0
-            || c.out_tok < 0
-            || (!has_usage && (c.cached_tok != 0 || c.cw_tok != 0))) as i64;
-        c.credit_fresh = (c.in_tok - c.cached_tok).max(0);
-        c.fresh = (c.credit_fresh - c.cw_tok).max(0);
+        c.raw_pricing = (image.state == crate::ImageModalityState::None
+            && (c.cached_tok < 0
+                || c.cw_tok < 0
+                || c.out_tok < 0
+                || (!has_usage && (c.cached_tok != 0 || c.cw_tok != 0))))
+            as i64;
+        c.credit_fresh = c.in_tok.saturating_sub(c.cached_tok).max(0);
+        c.fresh = c.credit_fresh.saturating_sub(c.cw_tok).max(0);
         if let (Some(i), Some(k)) = (input, cached) {
             if k >= 0 && k <= i {
                 c.cache_samples = 1;
@@ -318,7 +326,6 @@ impl Sample {
         Self {
             id,
             key,
-            served,
             counts: c,
             latency,
         }
@@ -326,7 +333,7 @@ impl Sample {
 }
 
 pub const RAW: &str = "id,account,model,key,instance,tier,resp_model,endpoint,status,error,err_source,up_status,
-    incomplete,retries,switches,req_tier,transport,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,cw_tok,outcome";
+    incomplete,retries,switches,req_tier,transport,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,cw_tok,outcome,img_in,img_cached,img_out,img_state";
 pub fn raw(
     r: &Row<'_>,
     names: &mut LabelNames<'_>,
@@ -376,6 +383,7 @@ pub fn raw(
         r.get(17)?,
         r.get(18)?,
         [r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?, r.get(23)?],
+        ImageUsage::read(r, 25)?,
         count_cap,
     ))
 }
@@ -400,7 +408,7 @@ impl Batch {
         }
         let mut read = c.prepare_cached(
             "SELECT ttft_hist,stream_ttft_hist,dur_hist FROM hourly_rollup
-            WHERE (hour_ms,account,model,key,instance,tier,prewarm)=(?,?,?,?,?,?,?)",
+            WHERE (hour_ms,account,model,key,instance,tier,prewarm,price_model,img_state)=(?,?,?,?,?,?,?,?,?)",
         )?;
         let cols = Counts::COLUMNS;
         static UPSERT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -411,7 +419,7 @@ impl Batch {
                 .collect::<Vec<_>>()
                 .join(",");
             let fields = cols.join(",");
-            let values = vec!["?"; cols.len() + 12].join(",");
+            let values = vec!["?"; cols.len() + 14].join(",");
             format!(
                 "INSERT INTO hourly_rollup({KEYS},{fields},max_input,last_id,{HIST})
                  VALUES ({values}) ON CONFLICT DO UPDATE SET {update},
@@ -421,7 +429,7 @@ impl Batch {
             )
         });
         let mut put = c.prepare_cached(sql)?;
-        let mut ps = Vec::with_capacity(cols.len() + 12);
+        let mut ps = Vec::with_capacity(cols.len() + 14);
         let mut scope = HashMap::<[i64; 4], (i64, i64)>::new();
         for (key, (counts, mut hist, last, max_input)) in self.0.drain() {
             let (rows, latest) = scope.entry([key[0], key[2], key[3], key[4]]).or_default();

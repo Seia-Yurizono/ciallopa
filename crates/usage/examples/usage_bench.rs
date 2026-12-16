@@ -1,7 +1,7 @@
 //! Usage-log benchmarks with fake data.
 //!   writer   <rows> <batch...>        — writer throughput per batch size
 //!   enqueue  <rows> <queue> <batch>   — producer try_send latency + drops under overload
-//!   gen      <db> <rows> <days> <accounts> <models> [--threads N] [--quota-every K]
+//!   gen      <db> <rows> <days> <accounts> <models> [--threads N] [--quota-every K] [--image-every K]
 //!   query    <db> [--account-index]   — summary/records/quota/history/session timings
 //!   gen/query default to realistic models; use --synthetic-models for legacy fixtures.
 //!   Run query via /usr/bin/time -v to report peak RSS.
@@ -98,6 +98,38 @@ fn fake(
     x.output_tokens = Some(rng.below(4_000) as i64);
     x.reasoning_tokens = Some(rng.below(2_000) as i64);
     x
+}
+
+// Keep the same account and timing samples as the text-only fixture.
+fn native_image(row: &mut Record, index: u64) {
+    use ImageModalityState::{Conflict, Known, UnknownModality};
+    let state = match index % 10 {
+        8 => UnknownModality,
+        9 => Conflict,
+        _ => Known,
+    };
+    row.endpoint = "images";
+    row.transport = if index.is_multiple_of(2) {
+        Transport::Http
+    } else {
+        Transport::Sse
+    };
+    row.model = Some("gpt-image-2".into());
+    row.service_tier = None;
+    row.effort = None;
+    row.error = None;
+    row.reasoning_tokens = None;
+    row.input_tokens = Some(1000);
+    row.cached_tokens = Some(200);
+    row.output_tokens = Some(1024);
+    row.image_usage = Some(ImageUsage {
+        state,
+        tokens: ImageTokens {
+            img_in: (state != UnknownModality).then_some(400),
+            img_cached: (state != UnknownModality).then_some(100),
+            img_out: row.output_tokens,
+        },
+    });
 }
 
 fn pctl(v: &mut [u64], p: f64) -> u64 {
@@ -342,6 +374,7 @@ fn main() {
             };
             let threads = option(&a, "--threads", 0);
             let quota_every = option(&a, "--quota-every", 0);
+            let image_every = option(&a, "--image-every", 0);
             assert!(
                 !std::path::Path::new(&format!("{p}-wal")).exists()
                     && !std::path::Path::new(&format!("{p}-shm")).exists(),
@@ -362,6 +395,9 @@ fn main() {
             for i in 0..rows {
                 let ms = start + (i as i128 * span as i128 / rows as i128) as i64;
                 let mut row = fake(&r, &mut rng, ms, accounts, models, synthetic);
+                if image_every > 0 && i % image_every == 0 {
+                    native_image(&mut row, i / image_every);
+                }
                 if threads > 0 {
                     row.thread_id = Some(format!("session-{:016x}", i % threads));
                 }
@@ -392,6 +428,18 @@ fn main() {
             result["model_mix"] = if synthetic { "synthetic" } else { "realistic" }.into();
             result["threads"] = threads.into();
             result["quota_every"] = quota_every.into();
+            if image_every > 0 {
+                let db = rusqlite::Connection::open(p).unwrap();
+                let raw: i64 = db
+                    .query_row(
+                        "SELECT coalesce(sum(raw_pricing),0) FROM hourly_rollup",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                result["image_every"] = image_every.into();
+                result["raw_pricing"] = raw.into();
+            }
             result["start_ms"] = start.into();
             result["db_bytes"] = result["database_bytes"].clone();
             result["timing_boundary"] = "fake_generation_plus_enqueue_to_flush".into();

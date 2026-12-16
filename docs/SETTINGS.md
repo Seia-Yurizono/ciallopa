@@ -69,7 +69,9 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | `upstream_opts.max_attempts`, `transient_cooldown_secs` | HTTP captures these at the start of each selection/retry sequence; a replay after a pre-output SSE error starts a new sequence and can see updated values. The retry count remains cumulative for that request. WS uses a fixed handshake retry limit of 4, independent of `max_attempts`, and reads transient cooldown when handling an error. |
 | `upstream_opts.overload_streak`, `overload_cooldown_secs`, `overload_cooldown_max_secs`, `overload_retry_wait_secs`, `deactivated_cooldown_secs`, `payment_required_cooldown_secs`, `not_found_cooldown_secs` | Next error/cooldown decision, including errors from in-flight work. Overload streaks and backoff apply per account and model. Requests without a model use account-wide backoff. Active cooldowns and retry waits keep their original deadlines. |
 | `routing.*` | Next selection. Cooldowns, quota snapshots, session bindings and round-robin cursors are kept; a new `session_affinity_ttl` applies to bindings written from then on. |
-| `images.*` | Next request. |
+| `images.enabled` | Enabled by default. Setting `images.enabled = false` immediately returns a local 404 for all methods at or below `/v1/images`, `/backend-api/codex/images` and `/api/codex/images`, including passthrough requests. |
+| `images.default_originator` | Next `/v1/images/*` request that omits `originator`. Defaults to `codex_exec`. |
+| `images.default_user_agent` | Next `/v1/images/*` request without a `User-Agent` starting with `codex`. Defaults to `codex_exec/<pinned Codex version>`. |
 | `log.level` | Immediately, unless `RUST_LOG` is set (it takes precedence; the page says so). |
 | `usage.retention_days` | Picked up by the writer within a minute. |
 | `usage.prices` (file content) | Reloaded; costs are computed at query time, so history is re-priced. |
@@ -77,6 +79,10 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | `ui.reset_credits_refresh_mins`, `ui.reset_credits_refresh_max_mins` | Range in minutes; the poller re-reads it at least every 30 s and redraws pending times from the start of their gap when it changes (`0` = on demand only; 1–60 when on; max `0` = same as min). |
 | `ui.quota_refresh_mins`, `ui.quota_refresh_max_mins` | Background 刷新额度 range for accounts with 「自动刷新额度」 on, each account at its own random time; re-read at least every 30 s (`0` = off; 1–60 when on; max `0` = same as min). |
 | `ui.reset_credits_auto_lead_mins` | Next automatic-use sweep (≤ 60 s); also re-checked right before a card is used. |
+
+The retired `[images].main_model` key is silently accepted when reading older
+`config.toml` files. Its value is unused and omitted from the settings schema and
+serialized configuration.
 
 **Restart** (written to the file, reported as `pending_restart` with running and file value, and
 shown as a banner until the process restarts): `listen`, `instance_id`, `upstream`, `auth_dir`,

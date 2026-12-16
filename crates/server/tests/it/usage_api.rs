@@ -106,6 +106,8 @@ fn legacy_db(dir: &std::path::Path) -> ciallopa_core::config::UsageConfig {
         "
         DROP TABLE hourly_rollup; DROP TABLE hourly_scope; DROP TABLE cycle_revision;
         ALTER TABLE requests DROP COLUMN outcome; ALTER TABLE requests DROP COLUMN cause;
+        ALTER TABLE requests DROP COLUMN img_in; ALTER TABLE requests DROP COLUMN img_cached;
+        ALTER TABLE requests DROP COLUMN img_out; ALTER TABLE requests DROP COLUMN img_state;
         ALTER TABLE request_obs ADD COLUMN up_events INTEGER;
         INSERT INTO labels VALUES (1,'{LEGACY}');
         INSERT INTO requests(id,account,transport,status,retries,switches,duration_ms,in_tok)
@@ -505,6 +507,122 @@ async fn full_scope_retains_history_and_limits_non_admin_visibility() {
         scope_get(&app, &format!("{path}?account={a}&account=sub-b"), DEV, 400).await;
     }
     assert_eq!(scope_get(&app, "scope-values", ADMIN, 200).await, recent);
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn native_images_share_public_scope_and_costs_but_respect_key_visibility() {
+    use super::support::{proxy_state, serve, FixedStore, RecordingRouter};
+    use axum::{routing::post, Json, Router};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = serve(Router::new().route(
+        "/codex/images/edits",
+        post(|| async {
+            Json(
+                json!({"data":[{"b64_json":"YQ=="}],"model":"gpt-image-2","service_tier":"default",
+            "usage":{"input_tokens":4000000,"output_tokens":1000000,"total_tokens":5000000,
+                "input_tokens_details":{"text_tokens":2000000,"image_tokens":2000000,
+                    "cached_tokens":2000000,"cached_tokens_details":{"image_tokens":1000000}}}}),
+            )
+        }),
+    ))
+    .await;
+    let mut cfg = Config::parse(&format!(
+        r#"api_keys=[{{label="admin",key="{ADMIN}",admin=true}},{{label="dev",key="{DEV}"}}]
+        upstream="http://{upstream}""#
+    ))
+    .unwrap();
+    cfg.usage.path = dir.path().join("usage.db");
+    let rec = Recorder::open_as(&cfg.usage, "box").unwrap();
+    rec.set_prices(
+        ciallopa_usage::PriceTable::parse("[[model]]\nmodel='gpt-image-2'\nin=99\nout=99").unwrap(),
+    );
+    let app = ciallopa::build_app(proxy_state(
+        cfg,
+        Arc::new(FixedStore::new(&["sub-a"])),
+        Arc::new(RecordingRouter::default()),
+        Some(rec.clone()),
+    ));
+    let from = ciallopa_usage::now_ms() / 3600000 * 3600000;
+    for (key, model) in [(DEV, "alias"), (ADMIN, "private-image")] {
+        let req = Request::post("/backend-api/codex/images/edits")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"model":model,"prompt":"x"}).to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["data"][0]["b64_json"],
+            "YQ=="
+        );
+    }
+    for model in ["alias", "text"] {
+        let mut r = Record::new(rec.ids.next(), Transport::Sse, "responses");
+        r.status = 200;
+        r.account = Some("sub-a".into());
+        r.model = Some(model.into());
+        r.key = Some("dev".into());
+        assert!(rec.record(r));
+    }
+    rec.flush_blocking().unwrap();
+    let to = ciallopa_usage::now_ms() / 3600000 * 3600000 + 3599999;
+    let window = format!("from={from}&to={to}");
+    let scope =
+        "model=alias&model=text&model=private-image&exact_model=1&key=admin&key=dev&exact_key=1";
+    let user = scope_get(&app, "scope-values?all=1", DEV, 200).await;
+    assert_eq!(user["model"][0]["value"], "alias");
+    assert_eq!(user["model"][0]["count"], 2);
+    assert_eq!(user["key"].as_array().unwrap().len(), 1);
+    assert_eq!(user["key"][0]["value"], "dev");
+    assert!(!user.to_string().contains("private-image"));
+    let admin = scope_get(&app, "scope-values?all=1", ADMIN, 200).await;
+    assert!(admin["model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["value"] == "private-image"));
+    let rows = scope_get(&app, &format!("records?{window}&{scope}"), DEV, 200).await;
+    assert_eq!(rows["total"], 3);
+    assert!(!rows.to_string().contains("private-image"));
+    let row = rows["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["endpoint"] == "images")
+        .unwrap();
+    assert_eq!(row["model"], "alias");
+    assert_eq!(row["response_model"], "gpt-image-2");
+    assert_eq!(row["input_tokens"], 4000000);
+    assert_eq!(row["cached_tokens"], 2000000);
+    assert_eq!(row["output_tokens"], 1000000);
+    assert_eq!(row["cost_usd"], 46.25);
+    for (key, n, usd, credits) in [(DEV, 3, 46.25, 1156.25), (ADMIN, 4, 92.5, 2312.5)] {
+        let summary = scope_get(
+            &app,
+            &format!("summary?{window}&{scope}&group=model"),
+            key,
+            200,
+        )
+        .await;
+        let total = &summary["summary"]["total"];
+        assert_eq!(total["count"], n);
+        assert_eq!(total["cost_usd"], usd);
+        assert_eq!(total["credits"], credits);
+        let groups = summary["summary"]["groups"].as_array().unwrap();
+        assert_eq!(
+            groups
+                .iter()
+                .find(|g| g["group"]["model"] == "alias")
+                .unwrap()["count"],
+            2
+        );
+    }
+    let accounts = rec.account_usage_24h(from, to, false).await.unwrap();
+    assert_eq!(accounts["sub-a"].requests, 4);
+    assert_eq!(accounts["sub-a"].cost_usd, Some(92.5));
     rec.shutdown();
 }
 

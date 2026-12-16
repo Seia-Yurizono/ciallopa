@@ -2,82 +2,12 @@ use super::scaffold::*;
 use super::*;
 
 #[tokio::test]
-async fn images_wrap_and_direct() {
-    let e = env(300).await;
-    let r = e
-        .post("/v1/images/generations")
-        .header("x-test-mode", "image")
-        .json(&serde_json::json!({"prompt":"cat","size":"1024x1024"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let v: serde_json::Value = r.json().await.unwrap();
-    assert_eq!(v["data"][0]["b64_json"], "SU1H");
-    assert_eq!(v["created"], 7);
-    assert_eq!(v["usage"]["images"], 1);
-    let sent: serde_json::Value =
-        serde_json::from_slice(&e.mock.seen.lock().unwrap()[0].1).unwrap();
-    assert_eq!(sent["tools"][0]["type"], "image_generation");
-    assert_eq!(sent["tools"][0]["model"], "gpt-image-2");
-    assert_eq!(sent["model"], "gpt-6.1-sol");
-    assert!(
-        !e.mock.seen.lock().unwrap()[0]
-            .0
-            .iter()
-            .any(|(k, _)| k == "content-encoding"),
-        "images wrap is never compressed"
-    );
-
-    // streaming wrap
-    let r = e
-        .post("/v1/images/generations")
-        .header("x-test-mode", "image")
-        .json(&serde_json::json!({"prompt":"cat","stream":true,"model":"gpt-image-1"}))
-        .send()
-        .await
-        .unwrap();
-    let t = r.text().await.unwrap();
-    assert!(
-        t.contains("event: image_generation.partial_image")
-            && t.contains("event: image_generation.completed"),
-        "{t}"
-    );
-
-    // direct (gpt-image-2) multipart edit → JSON
-    let mp = "--XB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2\r\n--XB\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit it\r\n--XB\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\n\r\n\x7fPNGxx\r\n--XB--\r\n";
-    let mp = mp.replace('\x7f', "\u{89}");
-    let r = e
-        .post("/v1/images/edits")
-        .header("content-type", "multipart/form-data; boundary=XB")
-        .body(mp)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let seen = e.mock.seen.lock().unwrap();
-    let j: serde_json::Value = serde_json::from_slice(&seen.last().unwrap().1).unwrap();
-    assert_eq!(j["model"], "gpt-image-2");
-    assert!(j["images"][0]["image_url"]
-        .as_str()
-        .unwrap()
-        .starts_with("data:"));
-    assert_eq!(j["prompt"], "edit it");
-    assert!(seen
-        .last()
-        .unwrap()
-        .0
-        .iter()
-        .any(|(k, v)| k == "originator" && v == "codex_exec"));
-}
-
-#[tokio::test]
 async fn image_records_wait_for_body_and_direct_sse_is_not_responses() {
     let dir = tempfile::tempdir().unwrap();
     let rec = usage_recorder(dir.path());
     let e = env_usage(300, Some(rec.clone())).await;
     let r = e
-        .post("/v1/images/generations")
+        .post("/backend-api/codex/images/generations")
         .header("x-test-mode", "image_body_late_error")
         .json(&serde_json::json!({"model":"gpt-image-2","prompt":"cat"}))
         .send()
@@ -222,78 +152,6 @@ async fn image_direct_errors_are_observed_without_changing_bytes_or_body_lifetim
 }
 
 #[tokio::test]
-async fn image_wrapped_results_record_success_failure_and_truncated_eof() {
-    let dir = tempfile::tempdir().unwrap();
-    let rec = usage_recorder(dir.path());
-    let e = env_usage(300, Some(rec.clone())).await;
-    for (mode, stream) in [
-        ("image", false),
-        ("image", true),
-        ("image_failed", false),
-        ("image_failed", true),
-        ("image_truncated", true),
-    ] {
-        let r = e
-            .post("/v1/images/generations")
-            .header("x-test-mode", mode)
-            .json(&serde_json::json!({"model":"gpt-image-1","prompt":"cat","stream":stream}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            r.status().as_u16(),
-            if mode == "image_failed" && !stream {
-                502
-            } else {
-                200
-            }
-        );
-        let body = r.text().await.unwrap();
-        assert!(if mode == "image" {
-            body.contains("SU1H")
-        } else {
-            body.contains("error")
-        });
-    }
-    let rows = tokio::time::timeout(Duration::from_secs(5), wait_rows(&e, 5))
-        .await
-        .unwrap();
-    assert_eq!(rows.iter().filter(|r| r["error"].is_null()).count(), 2);
-    assert_eq!(
-        rows.iter().filter(|r| r["error"] == "image_failed").count(),
-        2
-    );
-    assert_eq!(
-        rows.iter()
-            .filter(|r| r["error"] == "stream_truncated")
-            .count(),
-        1
-    );
-    assert_eq!(rows.iter().filter(|r| r["transport"] == "sse").count(), 3);
-    for r in rows {
-        assert_eq!(r["account"], "a");
-        assert_eq!(r["model"], "gpt-image-1");
-        assert!(r["ttft_ms"].is_null());
-        assert!(
-            r["input_tokens"].is_null() && r["output_tokens"].is_null(),
-            "internal text model usage is not image-token usage: {r}"
-        );
-        if !r["error"].is_null() {
-            assert_eq!(r["err_source"], "stream");
-        }
-        if r["error"] == "image_failed" {
-            let detail: serde_json::Value = detail_of(&e, r["request_id"].as_str().unwrap(), true)
-                .await
-                .json()
-                .await
-                .unwrap();
-            assert_eq!(detail["headers"]["x-request-id"], "image-upstream-id");
-        }
-    }
-    rec.shutdown();
-}
-
-#[tokio::test]
 async fn empty_http_and_image_bodies_complete_without_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let rec = usage_recorder(dir.path());
@@ -319,120 +177,379 @@ async fn empty_http_and_image_bodies_complete_without_cancellation() {
         .unwrap();
     assert_eq!(rows.len(), 4);
     for row in rows {
-        assert!(
-            row["error"].is_null(),
-            "empty HTTP framing proves EOF: {row}"
-        );
+        if row["endpoint"] == "images" {
+            assert_eq!(row["error"], "image_output_missing");
+        } else {
+            assert!(row["error"].is_null(), "{row}");
+        }
         assert_eq!(row["transport"], "http");
     }
     rec.shutdown();
 }
 
+const IMAGE_PATHS: [&str; 4] = [
+    "/backend-api/codex/images/generations",
+    "/backend-api/codex/images/edits",
+    "/v1/images/generations",
+    "/v1/images/edits",
+];
+
 #[tokio::test]
-async fn image_response_incomplete_is_recorded_not_truncated() {
-    let d = tempfile::tempdir().unwrap();
-    let e = env_usage(300, Some(usage_recorder(d.path()))).await;
-    // An incomplete response that still carries an image returns it.
+async fn native_images_do_not_negotiate_compression_for_usage_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let e = env_usage(300, Some(rec.clone())).await;
+    for path in IMAGE_PATHS {
+        let r = e
+            .post(path)
+            .header("accept-encoding", "gzip, deflate")
+            .header("x-test-mode", "image_negotiate_gzip")
+            .json(&serde_json::json!({"prompt":"cat","stream":path.ends_with("/edits")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        r.bytes().await.unwrap();
+    }
+    let rows = wait_rows(&e, IMAGE_PATHS.len()).await;
+    rec.shutdown();
+    let seen = e.mock.seen.lock().unwrap();
+    assert_eq!(seen.len(), IMAGE_PATHS.len());
+    assert_eq!(rows.len(), IMAGE_PATHS.len());
+    for (i, row) in rows.iter().rev().enumerate() {
+        let encoding = hdr(&seen[i].0, "accept-encoding");
+        assert!(
+            row["error"].is_null(),
+            "{}: {encoding:?}, {row}",
+            IMAGE_PATHS[i]
+        );
+        assert_eq!(encoding, None, "{}", IMAGE_PATHS[i]);
+        assert_eq!(row["input_tokens"], 7);
+        assert_eq!(row["output_tokens"], 42);
+    }
+}
+
+#[tokio::test]
+async fn four_image_posts_forward_original_json_and_use_route_specific_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let e = env_usage(300, Some(rec.clone())).await;
+    let mut cfg = (*e.config.load()).clone();
+    cfg.images.default_originator = "fixture_originator".into();
+    cfg.images.default_user_agent = "codex_fixture/42".into();
+    e.config.store(cfg);
+
+    let large = "X".repeat(128 * 1024);
+    let raw = format!(
+        r#" {{ "images":[{{"image_url":"{large}"}}], "mask":"{large}", "model": "gpt-image-3", "extra":{{"opaque":[1,2]}}, "service_tier":"fast", "stream":true }} "#
+    );
+    let metadata = r#"{"thread_id":"img-thread","turn_id":"img-turn"}"#;
+    for (i, path) in IMAGE_PATHS.into_iter().enumerate() {
+        let mut request = e
+            .post(&format!("{path}?fixture=%2F"))
+            .header("x-codex-turn-metadata", metadata)
+            .header("x-codex-image-turn-id", "image-turn")
+            .header("chatgpt-account-id", "client-account")
+            .header("cookie", "client-cookie=1")
+            .header("connection", "x-hop")
+            .header("x-hop", "remove")
+            .header("content-type", "application/json; charset=utf-8")
+            .header("accept", "application/vnd.fixture+json");
+        request = match i {
+            2 => request.header("user-agent", "sdk-fixture/1"),
+            3 => request
+                .header("user-agent", "codex_cli/1")
+                .header("originator", "client"),
+            _ => request
+                .header("user-agent", "native-fixture/1")
+                .header("originator", "client"),
+        };
+        let response = request.body(raw.clone()).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let operation = path.rsplit('/').next().unwrap();
+        assert_eq!(
+            response.headers()["x-test-upstream-path"],
+            format!("/backend-api/codex/images/{operation}?fixture=%2F")
+        );
+        assert_eq!(response.bytes().await.unwrap(), IMAGE_NATIVE_JSON);
+
+        let seen = e.mock.seen.lock().unwrap();
+        let (headers, body) = &seen[i];
+        let header = |key| {
+            headers
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert!(
+            body == raw.as_bytes(),
+            "{path} must forward the original request bytes"
+        );
+        assert_eq!(header("x-codex-turn-metadata"), Some(metadata));
+        assert_eq!(header("x-codex-image-turn-id"), Some("image-turn"));
+        assert_eq!(header("authorization"), Some("Bearer tok-a-1"));
+        assert_eq!(header("chatgpt-account-id"), Some("acct-a"));
+        assert_eq!(header("cookie"), None);
+        assert_eq!(header("x-hop"), None);
+        let expected = match i {
+            2 => (
+                "fixture_originator",
+                "codex_fixture/42",
+                "application/json",
+                "text/event-stream",
+            ),
+            3 => (
+                "client",
+                "codex_cli/1",
+                "application/json",
+                "text/event-stream",
+            ),
+            _ => (
+                "client",
+                "native-fixture/1",
+                "application/json; charset=utf-8",
+                "application/vnd.fixture+json",
+            ),
+        };
+        assert_eq!(header("originator"), Some(expected.0));
+        assert_eq!(header("user-agent"), Some(expected.1));
+        assert_eq!(header("content-type"), Some(expected.2));
+        assert_eq!(header("accept"), Some(expected.3));
+    }
+    let rows = tokio::time::timeout(Duration::from_secs(5), wait_rows(&e, 4))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        assert_eq!(row["endpoint"], "images");
+        assert_eq!(row["account"], "a");
+        assert_eq!(row["transport"], "http");
+        assert_eq!(row["model"], "gpt-image-3");
+        assert_eq!(row["requested_service_tier"], "priority");
+        assert_eq!(row["thread_id"], "img-thread");
+        assert_eq!(row["turn_id"], "img-turn");
+        assert!(row["error"].is_null());
+    }
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn disabled_images_log_native_posts_and_block_all_image_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let e = env_cfg(300, Some(rec.clone()), "[images]\nenabled = false").await;
+
+    for path in IMAGE_PATHS {
+        let r = e.post(path).body("not JSON").send().await.unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+        let error: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(error["error"]["type"], "not_found");
+        assert_eq!(error["error"]["message"], "Images API disabled.");
+    }
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 0);
+
+    for (method, path) in [
+        (reqwest::Method::GET, IMAGE_PATHS[0]),
+        (reqwest::Method::PATCH, IMAGE_PATHS[1]),
+        (
+            reqwest::Method::POST,
+            "/backend-api/codex/images/custom/sub",
+        ),
+        (reqwest::Method::GET, "/backend-api/codex/images?x=1"),
+        (reqwest::Method::GET, "/api/codex/images"),
+        (reqwest::Method::POST, "/api/codex/images/generations"),
+        (reqwest::Method::DELETE, "/api/codex/images/edits/sub"),
+        (reqwest::Method::GET, IMAGE_PATHS[2]),
+        (reqwest::Method::POST, "/v1/images"),
+        (reqwest::Method::GET, "/v1/images/"),
+        (reqwest::Method::POST, "/v1/images/custom/sub"),
+    ] {
+        let r = e
+            .http
+            .request(method.clone(), format!("http://{}{path}", e.proxy))
+            .bearer_auth(KEY)
+            .body("plain passthrough")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{method} {path}");
+        let error: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(error["error"]["message"], "Images API disabled.");
+    }
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 0);
+    assert!(e.outcomes().is_empty());
+
+    let mut cfg = (*e.config.load()).clone();
+    cfg.images.enabled = true;
+    e.config.store(cfg);
+    for (path, status) in [(IMAGE_PATHS[2], 405), ("/v1/images/custom", 404)] {
+        let r = e
+            .http
+            .get(format!("http://{}{path}", e.proxy))
+            .bearer_auth(KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status);
+    }
     let r = e
-        .post("/v1/images/generations")
-        .header("x-test-mode", "image_incomplete")
-        .json(&serde_json::json!({"prompt":"cat"}))
+        .http
+        .get(format!("http://{}{}", e.proxy, IMAGE_PATHS[0]))
+        .bearer_auth(KEY)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    let v: serde_json::Value = r.json().await.unwrap();
-    assert_eq!(v["data"][0]["b64_json"], "SU1H");
-    let rows = wait_rows(&e, 1).await;
-    assert!(rows[0]["error"].is_null(), "{}", rows[0]);
-    assert_eq!(rows[0]["incomplete"], "max_output_tokens", "{}", rows[0]);
-    // Filtered without an image: the client gets an error, logged as content_filter.
-    for stream in [false, true] {
-        let r = e
-            .post("/v1/images/generations")
-            .header("x-test-mode", "image_content_filter")
-            .json(&serde_json::json!({"prompt":"cat","stream":stream}))
-            .send()
-            .await
-            .unwrap();
-        if !stream {
-            assert_eq!(r.status(), 502);
-        }
-        r.bytes().await.unwrap();
-    }
-    let rows = wait_rows(&e, 3).await;
-    for row in &rows[..2] {
-        assert_eq!(row["error"], "content_filter", "{row}");
-        assert_eq!(row["err_source"], "stream", "{row}");
-        assert_eq!(row["incomplete"], "content_filter", "{row}");
+    assert_eq!(r.headers()["x-test-upstream-method"], "GET");
+    assert_eq!(r.bytes().await.unwrap(), IMAGE_NATIVE_JSON);
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 1);
+
+    let rows = tokio::time::timeout(Duration::from_secs(5), wait_rows(&e, 4))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    rec.shutdown();
+    assert_eq!(rec.stats().accepted, 4);
+    for row in rows {
+        assert_eq!(row["endpoint"], "images");
+        assert_eq!(row["status"], 404);
+        assert_eq!(row["transport"], "http");
+        assert_eq!(row["error"], "not_found");
+        assert_eq!(row["err_source"], "local");
+        assert!(row["account"].is_null());
     }
 }
 
 #[tokio::test]
-async fn image_non_stream_truncation_is_bad_gateway() {
-    for (mode, code, source) in [
-        ("image_truncated", "stream_truncated", "stream"),
-        ("image_reset", "stream_read_error", "network"),
+async fn invalid_image_requests_return_json_errors_and_log_without_dialing() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let e = env_usage(300, Some(rec.clone())).await;
+    for (path, content_type, body, param) in [
+        (
+            IMAGE_PATHS[1],
+            "multipart/form-data; boundary=m",
+            "{}",
+            None,
+        ),
+        (IMAGE_PATHS[2], "text/plain", "not JSON", None),
+        (IMAGE_PATHS[0], "application/json", "[]", None),
+        (
+            IMAGE_PATHS[3],
+            "application/json",
+            r#"{"model":7}"#,
+            Some("model"),
+        ),
     ] {
-        let d = tempfile::tempdir().unwrap();
-        let e = env_usage(300, Some(usage_recorder(d.path()))).await;
-        let r = e
-            .post("/v1/images/generations")
-            .header("x-test-mode", mode)
-            .json(&serde_json::json!({"model":"gpt-image-1","prompt":"cat"}))
+        let response = e
+            .post(path)
+            .header("content-type", content_type)
+            .body(body)
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status().as_u16(), 502, "{mode}");
-        let rows = wait_rows(&e, 1).await;
-        assert_eq!(rows[0]["error"], code, "{mode}: {}", rows[0]);
-        assert_eq!(rows[0]["err_source"], source, "{mode}: {}", rows[0]);
+        assert_eq!(response.status(), 400, "{path}");
+        let error: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert_eq!(error["error"]["param"].as_str(), param);
+        assert!(error["error"]["message"].as_str().unwrap().contains("JSON"));
     }
-}
-
-#[tokio::test]
-async fn image_wrapper_reports_limit_once_and_records_it() {
-    let d = tempfile::tempdir().unwrap();
-    let e = env_usage(300, Some(usage_recorder(d.path()))).await;
-    for (mode, limit) in [
-        ("image_many_items", "item count"),
-        ("image_large_output", "serialized output bytes"),
-    ] {
-        for stream in [false, true] {
-            let r = e
-                .post("/v1/images/generations")
-                .header("x-test-mode", mode)
-                .json(&serde_json::json!({"prompt":"cat","stream":stream}))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(r.status(), if stream { 200 } else { 502 });
-            let body = r.text().await.unwrap();
-            assert!(body.len() < 256);
-            let data = if stream {
-                body.strip_prefix("event: error\ndata: ")
-                    .unwrap()
-                    .strip_suffix("\n\n")
-                    .unwrap()
-            } else {
-                &body
-            };
-            let error: serde_json::Value = serde_json::from_str(data).unwrap();
-            assert_eq!(error["error"]["type"], "image_output_too_large");
-            assert!(error["error"]["message"].as_str().unwrap().contains(limit));
-        }
-    }
-    let rows = wait_rows(&e, 4).await;
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 0);
+    let rows = tokio::time::timeout(Duration::from_secs(5), wait_rows(&e, 4))
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 4);
     for row in rows {
-        assert_eq!(row["error"], "image_output_too_large");
-        assert_eq!(row["err_source"], "stream");
+        assert_eq!(row["status"], 400);
+        assert_eq!(row["error"], "invalid_request_error");
+        assert_eq!(row["err_source"], "client");
+        assert!(row["upstream_status"].is_null());
+    }
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn upstream_image_http_errors_keep_wire_bytes_and_redact_observations() {
+    use ciallopa_core::catalog::IMAGE_CLIENT_CODES;
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let e = env_usage(300, Some(rec.clone())).await;
+    e.store.update(|accounts| accounts.truncate(1));
+
+    let cases = IMAGE_CLIENT_CODES
+        .iter()
+        .map(|code| (400, *code))
+        .chain([(500, "image_fixture_failure")]);
+    for (i, (status, code)) in cases.enumerate() {
+        let r = e
+            .post(IMAGE_PATHS[i % IMAGE_PATHS.len()])
+            .header("x-test-mode", format!("image_http_{status}"))
+            .header("x-test-error-code", code)
+            .body(r#"{"prompt":"cat"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status);
+        let rows = wait_rows(&e, i + 1).await;
+        let id = rows[0]["request_id"].as_str().unwrap();
+        assert_eq!(r.headers()["x-request-id"], format!("cp-{id}").as_str());
+        assert_eq!(r.headers()["x-upstream-request-id"], "image-http-error");
+        assert_eq!(r.headers()["x-codex-imagegen-request-id"], "imagegen-id");
+        assert_eq!(r.headers()["x-oai-request-id"], "oai-id");
+        assert_eq!(r.bytes().await.unwrap(), image_http_error(code));
+    }
+
+    let n = IMAGE_CLIENT_CODES.len() + 1;
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), n);
+    let rows = tokio::time::timeout(Duration::from_secs(5), wait_rows(&e, n))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), n);
+    for row in rows {
+        let code = row["error"].as_str().unwrap();
+        let status = if code == "image_fixture_failure" {
+            500
+        } else {
+            assert!(IMAGE_CLIENT_CODES.contains(&code));
+            400
+        };
+        assert_eq!(row["status"], status);
+        assert_eq!(row["upstream_status"], status);
+        assert_eq!(row["err_source"], "upstream");
+        assert_eq!(row["model"], "gpt-image-2");
         let detail: serde_json::Value = detail_of(&e, row["request_id"].as_str().unwrap(), true)
             .await
             .json()
             .await
             .unwrap();
-        let message = detail["message"].as_str().unwrap();
-        assert!(message.contains("item count") || message.contains("serialized output bytes"));
+        assert_eq!(detail["upstream_request_id"], "image-http-error");
+        assert!(!detail["body"]
+            .as_str()
+            .unwrap()
+            .contains("image-content-marker"));
     }
+    rec.shutdown();
+}
+
+#[tokio::test]
+async fn unroutable_image_requests_finish_the_local_error_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = usage_recorder(dir.path());
+    let e = env_usage(300, Some(rec.clone())).await;
+    e.store.update(Vec::clear);
+    let r = e.post(IMAGE_PATHS[0]).body("{}").send().await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(e.mock.hits.load(Ordering::SeqCst), 0);
+    let rows = tokio::time::timeout(Duration::from_secs(5), wait_rows(&e, 1))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let id = rows[0]["request_id"].as_str().unwrap();
+    assert_eq!(r.headers()["x-request-id"], format!("cp-{id}").as_str());
+    assert_eq!(rows[0]["status"], 503);
+    assert_eq!(rows[0]["err_source"], "local");
+    assert_eq!(rows[0]["error"], "no_account");
+    assert!(rows[0]["upstream_status"].is_null());
+    rec.shutdown();
 }

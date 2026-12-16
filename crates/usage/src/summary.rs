@@ -1,8 +1,10 @@
 use crate::credits::CreditSnapshot;
 use crate::filter::{label_id, Filters, LabelNames};
-use crate::prices::{QueryPrices, Usage};
+use crate::prices::{QueryPrices, ResolvedPrice, Usage};
 use crate::rollup::{self, Counts, Histogram, HOUR};
-use crate::{Transport, UsageError, SEQ_BITS};
+use crate::{
+    images::Bill, ImageModalityState, ImageTokens, ImageUsage, Transport, UsageError, SEQ_BITS,
+};
 use rusqlite::{params_from_iter, types::Value, Connection};
 use serde::Serialize;
 use std::{
@@ -419,6 +421,71 @@ pub(crate) fn bounds(agg: bool, lo: i64, hi: i64) -> [i64; 2] {
     }
 }
 
+// Text output has no list price. Only a multi-request Known group containing
+// text output can hide a priced subset. Recover that subset within this exact
+// hour and key, keeping the original rollup for credits and all other metrics.
+fn usd_samples(
+    c: &Connection,
+    row: &rusqlite::Row<'_>,
+    price: ResolvedPrice<'_>,
+    cost: Option<f64>,
+    samples: i64,
+) -> rusqlite::Result<(Option<f64>, i64)> {
+    if cost.is_some() {
+        return Ok((cost, 0));
+    }
+    if samples <= 1 || !matches!(price, ResolvedPrice::Image) {
+        return Ok((None, samples));
+    }
+    let hour: i64 = row.get("hour_ms")?;
+    let [lo, hi] = bounds(false, hour, hour + HOUR - 1);
+    let id = |name: &str| row.get::<_, i64>(name);
+    c.prepare_cached(
+        "SELECT count(*),sum(in_tok),sum(cached_tok),sum(out_tok),sum(img_in),sum(img_cached)
+         FROM requests WHERE id BETWEEN ? AND ? AND account IS nullif(?,0)
+           AND model IS nullif(?,0) AND key IS nullif(?,0) AND instance IS nullif(?,0)
+           AND tier IS nullif(?,0) AND (outcome=5)=?
+           AND coalesce(resp_model,model,0)=coalesce(nullif(?,0),model,0)
+           AND img_state=1 AND img_out=coalesce(out_tok,0)
+           AND (in_tok IS NOT NULL OR out_tok IS NOT NULL)",
+    )?
+    .query_row(
+        [
+            lo,
+            hi,
+            id("account")?,
+            id("model")?,
+            id("key")?,
+            id("instance")?,
+            id("tier")?,
+            id("prewarm")?,
+            id("price_model")?,
+        ],
+        |r| {
+            let priced: i64 = r.get(0)?;
+            if priced == 0 {
+                return Ok((None, samples));
+            }
+            let sum = |i| r.get::<_, Option<i64>>(i).map(Option::unwrap_or_default);
+            let u = Usage {
+                input: sum(1)?,
+                cached: sum(2)?,
+                output: sum(3)?,
+                cache_write: 0,
+            };
+            let image = ImageUsage {
+                state: ImageModalityState::Known,
+                tokens: ImageTokens {
+                    img_in: r.get(4)?,
+                    img_cached: r.get(5)?,
+                    img_out: Some(u.output),
+                },
+            };
+            Ok((Bill::new(u, image).usd(price), samples - priced))
+        },
+    )
+}
+
 // Retain one bounded, mergeable interior. A live dashboard can move both ends
 // and receive new requests without invalidating the completed hours. Counts
 // only increase between purges, including for late inserts.
@@ -549,7 +616,8 @@ pub(crate) fn query(
         let (cols, table, ts, prewarm) = if agg {
             (
                 format!(
-                    "hour_ms,model,tier,{},max_input,{}",
+                    "{},{},max_input,{}",
+                    rollup::KEYS,
                     Counts::COLUMNS.join(","),
                     rollup::HIST
                 ),
@@ -568,17 +636,25 @@ pub(crate) fn query(
         let params = bounds(agg, lo, hi).map(Value::from);
         let mut rows = st.query(params_from_iter(params.iter().chain(&args)))?;
         while let Some(r) = rows.next()? {
-            let (at, model, tier, served, n, latency) = if agg {
-                let n = Counts::read(r, 3)?;
-                let model = r.get(1)?;
-                (r.get(0)?, model, r.get(2)?, model, n, [None; 3])
+            let (at, model, tier, price_model, state, n, latency) = if agg {
+                let n = Counts::read(r, 9)?;
+                (
+                    r.get(0)?,
+                    r.get(2)?,
+                    r.get(5)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    n,
+                    [None; 3],
+                )
             } else {
                 let row = rollup::raw(r, &mut names, cap, None)?;
                 (
                     row.id >> SEQ_BITS,
                     row.key[2],
                     row.key[5],
-                    row.served,
+                    row.key[7],
+                    ImageModalityState::from_id(row.key[8]),
                     row.counts,
                     row.latency,
                 )
@@ -589,32 +665,55 @@ pub(crate) fn query(
             }
             let mut cost = None;
             let mut credits = None;
+            let mut unpriced = 0;
             if n.usage_samples > 0 {
+                let served = if price_model == 0 { model } else { price_model };
+                let image = ImageUsage {
+                    state,
+                    tokens: ImageTokens {
+                        img_in: Some(n.img_in),
+                        img_cached: Some(n.img_cached),
+                        img_out: Some(n.img_out),
+                    },
+                };
+                let usd_model = image.usd_model(model, served);
                 names.load([Some(model), Some(tier), Some(served)])?;
                 let lbl = |i| names.get(&i).map(String::as_str);
-                let price = pricing.resolve((Some(model), Some(tier)), lbl(model), lbl(tier));
+                let price = pricing.resolve(
+                    (Some(usd_model), Some(tier)),
+                    lbl(usd_model),
+                    lbl(tier),
+                    state,
+                );
                 let speed = pricing.tier(Some(tier), lbl(tier));
-                // Model substitution and per-request long-context thresholds are not linear.
+                // Per-request long-context thresholds are not linear.
                 let max_input = if agg { r.get(dim0 - 4)? } else { n.in_tok };
                 if agg && (n.raw_pricing > 0 || price.needs_rows(max_input)) {
                     return query(c, q, prices, rates, None, false);
                 }
-                let mut u = Usage {
-                    input: if agg {
+                let bill = Bill {
+                    usage: Usage {
+                        input: if agg {
+                            n.credit_fresh + n.cached_tok
+                        } else {
+                            n.in_tok
+                        },
+                        cached: n.cached_tok,
+                        cache_write: n.cw_tok,
+                        output: n.out_tok,
+                    },
+                    usd_input: if agg {
                         n.fresh + n.cached_tok + n.cw_tok
                     } else {
                         n.in_tok
                     },
-                    cached: n.cached_tok,
-                    cache_write: n.cw_tok,
-                    output: n.out_tok,
+                    image,
+                    max_input,
                 };
-                cost = price.cost_at(u, max_input);
-                if agg {
-                    u.input = n.credit_fresh + n.cached_tok;
-                }
-                credits = rates.included(lbl(served), speed, u);
-                if cost.is_none() {
+                let charge = bill.charge(rates, lbl(served), speed, at, price);
+                (cost, unpriced) = usd_samples(c, r, price, charge.usd, n.usage_samples)?;
+                credits = charge.included;
+                if unpriced > 0 {
                     unknown.insert((model, tier));
                 }
             }
@@ -622,9 +721,7 @@ pub(crate) fn query(
                 acc.n.merge(&n);
                 add(&mut acc.cost, cost);
                 add(&mut acc.credits, credits);
-                if cost.is_none() {
-                    acc.unknown += n.usage_samples as u64
-                }
+                acc.unknown += unpriced as u64;
                 if credits.is_none() {
                     acc.unknown_credits += n.usage_samples as u64
                 }
@@ -764,7 +861,9 @@ pub fn account_usage(
         let (sql, exclude_clause) = if agg {
             (
                 "SELECT account,model,tier,req_count,err_count,in_tok,out_tok,
-                        fresh+cached_tok+cw_tok,cached_tok,cw_tok,usage_samples>0,max_input,raw_pricing
+                        fresh+cached_tok+cw_tok,cached_tok,cw_tok,usage_samples,
+                        img_in,img_cached,img_out,img_state,coalesce(nullif(price_model,0),model),max_input,raw_pricing,
+                        hour_ms,key,instance,prewarm,price_model
                  FROM hourly_rollup WHERE hour_ms BETWEEN ? AND ? AND account!=0",
                 " AND prewarm=0",
             )
@@ -772,7 +871,8 @@ pub fn account_usage(
             (
                 "SELECT account,model,tier,outcome!=5,outcome!=5 AND (status>=400 OR error IS NOT NULL),
                         coalesce(in_tok,0),coalesce(out_tok,0),coalesce(in_tok,0),coalesce(cached_tok,0),
-                        coalesce(cw_tok,0),in_tok IS NOT NULL OR out_tok IS NOT NULL
+                        coalesce(cw_tok,0),in_tok IS NOT NULL OR out_tok IS NOT NULL,
+                        img_in,img_cached,img_out,img_state,coalesce(resp_model,model)
                  FROM requests WHERE id BETWEEN ? AND ? AND account IS NOT NULL",
                 " AND outcome!=5",
             )
@@ -790,34 +890,40 @@ pub fn account_usage(
             a.input_tokens += r.get::<_, i64>(5)?;
             let output = r.get(6)?;
             a.output_tokens += output;
-            if r.get(10)? {
+            let samples: i64 = r.get(10)?;
+            if samples > 0 {
                 let m = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
                 let t = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+                let image = ImageUsage::read(r, 11)?;
+                let m = image.usd_model(m, r.get::<_, Option<i64>>(15)?.unwrap_or_default());
                 names.load([Some(m), Some(t)])?;
                 let price = pricing.resolve(
                     (Some(m), Some(t)),
                     names.get(&m).map(String::as_str),
                     names.get(&t).map(String::as_str),
+                    image.state,
                 );
-                let max_input = if agg { r.get(11)? } else { r.get(7)? };
-                if agg && (price.needs_rows(max_input) || r.get::<_, i64>(12)? > 0) {
+                let max_input = if agg { r.get(16)? } else { r.get(7)? };
+                if agg && (price.needs_rows(max_input) || r.get::<_, i64>(17)? > 0) {
                     // Re-read the interior once at request granularity before either edge.
                     accounts.clear();
                     parts.push((false, lo, hi));
                     break;
                 }
-                add(
-                    &mut a.cost_usd,
-                    price.cost_at(
-                        Usage {
-                            input: r.get(7)?,
-                            cached: r.get(8)?,
-                            cache_write: r.get(9)?,
-                            output,
-                        },
-                        max_input,
-                    ),
-                );
+                let usage = Usage {
+                    input: r.get(7)?,
+                    cached: r.get(8)?,
+                    cache_write: r.get(9)?,
+                    output,
+                };
+                let bill = Bill {
+                    usage,
+                    usd_input: usage.input,
+                    image,
+                    max_input,
+                };
+                let (usd, _) = usd_samples(c, r, price, bill.usd(price), samples)?;
+                add(&mut a.cost_usd, usd);
             }
         }
     }

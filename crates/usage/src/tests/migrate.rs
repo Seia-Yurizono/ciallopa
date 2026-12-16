@@ -10,7 +10,7 @@ fn verify(c: &Connection) {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        25
+        26
     );
     assert_eq!(c.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('refusals','occupancy','quota_est_epochs','old_obs')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(
@@ -19,16 +19,26 @@ fn verify(c: &Connection) {
             .column_count(),
         9
     );
-    c.prepare("SELECT outcome,cause FROM requests").unwrap();
-    c.prepare("SELECT ttft_hist,dur_hist FROM hourly_rollup")
+    c.prepare("SELECT outcome,cause,img_in,img_cached,img_out,img_state FROM requests")
         .unwrap();
+    c.prepare("SELECT ttft_hist,dur_hist,img_in,img_cached,img_out FROM hourly_rollup")
+        .unwrap();
+    let key: String = c.query_row(
+        "SELECT group_concat(name, ',' ORDER BY pk) FROM pragma_table_info('hourly_rollup') WHERE pk>0",
+        [], |r| r.get(0),
+    )
+    .unwrap();
+    assert_eq!(
+        key,
+        "hour_ms,account,model,key,instance,tier,prewarm,price_model,img_state"
+    );
 }
 
 #[test]
-fn fresh_v25_and_unsupported_versions() {
+fn fresh_v26_and_unsupported_versions() {
     let mut c = fresh();
     verify(&c);
-    for version in [1, 15, 23, 26] {
+    for version in [1, 15, 23, 27] {
         c.pragma_update(None, "user_version", version).unwrap();
         let error = crate::schema::migrate(&mut c).unwrap_err();
         assert!(error.to_string().contains("v0.8.4"));
@@ -40,9 +50,20 @@ fn fresh_v25_and_unsupported_versions() {
     }
 }
 
+fn remove_image_columns(c: &Connection) {
+    c.execute_batch(
+        "ALTER TABLE requests DROP COLUMN img_in;
+         ALTER TABLE requests DROP COLUMN img_cached;
+         ALTER TABLE requests DROP COLUMN img_out;
+         ALTER TABLE requests DROP COLUMN img_state;",
+    )
+    .unwrap();
+}
+
 #[test]
 fn v24_preserves_diagnostics_and_backfills_classification_and_rollups_once() {
     let mut c = fresh();
+    remove_image_columns(&c);
     c.execute_batch("DROP TABLE hourly_rollup;DROP TABLE hourly_scope;DROP TABLE cycle_revision;
         ALTER TABLE requests DROP COLUMN outcome; ALTER TABLE requests DROP COLUMN cause;
         CREATE TABLE refusals(id); CREATE TABLE occupancy(id); CREATE TABLE quota_est_epochs(id);
@@ -100,6 +121,107 @@ fn v24_preserves_diagnostics_and_backfills_classification_and_rollups_once() {
             ),
             (3, 1, 1, 1, 1, 30, Some(90))
         );
+    }
+}
+
+#[test]
+fn v25_keeps_expired_hours_and_retained_requests_without_double_counting() {
+    let mut c = fresh();
+    c.execute_batch(
+        "INSERT INTO labels VALUES(1,'acct'),(2,'model');
+         INSERT INTO requests(id,account,model,transport,status,retries,switches,duration_ms,in_tok)
+         VALUES(1,1,2,1,200,0,0,80,13),(2,1,2,1,200,0,0,90,17),
+               (3600000 << 20,1,2,1,200,0,0,100,19);",
+    )
+    .unwrap();
+    crate::rollup::rebuild(&c, 0, i64::MAX, false).unwrap();
+    remove_image_columns(&c);
+    // Freeze the original v25 column order and simulate retention of only the second hour.
+    c.execute_batch(
+        "DELETE FROM requests WHERE id < (3600000 << 20);
+         ALTER TABLE hourly_rollup RENAME TO seed;
+         CREATE TABLE hourly_rollup AS SELECT
+           hour_ms,account,model,key,instance,tier,prewarm,req_count,err_count,fail_count,
+           cancel_count,incomplete_count,unknown_count,upstream_fail_count,retried_count,
+           switched_count,downgraded_count,no_usage_count,usage_samples,cache_samples,
+           tps_samples,key_cap_count,fc_quota,fc_rate_limit,fc_request,fc_upstream,fc_network,
+           fc_stream,fc_local,fc_other,in_tok,out_tok,cached_tok,reasoning_tok,cw_tok,
+           cache_input_tok,gen_ms,gen_out,stream_gen_ms,stream_gen_out,cache_read,fresh,
+           credit_fresh,prewarm_count,raw_pricing,max_input,last_id,ttft_hist,stream_ttft_hist,dur_hist
+         FROM seed;
+         PRAGMA user_version=25;",
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        crate::schema::migrate(&mut c).unwrap();
+        verify(&c);
+        let preserved: i64 = c
+            .query_row(
+                "SELECT count(*) FROM (SELECT * FROM seed INTERSECT SELECT * FROM hourly_rollup)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, 2);
+        let retained: i64 = c
+            .query_row(
+                "SELECT count(*) FROM requests WHERE in_tok=19 AND img_in IS NULL
+                 AND img_cached IS NULL AND img_out IS NULL AND img_state=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 1);
+        let summary =
+            crate::summary::summary(&c, &SummaryQuery::default(), &PriceTable::default()).unwrap();
+        assert_eq!(
+            (
+                summary.total.count,
+                summary.total.input_tokens,
+                summary.total.duration_p50_ms
+            ),
+            (3, 49, Some(90))
+        );
+        assert_eq!(crate::records::scope_values(&c, 3).unwrap()[0][0].count, 3);
+        assert_eq!(
+            crate::records::scope_values_in_range(&c, None, None, None).unwrap()[1][0].count,
+            3
+        );
+    }
+}
+
+#[test]
+fn v26_pricing_dimensions_do_not_split_visible_groups_or_scope() {
+    let c = fresh();
+    // Seed five independent buckets with the same public scope. Replace the
+    // temporary tier keys with just the two internal pricing dimensions.
+    c.execute_batch(
+        "INSERT INTO labels VALUES(1,'acct'),(2,'requested'),(3,'served');
+         WITH buckets(n) AS (VALUES(1),(2),(3),(4),(5))
+         INSERT INTO requests(id,account,model,tier,transport,status,retries,switches,duration_ms,in_tok)
+         SELECT n,1,2,n,3,200,0,0,50,10 FROM buckets;",
+    )
+    .unwrap();
+    crate::rollup::rebuild(&c, 0, i64::MAX, false).unwrap();
+    c.execute_batch(
+        "UPDATE hourly_rollup SET tier=0,price_model=CASE WHEN tier=5 THEN 3 ELSE 0 END,
+           img_state=CASE WHEN tier=5 THEN 1 ELSE tier-1 END;
+         DELETE FROM requests;",
+    )
+    .unwrap();
+    let summary =
+        crate::summary::summary(&c, &SummaryQuery::default(), &PriceTable::default()).unwrap();
+    assert_eq!(summary.groups.len(), 1);
+    assert_eq!(
+        (summary.groups[0].count, summary.total.input_tokens),
+        (5, 50)
+    );
+    let [models, ..] = crate::records::scope_values(&c, 5).unwrap();
+    let [_, all_models, ..] = crate::records::scope_values_in_range(&c, None, None, None).unwrap();
+    for list in [models, all_models] {
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].value.as_str(), list[0].count), ("requested", 5));
     }
 }
 

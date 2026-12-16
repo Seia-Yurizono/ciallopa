@@ -691,8 +691,7 @@ fn full_scope_includes_values_older_than_two_hundred_thousand_rows() {
         let hour = HOUR * id;
         batch.add(Sample {
             id: (hour + 123) << SEQ_BITS,
-            key: [hour, id, id, id, id, 0, 0],
-            served: id,
+            key: [hour, id, id, id, id, 0, 0, 0, 0],
             counts: Counts {
                 req_count: count,
                 ..Default::default()

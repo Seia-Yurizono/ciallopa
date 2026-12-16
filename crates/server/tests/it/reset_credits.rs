@@ -147,21 +147,6 @@ async fn up_ws_response(ws: WebSocketUpgrade) -> Response {
 }
 
 async fn up_response(Json(body): Json<Value>) -> Response {
-    if body.pointer("/tools/0/type").and_then(Value::as_str) == Some("image_generation") {
-        let q = json!({"type":"codex.rate_limits","rate_limits":{
-            "primary":{"used_percent":20,"window_minutes":10080,"reset_after_seconds":604800}
-        }});
-        let done = json!({"type":"response.completed","response":{
-            "model": "gpt-6.2-sol",
-            "tool_usage": {"image_gen": {"input_tokens":60000,"output_tokens":0}},
-            "output": [{"type":"image_generation_call","result":"YQ=="}]
-        }});
-        return (
-            [("content-type", "text/event-stream")],
-            format!("data: {q}\n\ndata: {done}\n\n"),
-        )
-            .into_response();
-    }
     let model = body["model"].as_str().unwrap();
     if model == "split-quota" {
         let q = json!({"type":"codex.rate_limits","plan_type":"pro","rate_limits":{
@@ -241,6 +226,27 @@ async fn env_with_router(
             post(up_consume),
         )
         .route("/backend-api/wham/usage", get(up_usage))
+        .route(
+            "/backend-api/codex/images/generations",
+            post(|| async {
+                (
+                    [
+                        ("x-codex-primary-used-percent", "20".to_owned()),
+                        ("x-codex-primary-window-minutes", "10080".to_owned()),
+                        (
+                            "x-codex-primary-reset-at",
+                            (ciallopa_usage::now_ms() / 1000 + 604800).to_string(),
+                        ),
+                    ],
+                    Json(json!({
+                        "model":"gpt-image-2","data":[{"b64_json":"YQ=="}],
+                        "usage":{"input_tokens":4000,"output_tokens":1000,
+                            "input_tokens_details":{"image_tokens":2000,"cached_tokens":2000,
+                                "cached_tokens_details":{"image_tokens":1000}}}
+                    })),
+                )
+            }),
+        )
         .route(
             "/backend-api/codex/responses",
             post(up_response).get(up_ws_response),
@@ -1512,6 +1518,7 @@ async fn short_window_only_refresh_preserves_exhaustion_across_restart() {
         "api_key_spend_limit_exceeded"
     );
 
+    reopened.shutdown();
     reopened
         .kv_set("cycle_share_state_v2", "corrupt json")
         .unwrap();
@@ -1523,7 +1530,6 @@ async fn short_window_only_refresh_preserves_exhaustion_across_restart() {
     .await;
     assert!(empty.cycle_share_snapshot(&id).is_none());
     assert!(!empty.key_share_exhausted(&limited_route(), &id));
-    reopened.shutdown();
 }
 
 #[tokio::test]
@@ -1595,7 +1601,7 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
 }
 
 #[tokio::test]
-async fn restart_replays_wrapped_image_usage_and_quota_events() {
+async fn restart_preserves_native_image_modality_credits_and_quota() {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
     let e = env_with_router(false, false, true, Some(router.clone())).await;
     let reply = e
@@ -1606,21 +1612,25 @@ async fn restart_replays_wrapped_image_usage_and_quota_events() {
         .send()
         .await
         .unwrap();
-    assert_eq!(reply.status(), 200, "{}", reply.text().await.unwrap());
-    let _: Value = reply.json().await.unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["data"][0]["b64_json"],
+        "YQ=="
+    );
     let id = "a".to_string();
-    let before = router.cycle_share_snapshot(&id).unwrap();
-    assert_eq!(before.baseline_used_pct, 20.0);
-    assert_eq!(before.keys[0].label, "rin");
-    let store = e.st.usage.as_ref().unwrap();
-    store.flush_blocking().unwrap();
-    let r = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    ciallopa::hydrate_cycle_shares(&AppState {
-        router: r.clone(),
-        ..e.st.clone()
-    })
-    .await;
-    let restored = r.cycle_share_snapshot(&id).unwrap();
-    assert_eq!(restored.current_used_pct, 20.0);
-    assert_eq!(restored.keys, before.keys);
+    let live = router.cycle_share_snapshot(&id).unwrap();
+    assert_eq!(live.baseline_used_pct, 20.);
+    assert_eq!(live.keys[0].label, "rin");
+    // 1k each of fresh/cached text, fresh/cached image and image output.
+    assert_eq!(
+        router.cycle_share_baselines()["a"].key_credits["rin"],
+        1.15625
+    );
+    let restarted = restart_quota(&e).await;
+    assert_eq!(restarted.router.cycle_share_snapshot(&id).unwrap(), live);
+    assert_eq!(
+        restarted.router.cycle_share_baselines()["a"].key_credits["rin"],
+        1.15625
+    );
+    restarted.usage.unwrap().shutdown();
 }

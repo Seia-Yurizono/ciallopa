@@ -210,6 +210,24 @@ async fn doctor_reports_without_writing_or_leaking() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn doctor_distinguishes_migratable_current_and_future_usage_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _) = mock_upstream().await;
+    let config = fixture(dir.path(), &upstream, free_port());
+    for (version, expected) in [(24, "warn"), (25, "warn"), (26, "pass"), (27, "fail")] {
+        rusqlite::Connection::open(dir.path().join("usage.db"))
+            .unwrap()
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        let before = snapshot(dir.path());
+        let (_, out) = doctor(&config, &["--json"]).await;
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(status(&report, "db.open"), expected, "v{version}");
+        assert_eq!(snapshot(dir.path()), before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn doctor_reads_a_running_service_and_a_missing_config_fails() {
     let dir = tempfile::tempdir().unwrap();
     let (upstream, _) = mock_upstream().await;
