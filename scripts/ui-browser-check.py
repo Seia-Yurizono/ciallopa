@@ -14,7 +14,8 @@ detail, the 请求内容 failure class and an overview total that matches the li
 distribution refresh shows no stale chart, subscription and user maintenance, reset-card
 refresh and consume results, settings `@modified`, save, the leave guard (links and Back) and restart-only
 field names, runtime counters, no sideways scrolling at 390 px and 1280 px, two fuzzy-picked models
-whose link, reload and chip removals keep list / counts / distribution totals equal, no main-column
+whose link, reload and chip removals keep list / counts / distribution totals equal, 筛选 and search
+candidates limited to the active time range, no main-column
 shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
 switches rows and returns focus, an overview regrouping that keeps the scroll position, a 5h / 7d
 card that opens its subscription, and the read-only settings ⓘ that explains how to enable writing.
@@ -987,6 +988,79 @@ async def check_multi_model(run, fault=None):
     await run.assert_clean()
 
 
+async def check_scoped_candidates(run, fault=None):
+    """筛选 and request search offer only labels seen in the active time range: the demo's model seen
+    only 10 days ago is listed under 30 天, not under 24 小时, where a carried-over pick stays checked
+    (当前范围无记录) until it is unchecked."""
+    page = await run.open()
+    if fault == "unscoped-candidates":  # the page asks for every retained label
+        await page.route("**/usage/v1/scope-values?*",
+                         lambda r: r.continue_(url=re.sub(r"&(from|to)=\d+", "", r.request.url)))
+    retired = "gpt-5.4-retired"  # crates/server/examples/ui_demo.rs
+    now = int(time.time() * 1000)
+
+    def seen(days, path="/usage/v1/scope-values?all=1&from=%d"):
+        return [v["value"] for v in api(run.base, path % (now - days * 864e5))["model"]]
+
+    run.step("the demo's fixed data")
+    one = "/usage/v1/records?limit=1&exact_model=1&model=%s&from=%%d" % retired
+    run.check(api(run.base, one % (now - 30 * 864e5))["total"] == 1 and api(run.base, one % (now - 864e5))["total"] == 0,
+              f"{retired} should have one request 10 days ago")
+    trigger = page.get_by_role("button", name=re.compile(r"^筛选\s*\d*$"))  # 筛选 1 once a model is picked
+    panel = page.get_by_role("dialog", name="筛选", exact=True)
+
+    async def models():
+        async with page.expect_response(lambda r: urlsplit(r.url).path == "/usage/v1/scope-values"):
+            await trigger.click()
+        await panel.get_by_role("group", name="筛选维度").get_by_role("button").filter(has_text="模型").click()
+        rows = panel.locator("label.scope-option")
+        await rows.first.wait_for()
+        out = {}
+        for i in range(await rows.count()):
+            row = rows.nth(i)
+            out[await row.get_attribute("title")] = (await row.locator("input").is_checked(),
+                                                     (await row.locator(".num").text_content()).strip())
+        return out
+
+    await login(run, "/ui/requests?range=30d")
+    await record_rows(page)
+    run.step("30 days")
+    got = await models()
+    want = seen(30)
+    run.check(sorted(got) == sorted(want) and got.get(retired) == (False, "1 次"), f"30 天 lists {got}, the API {want}")
+    await panel.locator("label.scope-option").filter(has_text=retired).click()
+    await panel.get_by_role("button", name="应用", exact=True).click()
+    await page.wait_for_function("m => new URLSearchParams(location.search).get('model') === m", arg=retired)
+    run.step("24 hours")
+    await page.get_by_role("radiogroup", name="时间范围", exact=True).get_by_role("radio", name="24 小时", exact=True).click()
+    await page.wait_for_function("() => new URLSearchParams(location.search).get('range') === '24h'")
+    got = await models()
+    want = seen(1)
+    run.check(retired not in want, f"the API lists {retired} under 24h")
+    mark = got.get(retired)
+    run.check(not mark or mark[1] == "当前范围无记录", f"{retired} listed outside the window: {mark}")
+    run.check(mark == (True, "当前范围无记录"), f"the carried-over pick is not shown as such: {got}")
+    others = sorted(k for k in got if k != retired)
+    run.check(others == sorted(want), f"24 小时 lists {others}, the API {want}")
+    run.step("uncheck the carried-over pick")
+    await panel.locator("label.scope-option").filter(has_text=retired).click()
+    await panel.locator("label.scope-option").filter(has_text=retired).wait_for(state="detached")
+    await page.keyboard.press("Escape")
+    await panel.wait_for(state="hidden")
+    run.step("request search")
+    box = page.get_by_role("combobox", name="搜索请求", exact=True)
+    hint = page.get_by_role("listbox", name="搜索建议").get_by_role("option").filter(has=page.locator(".sugg-k", has_text="模型"))
+    await box.fill("gpt-5")
+    await hint.filter(has_text="gpt-5.5").first.wait_for()
+    run.check(await hint.filter(has_text=retired).count() == 0, f"search suggests {retired} under 24h (listed outside the window)")
+    await box.fill("")
+    await page.get_by_role("radiogroup", name="时间范围", exact=True).get_by_role("radio", name="30 天", exact=True).click()
+    await page.wait_for_function("() => new URLSearchParams(location.search).get('range') === '30d'")
+    await box.fill("gpt-5")
+    await hint.filter(has_text=retired).first.wait_for()
+    await run.assert_clean()
+
+
 async def check_no_shift(run, fault=None):
     """With classic scrollbars, opening an ⓘ, the top-bar filter, a request drawer or a subscription
     drawer never moves or resizes the main column."""
@@ -1121,6 +1195,7 @@ CHECKS = {
     "settings": (check_settings, []),
     "widths": (check_widths, ["too-wide", "tabs-overflow"]),
     "multi-model": (check_multi_model, []),
+    "scoped-candidates": (check_scoped_candidates, ["unscoped-candidates"]),
     "no-shift": (check_no_shift, ["gutter-dropped"]),
     "desktop-drawer": (check_desktop_drawer, []),
     "group-scroll": (check_group_scroll, []),
@@ -1132,6 +1207,7 @@ FAULT_FAILURES = {
     "uncaught": "uncaught page errors:",
     "exact-dropped": "rows other than dev:",
     "range-dropped": "range=24h did not survive",
+    "unscoped-candidates": "listed outside the window",
     "focus-lost": "close with Escape: focus went to",
     "too-wide": "px wide in a 390 px viewport",
     "tabs-overflow": "request tabs scroll",

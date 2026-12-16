@@ -651,6 +651,8 @@ async fn summary(
 #[derive(Deserialize)]
 struct ScopeQ {
     all: Option<String>,
+    from: Option<i64>,
+    to: Option<i64>,
 }
 
 async fn scope_values(
@@ -659,6 +661,12 @@ async fn scope_values(
     Query(q): Query<ScopeQ>,
 ) -> Response {
     let all = q.all.as_deref() == Some("1");
+    if q.from.zip(q.to).is_some_and(|(from, to)| from > to) {
+        return err(StatusCode::BAD_REQUEST, "from > to");
+    }
+    // A full list for a time window holds only labels seen inside it, never idle
+    // configured items. Recent suggestions ignore the window.
+    let windowed = all && (q.from.is_some() || q.to.is_some());
     let (mut keys, instance) = match &st.config {
         Some(c) => (
             c.keys().iter().map(|k| k.label.clone()).collect::<Vec<_>>(),
@@ -672,7 +680,7 @@ async fn scope_values(
             .take(if all { usize::MAX } else { SCOPE_MAX })
             .map(|v| serde_json::json!(v))
             .collect();
-        if configured.is_empty() {
+        if configured.is_empty() || windowed {
             return out;
         }
         let seen: std::collections::HashSet<_> = used.iter().map(|v| v.value.as_str()).collect();
@@ -692,7 +700,7 @@ async fn scope_values(
         }
         let [mut accounts, models, labels, instances] = match &st.rec {
             None => Default::default(),
-            Some(rec) => match rec.all_scope_values(caller).await {
+            Some(rec) => match rec.scope_values_in_range(q.from, q.to, caller).await {
                 Ok(v) => v,
                 Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             },

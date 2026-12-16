@@ -488,12 +488,16 @@ impl Recorder {
         self.read(move |c| records::scope_values(c, max_rows)).await
     }
 
-    /// Retained accounts, models, key labels and instances, optionally for one exact key.
-    pub async fn all_scope_values(
+    /// Accounts, models, key labels and instances of the rows in the inclusive
+    /// `[from_ms, to_ms]` window, optionally for one exact key. `None` leaves that end open
+    /// (all retained rows).
+    pub async fn scope_values_in_range(
         &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
         key: Option<String>,
     ) -> Result<[Vec<ScopeValue>; 4], UsageError> {
-        self.read(move |c| records::all_scope_values(c, key.as_deref()))
+        self.read(move |c| records::scope_values_in_range(c, from_ms, to_ms, key.as_deref()))
             .await
     }
 

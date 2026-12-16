@@ -506,6 +506,15 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
   field. Computed from the newest 200 000 rows (within retention) and cached 60 s; configured key
   labels and this `instance_id` without traffic are appended with `"configured":true`. Feeds the
   筛选范围 suggestions; free text is still accepted.
+- `GET /usage/v1/scope-values?all=1[&from=<ms>][&to=<ms>]` → `{"account":[…],"model":[…],"key":[…],"instance":[…],"rows_scanned_max":null,"cache_secs":0}`
+  lists every distinct label, uncached and unbounded, in the same order with labels untrimmed.
+  Non-admin callers see only their own key's rows and configured accounts as masked IDs.
+  Without `from`/`to` it covers all retained rows and appends idle configured accounts, keys and
+  this `instance_id` with `"configured":true`. With either bound it lists only labels of rows in
+  the inclusive `[from, to]` window and appends nothing; a missing bound leaves that end open, and
+  `from > to` returns HTTP 400. Complete hours read the hourly rollup and partial hours the exact
+  row ids, so counts include prewarm, failed and cancelled rows at any bound. The 筛选 panel and
+  the request search ask for the active time range (rolling ranges omit `to`).
 - `GET /usage/v1/records?limit=100&before=<ms>&since=<ms>&errors=1&<filters>`
   → `{"records":[…],"total":…, "next_before_id":…}` newest first (limit ≤ 1000).
   Use `before_id=<16-hex-id>` for exclusive ID pagination; it takes precedence over legacy offset.

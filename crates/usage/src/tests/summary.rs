@@ -1001,7 +1001,8 @@ async fn rollup_matches_raw_through_reload_late_insert_partial_purge_and_duplica
     purge_db(r.path(), base + hour + 2, 17).unwrap();
     assert_eq!(r.summary(q.clone()).await.unwrap().total.usage_samples, 60);
     assert_eq!(r.scope_values(200).await.unwrap()[0][0].count, 79);
-    let [accounts, models, keys, instances] = r.all_scope_values(None).await.unwrap();
+    let [accounts, models, keys, instances] =
+        r.scope_values_in_range(None, None, None).await.unwrap();
     assert_eq!(accounts[0].count, 79);
     assert_eq!(
         [models, keys, instances],

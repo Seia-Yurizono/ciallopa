@@ -323,7 +323,7 @@ function FilterPanel({s, accounts, refreshTick, anchor, close}) {
   const [draft, setDraft] = useState(s);
   const [dim, select] = useState("account");
   const [query, search] = useState("");
-  const {options, loading, error, reload} = useScopeOptions(accounts, refreshTick);
+  const {options, loading, error, reload} = useScopeOptions(s, accounts, refreshTick, draft);
   const matches = useMemo(() => Object.fromEntries(Scope.ENTITY.map(k => {
     const rows = options[k];
     if (!query.trim()) return [k, rows];
@@ -372,12 +372,12 @@ function FilterPanel({s, accounts, refreshTick, anchor, close}) {
     </div>
     <div class="scope-options" key=${dim + query} role="group" aria-label=${Scope.ENTITY_LABEL[dim]}>
       ${error ? html`<${Failed} error=${error} onRetry=${reload} />` : loading ? html`<${Skeleton} />` :
-        !matches[dim].length ? html`<${Empty} title="无匹配项" />` :
+        !matches[dim].length ? html`<${Empty} title=${query.trim() ? "无匹配项" : "当前时间范围无记录"} />` :
         matches[dim].map(row => html`<label class="scope-option" key=${row.value} title=${row.value}>
           <input type="checkbox" checked=${picked.has(row.value)} onChange=${() => toggle(row.value)} />
           <span class="grow"><b class="trunc">${row.primary}</b>
             ${row.secondary && html`<span class="trunc small muted">${row.secondary}</span>`}</span>
-          <span class="muted num small">${row.configured ? "已配置" : Fmt.n(row.count) + " 次"}</span>
+          <span class="muted num small">${row.missing ? "当前范围无记录" : row.configured ? "已配置" : Fmt.n(row.count) + " 次"}</span>
         </label>`)}
     </div>
   </${Layer}>`;

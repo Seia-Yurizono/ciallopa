@@ -15,6 +15,7 @@ pub const DEMO_KEY: &str = "sk-demo-0123456789abcdef";
 const EVIL: &str = "<img src=x onerror=\"window.__xss=1\">";
 const MIN: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
+const RETIRED: &str = "gpt-5.4-retired";
 const DAY: i64 = 86_400_000;
 
 #[tokio::main]
@@ -295,6 +296,15 @@ fn traffic(rec: &Recorder, rec2: &Recorder, now: i64) {
         }
         rr.record(r);
     }
+    // Seen only 10 days ago: time-scoped 筛选 candidates omit it under 24h and list it under 30d.
+    // `next_at` never goes back in time; a high sequence never collides with traffic ids.
+    let id = ((now - 10 * DAY) << ciallopa_usage::SEQ_BITS) | 0xB_0000;
+    let mut r = Record::new(id, Transport::Sse, "responses");
+    r.account = Some("alice".into());
+    r.model = Some(RETIRED.into());
+    r.key = Some("laptop".into());
+    r.status = 200;
+    rec.record(r);
 }
 
 /// Quota snapshots of accounts the other instance saw hours ago (dave, erin) and frank's free plan.

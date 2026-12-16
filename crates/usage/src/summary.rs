@@ -382,7 +382,7 @@ impl Acc {
 }
 
 // Intervals are inclusive. A partial hour must never be counted twice.
-fn ranges(from: i64, to: i64, aggregate: bool) -> Vec<(bool, i64, i64)> {
+pub(crate) fn ranges(from: i64, to: i64, aggregate: bool) -> Vec<(bool, i64, i64)> {
     let mut ranges = Vec::new();
     let to = to.min(i64::MAX >> SEQ_BITS);
     if from > to {
@@ -404,7 +404,7 @@ fn ranges(from: i64, to: i64, aggregate: bool) -> Vec<(bool, i64, i64)> {
     }
     ranges
 }
-fn bounds(agg: bool, lo: i64, hi: i64) -> [i64; 2] {
+pub(crate) fn bounds(agg: bool, lo: i64, hi: i64) -> [i64; 2] {
     if agg {
         [lo, hi]
     } else {

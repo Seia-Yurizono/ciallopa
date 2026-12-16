@@ -703,10 +703,164 @@ fn full_scope_includes_values_older_than_two_hundred_thousand_rows() {
     batch.flush(&db).unwrap();
     let recent = crate::records::scope_values(&db, 200_000).unwrap();
     assert_eq!(recent[0].len(), 1);
-    for field in crate::records::all_scope_values(&db, None).unwrap() {
+    for field in crate::records::scope_values_in_range(&db, None, None, None).unwrap() {
         assert_eq!(field.len(), 2);
         assert_eq!(field[0].count, 200_000);
         assert_eq!(field[1].value, "retired");
         assert_eq!(field[1].last_ms, HOUR + 123);
     }
+}
+
+#[tokio::test]
+async fn scope_values_in_range_match_raw_rows_at_any_bounds() {
+    use crate::rollup::HOUR;
+    let d = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(
+        &UsageConfig {
+            retention_days: 0,
+            ..cfg(d.path())
+        },
+        "inst",
+    )
+    .unwrap();
+    let base = HOUR * 900;
+    // Prewarm, failed and cancelled rows count like any other request row.
+    let rows = [
+        (
+            base - HOUR + 5,
+            "old",
+            "m-old",
+            "k1",
+            "responses",
+            200,
+            None,
+        ),
+        (base + 10, "a", "m-a", "k1", PREWARM_ENDPOINT, 200, None),
+        (base + HOUR / 2, "a", "m-a", "k2", "responses", 500, None),
+        (
+            base + HOUR + 7,
+            "b",
+            "m-b",
+            "k1",
+            "responses",
+            499,
+            Some("client_closed"),
+        ),
+        (
+            base + HOUR * 2 - 1,
+            "b",
+            "m-b",
+            "k2",
+            "responses",
+            200,
+            None,
+        ),
+        (base + HOUR * 2, "c", "m-c", "k1", "responses", 200, None),
+        (
+            base + HOUR * 3 + 9,
+            "late",
+            "m-late",
+            "k2",
+            "responses",
+            200,
+            None,
+        ),
+    ];
+    for (i, (ms, acct, model, key, ep, status, error)) in rows.iter().enumerate() {
+        let mut x = Record::new((ms << SEQ_BITS) + i as i64, Transport::Sse, ep);
+        x.account = Some((*acct).into());
+        x.model = Some((*model).into());
+        x.key = Some((*key).into());
+        x.status = *status;
+        x.error = error.map(Into::into);
+        r.record_blocking(x);
+    }
+    r.flush_blocking().unwrap();
+    let values = |v: &[crate::ScopeValue]| v.iter().map(|x| x.value.clone()).collect::<Vec<_>>();
+    let expect = |from: i64, to: i64, key: Option<&str>| {
+        let mut want: [std::collections::HashMap<&str, (u64, i64)>; 2] = Default::default();
+        for (ms, acct, model, k, ..) in rows {
+            if ms >= from && ms <= to && key.is_none_or(|key| key == k) {
+                for (m, v) in want.iter_mut().zip([acct, model]) {
+                    let e = m.entry(v).or_default();
+                    e.0 += 1;
+                    e.1 = e.1.max(ms);
+                }
+            }
+        }
+        want
+    };
+    let windows = [
+        // Partial head hour, a full interior hour and a partial tail hour.
+        (base + 5, base + HOUR * 2 + 1),
+        // Exactly one full hour: rollup only.
+        (base + HOUR, base + HOUR * 2 - 1),
+        // Sub-hour span inside one hour, inclusive at both ends.
+        (base + HOUR / 2, base + HOUR + 7),
+        (base + HOUR + 8, base + HOUR * 2 - 2),
+        // Several complete hours plus a partial tail.
+        (base - HOUR, base + HOUR * 3 + 9),
+        (base + HOUR * 4, base + HOUR * 5),
+    ];
+    for (from, to) in windows {
+        for key in [None, Some("k1"), Some("k2")] {
+            let got = r
+                .scope_values_in_range(Some(from), Some(to), key.map(Into::into))
+                .await
+                .unwrap();
+            let want = expect(from, to, key);
+            for (g, w) in [&got[0], &got[1]].into_iter().zip(&want) {
+                assert_eq!(g.len(), w.len(), "{from}..{to} {key:?}: {g:?}");
+                for v in g {
+                    assert_eq!(w[v.value.as_str()], (v.count, v.last_ms), "{v:?}");
+                }
+            }
+            let keys = values(&got[2]);
+            assert!(
+                keys.iter().all(|k| key.is_none_or(|key| key == k)),
+                "{keys:?}"
+            );
+            let any = want[0].values().map(|v| v.0).sum::<u64>();
+            assert_eq!(
+                values(&got[3]),
+                if any > 0 {
+                    vec!["inst".to_owned()]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+    // Interior hour by the rollup: the cancelled row and the row 1 ms before the hour end.
+    let full = r
+        .scope_values_in_range(Some(base + HOUR), Some(base + HOUR * 2 - 1), None)
+        .await
+        .unwrap();
+    assert_eq!(values(&full[1]), ["m-b"]);
+    assert_eq!(full[1][0].count, 2);
+    // Open ends cover all retained rows; reversed bounds are empty.
+    let all = r.scope_values_in_range(None, None, None).await.unwrap();
+    assert_eq!(all[1].len(), 5);
+    assert_eq!(
+        values(
+            &r.scope_values_in_range(Some(base + HOUR * 3), None, None)
+                .await
+                .unwrap()[1]
+        ),
+        ["m-late"]
+    );
+    assert_eq!(
+        values(
+            &r.scope_values_in_range(None, Some(base - 1), None)
+                .await
+                .unwrap()[1]
+        ),
+        ["m-old"]
+    );
+    let none = r
+        .scope_values_in_range(Some(base + 1), Some(base), None)
+        .await
+        .unwrap();
+    assert!(none.iter().all(Vec::is_empty));
+    r.shutdown();
 }

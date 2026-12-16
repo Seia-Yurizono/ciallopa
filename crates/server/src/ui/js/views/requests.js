@@ -61,21 +61,28 @@ function score(value, text) {
   return j === t.length ? 100 : 0;
 }
 
-function useCandidates(open, accounts) {
+// Labels seen in the active time window, loaded on open and again for another window or a refresh.
+function useCandidates(open, s, accounts) {
   const [src, set] = useState(null);
+  const refresh = useObservable(Refresh);
+  const win = [s.range, s.from, s.to].join(":");
   useEffect(() => {
-    if (!open || src) return;
+    if (!open) return;
     let live = true;
-    loadScopeValues(0).then(v => live && set(v), e => live && fail(e, "读取候选项"));
+    loadScopeValues(s).then(v => live && set({win, v}), e => live && fail(e, "读取候选项"));
     return () => { live = false; };
-  }, [open]);
+  }, [open, win, refresh.n]);
   return useMemo(() => {
-    const out = accounts.map(a => ({field: "account", value: a.id, alt: a.email}));
-    for (const field of ["model", "key", "instance"]) {
-      for (const v of src?.[field] || []) out.push({field, value: v.value, count: v.count || 0});
+    const data = src?.win === win ? src.v : null;
+    const email = new Map(accounts.map(a => [a.id, a.email]));
+    const out = [];
+    for (const field of Scope.ENTITY) {
+      for (const v of data?.[field] || []) {
+        out.push({field, value: v.value, alt: field === "account" ? email.get(v.value) : undefined, count: v.count || 0});
+      }
     }
     return out;
-  }, [src, accounts]);
+  }, [src, win, accounts]);
 }
 
 function suggestions(text, cands) {
@@ -98,11 +105,11 @@ function suggestions(text, cands) {
   return top;
 }
 
-function SearchBox({onLocal, accounts}) {
+function SearchBox({s, onLocal, accounts}) {
   const [text, setText] = useState("");
   const [open, setOpen] = useState(false);
   const [act, setAct] = useState(0);
-  const cands = useCandidates(open, accounts);
+  const cands = useCandidates(open, s, accounts);
   const list = useMemo(() => suggestions(text, cands), [text, cands]);
   const choose = c => {
     if (!c) return;
@@ -238,7 +245,7 @@ function Requests({route, accounts}) {
         <${Tabs} label="问题分组" value=${problem} onChange=${v => dispatch({type: "problem", value: v})}
           options=${PROBLEMS.map(([v, l]) => ({value: v, label: l, count: c ? c[v] : null, tone: v === "error" && c?.error > 0 ? "danger" : null}))} />
         <div class="row rq-tools">
-          <${SearchBox} accounts=${accounts} onLocal=${setLocal} />
+          <${SearchBox} s=${s} accounts=${accounts} onLocal=${setLocal} />
           <${MultiFilter} s=${s} accounts=${accounts} />
           <${MoreFilters} q=${q} />
         </div>

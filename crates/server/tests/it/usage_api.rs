@@ -507,3 +507,78 @@ async fn full_scope_retains_history_and_limits_non_admin_visibility() {
     assert_eq!(scope_get(&app, "scope-values", ADMIN, 200).await, recent);
     rec.shutdown();
 }
+
+#[tokio::test]
+async fn windowed_full_scope_lists_only_values_seen_in_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, rec, start) = scope_app(dir.path());
+    let list = |v: &Value, field: &str| -> Vec<(String, u64)> {
+        v[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                assert!(x.get("configured").is_none(), "{x}");
+                (
+                    x["value"].as_str().unwrap().to_owned(),
+                    x["count"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let pairs = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+        v.iter().map(|(s, n)| (s.to_string(), *n)).collect()
+    };
+    let path = format!("scope-values?all=1&from={}&to={}", start + 1, start + 3);
+    let v = scope_get(&app, &path, ADMIN, 200).await;
+    assert_eq!(list(&v, "model"), pairs(&[("m1", 3)]));
+    assert_eq!(list(&v, "account"), pairs(&[("sub-a", 2), ("sub-b", 1)]));
+    assert_eq!(list(&v, "key"), pairs(&[("dev", 2), ("dev-test", 1)]));
+    assert_eq!(list(&v, "instance"), pairs(&[("box", 3)]));
+    assert_eq!(v["model"][0]["last_ms"], start + 3);
+    assert!(v["rows_scanned_max"].is_null());
+    assert_eq!(v["cache_secs"], 0);
+    // An open upper bound follows rolling ranges; an open lower bound reaches back.
+    let v = scope_get(
+        &app,
+        &format!("scope-values?all=1&from={}", start + 1),
+        ADMIN,
+        200,
+    )
+    .await;
+    assert_eq!(list(&v, "model"), pairs(&[("m1", 3), ("m2", 1)]));
+    let v = scope_get(
+        &app,
+        &format!("scope-values?all=1&to={}", start - 1),
+        ADMIN,
+        200,
+    )
+    .await;
+    assert_eq!(list(&v, "account"), pairs(&[("removed", 2), ("sub-a", 1)]));
+    assert_eq!(list(&v, "model"), pairs(&[("m1", 2), (" old ", 1)]));
+    assert_eq!(list(&v, "key"), pairs(&[("dev", 2), ("former", 1)]));
+    assert_eq!(list(&v, "instance"), pairs(&[(SPECIAL, 3)]));
+    let far = start + 10 * 3_600_000;
+    let v = scope_get(&app, &format!("scope-values?all=1&from={far}"), ADMIN, 200).await;
+    for field in ["account", "model", "key", "instance"] {
+        assert_eq!(list(&v, field), vec![], "{field}");
+    }
+    // Non-admin callers see their own key and masked configured accounts only.
+    let user = scope_get(
+        &app,
+        &format!("scope-values?all=1&from={}", start - 3),
+        DEV,
+        200,
+    )
+    .await;
+    assert_eq!(list(&user, "key"), pairs(&[("dev", 5)]));
+    let accounts = list(&user, "account");
+    assert_eq!(accounts.iter().map(|a| a.1).collect::<Vec<_>>(), [3, 1]);
+    assert!(accounts.iter().all(|a| a.0.starts_with("acct_")));
+    for hidden in ["sub-a", "sub-b", "removed", "dev-test", "former", "idle"] {
+        assert!(!user.to_string().contains(hidden), "{hidden}");
+    }
+    scope_get(&app, "scope-values?all=1&from=2&to=1", ADMIN, 400).await;
+    scope_get(&app, "scope-values?all=1&from=x", ADMIN, 400).await;
+    rec.shutdown();
+}

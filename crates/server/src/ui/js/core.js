@@ -471,27 +471,41 @@ function useFetch(loader, deps, opts) {
   return Object.assign({}, st, {reload: () => run(true), replace, depKey});
 }
 
-// Share in-flight reads across pickers. A rejected request is retryable immediately.
-function loadScopeValues(tick) {
-  if (!scopeCache || scopeCache.tick !== tick || Date.now() >= scopeCache.expires) {
-    const request = Api.get("/usage/v1/scope-values?all=1");
-    scopeCache = {tick, expires: Date.now() + 30000, request};
+// Candidates are labels seen in the active time window. Rolling ranges leave `to` open, like the
+// request list, so new requests are not clipped. Share in-flight reads across pickers for one
+// window; another window, a refresh or 30 s fetch again. A rejected request is retryable immediately.
+const scopeWindow = s => s.from !== null ? `fixed:${s.from}:${s.to}` : `range:${s.range}`;
+function loadScopeValues(s, tick = 0) {
+  const key = [scopeWindow(s), tick, Refresh.get().n].join("|");
+  if (!scopeCache || scopeCache.key !== key || Date.now() >= scopeCache.expires) {
+    const w = Scope.span(s);
+    const request = Api.get("/usage/v1/scope-values" + Api.qs({all: 1, from: w.from, to: w.fixed ? w.to : null}));
+    scopeCache = {key, expires: Date.now() + 30000, request};
     request.catch(() => { if (scopeCache?.request === request) scopeCache = null; });
   }
   return scopeCache.request;
 }
 
-function useScopeOptions(accounts = [], refreshTick = 0) {
-  const {data, loading, error, reload} = useFetch(() => loadScopeValues(refreshTick), [refreshTick]);
+// `selected`: draft values per dimension. Those absent from the window stay listed (count 0,
+// `missing`) so they can be unchecked; unselected values outside the window never show.
+function useScopeOptions(s, accounts = [], refreshTick = 0, selected = null) {
+  const {data, key, depKey, loading, error, reload} = useFetch(() => loadScopeValues(s, refreshTick),
+    [refreshTick, scopeWindow(s)]);
+  const current = key === depKey ? data : null;
   const options = useMemo(() => {
     const byId = new Map(accounts.map(a => [a.id, a]));
-    return Object.fromEntries(Scope.ENTITY.map(k => [k, (data?.[k] || []).map(item => {
-      const a = k === "account" && byId.get(item.value);
-      const secondary = a ? [a.email && a.id, a.plan, STATUS[a.status]?.[0] || a.status].filter(Boolean).join(" · ") : "";
-      return {...item, primary: a?.email || item.value, secondary};
-    })]));
-  }, [accounts, data]);
-  return {options, loading, error, reload};
+    return Object.fromEntries(Scope.ENTITY.map(k => {
+      const rows = current?.[k] || [];
+      const seen = new Set(rows.map(r => r.value));
+      const missing = current ? (selected?.[k] || []).filter(v => !seen.has(v)).map(value => ({value, count: 0, missing: true})) : [];
+      return [k, rows.concat(missing).map(item => {
+        const a = k === "account" && byId.get(item.value);
+        const secondary = a ? [a.email && a.id, a.plan, STATUS[a.status]?.[0] || a.status].filter(Boolean).join(" · ") : "";
+        return {...item, primary: a?.email || item.value, secondary};
+      })];
+    }));
+  }, [accounts, current, selected]);
+  return {options, loading: loading || !current && !error, error, reload};
 }
 
 // Numeric score, descending. Equal scores retain the server's frequency order.
