@@ -18,7 +18,9 @@ whose link, reload and chip removals keep list / counts / distribution totals eq
 candidates limited to the active time range, no main-column
 shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
 switches rows and returns focus, an overview regrouping that keeps the scroll position, a 5h / 7d
-card that opens its subscription, and the read-only settings ⓘ that explains how to enable writing.
+card that opens its subscription, the read-only settings ⓘ that explains how to enable writing, and
+native image rows (built-in image prices, partly unpriced model groups, the image token split and
+its unknown state in request details).
 
 `--self-test` also runs a check against a fault injected at a boundary the page does not control (an
 HTTP reply, a DOM API, a style) and requires that run to fail with the expected message, so a check
@@ -522,6 +524,77 @@ async def check_detail(run, fault=None):
 
 FOCUS_LOST = """document.addEventListener('keydown', e => { if (e.key === 'Escape')
   setTimeout(() => document.activeElement && document.activeElement.blur(), 0); }, true);"""
+
+
+async def check_images(run, fault=None):
+    """Native image rows: built-in image prices are not unpriced, partly unpriced groups say how many,
+    the detail splits image tokens (with unknown splits marked), hides 输出速度 and explains an empty cost."""
+    page = await run.open()
+    run.step("image error labels")
+    labels = {e["code"]: e["zh_label"] for e in api(run.base, "/admin/v1/meta")["errors"]}
+    for code in ["content_policy_violation", "misalignment_policy_violation", "moderation_blocked",
+                 "image_generation_user_error", "image_output_missing"]:
+        run.check(labels.get(code, "").strip(), f"{code} has no Chinese label")
+    await login(run, "/ui?range=24h")
+    run.step("overview groups by model")
+    groups = page.get_by_role("table", name="分组明细", exact=True)
+    image = groups.locator('tbody tr[data-key="gpt-image-2"]')
+    tag = image.locator(".tag")
+    await tag.wait_for()
+    run.check((await tag.text_content()).strip() == "1 条未定价", f"gpt-image-2 is tagged {await tag.text_content()!r}")
+    run.check(await tag.get_attribute("title") == "1 条请求无法计价", f"tag title {await tag.get_attribute('title')!r}")
+    luna = (await groups.locator('tbody tr[data-key="gpt-6-luna"] .tag').text_content()).strip()
+    run.check(luna == "模型未定价", f"gpt-6-luna is tagged {luna!r}")
+    run.step("参考费用 help")
+    cost = page.locator(".kpi").filter(has=page.get_by_text("参考费用", exact=True))
+    await cost.locator(".info-tip").click()
+    tip = page.get_by_role("dialog", name="参考费用", exact=True)
+    await tip.wait_for()
+    help_text = await tip.text_content()
+    run.check("gpt-image-2" in help_text and "无法拆分图片 Token" in help_text, f"参考费用 help reads {help_text!r}")
+    await page.keyboard.press("Escape")
+    rows = api(run.base, "/usage/v1/records?from=0&limit=10&exact_model=1&model=gpt-image-2")["records"]
+    known = next(r for r in rows if (r.get("image_usage") or {}).get("state") == 1)
+    unknown = next(r for r in rows if (r.get("image_usage") or {}).get("state") == 2)
+    missing = next(r for r in rows if r["error"] == "image_output_missing")
+    run.check(known["price_status"] == "ok" and unknown["price_status"] == "unknown_price", "demo image rows are priced wrongly")
+
+    async def detail(rid):
+        await page.goto(run.base + f"/ui/requests?range=24h&exact_model=1&model=gpt-image-2&id={rid}")
+        dialog = page.get_by_role("dialog", name="请求 " + rid, exact=True)
+        await dialog.get_by_text("请求详情", exact=True).wait_for()
+        return dialog
+
+    def kv(dialog, label):
+        return dialog.locator(".kv-row").filter(has=page.locator("dt", has_text=re.compile("^" + label + "$")))
+
+    run.step("known image split")
+    dialog = await detail(known["request_id"])
+    split = (await kv(dialog, "图片 Token").locator("dd").text_content()).strip()
+    run.check(split == "入 1,000（缓存 200）→ 出 4,160", f"图片 Token reads {split!r}")
+    run.check(await kv(dialog, "输出速度").count() == 0, "an image request shows 输出速度")
+    shown = (await dialog.locator(".timings > div").filter(has_text="参考费用").locator("b").text_content()).strip()
+    run.check(shown == "$0.13", f"the priced image request costs {shown!r}")
+    run.step("unknown image split")
+    dialog = await detail(unknown["request_id"])
+    split = (await kv(dialog, "图片 Token").locator("dd").text_content()).strip()
+    run.check(split == "入 1,000（缓存 —）→ 出 4,160 拆分未知", f"图片 Token reads {split!r}")
+    dash = dialog.locator(".timings > div").filter(has_text="参考费用").locator("b span")
+    run.check((await dash.text_content()).strip() == "—" and await dash.get_attribute("title") == "无价格或无法拆分图片 Token",
+              "an unpriced image request has no cost tooltip")
+    run.step("missing image output")
+    dialog = await detail(missing["request_id"])
+    await dialog.get_by_text("未返回图片").first.wait_for()
+    run.check(await kv(dialog, "图片 Token").count() == 0, "a request without image usage shows 图片 Token")
+    run.step("settings prices")
+    await page.goto(run.base + "/ui/settings#prices")
+    card = page.get_by_role("region", name="本地价格表", exact=True)
+    builtin = (await kv(card, "内置图片价").locator("dd").text_content()).strip()
+    run.check(builtin.startswith("gpt-image-2、") and "$8 / $2 / $30" in builtin and "$5 / $1.25" in builtin and "已启用" in builtin,
+              f"内置图片价 reads {builtin!r}")
+    unpriced = await kv(card, "未定价模型").locator("dd").text_content()
+    run.check("gpt-6-luna" in unpriced and "gpt-image-2" not in unpriced, f"未定价模型 reads {unpriced!r}")
+    await run.assert_clean()
 
 
 async def check_failed_distribution(run, fault=None):
@@ -1211,6 +1284,7 @@ CHECKS = {
     "range-survives": (check_range_survives, ["range-dropped"]),
     "request-search": (check_request_search, []),
     "detail": (check_detail, ["focus-lost"]),
+    "images": (check_images, []),
     "failed-distribution": (check_failed_distribution, []),
     "accounts": (check_accounts, []),
     "maintenance": (check_maintenance, []),

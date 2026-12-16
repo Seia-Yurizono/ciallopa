@@ -351,3 +351,63 @@ async fn text_output_only_excludes_its_own_request_from_image_usd() {
     assert_eq!(usage["acct"].cost_usd, Some(92.5));
     r.shutdown();
 }
+
+#[tokio::test]
+async fn record_rows_expose_the_normalized_image_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    r.set_prices(prices());
+    let base = now_ms() - 1000;
+    let mut partial = request(base + 2, UnknownModality);
+    partial.image_usage = Some(ImageUsage {
+        state: UnknownModality,
+        tokens: ImageTokens {
+            img_cached: None,
+            ..IMAGE.tokens
+        },
+    });
+    let mut text = request(base + 4, Known);
+    text.image_usage = None;
+    for row in [
+        request(base, Known),
+        partial,
+        request(base + 3, Conflict),
+        text,
+    ] {
+        assert!(r.record(row));
+    }
+    r.flush_blocking().unwrap();
+    let row = |ms: i64| {
+        let r = &r;
+        async move { r.record_by_id(ms << SEQ_BITS).await.unwrap().unwrap() }
+    };
+    let known = row(base).await;
+    assert_eq!(
+        known.image_usage,
+        Some(crate::RecordImageUsage {
+            input: Some(2_000_000),
+            cached: Some(1_000_000),
+            output: Some(1_000_000),
+            state: 1,
+        })
+    );
+    assert_eq!((known.cost_usd, known.price_status), (Some(46.25), "ok"));
+    let json = serde_json::to_value(&known).unwrap();
+    assert_eq!(json["image_usage"]["state"], 1);
+    let unknown = row(base + 2).await;
+    assert_eq!(
+        unknown.image_usage.map(|u| (u.cached, u.state)),
+        Some((None, 2))
+    );
+    assert_eq!(unknown.price_status, "unknown_price");
+    // Conflicting snapshots keep their stored counts but are never priced.
+    let conflict = row(base + 3).await;
+    assert_eq!(
+        conflict.image_usage.map(|u| (u.input, u.output, u.state)),
+        Some((Some(2_000_000), Some(1_000_000), 3))
+    );
+    assert_eq!(conflict.price_status, "unknown_price");
+    let text = serde_json::to_value(row(base + 4).await).unwrap();
+    assert!(text.get("image_usage").is_none(), "{text}");
+    r.shutdown();
+}

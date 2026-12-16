@@ -1477,3 +1477,65 @@ async fn local_prices_reload_and_reject_invalid_replacement() {
     assert_eq!(e.reload().await.status(), 422);
     assert_eq!(status().await["custom"][0]["in"], 2.0);
 }
+
+#[tokio::test]
+async fn unpriced_models_skip_builtin_image_prices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("prices.toml");
+    let e = setup(&format!("prices = '{}'\n", path.display()), true).await;
+    let _watcher = ciallopa::settings::spawn_watcher(e.settings.clone()).unwrap();
+    let rec =
+        ciallopa_usage::Recorder::open_as(&Config::load(&e.path).unwrap().usage, "other").unwrap();
+    for model in [
+        "gpt-image-2",
+        "gpt-image-2-2026-04-21",
+        "gpt-image-1",
+        "demo",
+        "luna",
+    ] {
+        let mut r =
+            ciallopa_usage::Record::new(rec.ids.next(), ciallopa_usage::Transport::Http, "images");
+        r.status = 200;
+        r.model = Some(model.into());
+        r.input_tokens = Some(10);
+        r.output_tokens = Some(10);
+        assert!(rec.record(r));
+    }
+    rec.flush_blocking().unwrap();
+    let status = || async {
+        e.req(reqwest::Method::GET, "/admin/v1/prices")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    // An empty table prices nothing, built-in image models included.
+    let empty = status().await;
+    assert_eq!(
+        empty["unpriced"],
+        json!([
+            "demo",
+            "gpt-image-1",
+            "gpt-image-2",
+            "gpt-image-2-2026-04-21",
+            "luna"
+        ])
+    );
+    assert_eq!(empty["builtin_image"]["active"], false);
+    std::fs::write(&path, "[[model]]\nmodel='demo'\nin=2.0\nout=4.0\n").unwrap();
+    wait_until(|| async { status().await["models"] == 1 }).await;
+    let j = status().await;
+    assert_eq!(j["unpriced"], json!(["gpt-image-1", "luna"]));
+    assert_eq!(j["builtin_image"]["active"], true);
+    assert_eq!(j["builtin_image"]["models"][0], "gpt-image-2");
+    assert_eq!(
+        j["builtin_image"]["image"],
+        json!({"in": 8.0, "cache": 2.0, "out": 30.0})
+    );
+    assert_eq!(
+        j["builtin_image"]["text"],
+        json!({"in": 5.0, "cache": 1.25})
+    );
+}

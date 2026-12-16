@@ -475,7 +475,8 @@ function DetailBody({d}) {
     </div>
     <div class="split timings">${[["TTFT", Fmt.ms(r.ttft_ms)], ["总耗时", Fmt.ms(r.duration_ms)],
       ["Token 输入 → 输出", Fmt.isNum(r.input_tokens) || Fmt.isNum(r.output_tokens) ?
-        Fmt.n(r.input_tokens) + " → " + Fmt.n(r.output_tokens) : Fmt.NONE], ["参考费用", Fmt.usd(r.cost_usd)]]
+        Fmt.n(r.input_tokens) + " → " + Fmt.n(r.output_tokens) : Fmt.NONE],
+      ["参考费用", r.price_status === "unknown_price" ? html`<span title=${UNPRICED}>${Fmt.usd(r.cost_usd)}</span>` : Fmt.usd(r.cost_usd)]]
       .map(([label, v]) => html`<div><div class="small muted">${label}</div><b class="num">${v}</b></div>`)}</div>
     <div class="stack-s small num">
       <span class=${cx("timeline", r.outcome === "failed" && "failed")} role="img" aria-label=${ttft ? "TTFT 占比 " + Fmt.pct(part, 0) : "无 TTFT 记录"}>
@@ -495,7 +496,9 @@ function DetailBody({d}) {
       ["重试 / 换订阅", [r.retries > 0 && "重试 " + r.retries + " 次", r.switches > 0 && "换订阅 " + r.switches + " 次"].filter(Boolean).join(" · ")],
       (r.cached_tokens > 0 || r.reasoning_tokens > 0) && ["缓存 / 推理", [r.cached_tokens > 0 && "缓存 " + Fmt.exact(r.cached_tokens),
         r.reasoning_tokens > 0 && "推理 " + Fmt.exact(r.reasoning_tokens)].filter(Boolean).join(" · ")],
-      ["输出速度", Fmt.isNum(r.tps) ? Fmt.tps(r.tps) : null],
+      r.image_usage && ["图片 Token", html`<${ImageTokens} u=${r.image_usage} />`],
+      // Image requests return one final result; a generation speed would mean nothing.
+      r.endpoint !== "images" && ["输出速度", Fmt.isNum(r.tps) ? Fmt.tps(r.tps) : null],
       ["会话", r.thread_id && html`<button type="button" class="link mono" onClick=${() => dispatch({type: "text", field: "thread",
         value: r.thread_id})}>${r.thread_id}</button>`],
       ["轮次", r.turn_id],
@@ -508,6 +511,15 @@ function DetailBody({d}) {
       ["客户端未收全", o.down_incomplete === null || o.down_incomplete === undefined ? null : o.down_incomplete ? "是" : "否"],
     ]} /></${Card}>`}
   </div>`;
+}
+
+const UNPRICED = "无价格或无法拆分图片 Token";
+// Image token split within the totals; 2 = split unknown, 3 = conflicting usage snapshots.
+const IMAGE_STATE = {2: "拆分未知", 3: "快照冲突"};
+function ImageTokens({u}) {
+  const n = v => (Fmt.isNum(v) ? Fmt.exact(v) : Fmt.NONE);
+  return html`<span class="num">入 ${n(u.input)}（缓存 ${n(u.cached)}）→ 出 ${n(u.output)}</span>${IMAGE_STATE[u.state] &&
+    html` <span class="muted small">${IMAGE_STATE[u.state]}</span>`}`;
 }
 
 // What the banner above does not say: source and code, the upstream's own message (not the English

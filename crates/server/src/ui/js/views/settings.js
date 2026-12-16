@@ -277,8 +277,17 @@ function Prices({prices}) {
       ["更新于", p.updated_ms ? Fmt.full(p.updated_ms) : null],
       ["未定价模型", p.unpriced && p.unpriced.length ? html`<span class="wrap-any">${p.unpriced.join("、")}</span>` : "无"],
       p.ignored && p.ignored.length ? ["已忽略", p.ignored.join("、")] : null,
+      p.builtin_image && ["内置图片价", html`<${BuiltinImage} b=${p.builtin_image} />`],
     ]} />` : html`<${Skeleton} />`}
   </${Card}>`;
+}
+
+// Read-only: native image models are priced without a table entry once the table has any model.
+function BuiltinImage({b}) {
+  const usd = v => "$" + v;
+  return html`<span class="stack-s"><span class="wrap-any">${b.models.join("、")}</span>
+    <span class="small muted">图片 入 / 缓存 / 出 ${[b.image.in, b.image.cache, b.image.out].map(usd).join(" / ")}，文本 入 / 缓存
+      ${usd(b.text.in)} / ${usd(b.text.cache)}，每百万 Token 估算；${b.active ? "已启用" : "价格表为空，未启用"}</span></span>`;
 }
 
 function Reload({disabled, onReloaded}) {

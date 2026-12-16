@@ -1,7 +1,8 @@
 //! Local demo for the /ui page: deterministic synthetic usage (two instances, XSS-looking names,
-//! users `dev` and `dev-test` for exact drill-down, every error source, `key_account_cap` and
-//! `image_output_too_large` rows), mock subscriptions with quota windows, reset cards, a cycle
-//! history and a cooling account, and live runtime counters. No provider traffic.
+//! users `dev` and `dev-test` for exact drill-down, every error source, `key_account_cap`,
+//! `image_output_missing` and native image rows with a token split), mock subscriptions with quota
+//! windows, reset cards, a cycle history and a cooling account, and live runtime counters. No
+//! provider traffic.
 //! `cargo run --example ui_demo -- 127.0.0.1:8399 [new-data-dir]`
 #![allow(clippy::unwrap_used)]
 use ciallopa_core::{Config, Router};
@@ -514,15 +515,17 @@ fn error_code_rows(rec: &Recorder, now: i64) {
             "",
         ),
         (
-            "image_output_too_large",
+            "image_output_missing",
             "stream",
             Transport::Http,
-            "image output exceeded the size limit",
+            "upstream finished without an image",
             "",
         ),
     ];
+    // Ids only grow, so these come first: the newest row stays an error with a detail.
+    image_rows(rec, now - (rows.len() as i64 + 1) * 1_000);
     for (k, (code, src, transport, msg, body)) in rows.into_iter().enumerate() {
-        let image = code == "image_output_too_large";
+        let image = code == "image_output_missing";
         let mut r = mk(
             rec,
             now - (k as i64 + 1) * 1_000,
@@ -542,6 +545,39 @@ fn error_code_rows(rec: &Recorder, now: i64) {
         r.error = Some(code.into());
         r.err_source = Some(src);
         r.detail = detail(msg, body);
+        rec.record(r);
+    }
+}
+
+/// Two native image generations by `dev-test`: one with a known token split (priced by the
+/// built-in image rates) and one whose split is unknown (unpriced).
+fn image_rows(rec: &Recorder, at: i64) {
+    use ciallopa_usage::{ImageModalityState, ImageTokens, ImageUsage};
+    for (k, state) in [
+        ImageModalityState::Known,
+        ImageModalityState::UnknownModality,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = mk(rec, at - k as i64 * 1_000, Transport::Http, "images");
+        r.model = Some("gpt-image-2".into());
+        r.resp_model = r.model.clone();
+        r.effort = None;
+        r.resp_effort = None;
+        r.key = Some("dev-test".into());
+        r.duration_ms = 38_000;
+        r.input_tokens = Some(1_500);
+        r.cached_tokens = Some(300);
+        r.output_tokens = Some(4_160);
+        r.image_usage = Some(ImageUsage {
+            state,
+            tokens: ImageTokens {
+                img_in: Some(1_000),
+                img_cached: (state == ImageModalityState::Known).then_some(200),
+                img_out: Some(4_160),
+            },
+        });
         rec.record(r);
     }
 }

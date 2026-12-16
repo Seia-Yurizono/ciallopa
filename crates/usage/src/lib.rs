@@ -30,7 +30,7 @@ pub use prices::{PriceTable, Tier};
 pub use problem::FAILURE_CLASSES;
 pub use problem::{Outcome, Problem, ProblemCounts};
 pub use quota::{AccountQuota, CreditState, Estimate, WindowQuota};
-pub use records::{RecordRow, ScopeValue};
+pub use records::{RecordImageUsage, RecordRow, ScopeValue};
 pub use schema::SCHEMA_VERSION;
 pub use summary::{AccountUsage, DayBucket, Dim, Summary, SummaryGroup, SummaryQuery};
 pub use write::{integrity_check, purge_db};

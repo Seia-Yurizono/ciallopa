@@ -221,22 +221,20 @@ impl PriceTable {
             price @ ResolvedPrice::Priced(e, _) if e.custom => return price,
             _ => {}
         }
-        let model = crate::strip_snapshot(model.trim());
-        if state == ImageModalityState::Known
-            && [
-                "gpt-image-2",
-                "gpt-image-2.5-flare",
-                "gpt-image-2.5-sunburst",
-                "gpt-image-2.6-flare",
-                "gpt-image-2.6-sunburst",
-            ]
-            .iter()
-            .any(|m| model.eq_ignore_ascii_case(m))
-        {
+        if state == ImageModalityState::Known && self.has_builtin_image_price(model) {
             ResolvedPrice::Image
         } else {
             ResolvedPrice::Unknown
         }
+    }
+    /// A built-in native image price applies to this model (snapshots included). Like every
+    /// price, it needs a non-empty table; requests still need a known image token split.
+    pub fn has_builtin_image_price(&self, model: &str) -> bool {
+        let model = crate::strip_snapshot(model.trim());
+        !self.is_empty()
+            && BUILTIN_IMAGE_MODELS
+                .iter()
+                .any(|m| model.eq_ignore_ascii_case(m))
     }
     fn resolve(&self, model: Option<&str>, tier: Tier) -> ResolvedPrice<'_> {
         let Some(model) = model else {
@@ -266,6 +264,20 @@ impl PriceTable {
         ResolvedPrice::Priced(e, mult)
     }
 }
+
+/// Built-in native image USD per 1M tokens: image input / cached input / output.
+pub const BUILTIN_IMAGE_USD: [f64; 3] = [8.0, 2.0, 30.0];
+/// Built-in text input / cached input USD per 1M tokens of native image requests
+/// (no published text output price).
+pub const BUILTIN_IMAGE_TEXT_USD: [f64; 2] = [5.0, 1.25];
+/// Models priced by the built-in native image rates.
+pub const BUILTIN_IMAGE_MODELS: &[&str] = &[
+    "gpt-image-2",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.6-flare",
+    "gpt-image-2.6-sunburst",
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum ResolvedPrice<'a> {
@@ -603,6 +615,17 @@ out = 1.0
         assert!(PriceTable::default()
             .cost(Some("m"), Tier::Standard, u)
             .is_none());
+    }
+
+    #[test]
+    fn builtin_image_price_needs_a_table() {
+        let t = PriceTable::parse(T).unwrap();
+        assert!(t.has_builtin_image_price("gpt-image-2"));
+        assert!(t.has_builtin_image_price(" GPT-Image-2-2026-04-21 "));
+        assert!(t.has_builtin_image_price("gpt-image-2.6-sunburst"));
+        assert!(!t.has_builtin_image_price("gpt-image-1"));
+        assert!(!t.has_builtin_image_price("m"));
+        assert!(!PriceTable::default().has_builtin_image_price("gpt-image-2"));
     }
 
     #[test]

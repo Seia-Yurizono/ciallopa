@@ -1,6 +1,7 @@
 //! Read-only status of the local price table loaded by the settings watcher.
 use crate::settings::Settings;
 use axum::{extract::State, Json};
+use ciallopa_usage::prices;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -29,8 +30,9 @@ pub(crate) async fn status(State(s): State<Arc<Settings>>) -> Json<Value> {
             let unpriced: Vec<String> = used
                 .into_iter()
                 .filter(|m| {
-                    t.cost(Some(m), ciallopa_usage::Tier::Standard, one)
-                        .is_none()
+                    !t.has_builtin_image_price(m)
+                        && t.cost(Some(m), ciallopa_usage::Tier::Standard, one)
+                            .is_none()
                 })
                 .collect();
             let custom: Vec<Value> = t
@@ -47,6 +49,7 @@ pub(crate) async fn status(State(s): State<Arc<Settings>>) -> Json<Value> {
         }
         None => (0, vec![], vec![], vec![]),
     };
+    let (image, text) = (prices::BUILTIN_IMAGE_USD, prices::BUILTIN_IMAGE_TEXT_USD);
     Json(json!({
         "usage_enabled": s.st.usage.is_some(),
         "path": path.display().to_string(),
@@ -55,5 +58,12 @@ pub(crate) async fn status(State(s): State<Arc<Settings>>) -> Json<Value> {
         "unpriced": unpriced,
         "ignored": ignored,
         "custom": custom,
+        // Read-only: native image models priced without a table entry (needs a non-empty table).
+        "builtin_image": {
+            "models": prices::BUILTIN_IMAGE_MODELS,
+            "image": {"in": image[0], "cache": image[1], "out": image[2]},
+            "text": {"in": text[0], "cache": text[1]},
+            "active": models > 0,
+        },
     }))
 }

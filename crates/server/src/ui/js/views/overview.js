@@ -101,7 +101,7 @@ function Summary({d, go}) {
     {label: "Token", read: tokens, fmt: Fmt.n, sub: "入 " + Fmt.n(t.input_tokens) + " · 出 " + Fmt.n(t.output_tokens),
       exact: Fmt.exact(tokens(t))},
     {label: "参考费用", read: x => x.cost_usd, fmt: Fmt.usd, sub: t.unknown_price ? Fmt.exact(t.unknown_price) + " 条未定价" : "",
-      help: "按本地价格表估算，未定价的请求不计入。"},
+      help: "按本地价格表估算，未定价的请求不计入。gpt-image-2 等原生图片模型使用内置图片价（需价格表非空），无法拆分图片 Token 的请求不计入。"},
   ];
   return html`<section class="card tint kpis" aria-label="请求汇总">${metrics.map(m => {
     const v = m.read(t), old = prev && m.read(prev);
@@ -262,10 +262,12 @@ function GroupTable({d, s, group, onPick}) {
   const rows = (d.summary.groups || []).slice().sort((a, b) => b.count - a.count);
   const all = d.summary.total;
   const name = r => r === all ? "合计" : r.group[group];
-  const unpriced = r => group === "model" && r !== all && r.unknown_price > 0;
+  // Some rows priced: only those requests are missing; none priced: the model itself has no price.
+  const unpriced = r => group === "model" && r !== all && r.unknown_price > 0 &&
+    (r.cost_usd > 0 ? Fmt.exact(r.unknown_price) + " 条未定价" : "模型未定价");
   const cols = [
     {key: "name", label: GROUPS.find(g => g[0] === group)[1], render: r => html`<div class="row grp-name"><span class="trunc strong">${name(r) || "（无）"}</span>
-      ${unpriced(r) && html`<${Tag} tone="warn" title=${Fmt.exact(r.unknown_price) + " 条请求没有本地价格"}>模型未定价</${Tag}>`}</div>`},
+      ${unpriced(r) && html`<${Tag} tone="warn" title=${Fmt.exact(r.unknown_price) + " 条请求无法计价"}>${unpriced(r)}</${Tag}>`}</div>`},
     {key: "count", label: "请求", num: true, render: r => Fmt.exact(r.count)},
     {key: "bar", label: "", cls: "share-bar", pri: 2, render: r => r !== all && html`<span class="mini" aria-hidden="true">
       <i style=${{width: Fmt.pct(r.count / all.count, 2)}} /></span>`},

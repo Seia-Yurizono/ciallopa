@@ -154,6 +154,9 @@ catalog! {
     TurnRateLimitExceeded, "turn_rate_limit_exceeded", "upstream", [is_rate_limit], "容量不足", "Capacity exceeded";
     InferenceHookDenied, "inference_hook_denied", "upstream", [], "推理钩子拒绝", "Inference hook denied";
     ContentPolicyViolation, "content_policy_violation", "upstream", [], "内容策略拒绝", "Content policy refusal";
+    MisalignmentPolicyViolation, "misalignment_policy_violation", "upstream", [], "安全策略拒绝", "Safety policy refusal", "上游安全策略拒绝该请求，不重试、不换订阅；请调整提示词";
+    ModerationBlocked, "moderation_blocked", "upstream", [], "内容审核拦截", "Blocked by moderation", "提示词或输入图片被上游内容审核拦截，不重试、不换订阅；请修改内容";
+    ImageGenerationUserError, "image_generation_user_error", "upstream", [], "图片请求无效", "Image generation request error", "上游判定图片请求或输入图片有误，不重试、不换订阅；请检查参数与输入图片";
     InvalidAccessProgram, "invalid_access_program", "upstream", [], "访问计划无效", "Invalid access program";
     UnsupportedAccessProgram, "unsupported_access_program", "upstream", [], "访问计划不受支持", "Unsupported access program";
     AccessProgramNotEnabled, "access_program_not_enabled", "upstream", [], "访问计划未启用", "Access program not enabled";
@@ -224,5 +227,8 @@ mod tests {
             "图片输出超出上限"
         );
         assert!(lookup("unknown_upstream_code").is_none());
+        for code in IMAGE_CLIENT_CODES {
+            assert!(lookup(code).is_some(), "{code} has no label");
+        }
     }
 }

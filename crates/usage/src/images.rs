@@ -1,7 +1,9 @@
 //! Native image token breakdown. Request totals stay on `Record`.
 
 use crate::credits::CreditSnapshot;
-use crate::prices::{PriceTable, ResolvedPrice, Tier, Usage};
+use crate::prices::{
+    PriceTable, ResolvedPrice, Tier, Usage, BUILTIN_IMAGE_TEXT_USD, BUILTIN_IMAGE_USD,
+};
 use ImageModalityState::{Conflict, Known, UnknownModality};
 
 /// Stored as `img_state` on requests and hourly rollups.
@@ -195,7 +197,10 @@ impl Bill {
             if self.image.tokens.img_out != Some(self.usage.output) {
                 return None;
             }
-            return self.image.split(self.usage, [5., 1.25, 0.], [8., 2., 30.]);
+            let [text_in, text_cached] = BUILTIN_IMAGE_TEXT_USD;
+            return self
+                .image
+                .split(self.usage, [text_in, text_cached, 0.], BUILTIN_IMAGE_USD);
         }
         price.cost_at(
             Usage {

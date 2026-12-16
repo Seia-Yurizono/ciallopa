@@ -1,6 +1,9 @@
 use crate::filter::{names_for, recent_where, RecentQuery};
 use crate::problem::row_failure_class;
-use crate::{images::Bill, prices::ResolvedPrice, ImageUsage, Transport, UsageError, SEQ_BITS};
+use crate::{
+    images::Bill, prices::ResolvedPrice, ImageModalityState, ImageUsage, Transport, UsageError,
+    SEQ_BITS,
+};
 use rusqlite::{params_from_iter, types::Value, Connection};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -74,6 +77,30 @@ pub struct RecordRow {
     /// `ok`, `ignored` (model on the price table's `ignore` list: cost 0), `unknown_price`
     /// (model/tier/date not in the price table) or `no_tokens`.
     pub price_status: &'static str,
+    /// Native image token split within the totals, normalized as for pricing; omitted
+    /// for requests without image usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_usage: Option<RecordImageUsage>,
+}
+
+/// Image tokens of one request; a count is null when the split is not known.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct RecordImageUsage {
+    pub input: Option<i64>,
+    pub cached: Option<i64>,
+    pub output: Option<i64>,
+    /// [`crate::ImageModalityState`]: 1 known, 2 split unknown, 3 conflicting snapshots.
+    pub state: i64,
+}
+impl RecordImageUsage {
+    fn from(image: ImageUsage) -> Option<Self> {
+        (image.state != ImageModalityState::None).then_some(Self {
+            input: image.tokens.img_in,
+            cached: image.tokens.img_cached,
+            output: image.tokens.img_out,
+            state: image.state as i64,
+        })
+    }
 }
 
 pub(crate) fn models_since(c: &Connection, since_ms: i64) -> Result<Vec<String>, UsageError> {
@@ -227,7 +254,8 @@ fn scope_lists<const N: usize>(
     }))
 }
 
-/// Row cost + status. Rows without any token counts (errors before output) are `no_tokens`.
+/// Row cost + status + normalized image split. Rows without any token counts (errors
+/// before output) are `no_tokens`.
 pub(crate) fn row_cost(
     prices: &crate::PriceTable,
     model: Option<&str>,
@@ -235,9 +263,9 @@ pub(crate) fn row_cost(
     tok: [Option<i64>; 4],
     cw: Option<i64>,
     image: ImageUsage,
-) -> (Option<f64>, &'static str) {
+) -> (Option<f64>, &'static str, ImageUsage) {
     if tok[0].is_none() && tok[1].is_none() {
-        return (None, "no_tokens");
+        return (None, "no_tokens", ImageUsage::default());
     }
     let u = crate::prices::Usage {
         input: tok[0].unwrap_or(0),
@@ -251,11 +279,12 @@ pub(crate) fn row_cost(
         crate::Tier::from_service_tier(tier),
         bill.image.state,
     );
-    match bill.usd(price) {
+    let (cost, status) = match bill.usd(price) {
         Some(c) if matches!(price, ResolvedPrice::Ignored) => (Some(c), "ignored"),
         Some(c) => (Some(c), "ok"),
         None => (None, "unknown_price"),
-    }
+    };
+    (cost, status, bill.image)
 }
 
 pub(crate) fn tps(out: Option<i64>, ttft: Option<u32>, dur: u32) -> Option<f64> {
@@ -339,7 +368,7 @@ fn record_rows(
             let tier = name(r.get(24)?);
             let cw: Option<i64> = r.get(25)?;
             let resp_model = name(r.get(30)?);
-            let (cost_usd, price_status) = row_cost(
+            let (cost_usd, price_status, image) = row_cost(
                 prices,
                 image.usd_model(model.as_deref(), resp_model.as_deref().or(model.as_deref())),
                 tier.as_deref(),
@@ -393,6 +422,7 @@ fn record_rows(
                 first_account: name(r.get(2)?),
                 cost_usd,
                 price_status,
+                image_usage: RecordImageUsage::from(image),
                 cache_write_tokens: cw,
                 service_tier: tier,
                 thread_id: r
