@@ -69,6 +69,11 @@
 .side-link:active { background: var(--surface-4); }
 .side-link[aria-current] { background: var(--surface-4); color: var(--fg); font-weight: 600; }
 .side-link .icon { width: 18px; height: 18px; }
+/* Full sidebar only: a 1 px lift on hover; never in the icon rail, the phone tab bar or with reduced motion. */
+@media (hover: hover) and (pointer: fine) and (min-width: 1024px) and (prefers-reduced-motion: no-preference) {
+  .app:not(.rail) .side-link .icon { transition: transform var(--t-fast) var(--ease-out); }
+  .app:not(.rail) .side-link:hover .icon { transform: translateY(-1px); }
+}
 .badge {
   margin-left: auto; padding: 0 5px; border-radius: 12px;
   font-size: var(--fs-xs); line-height: 18px; font-weight: 600; background: var(--err-solid); color: white;

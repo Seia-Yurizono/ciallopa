@@ -167,8 +167,8 @@
   min-height: var(--h-ctl); width: 100%; text-align: left; background: none; padding: 4px 10px;
   border: 0; border-radius: var(--r1);
 }
-.sec-list button:hover, .sec-list button[aria-current] { background: var(--surface-3); }
-.sec-list button[aria-current] { font-weight: 600; }
+.sec-list button:hover { background: var(--surface-3); }
+.sec-list button[aria-current] { background: var(--surface-4); font-weight: 600; }
 .settings-body h2 { font-size: var(--fs-section); font-weight: 600; margin: 0 0 4px; }
 .fields { container-type: inline-size; }
 .setting {

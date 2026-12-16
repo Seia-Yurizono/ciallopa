@@ -183,10 +183,12 @@ function Settings({route}) {
           <${Btn} cls="phone-only" kind="ghost" icon="back" onClick=${() => jump("")}>设置</${Btn}>
           <h2>${label}</h2></div>`}
         ${!shown.length ? html`<${Empty} title="没有匹配的设置" action=${searching ? {label: "清除筛选", onClick: clearFilters} : null} />` : html`
-          ${!searching && sec === "routing" ? ["订阅选择", "会话亲和"].map((title, i) => html`<div class="stack">
+          ${searching ? SECTIONS.filter(([k]) => shown.some(f => category(f) === k)).map(([k, title]) => html`<div class="stack" key=${k}>
+            <h3>${title}</h3><section class="card flush fields">${shown.filter(f => category(f) === k).map(row)}</section></div>`) :
+            sec === "routing" ? ["订阅选择", "会话亲和"].map((title, i) => html`<div class="stack">
             <h3>${title}</h3><section class="card flush fields">
               ${shown.filter(f => !f.advanced && f.key.startsWith("routing.session_affinity") === Boolean(i)).map(row)}
-            </section></div>`) : html`<section class="card flush fields">${shown.filter(f => searching || !f.advanced).map(row)}</section>`}
+            </section></div>`) : html`<section class="card flush fields">${shown.filter(f => !f.advanced).map(row)}</section>`}
           ${!searching && advanced.length > 0 && html`<details class="advanced" open=${advanced.some(f => f.key in draft)}>
             <summary>高级设置（<span class="num">${advanced.length}</span>）</summary><section class="card flush fields">${advanced.map(row)}</section></details>`}
           ${!searching && sec === "prices" && html`<${Prices} prices=${prices} />`}`}

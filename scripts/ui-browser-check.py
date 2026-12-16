@@ -12,8 +12,9 @@ requests with exact filters (user `dev` lists no `dev-test` rows), a `?range=24h
 remembered 7-day range and a reload, request search / problem tabs / filter chips / request conditions /
 detail, the 请求内容 failure class and an overview total that matches the list it opens, a failed
 distribution refresh shows no stale chart, subscription and user maintenance, reset-card
-refresh and consume results, settings `@modified`, save, the leave guard (links and Back) and restart-only
-field names, runtime counters, no sideways scrolling at 390 px and 1280 px, two fuzzy-picked models
+refresh and consume results, settings search / `@modified` grouped by section, save, the leave guard
+(links and Back) and restart-only field names, runtime counters, a full-sidebar icon hover that the icon
+rail and reduced motion skip, no sideways scrolling at 390 px and 1280 px, two fuzzy-picked models
 whose link, reload and chip removals keep list / counts / distribution totals equal, 筛选 and search
 candidates limited to the active time range, no main-column
 shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
@@ -884,6 +885,27 @@ async def check_settings(run, fault=None):
     row = page.locator(f'.setting[data-key="{field}"]')
     box = page.locator(f"#set-{field}")
     search = page.get_by_role("searchbox", name="搜索设置", exact=True)
+    run.step("current section matches the sidebar")
+    current = page.locator(".sec-list button[aria-current]")
+    await current.wait_for()
+    side_bg = await nav(page).locator(".side-link[aria-current]").evaluate("e => getComputedStyle(e).backgroundColor")
+    sec_bg = await current.evaluate("e => getComputedStyle(e).backgroundColor")
+    run.check(sec_bg == side_bg, f"current settings section is {sec_bg}, the sidebar's current link {side_bg}")
+    schema = api(run.base, "/admin/v1/meta")["settings_schema"]
+    config = api(run.base, "/admin/v1/config")
+    for text, keep in [("超时", lambda f: "超时" in " ".join([f["key"], f["desc"], f["help"]])),
+                       ("@modified", lambda f: config["values"][f["key"]] != config["defaults"][f["key"]])]:
+        run.step(f"{text} results grouped by section")
+        await search.fill(text)
+        hits = [f for f in schema if keep(f)]
+        want = [[title, [f["key"] for f in hits if ("prices" if f["key"] == "usage.prices" else f["section"]) == k]]
+                for k, title in SETTING_SECTIONS]
+        want = [g for g in want if g[1]]
+        run.check(len(want) > 1, f"{text!r} should hit more than one section: {want}")
+        try:
+            await page.wait_for_function(f"want => JSON.stringify(({SETTING_GROUPS})()) === JSON.stringify(want)", arg=want)
+        except PlaywrightTimeout:
+            run.check(False, f"groups {await page.evaluate(SETTING_GROUPS)}, want {want}")
     run.step("@modified")
     await search.fill("@modified")
     await page.locator('.setting[data-key="usage.retention_days"]').wait_for()
@@ -977,6 +999,42 @@ async def check_settings(run, fault=None):
     run.check(await runtime.get_by_text("1 / 24").count() == 1, "WebSocket connections are not 1 / 24")
     refused = await runtime.locator(".kv-row").filter(has_text="并发上限").locator("dd").text_content()
     run.check(refused.strip() == "1", f"inflight refusals show {refused!r}, the demo made 1")
+    await run.assert_clean()
+
+
+# The settings directory in order; search results show one titled card per section that has hits.
+SETTING_SECTIONS = [("routing", "订阅调度"), ("network", "网络与出口"), ("forward", "限流与容错"), ("images", "图片接口"),
+                    ("usage", "用量"), ("prices", "模型价格"), ("ui", "管理页与重置卡"), ("general", "常规")]
+SETTING_GROUPS = """() => [...document.querySelectorAll('.settings-body h3')].map(h => [h.textContent.trim(),
+  [...h.parentElement.querySelectorAll('.fields .setting')].map(s => s.dataset.key)])"""
+
+
+async def check_side_hover(run, fault=None):
+    """The full desktop sidebar lifts a hovered icon 1 px; the icon rail and reduced motion keep it still."""
+    page = await run.open()
+    await login(run)
+    link = nav(page).get_by_role("link", name="请求", exact=True)
+    icon = link.locator(".icon")
+
+    async def lift(want):
+        await page.mouse.move(640, 450)
+        await link.hover()
+        try:
+            await page.wait_for_function("([e, want]) => getComputedStyle(e).transform === want",
+                                         arg=[await icon.element_handle(), want], timeout=2_000)
+        except PlaywrightTimeout:
+            run.check(False, f"icon transform {await icon.evaluate('e => getComputedStyle(e).transform')}, want {want}")
+
+    run.step("full sidebar")
+    await lift("matrix(1, 0, 0, 1, 0, -1)")
+    run.step("reduced motion")
+    await page.emulate_media(reduced_motion="reduce")
+    await lift("none")
+    await page.emulate_media(reduced_motion="no-preference")
+    run.step("icon rail")
+    await page.get_by_role("button", name="折叠侧栏", exact=True).click()
+    await page.locator(".app.rail").wait_for()
+    await lift("none")
     await run.assert_clean()
 
 
@@ -1367,6 +1425,7 @@ CHECKS = {
     "accounts": (check_accounts, []),
     "maintenance": (check_maintenance, []),
     "settings": (check_settings, []),
+    "side-hover": (check_side_hover, []),
     "widths": (check_widths, ["too-wide", "tabs-overflow"]),
     "multi-model": (check_multi_model, []),
     "scoped-candidates": (check_scoped_candidates, ["unscoped-candidates"]),
