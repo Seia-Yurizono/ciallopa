@@ -163,10 +163,11 @@ fails to open; a lone `-wal` is reported, not opened.
 
 ## Behind Cloudflare Tunnel and Access
 
-ciallopa serves plain HTTP and authenticates every API call with a client key in a header
-(`Authorization: Bearer` or `X-Api-Key`). Cloudflare Access is an extra gate in front of it, not
-a replacement: the management page still asks for an admin key, and `/usage/v1/*` and
-`/admin/v1/*` still answer 401 without one. ciallopa does not read the Access JWT or cookie.
+ciallopa serves plain HTTP. Clients send `Authorization: Bearer` or `X-Api-Key`. The management
+page exchanges an admin key for a short-lived `ciallopa_session` cookie accepted only on
+`/admin/v1/*` and `/usage/v1/*`. Sessions live in one server process. Route management traffic
+to the same instance across requests. Cloudflare Access adds a separate gate. ciallopa does
+not use the Access JWT or cookie for authentication.
 
 Recommended layout:
 
@@ -200,23 +201,23 @@ Management page behaviour:
   sends the `CF_Authorization` cookie to Access. Pages, scripts and styles are inline in one
   document served from `/ui*`; there are no other assets, no EventSource and no WebSocket in
   the page. No CORS is needed or offered.
-- When the Access session expires, Access answers an API call with a redirect to the sign-in page.
-  The page fetches with `redirect: "manual"` and shows 「Cloudflare Access 登录已过期，请刷新页面重新登录」
-  (also for an HTML answer or an Access 401/403) instead of a network error, and keeps the key.
-  Reloading the page goes through the Access login. A real connection failure still shows
-  「网络错误，连不上 ciallopa（…）」.
-- Writes need JSON and must come from the same origin: when the browser sends `Sec-Fetch-Site` it
-  must be `same-origin`, otherwise `Origin` must name the `Host` (or `X-Forwarded-Host`). Cookies
-  are ignored. cloudflared keeps the public `Host` by default; if you set `httpHostHeader` to
-  something else, writes from a browser that sends no `Sec-Fetch-Site` are rejected with 403.
+- When Access returns a redirect or HTML, the page shows 「访问网关要求重新登录，请刷新页面」.
+  Reload to sign in through Access again. A ciallopa session can expire independently.
+- Writes including login and logout require JSON and same-origin browser requests.
+  cloudflared keeps the public `Host` by default. If you change it with `httpHostHeader`,
+  preserve the original host in `X-Forwarded-Host` for browsers without `Sec-Fetch-Site`.
 - The pages send a strict CSP and `Cache-Control: no-store, no-transform`. `no-transform`
   [stops Rocket Loader, Email Obfuscation and Web Analytics injection](https://developers.cloudflare.com/cache/concepts/cache-control/)
   on them, which the CSP would block anyway. If you see CSP errors for `cdn-cgi` scripts, also
   turn these off for the admin host with a
   [Configuration Rule](https://developers.cloudflare.com/rules/configuration-rules/settings/)
   (Rocket Loader off, Email Obfuscation off, Disable RUM).
-- ciallopa sets no cookies. Turn on **Always Use HTTPS** and, if you want, HSTS at Cloudflare;
-  the origin behind the tunnel stays plain HTTP on loopback.
+- Turn on **Always Use HTTPS**. ciallopa adds `Secure` to its HttpOnly, SameSite=Lax cookie
+  when the proxy sets `X-Forwarded-Proto: https` or reports HTTPS in `CF-Visitor`.
+  Loopback HTTP works without those headers.
+- Restrict origin access to the trusted proxy and have it overwrite client-supplied forwarding
+  headers. The login failure limit uses `CF-Connecting-IP`, then the first `X-Forwarded-For`
+  address. Requests without either share one limit. Keep login request bodies out of proxy logs.
 
 Streaming through Tunnel:
 
@@ -229,10 +230,8 @@ Streaming through Tunnel:
   This applies between reads, so it hits a stream only if it stays silent that long; a slow
   non-streaming call such as a large `/v1/responses/compact` is the likely case. Codex's `remote_compaction = "v2"` streams, so prefer it.
 
-Not needed for ciallopa: client-IP headers and trusted-proxy settings (ciallopa makes no decision
-on the client address, so `CF-Connecting-IP` / `X-Forwarded-For` are neither trusted nor used),
-a public-URL setting (no absolute URLs; account login callbacks go to the issuer or to Codex's
-local callback, not to this host), and Access JWT validation (the key is the authentication).
+No public URL setting is required. Account login callbacks go to the issuer or to Codex's
+local callback. Access JWT validation stays at the gateway.
 
 How other self-hosted apps handle the same points, for comparison:
 
@@ -354,8 +353,8 @@ them.
 
 ## Scaling boundaries
 
-Connection pools, account cooldowns and session affinity are process-local. Usage is written by
-one bounded background writer to local SQLite; account refresh and config changes are local as
+Management sessions, login failure limits, connection pools, account cooldowns and session
+affinity are process-local. Usage is written by one bounded background writer to local SQLite; account refresh and config changes are local as
 well. Shared volumes are not a coordination mechanism. Multiple replicas need an explicit
 ownership model for accounts/refresh, affinity and configuration, separate instance IDs, and
 usage aggregation. Establish these semantics before adding a scheduler or Kubernetes manifests.

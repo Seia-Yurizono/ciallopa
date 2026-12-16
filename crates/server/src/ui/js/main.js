@@ -50,18 +50,17 @@ function Login() {
     setBusy(true);
     setErr("");
     try {
-      const m = await Api.get("/admin/v1/meta", {key});
-      Meta.state.set({errors: new Map((m.errors || []).map(x => [x.code, x])), schema: m.settings_schema || [], loaded: true});
-      Api.notice.set("");
-      Api.setKey(key);
+      await Api.send("POST", "/admin/v1/session/login", {key});
+      Api.setAuth(true, "", true);
     } catch (x) {
-      setErr(x.status === 401 ? "API Key 无效" : x.status === 403 ? "需要管理员 API Key" : x.message);
+      setErr(x.status === 401 ? "API Key 无效" : x.status === 403 ? "需要管理员 API Key" :
+        x.status === 429 ? "登录尝试过多，请稍后重试" : x.message);
     } finally {
       setBusy(false);
     }
   };
   return html`<div class="login"><form class="login-card" onSubmit=${submit} novalidate>
-    <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg>ciallopa</div>
+    <div class="brand"><img class="logo" src="/ui/logo.png" alt="" aria-hidden="true" />ciallopa</div>
     <h1 class="login-t">登录管理面板</h1>
     <p class="muted">请输入管理员 API Key</p>
     ${notice && html`<div class="banner warn">${notice}</div>`}
@@ -69,7 +68,7 @@ function Login() {
       spellcheck="false" autocapitalize="off" autofocus aria-invalid=${err ? "true" : null} aria-describedby="login-err" />
     <div class="login-err" id="login-err" role="alert">${err}</div>
     <${Btn} kind="primary" type="submit" busy=${busy}>登录</${Btn}>
-    <p class="muted small">仅保存在当前标签页</p>
+    <p class="muted small">跨标签页保持登录，闲置或到期后自动退出</p>
   </form></div>`;
 }
 
@@ -82,7 +81,7 @@ function NavItem({item, nav, count, tab, scopeQuery}) {
 }
 
 function TopBar({nav, scope, accounts}) {
-  const egress = useFetch(async signal => (await Api.get("/admin/v1/config", {signal})).egress, []);
+  const egress = useFetch(async opts => (await Api.get("/admin/v1/config", opts)).egress, []);
   const direct = egress.data?.direct;
   const auto = useObservable(AutoRefresh);
   const refresh = useObservable(Refresh);
@@ -114,7 +113,13 @@ function TopBar({nav, scope, accounts}) {
 
 async function logout() {
   if (Router.guard() && !(await Router.guard()())) return;
-  if (await ask({title: "退出登录？", body: "退出后需重新输入 API Key。", ok: "退出登录", danger: true})) Api.setKey("");
+  if (!(await ask({title: "退出登录？", body: "所有标签页将退出登录。", ok: "退出登录", danger: true}))) return;
+  try {
+    await Api.send("POST", "/admin/v1/session/logout");
+    Api.setAuth(false, "", true);
+  } catch (e) {
+    fail(e, "退出登录");
+  }
 }
 
 function More() {
@@ -145,7 +150,7 @@ function Shell() {
     lastQuery.current = Api.qs({...time, ...Scope.filters(scope)});
   }
   const [rail, setRail] = useState(Store.get("ciallopa_rail") === "1");
-  const acc = useFetch(signal => Api.get("/admin/v1/accounts", {signal}), []);
+  const acc = useFetch(opts => Api.get("/admin/v1/accounts", opts), []);
   const accounts = acc.data?.accounts || [];
   const count = accounts.filter(a => a.status === "token_invalid").length;
   const item = (i, tab) => html`<${NavItem} item=${NAV[i]} nav=${nav} tab=${tab} count=${count} scopeQuery=${lastQuery.current} />`;
@@ -157,7 +162,7 @@ function Shell() {
   return html`<div class=${cx("app", rail && "rail")} onClick=${onLink}>
     <a class="skip" href="#view">跳到正文</a>
     <aside class="side">
-      <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span class="nav-t grow">ciallopa</span>
+      <div class="brand"><img class="logo" src="/ui/logo.png" alt="" aria-hidden="true" /><span class="nav-t grow">ciallopa</span>
         <${Btn} kind="ghost" size="sm" cls="collapse" aria-label=${rail ? "展开侧栏" : "折叠侧栏"} icon="panel" onClick=${collapse} /></div>
       <nav class="side-nav" aria-label="主导航">
         ${[0, 1, 2, 3, 4, 5].map(i => item(i))}
@@ -181,19 +186,27 @@ function Shell() {
 }
 
 function App() {
-  const key = useObservable(Api.auth);
+  const signedIn = useObservable(Api.auth);
   const meta = useObservable(Meta.state);
   const theme = useObservable(Theme);
   useEffect(() => {
     applyTheme(theme);
     Store.set("ciallopa_theme", theme === "system" ? null : theme);
   }, [theme]);
+  useEffect(() => { Api.probe(); }, []);
   useEffect(() => {
-    if (key && !meta.loaded) Meta.load();
-  }, [key]);
-  return html`${key ? html`<${Shell} />` : html`<${Login} />`}<${DialogHost} /><${ToastHost} />`;
+    if (signedIn) Meta.load();
+  }, [signedIn]);
+  if (signedIn === null || (signedIn && !meta.loaded)) return null;
+  return html`${signedIn ? html`<${Shell} />` : html`<${Login} />`}<${DialogHost} /><${ToastHost} />`;
 }
 
+// An upgraded tab can still hold the old plaintext credential. Discard it without reading it.
+try {
+  sessionStorage.removeItem("ciallopa_key");
+} catch (_) {
+  // Storage can be blocked.
+}
 fixUrl();
 Router.onChange(fixUrl);
 render(html`<${App} />`, document.getElementById("root"));

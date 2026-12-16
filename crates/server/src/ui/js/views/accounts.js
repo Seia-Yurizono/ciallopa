@@ -43,10 +43,10 @@ function Subscriptions({route, acc, accounts}) {
   useEffect(() => { if (acc.data) setLoadedAt(Date.now()); }, [acc.data]);
   const [menu, showMenu] = useState(null);
   const [adding, setAdding] = useState(false);
-  const history = useFetch(signal => Api.get("/usage/v1/quota/history", {signal}), []);
-  const quota = useFetch(signal => Api.get("/usage/v1/quota", {signal}), []);
+  const history = useFetch(opts => Api.get("/usage/v1/quota/history", opts), []);
+  const quota = useFetch(opts => Api.get("/usage/v1/quota", opts), []);
   useTick(30000);
-  const rc = useFetch(signal => Api.get("/usage/v1/reset-credits", {signal}).catch(e => ({error: e.message, accounts: []})), []);
+  const rc = useFetch(opts => Api.get("/usage/v1/reset-credits", opts).catch(e => ({error: e.message, accounts: []})), []);
   const reload = () => {
     acc.reload();
     rc.reload();
@@ -469,11 +469,11 @@ function KeyTags({k, current}) {
 }
 
 function Users({accounts}) {
-  const st = useFetch(signal => Api.get("/admin/v1/keys/status", {signal}), []);
-  const cfg = useFetch(signal => Api.get("/admin/v1/config", {signal}), []);
-  const sum = useFetch(signal => {
+  const st = useFetch(opts => Api.get("/admin/v1/keys/status", opts), []);
+  const cfg = useFetch(opts => Api.get("/admin/v1/config", opts), []);
+  const sum = useFetch(opts => {
     const to = Date.now();
-    return Api.get("/usage/v1/summary" + Api.qs({from: to - 864e5, to, group: "key", exclude_prewarm: 1}), {signal});
+    return Api.get("/usage/v1/summary" + Api.qs({from: to - 864e5, to, group: "key", exclude_prewarm: 1}), opts);
   }, []);
   const [filter, search] = useState("");
   const [open, setOpen] = useState(null);

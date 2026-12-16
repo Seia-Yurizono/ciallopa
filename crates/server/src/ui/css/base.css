@@ -84,9 +84,8 @@ code {
 .logo {
   width: 24px;
   height: 24px;
-  color: var(--primary);
-  stroke: var(--primary-fg);
-  fill: var(--accent-solid);
+  display: block;
+  image-rendering: pixelated;
 }
 
 /* ---------- utilities ---------- */

@@ -25,12 +25,10 @@ pub mod prices;
 pub mod refresh_sched;
 pub mod reset_credits;
 mod runtime_api;
+mod session;
 pub mod settings;
 pub mod ui;
 pub mod usage_api;
-
-#[derive(Clone)]
-struct Keys(Arc<ciallopa_core::settings::SharedConfig>);
 
 fn presented_key(h: &HeaderMap) -> Option<&str> {
     if let Some(v) = h.get("x-api-key").and_then(|v| v.to_str().ok()) {
@@ -86,10 +84,23 @@ fn admin_required() -> Response {
         .into_response()
 }
 
-async fn require_key(State(keys): State<Keys>, mut req: Request<Body>, next: Next) -> Response {
+async fn require_key(
+    State(sessions): State<Arc<session::Sessions>>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
     // Current snapshot on every request: added / removed keys apply immediately.
-    let keys = keys.0.keys();
-    match presented_key(req.headers()).and_then(|k| key_index(&keys, k)) {
+    let keys = sessions.config.keys();
+    let headers = req.headers();
+    let path = req.uri().path();
+    let index = if headers.contains_key("authorization") || headers.contains_key("x-api-key") {
+        presented_key(headers).and_then(|k| key_index(&keys, k))
+    } else if path.starts_with("/admin/v1/") || path.starts_with("/usage/v1/") {
+        sessions.authenticate(headers, &keys)
+    } else {
+        None
+    };
+    match index {
         Some(i) => {
             // Only the label travels with the request (usage log); never the key.
             let label: Arc<str> = Arc::from(keys[i].label.as_str());
@@ -201,7 +212,7 @@ pub fn build_router(s: Arc<settings::Settings>) -> Router {
         rec.track_cycle_share_baselines(state.router.clone());
     }
     let cfg = state.config.load();
-    let keys = Keys(state.config.clone());
+    let sessions = Arc::new(session::Sessions::new(state.config.clone()));
     let usage = usage_api::routes(
         state.usage.clone(),
         state.accounts.clone(),
@@ -220,13 +231,16 @@ pub fn build_router(s: Arc<settings::Settings>) -> Router {
         .merge(accounts_api::routes(s))
         .layer(middleware::from_fn_with_state(live_cfg, live_body_limit))
         .layer(DefaultBodyLimit::disable());
-    let protected = ciallopa_forward::routes(state)
-        .merge(admin)
-        .layer(middleware::from_fn_with_state(keys, require_key));
+    let protected =
+        ciallopa_forward::routes(state)
+            .merge(admin)
+            .layer(middleware::from_fn_with_state(
+                sessions.clone(),
+                require_key,
+            ));
     let mut app = Router::new().route("/healthz", get(healthz));
     if ui_on {
-        // Static page (no secrets); it calls the key-protected /usage/v1/* APIs itself.
-        app = app.merge(ui::routes());
+        app = app.merge(ui::routes()).merge(session::routes(sessions));
     }
     app.merge(protected)
         .fallback(|| async { StatusCode::NOT_FOUND })

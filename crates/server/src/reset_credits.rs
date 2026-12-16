@@ -491,7 +491,7 @@ struct RefreshQ {
 }
 
 /// On-demand re-fetch (all accounts, or `{"account": "..."}`). Hits upstream; admin-only,
-/// same CSRF rules as other management POSTs (JSON + no cookies).
+/// same CSRF rules as other management POSTs (JSON + same origin).
 async fn refresh(
     State(s): State<S>,
     key: Option<axum::Extension<ClientKey>>,

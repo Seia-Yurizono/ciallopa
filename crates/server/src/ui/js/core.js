@@ -10,18 +10,17 @@ const html = htm.bind(h);
 
 // ---------- browser storage (each access may throw in private mode or with blocked storage) ----------
 const Store = (() => {
-  const area = kind => (kind === "session" ? globalThis.sessionStorage : globalThis.localStorage);
-  const get = (k, kind) => {
+  const get = k => {
     try {
-      return area(kind).getItem(k);
+      return localStorage.getItem(k);
     } catch (_) {
       return null;
     }
   };
-  const set = (k, v, kind) => {
+  const set = (k, v) => {
     try {
-      if (v === null || v === undefined) area(kind).removeItem(k);
-      else area(kind).setItem(k, v);
+      if (v === null || v === undefined) localStorage.removeItem(k);
+      else localStorage.setItem(k, v);
     } catch (_) {
       // storage unavailable: the value just is not remembered
     }
@@ -143,26 +142,44 @@ function useObservable(o) {
 
 // ---------- API ----------
 const Api = (() => {
-  const KEY = "ciallopa_key";
-  const auth = observable(Store.get(KEY, "session") || "");
+  const auth = observable(null); // probing, signed out, signed in
   const notice = observable("");
+  const eventKey = "ciallopa_auth_event";
+  let revision = 0;
 
-  function setKey(k) {
-    Store.set(KEY, k || null, "session");
-    auth.set(k || "");
+  function setAuth(signedIn, message = "", notify = false) {
+    revision++;
+    notice.set(message);
+    auth.set(signedIn);
+    if (!signedIn) Dialogs.get()?.resolve(false);
+    if (notify) Store.set(eventKey, String(Date.now()));
   }
+
+  async function probe() {
+    const id = ++revision;
+    try {
+      const session = await get("/admin/v1/session");
+      if (id === revision) setAuth(session.authenticated);
+    } catch (e) {
+      if (id === revision) setAuth(false, e.message);
+    }
+  }
+  addEventListener("storage", e => {
+    if (e.key === eventKey) probe();
+  });
 
   function failure(message, props) {
     return Object.assign(new Error(message), props || {});
   }
 
-  // req(method, path, body?, {signal, ifMatch, key}) → parsed JSON. Errors carry .status / .body;
-  // aborted calls reject with .aborted. A 401 for the current key logs out.
+  // req(method, path, body?, {signal, ifMatch, background}) → parsed JSON. Errors carry .status / .body;
+  // aborted calls reject with .aborted. Ignore stale 401s from an earlier session.
   async function req(method, path, body, opts) {
     opts = opts || {};
-    const key = opts.key !== undefined ? opts.key : auth.get();
-    const headers = {Authorization: "Bearer " + key};
+    const id = revision;
+    const headers = {};
     if (method !== "GET") headers["Content-Type"] = "application/json";
+    else if (opts.background) headers["X-Ciallopa-Background"] = "1";
     if (opts.ifMatch) headers["If-Match"] = '"' + opts.ifMatch + '"';
     let r;
     try {
@@ -183,9 +200,8 @@ const Api = (() => {
     } catch (_) {
       // not JSON: the status decides
     }
-    if (r.status === 401 && opts.key === undefined && key === auth.get()) {
-      setKey("");
-      notice.set("API Key 已失效，请重新登录");
+    if (r.status === 401 && id === revision && auth.get()) {
+      setAuth(false, "登录已失效，请重新登录", true);
     }
     if (!r.ok) {
       const admin = j && j.error && j.error.type === "admin_required";
@@ -208,7 +224,7 @@ const Api = (() => {
     const s = u.toString();
     return s ? "?" + s : "";
   }
-  return {auth, notice, setKey, req, get, send, append, qs};
+  return {auth, notice, setAuth, probe, req, get, send, append, qs};
 })();
 
 // ---------- meta: error catalog and settings schema (GET /admin/v1/meta) ----------
@@ -427,7 +443,7 @@ setInterval(() => {
   }
 }, 30000);
 
-// useFetch(loader(signal) → Promise, deps) → {data, error, loading, reload, key}
+// useFetch(loader({signal, background}) → Promise, deps) → {data, error, loading, reload, key}
 // Keeps the previous data while a reload runs; a late reply of an older call is dropped. `key`
 // names the deps of the data on screen, so a view can tell data of an older query apart.
 function useFetch(loader, deps, opts) {
@@ -436,11 +452,11 @@ function useFetch(loader, deps, opts) {
   const seq = useRef(0);
   const refresh = useObservable(Refresh);
   const depKey = JSON.stringify(deps);
-  const run = useCallback(quiet => {
+  const run = useCallback((quiet, background = false) => {
     const id = ++seq.current;
     const ac = new AbortController();
     set(s => Object.assign({}, s, {loading: !quiet || s.loading, error: quiet ? s.error : null}));
-    loader(ac.signal).then(
+    loader({signal: ac.signal, background}).then(
       data => id === seq.current && set({data, error: null, loading: false, key: depKey}),
       error => {
         if (id !== seq.current || error.aborted) return;
@@ -460,7 +476,7 @@ function useFetch(loader, deps, opts) {
       return undefined;
     }
     if (opts.noAuto) return undefined;
-    const ac = run(true);
+    const ac = run(true, !refresh.manual);
     return () => ac.abort();
   }, [refresh]);
   // Installing a write response also supersedes an older in-flight read.
@@ -468,18 +484,18 @@ function useFetch(loader, deps, opts) {
     ++seq.current;
     set({data, error: null, loading: false, key: depKey});
   };
-  return Object.assign({}, st, {reload: () => run(true), replace, depKey});
+  return Object.assign({}, st, {reload: () => run(true), poll: () => run(true, true), replace, depKey});
 }
 
 // Candidates are labels seen in the active time window. Rolling ranges leave `to` open, like the
 // request list, so new requests are not clipped. Share in-flight reads across pickers for one
 // window; another window, a refresh or 30 s fetch again. A rejected request is retryable immediately.
 const scopeWindow = s => s.from !== null ? `fixed:${s.from}:${s.to}` : `range:${s.range}`;
-function loadScopeValues(s, tick = 0) {
+function loadScopeValues(s, tick = 0, background = false) {
   const key = [scopeWindow(s), tick, Refresh.get().n].join("|");
   if (!scopeCache || scopeCache.key !== key || Date.now() >= scopeCache.expires) {
     const w = Scope.span(s);
-    const request = Api.get("/usage/v1/scope-values" + Api.qs({all: 1, from: w.from, to: w.fixed ? w.to : null}));
+    const request = Api.get("/usage/v1/scope-values" + Api.qs({all: 1, from: w.from, to: w.fixed ? w.to : null}), {background});
     scopeCache = {key, expires: Date.now() + 30000, request};
     request.catch(() => { if (scopeCache?.request === request) scopeCache = null; });
   }
@@ -489,7 +505,7 @@ function loadScopeValues(s, tick = 0) {
 // `selected`: draft values per dimension. Those absent from the window stay listed (count 0,
 // `missing`) so they can be unchecked; unselected values outside the window never show.
 function useScopeOptions(s, accounts = [], refreshTick = 0, selected = null) {
-  const {data, key, depKey, loading, error, reload} = useFetch(() => loadScopeValues(s, refreshTick),
+  const {data, key, depKey, loading, error, reload} = useFetch(({background}) => loadScopeValues(s, refreshTick, background),
     [refreshTick, scopeWindow(s)]);
   const current = key === depKey ? data : null;
   const options = useMemo(() => {

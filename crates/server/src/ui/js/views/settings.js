@@ -36,13 +36,13 @@ function parseField(f, raw) {
 
 function Settings({route}) {
   const meta = useObservable(Meta.state);
-  const cfg = useFetch(signal => Api.get("/admin/v1/config", {signal}), [], {noAuto: true});
+  const cfg = useFetch(opts => Api.get("/admin/v1/config", opts), [], {noAuto: true});
   const [draft, setDraft] = useState({});
   const [query, setQuery] = useState("");
   // Pill filters are their own state; typing @modified / @unsaved in the search box still works.
   const [pill, setPill] = useState({modified: false, unsaved: false});
   const phone = useMedia("(max-width: 767px)");
-  const prices = useFetch(signal => Api.get("/admin/v1/prices", {signal}), []);
+  const prices = useFetch(opts => Api.get("/admin/v1/prices", opts), []);
   const [review, setReview] = useState(null);
   const section = SECTIONS.find(([k]) => k === route.hash) || SECTIONS[0];
   const [sec, label] = section;
@@ -306,10 +306,10 @@ function Capacity({r}) {
 }
 
 function Runtime() {
-  const rt = useFetch(signal => Api.get("/admin/v1/runtime", {signal}), []);
-  const usage = useFetch(signal => Api.get("/usage/v1/summary?group=&from=" + (Date.now() - 864e5), {signal}), []);
+  const rt = useFetch(opts => Api.get("/admin/v1/runtime", opts), []);
+  const usage = useFetch(opts => Api.get("/usage/v1/summary?group=&from=" + (Date.now() - 864e5), opts), []);
   useEffect(() => {
-    const t = setInterval(() => document.visibilityState === "visible" && rt.reload(), 5000);
+    const t = setInterval(() => document.visibilityState === "visible" && rt.poll(), 5000);
     return () => clearInterval(t);
   }, []);
   const r = rt.data;

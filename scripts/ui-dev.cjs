@@ -2,7 +2,7 @@
 // UI dev server, no dependencies: node scripts/ui-dev.cjs [port=8398] [backend=http://127.0.0.1:8399]
 // Serves the management page assembled from disk on every request (the include_str!("ui/…") lines of
 // crates/server/src/ui.rs are the manifest; same CSP and security headers), and proxies /usage/*,
-// /admin/*, /favicon.ico and /healthz to a running ciallopa (e.g. `cargo run -p ciallopa --example
+// /admin/*, /ui/logo.png, /favicon.ico and /healthz to a running ciallopa (e.g. `cargo run -p ciallopa --example
 // ui_demo`). Editing ui/** needs no Rust build.
 const fs = require('node:fs');
 const http = require('node:http');
@@ -13,7 +13,7 @@ const SRC = path.join(__dirname, '../crates/server/src');
 const port = Number(process.argv[2] || 8398);
 const backend = new URL(process.argv[3] || 'http://127.0.0.1:8399');
 const PAGES = new Set(['/ui', '/ui/requests', '/ui/accounts', '/ui/keys', '/ui/settings', '/ui/system']);
-const PROXIED = /^\/(usage|admin)\/|^\/(favicon\.ico|healthz)$/;
+const PROXIED = /^\/(usage|admin)\/|^\/(ui\/logo\.png|favicon\.ico|healthz)$/;
 
 function assemble() {
   const manifest = fs.readFileSync(path.join(SRC, 'ui.rs'), 'utf8').split('#[cfg(test)]', 1)[0];

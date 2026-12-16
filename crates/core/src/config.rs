@@ -187,6 +187,8 @@ impl Default for ImagesConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub enabled: bool,
+    pub session_idle_ttl: String,
+    pub session_max_ttl: String,
     /// Allow `POST /admin/v1/accounts/{id}/reset-credits/consume` (spends a 重置卡; irreversible).
     /// Default `false`: the API answers 403 and the page shows no button. Only gates the
     /// manual action; automatic use is the per-account switch on the accounts page.
@@ -222,6 +224,18 @@ pub fn refresh_range(min: u64, max: u64) -> Option<(u64, u64)> {
 }
 
 impl UiConfig {
+    /// Management session limits, shared by validation and live authorization.
+    pub fn session_ttls(&self) -> Result<(Duration, Duration), ConfigError> {
+        let idle = parse_duration(&self.session_idle_ttl)?;
+        let max = parse_duration(&self.session_max_ttl)?;
+        if idle.as_secs() < 300 || idle > max || max.as_secs() > 720 * 3600 {
+            return Err(ConfigError::Invalid(
+                "expected 5m <= ui.session_idle_ttl <= ui.session_max_ttl <= 720h".into(),
+            ));
+        }
+        Ok((idle, max))
+    }
+
     /// Reset-credit listing refresh range (minutes), `None` = only on demand.
     pub fn reset_credits_refresh_range(&self) -> Option<(u64, u64)> {
         refresh_range(
@@ -239,6 +253,8 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            session_idle_ttl: "12h".into(),
+            session_max_ttl: "168h".into(),
             allow_reset_consume: false,
             reset_credits_refresh_mins: 0,
             reset_credits_refresh_max_mins: 0,
@@ -518,6 +534,7 @@ impl Config {
             ));
         }
         self.routing.ttl()?;
+        self.ui.session_ttls()?;
         if !(5..=1440).contains(&self.ui.reset_credits_auto_lead_mins) {
             return Err(ConfigError::Invalid(
                 "ui.reset_credits_auto_lead_mins must be in 5..=1440".into(),
@@ -682,8 +699,8 @@ pub fn parse_duration(s: &str) -> Result<Duration, ConfigError> {
     let n: u64 = num.parse().map_err(|_| bad())?;
     let secs = match unit {
         "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
+        "m" => n.checked_mul(60).ok_or_else(bad)?,
+        "h" => n.checked_mul(3600).ok_or_else(bad)?,
         _ => return Err(bad()),
     };
     Ok(Duration::from_secs(secs))
@@ -797,6 +814,28 @@ mod tests {
             Config::parse("[usage]\nretenton_days = 7\n[usage.quota_weights]\noutput = 3.5")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ui_session_ttl_bounds() {
+        let parse = |idle, max| {
+            Config::parse(&format!(
+                "[ui]\nsession_idle_ttl='{idle}'\nsession_max_ttl='{max}'"
+            ))
+        };
+        assert!(parse("300s", "5m").is_ok());
+        assert!(parse("720h", "720h").is_ok());
+        for (idle, max) in [
+            ("299s", "1h"),
+            ("5m", "4m"),
+            ("6m", "5m"),
+            ("5m", "721h"),
+            ("1d", "168h"),
+            ("5m", "7d"),
+            ("5m", "18446744073709551615h"),
+        ] {
+            assert!(parse(idle, max).is_err(), "{idle} {max}");
+        }
     }
 
     #[test]

@@ -2,11 +2,11 @@
 //! `/ui/accounts` and `/ui/settings` (client-side routing; the old `/ui/keys` and `/ui/system`
 //! still serve it and the page redirects them). It is assembled from `ui/index.html` plus the
 //! stylesheets and scripts under `ui/` (see `ui/README.md`), all inline, no external resources.
-//! The page holds no data: it asks for the access key (sessionStorage, sent as
-//! `Authorization: Bearer`) and calls the key-protected `/usage/v1/*` and `/admin/v1/*` APIs.
+//! The page exchanges an admin key for an HttpOnly session cookie used by the
+//! `/usage/v1/*` and `/admin/v1/*` APIs.
 //!
 //! CSP allows exactly the page's inline `<script>` / `<style>` by SHA-256 hash; everything
-//! else is `'none'` except `connect-src 'self'`.
+//! else is `'none'` except `connect-src 'self'` and `img-src 'self' data:`.
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -146,17 +146,14 @@ async fn page(headers: HeaderMap) -> Response {
     r
 }
 
-/// Tab icon (the pages cannot `<link>` one under their CSP; browsers ask for this path).
-const FAVICON: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='#1c2024'/><path d='M20.5 11.2a7 7 0 1 0 0 9.6' fill='none' stroke='#fff' stroke-width='3.2' stroke-linecap='round'/><circle cx='23.4' cy='16' r='2.1' fill='#0090ff'/></svg>";
-
-async fn favicon() -> Response {
+fn image(content_type: &'static str, bytes: &'static [u8]) -> Response {
     (
         [
-            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "public, max-age=86400"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        FAVICON,
+        bytes,
     )
         .into_response()
 }
@@ -167,7 +164,14 @@ pub fn routes() -> Router {
     PATHS
         .iter()
         .fold(Router::new(), |r, path| r.route(path, get(page)))
-        .route("/favicon.ico", get(favicon))
+        .route(
+            "/favicon.ico",
+            get(|| async { image("image/x-icon", include_bytes!("ui/favicon.ico")) }),
+        )
+        .route(
+            "/ui/logo.png",
+            get(|| async { image("image/png", include_bytes!("ui/logo.png")) }),
+        )
         .route("/", get(|| async { Redirect::temporary("/ui") }))
 }
 
@@ -206,13 +210,30 @@ mod tests {
         assert!(!CSP.contains("unsafe"));
     }
 
-    #[test]
-    fn ui_favicon_is_plain_svg() {
-        assert!(
-            FAVICON.starts_with("<svg")
-                && !FAVICON.contains("<script")
-                && !FAVICON.contains("<text")
-        );
+    async fn check_image(path: &str, mime: &str, signature: &[u8]) {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let req = Request::get(path).body(Body::empty()).unwrap();
+        let response = routes().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], mime);
+        assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=86400");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(body.starts_with(signature));
+    }
+
+    #[tokio::test]
+    async fn ui_favicon_is_ico() {
+        check_image("/favicon.ico", "image/x-icon", &[0, 0, 1, 0, 3, 0]).await;
+    }
+
+    #[tokio::test]
+    async fn ui_logo_is_png() {
+        check_image("/ui/logo.png", "image/png", b"\x89PNG\r\n\x1a\n").await;
     }
 
     #[test]

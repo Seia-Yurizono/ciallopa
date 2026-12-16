@@ -67,10 +67,13 @@ function useCandidates(open, s, accounts) {
   const [src, set] = useState(null);
   const refresh = useObservable(Refresh);
   const win = [s.range, s.from, s.to].join(":");
+  const lastRefresh = useRef(refresh.n);
   useEffect(() => {
+    const background = refresh.n !== lastRefresh.current && !refresh.manual;
+    lastRefresh.current = refresh.n;
     if (!open) return;
     let live = true;
-    loadScopeValues(s).then(v => live && set({win, v}), e => live && fail(e, "读取候选项"));
+    loadScopeValues(s, 0, background).then(v => live && set({win, v}), e => live && fail(e, "读取候选项"));
     return () => { live = false; };
   }, [open, win, refresh.n]);
   return useMemo(() => {
@@ -219,18 +222,18 @@ function Requests({route, accounts}) {
   const list = useRecordList(s, f, listKey);
   const includePrewarm = q.get("include_prewarm") === "1";
   const scopeOnly = Scope.filters(s);
-  const dist = useFetch(async signal => {
+  const dist = useFetch(async opts => {
     const w = Scope.span(s);
     const j = await Api.get("/usage/v1/summary" + Api.qs(Object.assign({from: w.from, to: w.to, group: "", bucket: Scope.bucket(w),
-      tz: -new Date().getTimezoneOffset(), exclude_prewarm: includePrewarm ? null : 1}, scopeOnly)), {signal});
+      tz: -new Date().getTimezoneOffset(), exclude_prewarm: includePrewarm ? null : 1}, scopeOnly)), opts);
     return Object.assign(j, {w});
   }, [s.range, s.from, s.to, scopeOnly, includePrewarm], {clearOnError: true});
   const countsQ = Object.assign({}, f);
   delete countsQ.problem;
   delete countsQ.cause;
-  const counts = useFetch(signal => {
+  const counts = useFetch(opts => {
     const w = Scope.span(s);
-    return Api.get("/usage/v1/records/counts" + Api.qs(Object.assign({from: w.from, to: w.fixed ? w.to : null}, countsQ)), {signal});
+    return Api.get("/usage/v1/records/counts" + Api.qs(Object.assign({from: w.from, to: w.fixed ? w.to : null}, countsQ)), opts);
   }, [s.range, s.from, s.to, countsQ]);
   const c = counts.key === counts.depKey ? counts.data : null;
   const causes = c && c.causes && c.causes[problem] ? Object.entries(c.causes[problem]) : [];
@@ -292,10 +295,10 @@ function useRecordList(s, f, listKey) {
     const w = Scope.span(s);
     return Api.qs(Object.assign({from: w.from, to: w.fixed ? w.to : null, limit: PAGE, before_id: before || null}, f));
   };
-  const load = () => {
+  const load = (background = false) => {
     const id = ++seq.current;
     set(x => Object.assign({}, x, {loading: true, error: null}));
-    Api.get("/usage/v1/records" + query()).then(
+    Api.get("/usage/v1/records" + query(), {background}).then(
       j => id === seq.current && set({rows: j.records, next: j.next_before_id, total: j.total, loading: false, error: null, pending: 0}),
       // A failed query shows no rows of the previous one (D6): no stale total or next page.
       e => id === seq.current && !e.aborted && set({rows: [], next: null, total: null, loading: false, error: e, pending: 0}));
@@ -309,10 +312,10 @@ function useRecordList(s, f, listKey) {
       return;
     }
     const id = seq.current;
-    if (refresh.manual || !st.rows.length) return load();
+    if (refresh.manual || !st.rows.length) return load(!refresh.manual);
     if (Scope.span(s).fixed) return;
     const top = st.rows[0].request_id;
-    Api.get("/usage/v1/records" + query()).then(j => {
+    Api.get("/usage/v1/records" + query(), {background: true}).then(j => {
       if (id !== seq.current) return;
       const n = j.records.filter(r => r.request_id > top).length;
       set(x => Object.assign({}, x, {pending: n, total: n ? x.total : j.total}));
@@ -330,7 +333,7 @@ function useRecordList(s, f, listKey) {
       e => id === seq.current && set(x => Object.assign({}, x, {loading: false, error: e})))
       .finally(() => (paging.current = false));
   };
-  return Object.assign({}, st, {more, reload: load, showNew: load});
+  return Object.assign({}, st, {more, reload: () => load(), showNew: () => load()});
 }
 
 // D6: the chart remembers which query its data belongs to; while a new range loads it is dimmed
@@ -441,9 +444,9 @@ function Detail({id, rows, onClose}) {
 }
 
 function RecordDetail({id}) {
-  const rec = useFetch(async signal => {
-    const {record} = await Api.get("/usage/v1/records/" + id, {signal});
-    const opt = p => Api.get(p, {signal}).catch(e => (e.status === 404 ? null : Promise.reject(e)));
+  const rec = useFetch(async opts => {
+    const {record} = await Api.get("/usage/v1/records/" + id, opts);
+    const opt = p => Api.get(p, opts).catch(e => (e.status === 404 ? null : Promise.reject(e)));
     const [detail, obs] = await Promise.all([record.has_detail ? opt("/usage/v1/records/" + id + "/detail") : null,
       opt("/usage/v1/records/" + id + "/observation")]);
     return {record, detail, obs};

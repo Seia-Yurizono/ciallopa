@@ -1554,3 +1554,149 @@ async fn unpriced_models_skip_builtin_image_prices() {
         json!({"in": 5.0, "cache": 1.25})
     );
 }
+
+#[tokio::test]
+async fn admin_session_cookie_is_scoped_and_revocable() {
+    async fn send(req: reqwest::RequestBuilder) -> reqwest::Response {
+        req.send().await.unwrap()
+    }
+    let e = setup("[ui]\nallow_config_write = true", true).await;
+    let session = e.url("/admin/v1/session");
+    let anonymous = json!({"authenticated":false});
+    let probe = send(e.http.get(&session)).await;
+    assert_eq!(probe.status(), 200);
+    assert_eq!(probe.headers()["cache-control"], "no-store");
+    assert_eq!(probe.json::<Value>().await.unwrap(), anonymous);
+
+    let login = |key: &str| {
+        e.http
+            .post(format!("{session}/login"))
+            .json(&json!({"key":key}))
+    };
+    let cross = "https://other.example";
+    assert_eq!(send(login(KEY).header("origin", cross)).await.status(), 403);
+    assert_eq!(send(login(&"a".repeat(8192))).await.status(), 413);
+    let r = send(login(KEY)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let set_cookie = r.headers()["set-cookie"].to_str().unwrap();
+    let cookie = set_cookie.split_once(';').unwrap().0;
+    assert!(cookie.starts_with("ciallopa_session="));
+    let get = |path| e.http.get(e.url(path)).header("cookie", cookie);
+    let info = send(get("/admin/v1/session"))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(info["authenticated"], true);
+    assert_eq!(info["label"], "admin");
+    assert_eq!(info["idle_ttl_secs"], 43200);
+    assert_eq!(info["max_ttl_secs"], 604800);
+    assert_eq!(
+        info["expires_at_ms"].as_u64().unwrap() - info["idle_expires_at_ms"].as_u64().unwrap(),
+        561600000
+    );
+
+    let config = send(get("/admin/v1/config"))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(config["current_key_label"], "admin");
+    let delete = || {
+        e.http
+            .delete(e.url("/admin/v1/config/keys/admin"))
+            .header("cookie", cookie)
+            .header("if-match", config["version"].as_str().unwrap())
+            .json(&json!({}))
+    };
+    assert_eq!(send(delete().header("origin", cross)).await.status(), 403);
+    assert_eq!(send(delete()).await.status(), 400);
+
+    let edit = e
+        .http
+        .put(e.url("/admin/v1/config"))
+        .header("cookie", cookie)
+        .header("if-match", config["version"].as_str().unwrap())
+        .json(&json!({"changes": {"ui.session_idle_ttl":"15m", "ui.session_max_ttl":"1h"}}));
+    assert_eq!(send(edit).await.status(), 200);
+    let changed = send(get("/admin/v1/session"))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(changed["idle_ttl_secs"], 900);
+    assert_eq!(changed["max_ttl_secs"], 3600);
+
+    let post = |path| {
+        e.http
+            .post(e.url(path))
+            .header("cookie", cookie)
+            .json(&json!({}))
+    };
+    let logout = || post("/admin/v1/session/logout");
+    assert_eq!(
+        send(logout().header("sec-fetch-site", "cross-site"))
+            .await
+            .status(),
+        403
+    );
+    let refresh = post("/usage/v1/reset-credits/refresh").header("origin", cross);
+    assert_eq!(send(refresh).await.status(), 403);
+
+    let protected = ["/admin/v1/meta", "/usage/v1/summary"];
+    for path in protected {
+        assert_eq!(send(get(path)).await.status(), 200, "{path}");
+        assert_eq!(send(get(path).bearer_auth("wrong")).await.status(), 401);
+        let both = get(path).bearer_auth(KEY).header("x-api-key", "wrong");
+        assert_eq!(send(both).await.status(), 401);
+    }
+    for path in [
+        "/v1/models",
+        "/backend-api/codex/models",
+        "/api/codex/usage",
+    ] {
+        assert_eq!(send(get(path)).await.status(), 401, "{path}");
+    }
+
+    let r = send(logout()).await;
+    assert_eq!(r.status(), 200);
+    assert!(r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .contains("Max-Age=0"));
+    assert_eq!(r.json::<Value>().await.unwrap(), json!({"ok":true}));
+    for path in protected {
+        assert_eq!(send(get(path)).await.status(), 401);
+        assert_eq!(send(get(path).bearer_auth(KEY)).await.status(), 200);
+    }
+    assert_eq!(
+        send(get("/admin/v1/session"))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap(),
+        anonymous
+    );
+}
+
+#[tokio::test]
+async fn disabled_ui_does_not_expose_session_endpoints() {
+    let e = env("[ui]\nenabled = false").await;
+    for (method, suffix) in [
+        (reqwest::Method::GET, ""),
+        (reqwest::Method::POST, "/login"),
+        (reqwest::Method::POST, "/logout"),
+    ] {
+        let path = format!("/admin/v1/session{suffix}");
+        assert_eq!(
+            e.req(method, &path)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+}

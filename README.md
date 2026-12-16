@@ -504,9 +504,12 @@ See [native image pricing](docs/USAGE.md#native-image-pricing).
 Web pages: one single-document app at `GET /ui` (`/` redirects) with five views: overview `/ui`,
 requests `/ui/requests`, accounts `/ui/accounts`, settings `/ui/settings` and system `/ui/system`
 (`[ui] enabled = true` by default). The document is embedded in the binary (served gzip-compressed
-when accepted, no external resources). One login covers all views: the access key is kept in the
-tab's `sessionStorage`, sent as `Authorization: Bearer` and never put in the URL. A shared scope
-bar (1h/24h/7d/30d or a fixed window; account, model, key, instance) drives the overview (KPIs,
+when accepted, no external resources). The page sends your admin key once at login and uses an
+HttpOnly cookie shared across tabs. The server keeps sessions in memory. By default you sign in
+again after 12 hours of inactivity, 7 days from login, or a server restart. Automatic refreshes
+do not extend the session. See [session settings](docs/SETTINGS.md#admin-api).
+
+A shared scope bar (1h/24h/7d/30d or a fixed window; account, model, key, instance) drives the overview (KPIs,
 trend, problems, capacity, breakdown) and the request list (problem groups, more filters, record /
 session ID search, request detail). Per-account quota lives on the accounts view: 5-hour and
 weekly remaining %, purchased credits, a 30-day capacity sparkline, last-24h usage and the card
@@ -594,12 +597,13 @@ tokens. Every change is audited in `<config file>.audit.jsonl`. Details: docs/SE
 
 Management (`/admin/v1/*`: settings, accounts, keys, reset-credit consume and on-demand
 reset-credit refresh) requires a client key with `admin = true`. Plain / labeled keys without
-that flag may only forward and call `/usage/v1/*` reads. If no admin key is configured, every
-management call answers 403 (there is no fallback to “any key”). Reload does **not** need
+that flag may only forward and call `/usage/v1/*` reads. If no admin key is configured,
+management login and protected admin operations are unavailable. Reload does **not** need
 `allow_config_write`, but it does need an admin key.
 
 Authentication headers: when both `X-Api-Key` and `Authorization: Bearer` are present, ciallopa
-uses `X-Api-Key`. Send only one.
+uses `X-Api-Key`. Both take precedence over the management cookie. Forwarding always requires
+a client key in a header.
 
 ## Caddy
 ```
@@ -617,8 +621,8 @@ both ways, so `permessage-deflate` is negotiated end to end between Codex and ci
 ## Cloudflare Tunnel / Access
 Put `/ui*`, `/admin/v1/*` and `/usage/v1/*` behind Access; keep `/v1/*`, `/backend-api/*`,
 `/api/codex/*` and `/healthz` off the interactive login (separate hostname or Bypass path, or a
-service token sent by Codex through `env_http_headers`). The client key is still required
-everywhere. Details: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#behind-cloudflare-tunnel-and-access).
+service token sent by Codex through `env_http_headers`). Access does not replace ciallopa
+authentication. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#behind-cloudflare-tunnel-and-access).
 
 ## systemd
 The `.deb` installs `packaging/ciallopa.service` (see Install): `User=ciallopa`,

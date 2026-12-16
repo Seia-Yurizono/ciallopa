@@ -10,7 +10,7 @@ pub(crate) fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({"error": {"message": msg}}))).into_response()
 }
 
-/// Require JSON with header authentication; reject browser headers that identify another origin.
+/// Require JSON and reject browser headers that identify another origin.
 pub(crate) fn csrf(headers: &HeaderMap) -> Option<Response> {
     let hv = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::trim);
     let json_ct =
@@ -18,7 +18,7 @@ pub(crate) fn csrf(headers: &HeaderMap) -> Option<Response> {
     if !json_ct {
         return Some(err(
             StatusCode::BAD_REQUEST,
-            "send JSON (Content-Type: application/json) with the key in Authorization: Bearer",
+            "send JSON (Content-Type: application/json)",
         ));
     }
     if !same_origin(headers) {

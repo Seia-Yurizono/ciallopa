@@ -72,6 +72,9 @@ retention_days = 90   # default 90; 0 = keep forever (requests + error details)
 
 [ui]
 enabled = true
+# Management sessions (s/m/h, hot reload): 5m <= idle <= max <= 720h.
+session_idle_ttl = "12h"   # automatic page refresh does not count as activity
+session_max_ttl = "168h"   # absolute lifetime since login
 # Background refreshes take a range in minutes: the next run is drawn at random between
 # *_mins and *_max_mins (1–60, min <= max). *_mins = 0 = off. *_max_mins = 0 = same as *_mins
 # (a fixed interval; a config with only *_mins keeps working). The UI fills 5–10 when switched on.

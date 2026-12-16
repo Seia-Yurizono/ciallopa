@@ -75,6 +75,7 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | `log.level` | Immediately, unless `RUST_LOG` is set (it takes precedence; the page says so). |
 | `usage.retention_days` | Picked up by the writer within a minute. |
 | `usage.prices` (file content) | Reloaded; costs are computed at query time, so history is re-priced. |
+| `ui.session_idle_ttl`, `ui.session_max_ttl` | Defaults `12h` and `168h`. Use `s`, `m` or `h` with `5m ≤ idle ≤ max ≤ 720h`. Both limits apply to existing sessions on the next request. The browser retains the cookie lifetime issued at login. |
 | `ui.allow_reset_consume`, `ui.allow_config_write` | Next request. **File only.** |
 | `ui.reset_credits_refresh_mins`, `ui.reset_credits_refresh_max_mins` | Range in minutes; the poller re-reads it at least every 30 s and redraws pending times from the start of their gap when it changes (`0` = on demand only; 1–60 when on; max `0` = same as min). |
 | `ui.quota_refresh_mins`, `ui.quota_refresh_max_mins` | Background 刷新额度 range for accounts with 「自动刷新额度」 on, each account at its own random time; re-read at least every 30 s (`0` = off; 1–60 when on; max `0` = same as min). |
@@ -172,10 +173,21 @@ the same code in a 429 error frame and stays open for the next turn.
 
 ## Admin API
 
-All routes sit behind the client-key middleware.
+With `ui.enabled`, the three session routes below handle browser sign-in directly. The other
+admin routes accept an admin key in a header or the `ciallopa_session` cookie. The cookie also
+works on `/usage/v1/*`. Forwarding endpoints require a key in a header.
+
+The server holds up to 256 sessions in memory and evicts the least recently active session
+when full. Restarting clears all sessions. Changing the bound key or its label, removing it
+or revoking admin access invalidates the session on the next check. An interactive request
+updates the activity timestamp once at least `min(5m, idle / 4)` has elapsed since the last update. Requests marked `X-Ciallopa-Background: 1` and session probes leave activity unchanged.
+The absolute limit always runs from login.
 
 | Route | |
 |---|---|
+| `GET /admin/v1/session` | Returns `authenticated` and, when signed in, `label`, `idle_ttl_secs`, `max_ttl_secs`, `expires_at_ms` and `idle_expires_at_ms`. |
+| `POST /admin/v1/session/login` | Send `{"key":"…"}` to set the HttpOnly cookie. Invalid keys get 401, non-admin keys get 403. After 10 failures from one source in 60 seconds, attempts get 429 with `Retry-After`. |
+| `POST /admin/v1/session/logout` | Send `{}` to revoke the session and clear the cookie across tabs. |
 | `GET /admin/v1/meta` | Error catalog and settings schema (`errors` and `settings_schema`). |
 | `GET /admin/v1/config` | Version and ETag, current key label, path, write permission, masked file and running values, defaults, pending restart, reload status, file error, overrides and egress. |
 | `GET /admin/v1/runtime` | Current `inflight`, `limit`, `ws_connections`, `ws_limit`, `buffered_bytes`, `buffered_limit`, `draining`, process counters in `refused_by_reason` and `rss_bytes` (null when unavailable). |
@@ -199,11 +211,11 @@ All routes sit behind the client-key middleware.
 
 ## Write rules
 
-- Every `/admin/v1/*` call (and `POST /usage/v1/reset-credits/refresh`) needs an **admin**
-  client key (`admin = true` on its `[[api_keys]]` entry). Plain keys and labeled keys without
+- Protected `/admin/v1/*` calls and `POST /usage/v1/reset-credits/refresh` require an **admin**
+  client key or a session bound to one (`admin = true` on its `[[api_keys]]` entry). Plain keys and labeled keys without
   the flag get 403. If no admin key is configured, management is unavailable for everyone (no
   fallback to “any key”). Page-generated keys are never admin — set the flag in the file.
-  Auth header precedence: `X-Api-Key` over `Authorization: Bearer` when both are present.
+  `X-Api-Key` takes precedence over `Authorization: Bearer`. A rejected header never falls back to a cookie.
 - Writes (config PUT, keys, account actions, reset-credit consume) also need the matching
   `[ui] allow_*` switch, which can only be set in the file — the page cannot grant itself
   permissions. Without the switch, persistent config/account-file edits answer 403 and the pages
@@ -211,11 +223,10 @@ All routes sit behind the client-key middleware.
   remain available to admin keys; this is not a promise that every management operation is disabled. Validate and
   reload stay available without `allow_config_write` (they only read the file the operator
   already controls), but they still need an admin key. Edit the local price table on disk.
-- Same CSRF rules as the reset-credit action: client key in a header (`Authorization: Bearer` or
-  `x-api-key`; cookies are ignored, never used for auth), `Content-Type: application/json`
-  (else 400), and a browser request must be same-origin: `Sec-Fetch-Site` `same-origin` / `none`
-  when sent, otherwise an `Origin` matching `Host` or `X-Forwarded-Host` (else 403). Requests
-  without either header (curl, scripts) pass on the key alone.
+- All writes, including login and logout, require `Content-Type: application/json` (else 400).
+  Browsers must send `Sec-Fetch-Site` with `same-origin` or `none` when present. Otherwise
+  an `Origin` header must match `Host` or `X-Forwarded-Host` (else 403). CLI clients can omit
+  both browser headers.
 - Not editable from the page: `listen`, `auth_dir`, `usage.path`, `usage.prices`, `ui.enabled`,
   `ui.allow_*`, and key plaintext (keys can only be deleted or generated).
 - Secrets are never returned: keys appear as label + `sk-…abcd`, a proxy password as `***`.

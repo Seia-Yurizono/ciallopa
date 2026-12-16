@@ -167,13 +167,13 @@ function Overview({route, acc, accounts}) {
   const scope = JSON.stringify(s);
   const [group, setGroup] = useState(() => (GROUPS.some(g => g[0] === Store.get("ciallopa_ov_group")) ? Store.get("ciallopa_ov_group") : "model"));
   const [metric, setMetric] = useState("requests");
-  const sum = useFetch(async signal => {
+  const sum = useFetch(async opts => {
     const w = Scope.span(s);
     const j = await Api.get("/usage/v1/summary" + Api.qs(Object.assign({from: w.from, to: w.to, group, bucket: Scope.bucket(w),
-      tz: tzOffset(), compare: 1, exclude_prewarm: 1}, f)), {signal});
+      tz: tzOffset(), compare: 1, exclude_prewarm: 1}, f)), opts);
     return Object.assign(j, {w, group, scope});
   }, [s, group], {clearOnError: true});
-  const rt = useFetch(signal => Api.get("/admin/v1/runtime", {signal}), []);
+  const rt = useFetch(opts => Api.get("/admin/v1/runtime", opts), []);
   // Another grouping of the same scope keeps the page; only the table waits for its rows.
   const d = sum.data?.scope === scope ? sum.data : null;
   const [box, hold] = useSteadyHeight(d?.group === group);

@@ -207,6 +207,8 @@ pub const SCHEMA: &[Field] = &[
     f("usage.flush_ms", "int", Restart, true, "usage", "写入最长等待", "不满一批时最多等待该时长后写入").number(Some("ms"), 0.0, None).advanced(),
     f("usage.prices", "path", Hot, false, "usage", "价格表文件", "用于估算参考费用，内容变化时自动重新加载"),
     f("ui.enabled", "bool", Restart, false, "ui", "管理页", "关闭后管理页面均不可用"),
+    f("ui.session_idle_ttl", "duration", Hot, true, "ui", "登录闲置时长", "至少 5m，不超过登录最长时长；自动刷新不续期"),
+    f("ui.session_max_ttl", "duration", Hot, true, "ui", "登录最长时长", "自登录起计，最长 720h；时长支持 s、m、h"),
     f("ui.allow_reset_consume", "bool", Hot, false, "ui", "允许手动使用重置卡", "关闭时页面不显示使用按钮，接口也会拒绝；不影响订阅页按订阅开启的自动使用"),
     f("ui.reset_credits_auto_lead_mins", "int", Hot, true, "ui", "自动使用提前量", "开启「快到期时自动使用」的订阅，在重置卡到期前该分钟数内自动用卡").number(Some("min"), 5.0, Some(1440.0)),
     f("ui.reset_credits_refresh_mins", "int", Hot, true, "ui", "重置卡后台刷新间隔", "后台随机轮询重置卡的最短间隔（分钟），与最长相同时为固定间隔；0 为仅手动").number(Some("min"), 0.0, Some(60.0)).zero_off(),

@@ -8,6 +8,8 @@ are vendored; there is no bundler, npm or external resource, and the page is ass
 
 ```
 index.html                 icon sprite, <div id="root">, <style>/*@css*/</style>, <script>/*@js*/</script>
+favicon.ico                tab icon served at /favicon.ico
+logo.png                   64×64 sidebar and login image served at /ui/logo.png
 css/tokens.css             colour / type / space / radius tokens, light + dark
 css/base.css               reset, layout utilities, controls, cards, tables, layers, toasts
 css/app.css                shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below) and login
@@ -40,6 +42,13 @@ the same document from disk. A new file must be added there. All scripts share o
   `cause`, `failure_class`, `error`, `source`, `thread`, …; record `id`. A range in the URL always wins; the
   remembered range (`localStorage.ciallopa_range`) only fills a URL without one. Request filters change
   through one reducer (`rqPatch`).
+- **Sessions** start with a read-only `GET /admin/v1/session`. Send the admin key only to
+  `POST /admin/v1/session/login`. All API calls use same-origin credentials and an HttpOnly
+  cookie. Login, logout and expiry signal other tabs through a timestamp in local storage.
+  Each tab checks the server again. Never put the key or cookie in JS state or web storage.
+- **Polling** passes `{signal, background}` from `useFetch` to `Api.get`. Only silent GETs
+  (30-second refresh and 5-second runtime poll) send `X-Ciallopa-Background: 1`. Manual
+  refresh, navigation, filter changes and writes count as activity.
 - **Writes** send JSON (the server's CSRF check needs `Content-Type: application/json`, DELETE included) and
   config and key edits send `If-Match` with the config version. Settings review uses the server diff from
   `POST /admin/v1/config/validate`. Subscriptions read the current window from `GET /usage/v1/quota`.
@@ -60,6 +69,7 @@ the same document from disk. A new file must be added there. All scripts share o
 ```sh
 cargo run -p ciallopa --example ui_demo -- 127.0.0.1:8399 /tmp/ui-demo   # key sk-demo-0123456789abcdef
 node scripts/ui-dev.cjs 8398 http://127.0.0.1:8399                       # page from disk, same CSP, proxies the API
+node scripts/ui-session-check.cjs
 cargo test --locked -p ciallopa --lib ui
 cargo build --locked -p ciallopa --example ui_demo
 uv run --no-project --with playwright==1.65.2 python scripts/ui-browser-check.py [--port PORT] [--self-test]

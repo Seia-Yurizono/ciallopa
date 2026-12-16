@@ -207,20 +207,84 @@ async def check_login(run, fault=None):
     """A wrong key is refused with a message; the demo key opens the overview."""
     page = await run.open()
     if fault == "api-401":
-        await page.route("**/admin/v1/meta", lambda r: r.fulfill(status=401, json={"error": {"message": "x"}}))
+        await page.route("**/admin/v1/session/login", lambda r: r.fulfill(status=401, json={"error": {"message": "x"}}))
     run.step("wrong key")
     await login(run, key="sk-wrong-0000000000000000")
     await page.get_by_role("alert").filter(has_text="API Key 无效").wait_for()
     if not fault:
-        for status, mime, message in [(403, "application/json", "需要管理员"), (200, "text/html", "网关要求重新登录")]:
+        await login(run, key="sk-demo-dev-0123456789")
+        await page.get_by_role("alert").filter(has_text="需要管理员").wait_for()
+        for status, mime, message in [(429, "application/json", "登录尝试过多"), (200, "text/html", "网关要求重新登录")]:
             run.step(f"authentication {status} {mime}")
-            await page.route("**/admin/v1/meta", lambda r: r.fulfill(status=status, content_type=mime, body="{}"), times=1)
+            await page.route("**/admin/v1/session/login", lambda r: r.fulfill(status=status, content_type=mime, body="{}"), times=1)
             await page.get_by_role("button", name="登录", exact=True).click()
             await page.get_by_role("alert").filter(has_text=message).wait_for()
     run.step("demo key")
     await login(run)
     run.check(not await page.get_by_label("API Key", exact=True).is_visible(), "login form still visible")
     await page.get_by_role("button", name=re.compile("^请求量")).wait_for()
+    await run.assert_clean()
+
+
+async def check_session(run, fault=None):
+    """Observe the real polling callback and the Cookie shared between two tabs."""
+    page = await run.open(init_script="""sessionStorage.setItem("ciallopa_key", "legacy-test-value");
+        const interval = window.setInterval;
+        window.setInterval = (fn, ms, ...args) => {
+          if (ms === 30000) window.firePoll = fn;
+          if (ms === 5000) window.fireRuntimePoll = fn;
+          return interval(fn, ms, ...args);
+        };""")
+    requests = []
+    page.on("request", lambda r: requests.append(r) if "/v1/" in r.url else None)
+    other = await run.ctx.new_page()
+    other.set_default_timeout(WAIT_MS)
+    run.step("anonymous tab")
+    await other.goto(run.base + "/ui")
+    await other.get_by_label("API Key", exact=True).wait_for()
+    run.step("shared login")
+    await login(run, "/ui/requests")
+    await nav(other).wait_for()
+    await page.wait_for_load_state("networkidle")
+    run.check([urlsplit(r.url).path for r in requests[:2]] == ["/admin/v1/session", "/admin/v1/session/login"],
+              "initial requests must probe then log in")
+    cookies = [c for c in await run.ctx.cookies() if c["name"] == "ciallopa_session"]
+    run.check(len(cookies) == 1 and cookies[0]["httpOnly"] and cookies[0]["sameSite"] == "Lax",
+              "missing HttpOnly Lax session cookie")
+    run.check(await page.evaluate("sessionStorage.getItem('ciallopa_key') === null"), "legacy key survived upgrade")
+    run.check(not await page.evaluate("key => JSON.stringify([localStorage, sessionStorage]).includes(key)", DEMO_KEY),
+              "admin key in browser storage")
+    run.step("automatic refresh")
+    start = len(requests)
+    async with page.expect_response(lambda r: urlsplit(r.url).path == "/usage/v1/records"):
+        await page.evaluate("window.firePoll()")
+    await page.wait_for_load_state("networkidle")
+    polls = requests[start:]
+    run.check(polls and all(r.headers.get("x-ciallopa-background") == "1" for r in polls),
+              "automatic refresh counted as activity")
+    run.step("filter change after automatic refresh")
+    async with page.expect_response(lambda r: urlsplit(r.url).path == "/usage/v1/records"):
+        await page.get_by_role("radiogroup", name="时间范围", exact=True).get_by_role("radio", name="7 天", exact=True).click()
+    run.step("runtime poll")
+    await nav(page).get_by_role("link", name="运行状态", exact=True).click()
+    await page.get_by_role("region", name="运行状态", exact=True).wait_for()
+    await page.wait_for_function("typeof window.fireRuntimePoll === 'function'")
+    async with page.expect_request("**/admin/v1/runtime") as runtime:
+        await page.evaluate("window.fireRuntimePoll()")
+    poll = await runtime.value
+    run.check(poll.headers.get("x-ciallopa-background") == "1", "runtime poll counted as activity")
+    polls.append(poll)
+    run.step("manual refresh and logout")
+    async with page.expect_response(lambda r: urlsplit(r.url).path == "/admin/v1/runtime"):
+        await page.get_by_role("button", name="刷新", exact=True).click()
+    await page.get_by_title("退出登录", exact=True).click()
+    await page.get_by_role("button", name="退出登录", exact=True).last.click()
+    for tab in (page, other):
+        await tab.get_by_label("API Key", exact=True).wait_for()
+    run.check(not any(c["name"] == "ciallopa_session" for c in await run.ctx.cookies()), "cookie survived logout")
+    run.check(all("authorization" not in r.headers for r in requests), "UI sent Authorization")
+    run.check(all("x-ciallopa-background" not in r.headers for r in requests if r not in polls),
+              "interactive request marked as background")
     await run.assert_clean()
 
 
@@ -489,6 +553,7 @@ async def check_request_search(run, fault=None):
               f"removing 预热 含 chip did not restore default: got {back_to_biz.get("total")}, want {biz_total}, url={page.url}")
     run.step("D4: one removal clears one filter")
     await page.goto(run.base + "/ui/requests?range=7d&failure_class=quota&model=gpt-5.5")
+    await nav(page).wait_for()  # session and metadata load after document navigation
     chip = page.get_by_role("button", name="移除筛选 失败 额度", exact=True)
     run.check(await chip.count() == 1, f"the failure-class chip is shown {await chip.count()} times")
     await chip.click()
@@ -1290,6 +1355,7 @@ CHECKS = {
     "refresh-snapshot": (check_refresh_snapshot, []),
     "dev-document": (check_dev_document, []),
     "login": (check_login, ["api-401"]),
+    "session": (check_session, []),
     "clean-and-redirects": (check_clean_and_redirects, ["inline-style"]),
     "names-as-text": (check_names_as_text, ["names-as-html", "uncaught"]),
     "overview-drilldown": (check_overview_drilldown, ["exact-dropped"]),
