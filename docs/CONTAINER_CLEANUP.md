@@ -1,6 +1,6 @@
 # Container version cleanup
 
-The [ghcr-cleanup workflow](../.github/workflows/ghcr-cleanup.yml) runs after a successful
+The cleanup job in the [release workflow](../.github/workflows/release.yml) runs after a successful
 release tag build, every Monday at 03:23 Singapore time, and on manual dispatch.
 It deletes GHCR package versions only, not Git tags, GitHub Releases, or Actions artifacts.
 
@@ -30,10 +30,10 @@ its data backup before upgrading; follow [backup and restore](DEPLOYMENT.md#back
 
 ## Run and inspect
 
-Open [Actions → ghcr-cleanup](https://github.com/Seia-Yurizono/ciallopa/actions/workflows/ghcr-cleanup.yml),
-select **Run workflow**, and use branch `main`.
+Open [Actions → release](https://github.com/Seia-Yurizono/ciallopa/actions/workflows/release.yml),
+select **Run workflow**, use branch `main`, and check **Run GHCR cleanup only**.
 
-- Leave **Preview only** checked to inspect the selected tags and deletion list in the run summary.
+- Leave **Cleanup preview only** checked to inspect the selected tags and deletion list in the run summary.
 - Uncheck it to delete the listed versions immediately. Scheduled and release-triggered runs delete automatically.
 
 The workflow first uses `GHCR_CLEANUP_TOKEN` if configured, otherwise its built-in `GITHUB_TOKEN`.

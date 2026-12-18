@@ -18,6 +18,31 @@ pub const RETRY_MS: i64 = 60_000;
 pub const SWEEP_MAX: Duration = Duration::from_secs(60);
 const SWEEP_MIN: Duration = Duration::from_secs(1);
 const START_DELAY: Duration = Duration::from_secs(20);
+
+fn env_ms(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+fn retry_ms() -> i64 {
+    env_ms("CIALLOPA_AUTO_RESET_RETRY_MS", RETRY_MS)
+}
+
+fn start_delay() -> Duration {
+    let default_ms = i64::try_from(START_DELAY.as_millis()).unwrap_or(20_000);
+    Duration::from_millis(
+        u64::try_from(env_ms("CIALLOPA_AUTO_RESET_START_DELAY_MS", default_ms)).unwrap_or(20_000),
+    )
+}
+
+fn sweep_min() -> Duration {
+    let min_ms = u64::try_from(SWEEP_MIN.as_millis()).unwrap_or(1_000);
+    let r_ms = u64::try_from(retry_ms()).unwrap_or(min_ms);
+    Duration::from_millis(r_ms.min(min_ms).max(10))
+}
 /// Listings of switched-on accounts older than this are re-read by the sweep (read-only).
 const LIST_MAX_AGE_MS: i64 = 15 * 60_000;
 /// Failed discovery with previously known cards keeps its existing backoff.
@@ -83,7 +108,7 @@ fn earliest(e: i64, h: Option<&Hist>, lead: i64) -> Option<i64> {
     }
     let mut t = e.saturating_sub(lead);
     if h.tries > 0 {
-        t = t.max(h.last_ms.saturating_add(RETRY_MS));
+        t = t.max(h.last_ms.saturating_add(retry_ms()));
     }
     (t < e).then_some(t)
 }
@@ -197,7 +222,7 @@ fn decide<'a>(
         if h.stop || h.tries >= MAX_TRIES {
             return Decision::Skip(SkipReason::GivenUp);
         }
-        let at = h.last_ms.saturating_add(RETRY_MS);
+        let at = h.last_ms.saturating_add(retry_ms());
         if now < at {
             return Decision::Wait(at);
         }
@@ -310,7 +335,7 @@ pub async fn sweep_once(
             Decision::Retry { .. } | Decision::Fresh { .. } | Decision::Expire => {
                 let ev = attempt(st, rc, &rec, &id, clock).await;
                 events.push((id, ev));
-                let t = clock().saturating_add(RETRY_MS);
+                let t = clock().saturating_add(retry_ms());
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
             Decision::Wait(t) => {
@@ -438,7 +463,7 @@ async fn attempt(
 pub(crate) fn spawn(st: AppState, rc: ResetCredits) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let wake = rc.auto.wake();
-        tokio::select! { _ = tokio::time::sleep(START_DELAY) => {}, _ = wake.notified() => {} }
+        tokio::select! { _ = tokio::time::sleep(start_delay()) => {}, _ = wake.notified() => {} }
         let clock: &Clock = &now_ms;
         loop {
             let (_, next) = sweep_once(&st, &rc, clock).await;
@@ -447,7 +472,7 @@ pub(crate) fn spawn(st: AppState, rc: ResetCredits) -> tokio::task::JoinHandle<(
                     Duration::from_millis(u64::try_from(n.saturating_sub(now_ms())).unwrap_or(0))
                 })
                 .unwrap_or(SWEEP_MAX)
-                .clamp(SWEEP_MIN, SWEEP_MAX);
+                .clamp(sweep_min(), SWEEP_MAX);
             tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = wake.notified() => {} }
         }
     })

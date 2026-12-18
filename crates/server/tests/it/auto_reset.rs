@@ -1464,7 +1464,8 @@ level = "info"
     async fn graceful_restart_flushes_the_switch_and_runs_the_background_sweep() {
         let e = env().await;
         let path = config_file(&e);
-        let (child, addr, _logs) = start_server_with_logs(&path, &[]).await;
+        let (child, addr, _logs) =
+            start_server_with_logs(&path, &[("CIALLOPA_AUTO_RESET_START_DELAY_MS", "5000")]).await;
         let response = e
             .http
             .post(format!(
@@ -1492,8 +1493,9 @@ level = "info"
             Some(r#"["a"]"#)
         );
 
-        let (child, _, mut logs) = start_server_with_logs(&path, &[]).await;
-        wait_log(&mut logs, "auto reset-card used before expiry", 35).await;
+        let (child, _, mut logs) =
+            start_server_with_logs(&path, &[("CIALLOPA_AUTO_RESET_START_DELAY_MS", "500")]).await;
+        wait_log(&mut logs, "auto reset-card used before expiry", 15).await;
         stop(child).await;
         assert_eq!(e.consumes().len(), 1);
         assert_eq!(e.resets().len(), 1);
@@ -1523,14 +1525,22 @@ level = "info"
             .lock()
             .unwrap()
             .push_back(ConsumeFault::ResetThenDisconnect);
-        let (child, _, mut logs) = start_server_with_logs(&path, &[]).await;
-        wait_log(&mut logs, "auto reset-card attempt not done", 35).await;
+        let first = [
+            ("CIALLOPA_AUTO_RESET_START_DELAY_MS", "500"),
+            ("CIALLOPA_AUTO_RESET_RETRY_MS", "60000"),
+        ];
+        let (child, _, mut logs) = start_server_with_logs(&path, &first).await;
+        wait_log(&mut logs, "auto reset-card attempt not done", 15).await;
         stop(child).await;
         let pending = rec.reset_pending("a").await.unwrap().unwrap();
         assert_eq!(e.resets().len(), 1);
 
-        let (child, _, mut logs) = start_server_with_logs(&path, &[]).await;
-        wait_log(&mut logs, "auto reset-card: card ended", 75).await;
+        let second = [
+            ("CIALLOPA_AUTO_RESET_START_DELAY_MS", "500"),
+            ("CIALLOPA_AUTO_RESET_RETRY_MS", "600"),
+        ];
+        let (child, _, mut logs) = start_server_with_logs(&path, &second).await;
+        wait_log(&mut logs, "auto reset-card: card ended", 15).await;
         stop(child).await;
         let requests = e.consumes();
         assert_eq!(requests.len(), 2);
@@ -1553,7 +1563,7 @@ level = "info"
             ciallopa_usage::reset::ConsumeStatus::Superseded
         );
         assert!(
-            rows[0].started_ms - rows[1].started_ms >= RETRY_MS,
+            rows[0].started_ms - rows[1].started_ms >= 600,
             "restart must preserve the persisted retry interval"
         );
     }

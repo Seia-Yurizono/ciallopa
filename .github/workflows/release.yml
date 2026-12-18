@@ -8,12 +8,22 @@ name: release
 on:
   push:
     tags: ["v*"]
+  schedule:
+    - cron: '23 19 * * 0'
   workflow_dispatch:
     inputs:
       upgrade_from:
         description: Optional existing image tag to check an upgrade (for example 0.1.0)
         type: string
         default: ''
+      cleanup_only:
+        description: Run GHCR cleanup only (skip build and release)
+        type: boolean
+        default: false
+      cleanup_dry_run:
+        description: Cleanup preview only (uncheck to delete)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,9 +35,11 @@ env:
 jobs:
   # Runs alongside packaging; only publishing waits for it.
   check:
+    if: github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.cleanup_only)
     uses: ./.github/workflows/checks.yml
 
   package:
+    if: github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.cleanup_only)
     strategy:
       matrix:
         include:
@@ -316,3 +328,36 @@ jobs:
             --title "ciallopa ${GITHUB_REF_NAME#v}" \
             --notes-file docs/RELEASE_NOTES.md \
             --verify-tag "${release_flags[@]}"
+
+  cleanup:
+    needs: [docker-publish]
+    if: >-
+      always() && (
+        github.event_name == 'schedule' ||
+        (github.event_name == 'workflow_dispatch' && inputs.cleanup_only) ||
+        (github.event_name == 'push' && github.ref_type == 'tag' && needs.docker-publish.result == 'success')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: ghcr-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Check cleanup retention rules
+        run: python3 scripts/ghcr-cleanup-test.py
+      - name: Keep the newest two tags and delete other versions
+        env:
+          GH_TOKEN: ${{ secrets.GHCR_CLEANUP_TOKEN || github.token }}
+          PACKAGE_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.cleanup_dry_run }}
+        run: |
+          args=()
+          if [[ "$DRY_RUN" != 'true' ]]; then args+=(--apply); fi
+          python3 scripts/ghcr-cleanup.py "${args[@]}"
