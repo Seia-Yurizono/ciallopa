@@ -505,6 +505,7 @@ function Users({accounts}) {
   const filtered = keys.filter(k => [k.label, k.admin ? "管理员" : "", current === k.label ? "当前 当前登录" : "",
     k.quota_share_percent ?? "不限"].join(" ").includes(filter.trim()));
   const detail = keys.find(k => k.label === open);
+  const pool = st.data.pool;
   const value = (k, field) => sum.data ? usage.get(k.label)?.[field] ?? 0 : null;
   const requests = (k, cap) => rqHref({range: "24h", from: null}, {...Scope.pick("key", k.label), error: cap ? "key_account_cap" : null});
   const count = (k, cap) => {
@@ -536,6 +537,9 @@ function Users({accounts}) {
           <p class="small">按各订阅当前长窗口计算；近 24 小时统计不含预热</p>
         </${Info}>
         ${!write && html`<${Tag} tone="outline">只读</${Tag}>`}</span>
+      <${PoolSummary} pool=${pool} accounts=${accounts} />
+      ${capped > 0 && html`<span class="row nowrap"><span>配额合计 <b class="num">${pool.share_total}%</b></span>
+        ${pool.oversold && html`<${Tag} tone="warn" title="各用户配额之和超过 100%，余量先用先得">超配</${Tag}>`}</span>`}
       <span class="grow" />
       <${Btn} kind="primary" icon="plus" disabled=${!write} onClick=${() => setAdding(true)}>添加用户</${Btn}>
     </section>
@@ -562,13 +566,28 @@ function Users({accounts}) {
           ["点数", Fmt.n(usage.get(detail.label)?.credits)], ["超额拦截", count(detail, true)]]} />
       </section>
     </${Layer}>`}
-    ${share && html`<${ShareEdit} ...${share} onClose=${() => setShare(null)} reload=${reload} />`}
+    ${share && html`<${ShareEdit} ...${share} pool=${pool} accounts=${accounts} onClose=${() => setShare(null)} reload=${reload} />`}
     ${adding && html`<${NewKey} version=${c?.version} onClose=${() => setAdding(false)} onMade=${r => {
       setMade(r);
       reload();
     }} />`}
     ${made && html`<${KeyReveal} made=${made} onDone=${() => setMade(null)} />`}
   </div>`;
+}
+
+// Long-window headroom of the routable subscriptions (server values; the page only formats them).
+function PoolSummary({pool, accounts}) {
+  if (pool.n === 0) return html`<span class="muted">没有可用订阅</span>`;
+  if (pool.live === 0) return html`<span class="muted">尚无当前周期</span>`;
+  const [lo, hi] = pool.remaining_pct;
+  const tone = quotaTone(lo);
+  const email = id => accounts.find(a => a.id === id)?.email || id;
+  return html`<span class="row nowrap"><span>订阅剩 <b class=${cx("num", tone && "t-" + tone)}>${lo === hi ? Fmt.pts(lo, 0) :
+      Fmt.pts(lo, 0).replace(/%$/, "") + "–" + Fmt.pts(hi, 0)}</b>${pool.resets_at_ms != null &&
+      html` · <span class="muted" title=${Fmt.full(pool.resets_at_ms)}>${Fmt.rel(pool.resets_at_ms)}重置</span>`}</span>
+    <${Info} title="订阅余量" label="各订阅长窗口余量">
+      <${KV} rows=${pool.accounts.map(r => [email(r.account), html`<span class="num">剩 ${Fmt.pts(r.remaining_pct, 0)} · ${Fmt.rel(r.resets_at_ms)}重置</span>`])} />
+    </${Info}></span>`;
 }
 
 // The new Key is shown once: no ✕, and Escape or the backdrop do nothing; only 我已保存 closes it.
@@ -652,21 +671,68 @@ function KeyAccounts({k, accounts}) {
   </section>`;
 }
 
-function ShareEdit({k, anchor, version, onClose, reload}) {
+const ANCHORS = [["unlock", "解锁", "至少一个订阅恢复可用的最小配额"], ["keep10", "留10%", "各订阅至少给其他用户留 10% 余量"],
+  ["keep5", "留5%", "各订阅至少给其他用户留 5% 余量"], ["fill", "用满", "可用完各订阅本周期余量的最小配额"]];
+const SHARE_INFO = "上限 = 配额 × 周期起点订阅剩余；本周期已用量计入新配额；可再用量受订阅当前余量限制。" +
+  "1–100：任一窗口用满即停，不消耗加购点数。留空：不受配额约束，订阅用满后可能消耗加购点数。";
+
+// Quick shares and the preview both come from GET /admin/v1/keys/status; a quick share only fills the input.
+function ShareEdit({k, pool, accounts, anchor, version, onClose, reload}) {
   const [v, set] = useState(k.quota_share_percent ? String(k.quota_share_percent) : "");
   const n = v.trim() === "" ? null : Number(v);
   const bad = n !== null && !(Number.isInteger(n) && n >= 1 && n <= 100);
+  const changed = !bad && n !== k.quota_share_percent;
+  const pv = useFetch(opts => changed ? Api.get(`/admin/v1/keys/status?label=${enc(k.label)}&share=${n === null ? "none" : n}`, opts) :
+    Promise.resolve(null), [changed, n]);
   const [save, busy] = useAction(async () => {
     await Api.send("PUT", "/admin/v1/config/keys/" + enc(k.label), {quota_share_percent: n}, {ifMatch: version});
     toast("配额已保存");
     onClose();
     reload();
   }, "保存配额");
-  return html`<${Layer} kind="popup" anchor=${anchor} title=${"编辑配额：" + k.label} onClose=${onClose} foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
+  const next = changed ? pv.data : null;
+  const nk = next?.keys[0];
+  const anchors = ANCHORS.filter(([f]) => k.share_anchors?.[f] != null);
+  const room = (r, share) => r.headroom_pct != null ? Fmt.pts(r.headroom_pct, r.headroom_pct === 0 ? 0 : 1) :
+    share == null ? "不限" : Fmt.NONE;
+  const pair = (a, b) => b == null || a === b ? a : html`${a} → ${b}`;
+  const curRows = k.accounts;
+  const row = r => nk?.accounts.find(x => x.account === r.account);
+  const value = r => pair(room(r, k.quota_share_percent), nk && room(row(r) || r, n));
+  const state = r => {
+    const s = accountState(row(r) || r);
+    return html`<${Tag} tone=${s[1]} title=${s[2]}>${s[0]}</${Tag}>`;
+  };
+  const email = id => accounts.find(a => a.id === id)?.email || id;
+  const total = next?.pool.share_total;
+  const preview = curRows.every(r => r.current == null) ? html`<span class="small muted">尚无当前周期，保存后从下次额度观测起按新配额计</span>` :
+    curRows.length === 1 ? html`<div class="share-row"><b class="num">${value(curRows[0])}</b>${state(curRows[0])}
+      ${curRows[0].remaining_pct != null && html`<span class="small muted num">· 订阅剩 ${Fmt.pts(curRows[0].remaining_pct, 0)}</span>`}</div>` :
+      html`${curRows.slice(0, 4).map(r => html`<div class="share-row" key=${r.account}>
+          <span class="trunc" title=${email(r.account)}>${email(r.account)}</span><span class="num">${value(r)}</span>${state(r)}</div>`)}
+        ${curRows.length > 4 && html`<span class="small muted">另 ${curRows.length - 4} 个订阅</span>`}
+        <span class="small muted num">可用订阅 ${pair(k.pool_share.available, nk?.pool_share.available)} / ${k.pool_share.n}</span>`;
+  return html`<${Layer} kind="popup" cls="share-popup" anchor=${anchor} title=${"编辑配额：" + k.label} onClose=${onClose}
+    foot=${html`<${Btn} onClick=${onClose}>取消</${Btn}>
       <${Btn} kind="primary" busy=${busy} disabled=${bad || n === k.quota_share_percent} onClick=${save}>保存</${Btn}>`}>
-    <${Field} label="配额（%）" help="1–100 的整数，留空为不限" error=${bad ? "超出范围或不是整数" : null}>
-      <input class="input num" inputmode="numeric" value=${v} onInput=${e => set(e.currentTarget.value)} data-autofocus /></${Field}>
-    <span class="small muted">修改后本周期已用量仍计入新配额</span>
+    <div class="stack">
+      <${Field} label="配额（%）" help="1–100 的整数，留空为不限" error=${bad ? "超出范围或不是整数" : null}>
+        <input class="input num" inputmode="numeric" value=${v} onInput=${e => set(e.currentTarget.value)} data-autofocus /></${Field}>
+      ${anchors.length > 0 && html`<div class="share-anchors" role="group" aria-label="快捷配额">${anchors.map(([f, label, title]) => {
+        const val = k.share_anchors[f];
+        return html`<${Btn} size="sm" key=${f} title=${title} aria-pressed=${String(n === val)} aria-label=${`设为 ${val}%：${label}`}
+          onClick=${() => set(String(val))}><b class="num">${val}</b> ${label}</${Btn}>`;
+      })}</div>`}
+      <div class=${cx("share-preview", changed && pv.loading && next && "stale")} aria-live="polite">
+        <div class="row"><span class="small muted">本周期可再用</span><${Info} title="本周期可再用" text=${SHARE_INFO} /></div>
+        ${changed && pv.error ? html`<span class="small muted">预估失败</span>` : preview}
+        ${(pool.share_total > 0 || (total != null && total !== pool.share_total)) && html`<span class="small muted num">配额合计
+          ${" "}<span class=${(total ?? pool.share_total) > 100 ? "t-warn" : null}>${pair(pool.share_total + "%", total != null ? total + "%" : null)}</span></span>`}
+      </div>
+      ${n === 100 && html`<span class="small muted">100%：任一窗口用满即停，不消耗加购点数</span>`}
+      ${n === null && html`<span class="small t-warn">不限：不受配额与满额停用约束，订阅用满后可能消耗加购点数</span>`}
+      ${changed && html`<span class="small muted">新配额长期有效，周期重置后不会自动恢复</span>`}
+    </div>
   </${Layer}>`;
 }
 

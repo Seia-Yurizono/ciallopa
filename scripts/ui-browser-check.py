@@ -12,7 +12,7 @@ requests with exact filters (user `dev` lists no `dev-test` rows), a `?range=24h
 remembered 7-day range and a reload, request search / problem tabs / filter chips / request conditions /
 detail, the 请求内容 failure class and an overview total that matches the list it opens, a failed
 distribution refresh shows no stale chart, subscription and user maintenance, reset-card
-refresh and consume results, settings search / `@modified` grouped by section, save, the leave guard
+refresh and consume results, the share editor's live preview, quick shares and hints, settings search / `@modified` grouped by section, save, the leave guard
 (links and Back) and restart-only field names, runtime counters, a full-sidebar icon hover that the icon
 rail and reduced motion skip, no sideways scrolling at 390 px and 1280 px, two fuzzy-picked models
 whose link, reload and chip removals keep list / counts / distribution totals equal, 筛选 and search
@@ -795,6 +795,72 @@ async def check_accounts(run, fault=None):
     await run.assert_clean()
 
 
+async def check_share_edit(run, fault=None):
+    """The share editor previews a typed share from the API, quick shares only fill the input, the hints
+    follow the value, an oversold total is flagged above the table, and the editor fits 390 px."""
+    page = await run.open()
+    status = api(run.base, "/admin/v1/keys/status")
+    status["pool"].update(share_total=130, oversold=True)
+    await page.route("**/admin/v1/keys/status", answering(status))  # the full list only, not previews
+    await login(run, "/ui/accounts?tab=keys")
+    run.step("oversold total")
+    summary = page.get_by_role("region", name="用户概况")
+    await summary.get_by_text("超配", exact=True).wait_for()
+    run.check("130%" in await summary.inner_text(), "the summary does not show the share total")
+    await page.unroute("**/admin/v1/keys/status")
+    run.step("preview a typed share")
+    table = page.get_by_role("table", name="用户配额", exact=True)
+    await table.get_by_role("button", name="编辑配额 dev", exact=True).click()
+    edit = page.get_by_role("dialog", name="编辑配额：dev")
+    share = edit.get_by_label("配额（%）")
+    await share.wait_for()
+    run.check(await edit.locator(".share-track").count() == 0, "the share editor still draws a stale meter")
+    puts = []
+    page.on("request", lambda r: r.method == "PUT" and puts.append(r.url))
+    async with page.expect_response(lambda r: urlsplit(r.url).path == "/admin/v1/keys/status"
+                                    and parse_qs(urlsplit(r.url).query) == {"label": ["dev"], "share": ["30"]}) as previewed:
+        await share.fill("30")
+    run.check((await previewed.value).ok, f"preview answered {(await previewed.value).status}")
+    preview = edit.locator(".share-preview")
+    await preview.get_by_text("→").first.wait_for()
+    run.step("quick shares only fill the input")
+    anchors = api(run.base, "/admin/v1/keys/status")["keys"]
+    anchors = next(k for k in anchors if k["label"] == "dev")["share_anchors"]
+    quick = edit.locator(".share-anchors button")
+    run.check(await quick.count() == sum(v is not None for v in anchors.values()), f"quick shares do not match {anchors}")
+    first = next(anchors[k] for k in ("unlock", "keep10", "keep5", "fill") if anchors[k] is not None)
+    await quick.first.click()
+    run.check(await share.input_value() == str(first), f"a quick share filled {await share.input_value()!r}, not {first}")
+    run.check(await quick.first.get_attribute("aria-pressed") == "true", "the picked quick share is not pressed")
+    await settled(page)
+    run.check(not puts, f"a quick share saved the share: {puts}")
+    run.step("hints follow the value")
+    await share.fill("")
+    await edit.get_by_text(re.compile("加购点数")).first.wait_for()
+    await share.fill("100")
+    await edit.get_by_text(re.compile("用满即停")).first.wait_for()
+    await page.keyboard.press("Escape")
+    await edit.wait_for(state="hidden")
+    run.check(not puts, f"closing the editor saved the share: {puts}")
+    run.step("share editor at 390 px")
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await table.get_by_role("button", name="编辑配额 dev", exact=True).click()
+    await share.fill("40")
+    await preview.get_by_text("→").first.wait_for()
+    page_w, view_w, outside = await page.evaluate(OUTSIDE_VIEWPORT)
+    run.check(page_w <= view_w and not outside, f"the editor overflows a {view_w} px viewport: {page_w} px, {outside}")
+    box = await edit.evaluate("d => [d.scrollWidth, d.clientWidth]")
+    run.check(box[0] <= box[1], f"the editor scrolls sideways: {box}")
+    await edit.evaluate("d => Promise.all(d.getAnimations({subtree: true}).map(a => a.finished))")
+    save = edit.get_by_role("button", name="保存", exact=True)
+    rect = await save.evaluate("b => { const r = b.getBoundingClientRect(); return [r.bottom, r.right, innerHeight, innerWidth]; }")
+    run.check(await save.is_visible() and rect[0] <= rect[2] and rect[1] <= rect[3],
+              f"the save button is not visible at 390 px: {rect}")
+    await page.keyboard.press("Escape")
+    run.check(not puts, f"the editor saved without 保存: {puts}")
+    await run.assert_clean()
+
+
 async def check_maintenance(run, fault=None):
     """Intercept provider and file operations. Check the UI's requests without contacting a provider."""
     page = await run.open()
@@ -1423,6 +1489,7 @@ CHECKS = {
     "images": (check_images, []),
     "failed-distribution": (check_failed_distribution, []),
     "accounts": (check_accounts, []),
+    "share-edit": (check_share_edit, []),
     "maintenance": (check_maintenance, []),
     "settings": (check_settings, []),
     "side-hover": (check_side_hover, []),

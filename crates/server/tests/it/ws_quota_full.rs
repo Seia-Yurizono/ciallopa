@@ -180,8 +180,16 @@ async fn ws_stays_when_every_account_is_full() {
     assert_eq!(t[0], t[1]);
 }
 
-#[tokio::test]
-async fn ws_key_share_redials_blocks_and_hot_reload_resumes_same_socket() {
+/// A writable proxy over accounts whose upstream reports 60% weekly use on every WS turn.
+async fn sixty_percent_proxy(
+    accounts: &[&str],
+    keys: &str,
+) -> (
+    String,
+    Arc<ciallopa_routing::CpaRouter>,
+    Log,
+    tempfile::TempDir,
+) {
     let log: Log = Default::default();
     let upstream_log = log.clone();
     let up = serve(Router::new().route(
@@ -216,7 +224,7 @@ async fn ws_key_share_redials_blocks_and_hot_reload_resumes_same_socket() {
         format!(
             r#"
 upstream = "http://{up}/backend-api"
-api_keys = [{{label="rin", key="{KEY}", admin=true, quota_share_percent=50}}]
+api_keys = {keys}
 [routing]
 strategy = "weighted-round-robin"
 [usage]
@@ -231,14 +239,28 @@ reset_credits_refresh_mins = 0
     .unwrap();
     let cfg = Config::load(&path).unwrap();
     let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
-    for id in ["a", "b"] {
-        router.observe_quota(&id.into(), &week(0.0), SystemTime::now());
+    for id in accounts.iter().filter(|id| **id != "zero") {
+        router.observe_quota(&id.to_string(), &week(0.0), SystemTime::now());
     }
-    let store = Store::new(&["a", "b", "zero"]);
-    store.update(|accounts| accounts[2].weight = 0);
+    let store = Store::new(accounts);
+    store.update(|all| {
+        for a in all.iter_mut().filter(|a| a.id == "zero") {
+            a.weight = 0;
+        }
+    });
     let state = proxy_state(cfg, Arc::new(store), router.clone(), None);
     let settings = ciallopa::settings::Settings::new(state, Some(path), None);
     let proxy = serve(ciallopa::build_app_with(settings)).await;
+    (proxy, router, log, dir)
+}
+
+#[tokio::test]
+async fn ws_key_share_redials_blocks_and_hot_reload_resumes_same_socket() {
+    let (proxy, router, log, _dir) = sixty_percent_proxy(
+        &["a", "b", "zero"],
+        &format!(r#"[{{label="rin", key="{KEY}", admin=true, quota_share_percent=50}}]"#),
+    )
+    .await;
 
     let mut ws = connect(&proxy).await;
     let first: Value = serde_json::from_str(&turn(&mut ws, "").await).unwrap();
@@ -510,4 +532,131 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
         .contains("response.completed"));
     assert_eq!(turns(&log), ["acct-a"]);
     rec.shutdown();
+}
+
+/// The editor's quick shares and live preview agree with the router and with a saved share.
+#[tokio::test]
+async fn share_preview_matches_saved_share_and_unlock_reopens_the_key() {
+    let (proxy, _router, _log, _dir) = sixty_percent_proxy(
+        &["a"],
+        &format!(
+            r#"[{{label="rin", key="{KEY}", admin=true, quota_share_percent=50}}, {{label="open", key="sk-open-0123456789abcdef"}}]"#
+        ),
+    )
+    .await;
+    let mut ws = connect(&proxy).await;
+    assert!(turn(&mut ws, "").await.contains("response.completed"));
+    let blocked: Value = serde_json::from_str(&turn(&mut ws, "").await).unwrap();
+    assert_eq!(blocked["status"], 429);
+
+    let base = format!("http://{proxy}");
+    let get = |path: String| {
+        let url = format!("{base}{path}");
+        async move {
+            let r = http_client()
+                .get(url)
+                .bearer_auth(KEY)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let (_, status) = get("/admin/v1/keys/status".into()).await;
+    // 60 of 100 distributable points used, 40 left in the subscription.
+    assert_eq!(
+        status["pool"],
+        json!({"n": 1, "live": 1, "remaining_pct": [40.0, 40.0],
+            "resets_at_ms": status["pool"]["resets_at_ms"],
+            "accounts": [{"account": "a", "remaining_pct": 40.0,
+                "resets_at_ms": status["pool"]["resets_at_ms"]}],
+            "share_total": 50, "oversold": false})
+    );
+    assert!(status["pool"]["resets_at_ms"].as_i64().is_some());
+    let rin = &status["keys"][0];
+    assert_eq!(
+        rin["share_anchors"],
+        json!({"unlock": 61, "keep10": 90, "keep5": 95, "fill": 100})
+    );
+    assert_eq!(rin["accounts"][0]["headroom_pct"], 0.0);
+    assert!(status["keys"][1]["accounts"][0]["headroom_pct"].is_null());
+
+    let put = |share: Value| {
+        let base = base.clone();
+        async move {
+            let config = http_client()
+                .get(format!("{base}/admin/v1/config"))
+                .bearer_auth(KEY)
+                .send()
+                .await
+                .unwrap();
+            let r = http_client()
+                .put(format!("{base}/admin/v1/config/keys/rin"))
+                .bearer_auth(KEY)
+                .header("if-match", config.headers()["etag"].clone())
+                .json(&json!({"quota_share_percent": share}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+        }
+    };
+    let without_anchors = |mut v: Value| {
+        for k in v["keys"].as_array_mut().unwrap() {
+            k.as_object_mut().unwrap().remove("share_anchors");
+        }
+        v
+    };
+    for (share, reopens) in [(60, false), (61, true)] {
+        let (code, preview) = get(format!("/admin/v1/keys/status?label=rin&share={share}")).await;
+        assert_eq!(code, 200);
+        assert_eq!(preview["keys"].as_array().unwrap().len(), 1);
+        // The quick shares follow the saved share, not the previewed one.
+        assert_eq!(preview["keys"][0]["share_anchors"]["unlock"], 61);
+        assert_eq!(preview["pool"]["share_total"], share);
+        put(json!(share)).await;
+        let (_, saved) = get("/admin/v1/keys/status".into()).await;
+        let mut saved = without_anchors(saved);
+        saved["keys"].as_array_mut().unwrap().truncate(1);
+        assert_eq!(without_anchors(preview), saved, "share {share}");
+        assert_eq!(saved["keys"][0]["accounts"][0]["available"], reopens);
+        let reply = turn(&mut ws, "").await;
+        if reopens {
+            assert!(reply.contains("response.completed"), "{reply}");
+            assert_eq!(saved["keys"][0]["accounts"][0]["headroom_pct"], 1.0);
+        } else {
+            let blocked: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(blocked["status"], 429, "{blocked}");
+            assert_eq!(blocked["error"]["code"], CAP);
+        }
+    }
+
+    let (code, open) = get("/admin/v1/keys/status?label=rin&share=none".into()).await;
+    assert_eq!(code, 200);
+    assert!(open["keys"][0]["quota_share_percent"].is_null());
+    assert!(open["keys"][0]["accounts"][0]["headroom_pct"].is_null());
+    assert_eq!(open["keys"][0]["pool_share"]["kind"], "unlimited");
+    assert_eq!(open["pool"]["share_total"], 0);
+    assert_eq!(open["pool"]["oversold"], false);
+    let (_, over) = get("/admin/v1/keys/status?label=open&share=50".into()).await;
+    assert_eq!(over["pool"]["share_total"], 111);
+    assert_eq!(over["pool"]["oversold"], true);
+
+    for query in [
+        "label=rin&share=0",
+        "label=rin&share=101",
+        "label=rin&share=abc",
+        "label=rin&share=-1",
+        "label=rin&share=1.5",
+        "label=rin&share=%2B5",
+        "label=rin&share=",
+        "label=rin",
+        "share=50",
+    ] {
+        let (code, _) = get(format!("/admin/v1/keys/status?{query}")).await;
+        assert_eq!(code, 400, "{query}");
+    }
+    let (code, _) = get("/admin/v1/keys/status?label=nobody&share=50".into()).await;
+    assert_eq!(code, 404);
 }

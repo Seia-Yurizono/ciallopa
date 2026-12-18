@@ -13,7 +13,8 @@ use axum::{
     Json, Router,
 };
 use ciallopa_auth::file::valid_account_id;
-use ciallopa_core::{AccountPatch, AuthError, ImportOutcome};
+use ciallopa_core::config::ApiKey;
+use ciallopa_core::{AccountPatch, AuthError, CycleShareSnapshot, ImportOutcome};
 use ciallopa_forward::ClientKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -163,10 +164,49 @@ fn quota_slots(quota: Option<&ciallopa_usage::AccountQuota>, now: i64) -> Value 
     json!({"short":short,"long":long})
 }
 
-async fn keys_status(State(s): State<S>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct StatusQ {
+    /// With `share`: preview one user at a hypothetical share (`1..=100` or `none`).
+    label: Option<String>,
+    share: Option<String>,
+}
+
+/// A routable subscription as every user sees it.
+struct PoolAccount {
+    id: String,
+    cycle: Option<CycleShareSnapshot>,
+    capacity: Option<f64>,
+    full: bool,
+    cooling: bool,
+}
+
+async fn keys_status(State(s): State<S>, Query(q): Query<StatusQ>) -> Response {
     use ciallopa_core::config::Strategy;
+    let preview = match (q.label, q.share) {
+        (None, None) => None,
+        (Some(label), Some(share)) => {
+            let share = match share.as_str() {
+                "none" => None,
+                n if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                    match n.parse::<u8>() {
+                        Ok(n @ 1..=100) => Some(n),
+                        _ => return err(StatusCode::BAD_REQUEST, "share must be 1-100 or none"),
+                    }
+                }
+                _ => return err(StatusCode::BAD_REQUEST, "share must be 1-100 or none"),
+            };
+            Some((label, share))
+        }
+        _ => return err(StatusCode::BAD_REQUEST, "label and share go together"),
+    };
     let st = &s.st;
     let cfg = st.config.load();
+    let all = cfg.keys();
+    if let Some((label, _)) = &preview {
+        if !all.iter().any(|k| &k.label == label) {
+            return err(StatusCode::NOT_FOUND, "no such key");
+        }
+    }
     let quotas = quotas(st).await;
     let relogin = st.accounts.relogin_required().await;
     let now = ciallopa_usage::now_ms();
@@ -203,59 +243,148 @@ async fn keys_status(State(s): State<S>) -> Json<Value> {
                     .capacity_credits
                     .filter(|n| *n > 0.0)
             });
-            let full = st.router.has_full_window(&a.id);
-            let cooling = st.router.cooling_until(&a.id).is_some();
-            (a.id, cycle, capacity, full, cooling)
+            PoolAccount {
+                full: st.router.has_full_window(&a.id),
+                cooling: st.router.cooling_until(&a.id).is_some(),
+                id: a.id,
+                cycle,
+                capacity,
+            }
         })
         .collect();
-    let keys: Vec<_> = cfg
-        .keys()
-        .into_iter()
-        .map(|key| {
-            let share = key.quota_share_percent;
-            let rows: Vec<_> = pool
-                .iter()
-                .map(|(id, cs, capacity, full, cooling)| {
-                    let cycle = cs.as_ref();
-                    let used = cycle.map(|c| {
-                        c.keys
-                            .iter()
-                            .find(|k| k.label == key.label)
-                            .map_or(0.0, |k| k.used_pct)
-                    });
-                    let budget = cycle
-                        .zip(share)
-                        .map(|(c, n)| c.distributable_pct * f64::from(n) / 100.0);
-                    let current = cycle.map(|c| c.current_used_pct);
-                    let long_full = current.is_some_and(|v| v >= 100.0);
-                    let full = share.is_some() && (*full || long_full);
-                    let spent = budget
-                        .zip(used)
-                        .is_some_and(|(b, u)| u >= b && (b > 0.0 || !full));
-                    let fractions = limit_fractions(budget, used, current);
-                    KeyRow {
-                        account: id,
-                        used,
-                        budget,
-                        current,
-                        ratio: fractions.map(|f| f.0),
-                        reachable: fractions.map(|f| f.1),
-                        remaining_pct: current.map(|c| (100.0 - c).clamp(0.0, 100.0)),
-                        baseline_used_pct: cycle.map(|c| c.baseline_used_pct),
-                        spent,
-                        full,
-                        temp: *cooling || (full && !long_full),
-                        available: !cooling && !spent && !full,
-                        capacity: *capacity,
-                        resets_at_ms: cycle.map(|c| c.resets_at_ms),
-                    }
-                })
-                .collect();
-            json!({"label":key.label, "admin":key.admin, "quota_share_percent":share,
-            "accounts":rows, "pool_share":pool_share(&rows,share.is_some())})
+    // A preview swaps the one user's share everywhere it counts: its own rows and the total.
+    let share_of = |k: &ApiKey| match &preview {
+        Some((label, share)) if *label == k.label => *share,
+        _ => k.quota_share_percent,
+    };
+    let keys: Vec<_> = all
+        .iter()
+        .filter(|k| preview.as_ref().is_none_or(|(label, _)| *label == k.label))
+        .map(|k| key_status(k, share_of(k), &pool))
+        .collect();
+    Json(json!({"strategy":cfg.routing.strategy,
+        "pool":pool_summary(&pool, all.iter().map(share_of)), "keys":keys}))
+    .into_response()
+}
+
+/// Remaining long-window percentage points of a live cycle.
+fn remaining(c: &CycleShareSnapshot) -> f64 {
+    (100.0 - c.current_used_pct).clamp(0.0, 100.0)
+}
+
+fn key_used(c: &CycleShareSnapshot, label: &str) -> f64 {
+    c.keys
+        .iter()
+        .find(|k| k.label == label)
+        .map_or(0.0, |k| k.used_pct)
+}
+
+/// Subscription headroom shown above the users table, plus the sum of the set shares.
+fn pool_summary(pool: &[PoolAccount], shares: impl Iterator<Item = Option<u8>>) -> Value {
+    let share_total: u32 = shares.flatten().map(u32::from).sum();
+    let live: Vec<_> = pool
+        .iter()
+        .filter_map(|a| Some((a.id.as_str(), a.cycle.as_ref()?)))
+        .collect();
+    let range = live.iter().map(|(_, c)| remaining(c)).fold(None, |r, v| {
+        Some(r.map_or([v, v], |[lo, hi]: [f64; 2]| [lo.min(v), hi.max(v)]))
+    });
+    let accounts: Vec<_> = live
+        .iter()
+        .map(|(id, c)| json!({"account":id, "remaining_pct":remaining(c), "resets_at_ms":c.resets_at_ms}))
+        .collect();
+    json!({"n":pool.len(), "live":live.len(), "remaining_pct":range,
+        "resets_at_ms":live.iter().map(|(_, c)| c.resets_at_ms).min(), "accounts":accounts,
+        "share_total":share_total, "oversold":share_total > 100})
+}
+
+/// One user's rows and pool share at `share`; the anchors always follow the saved share.
+fn key_status(key: &ApiKey, share: Option<u8>, pool: &[PoolAccount]) -> Value {
+    let rows: Vec<_> = pool
+        .iter()
+        .map(|a| {
+            let cycle = a.cycle.as_ref();
+            let used = cycle.map(|c| key_used(c, &key.label));
+            let budget = cycle
+                .zip(share)
+                .map(|(c, n)| c.distributable_pct * f64::from(n) / 100.0);
+            let current = cycle.map(|c| c.current_used_pct);
+            let remaining_pct = cycle.map(remaining);
+            let long_full = current.is_some_and(|v| v >= 100.0);
+            let full = share.is_some() && (a.full || long_full);
+            let spent = budget
+                .zip(used)
+                .is_some_and(|(b, u)| u >= b && (b > 0.0 || !full));
+            let fractions = limit_fractions(budget, used, current);
+            KeyRow {
+                account: &a.id,
+                used,
+                budget,
+                current,
+                ratio: fractions.map(|f| f.0),
+                reachable: fractions.map(|f| f.1),
+                remaining_pct,
+                headroom_pct: budget
+                    .zip(used)
+                    .zip(remaining_pct)
+                    .map(|((b, u), r)| (b - u).min(r).max(0.0)),
+                baseline_used_pct: cycle.map(|c| c.baseline_used_pct),
+                spent,
+                full,
+                temp: a.cooling || (full && !long_full),
+                available: !a.cooling && !spent && !full,
+                capacity: a.capacity,
+                resets_at_ms: cycle.map(|c| c.resets_at_ms),
+            }
         })
         .collect();
-    Json(json!({"strategy":cfg.routing.strategy, "keys":keys}))
+    json!({"label":key.label, "admin":key.admin, "quota_share_percent":share,
+        "share_anchors":share_anchors(&key.label, key.quota_share_percent, pool),
+        "accounts":rows, "pool_share":pool_share(&rows, share.is_some())})
+}
+
+/// Quick shares for the editor, by the router's own limit test (`used >= budget` stops):
+/// `unlock` reopens at least one subscription, `keepN` leaves every subscription N points for
+/// others without locking this user out, `fill` can use up every subscription's remaining
+/// quota. Only live cycles with distributable quota and a long window that is not full count.
+fn share_anchors(label: &str, saved: Option<u8>, pool: &[PoolAccount]) -> Value {
+    let subs: Vec<_> = pool
+        .iter()
+        .filter_map(|a| a.cycle.as_ref())
+        .filter(|c| c.distributable_pct > 0.0 && c.current_used_pct < 100.0)
+        .map(|c| (c.distributable_pct, key_used(c, label), remaining(c)))
+        .collect();
+    let budget = |d: f64, s: u8| d * f64::from(s) / 100.0;
+    let shares = || 1u8..=100;
+    let unlock = subs
+        .iter()
+        .filter_map(|&(d, u, _)| shares().find(|&s| u < budget(d, s)))
+        .min();
+    let every = |pick: &dyn Fn(f64, f64, f64) -> Option<u8>| {
+        (!subs.is_empty())
+            .then(|| {
+                subs.iter()
+                    .map(|&(d, u, r)| pick(d, u, r))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten()
+    };
+    let fill = every(&|d, u, r| shares().find(|&s| budget(d, s) >= u + r))
+        .and_then(|v| v.into_iter().max());
+    let keep = |n: f64| {
+        every(&|d, u, r| {
+            shares().rev().find(|&s| {
+                let b = budget(d, s);
+                r > n && b > u && r - (b - u).max(0.0) >= n
+            })
+        })
+        .and_then(|v| v.into_iter().min())
+        .filter(|&k| unlock.is_none_or(|x| k >= x) && fill.is_none_or(|f| k < f))
+    };
+    let keep10 = keep(10.0);
+    let keep5 = keep(5.0).filter(|&k| Some(k) != keep10);
+    let unlock = unlock.filter(|&x| saved.is_some_and(|cur| cur < x));
+    json!({"unlock":unlock, "keep10":keep10, "keep5":keep5, "fill":fill})
 }
 
 #[derive(serde::Serialize)]
@@ -269,6 +398,8 @@ struct KeyRow<'a> {
     /// The most of the own limit this cycle can still reach, given the subscription's remaining headroom.
     reachable: Option<f64>,
     remaining_pct: Option<f64>,
+    /// What this user may still use now: own limit left, capped by the subscription's remaining.
+    headroom_pct: Option<f64>,
     baseline_used_pct: Option<f64>,
     spent: bool,
     full: bool,
@@ -948,6 +1079,7 @@ fn pool_requires_capacity_for_unequal_shares() {
         ratio: limit_fractions(Some(50.0), Some(used), Some(60.0)).map(|f| f.0),
         reachable: limit_fractions(Some(50.0), Some(used), Some(60.0)).map(|f| f.1),
         remaining_pct: Some(40.0),
+        headroom_pct: None,
         baseline_used_pct: Some(0.0),
         spent: used >= 50.0,
         full: false,
@@ -970,4 +1102,185 @@ fn pool_requires_capacity_for_unequal_shares() {
     let near = pool_share(&rows, true);
     assert_eq!(near["self_exhausted"], false);
     assert!(near["ratio"].as_f64().is_some_and(|r| r < 1.0));
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+    use ciallopa_core::CycleShareKeyUsage;
+
+    /// A live cycle that started at `baseline` used, now at `current`, with per-user use.
+    fn sub(baseline: f64, current: f64, used: &[(&str, f64)]) -> PoolAccount {
+        PoolAccount {
+            id: format!("acct-{baseline}-{current}"),
+            cycle: Some(CycleShareSnapshot {
+                window_minutes: 10080,
+                resets_at_ms: 1_000,
+                baseline_used_pct: baseline,
+                current_used_pct: current,
+                distributable_pct: (100.0 - baseline).max(0.0),
+                baseline_started_ms: 0,
+                keys: used
+                    .iter()
+                    .map(|&(label, used_pct)| CycleShareKeyUsage {
+                        label: label.into(),
+                        weight_share: 0.0,
+                        used_pct,
+                        credits: 0.0,
+                    })
+                    .collect(),
+            }),
+            capacity: None,
+            full: false,
+            cooling: false,
+        }
+    }
+
+    fn open() -> PoolAccount {
+        PoolAccount {
+            id: "open".into(),
+            cycle: None,
+            capacity: None,
+            full: false,
+            cooling: false,
+        }
+    }
+
+    fn anchors(label: &str, saved: Option<u8>, pool: &[PoolAccount]) -> [Option<u64>; 4] {
+        let v = share_anchors(label, saved, pool);
+        ["unlock", "keep10", "keep5", "fill"].map(|k| v[k].as_u64())
+    }
+
+    #[test]
+    fn single_subscription_anchors() {
+        // Cycle started at 4% used (96 points distributable), 27% remaining now.
+        let pool = [sub(
+            4.0,
+            73.0,
+            &[("illya", 52.92), ("b", 16.0), ("admin", 0.0)],
+        )];
+        assert_eq!(
+            anchors("illya", Some(50), &pool),
+            [Some(56), Some(72), Some(78), Some(84)]
+        );
+        // Already at or above the unlock point.
+        assert_eq!(
+            anchors("b", Some(20), &pool),
+            [None, Some(34), Some(39), Some(45)]
+        );
+        assert_eq!(
+            anchors("admin", None, &pool),
+            [None, Some(17), Some(22), Some(29)]
+        );
+        // The anchors stay unchanged while the saved share is exactly the unlock point.
+        assert_eq!(anchors("illya", Some(56), &pool)[0], None);
+        assert_eq!(anchors("illya", Some(55), &pool)[0], Some(56));
+    }
+
+    #[test]
+    fn unlock_follows_the_router_limit_test() {
+        // used == budget at 30% is exhausted (`used >= budget`), so 31 is the first open share.
+        let pool = [sub(0.0, 50.0, &[("k", 30.0)])];
+        assert_eq!(anchors("k", Some(30), &pool)[0], Some(31));
+        assert_eq!(anchors("k", Some(31), &pool)[0], None);
+    }
+
+    #[test]
+    fn keep_never_locks_the_user_out_and_needs_room() {
+        // 10.5 points left: keeping 10 for others would need a limit at or below own use.
+        let locked = [sub(0.0, 89.5, &[("k", 50.0)])];
+        assert_eq!(anchors("k", Some(10), &locked)[1], None);
+        // Remaining at or below N leaves nothing to keep.
+        let thin = [sub(0.0, 95.0, &[])];
+        assert_eq!(anchors("k", Some(1), &thin), [None, None, None, Some(5)]);
+        let room = [sub(0.0, 88.0, &[])];
+        assert_eq!(
+            anchors("k", Some(1), &room),
+            [None, Some(2), Some(7), Some(12)]
+        );
+    }
+
+    #[test]
+    fn equal_keeps_and_unreachable_fill_are_dropped() {
+        // Own use above the whole subscription remaining: every share up to 100 keeps both
+        // margins and none fills it.
+        let pool = [sub(0.0, 50.0, &[("k", 60.0)])];
+        assert_eq!(
+            anchors("k", Some(50), &pool),
+            [Some(61), Some(100), None, None]
+        );
+    }
+
+    #[test]
+    fn pool_anchors_combine_countable_subscriptions() {
+        let mut short_full = sub(0.0, 20.0, &[("k", 5.0)]);
+        short_full.full = true;
+        short_full.cooling = true;
+        let pool = [
+            sub(0.0, 50.0, &[("k", 30.0)]),
+            sub(0.0, 40.0, &[("k", 10.0)]),
+            // A full long window and a subscription without a cycle are ignored.
+            sub(0.0, 100.0, &[("k", 40.0)]),
+            open(),
+            // A full short window or a cooldown still counts.
+            short_full,
+        ];
+        assert_eq!(
+            anchors("k", Some(5), &pool),
+            [Some(6), Some(60), Some(65), Some(85)]
+        );
+    }
+
+    #[test]
+    fn no_distributable_quota_has_no_anchors() {
+        let pool = [sub(100.0, 90.0, &[]), open()];
+        assert_eq!(anchors("k", Some(10), &pool), [None; 4]);
+        assert_eq!(anchors("k", Some(10), &[]), [None; 4]);
+    }
+
+    #[test]
+    fn headroom_is_own_limit_left_capped_by_the_subscription() {
+        let pool = [sub(0.0, 90.0, &[("k", 30.0)]), open()];
+        let key = |share| ApiKey {
+            label: "k".into(),
+            key: String::new(),
+            admin: false,
+            quota_share_percent: share,
+        };
+        let headroom = |share| {
+            let v = key_status(&key(share), share, &pool);
+            [0, 1].map(|i| v["accounts"][i]["headroom_pct"].as_f64())
+        };
+        // 20 points of limit left, but only 10 in the subscription.
+        assert_eq!(headroom(Some(50)), [Some(10.0), None]);
+        assert_eq!(headroom(Some(35)), [Some(5.0), None]);
+        // Use above the limit floors at zero; unlimited has no limit to measure.
+        assert_eq!(headroom(Some(20)), [Some(0.0), None]);
+        assert_eq!(headroom(None), [None, None]);
+        // A preview share changes the rows but not the anchors.
+        let v = key_status(&key(Some(20)), Some(50), &pool);
+        assert_eq!(v["quota_share_percent"], 50);
+        assert_eq!(v["share_anchors"]["unlock"], 31);
+    }
+
+    #[test]
+    fn pool_summary_ranges_and_share_total() {
+        let pool = [sub(0.0, 73.0, &[]), open(), sub(10.0, 40.0, &[])];
+        let p = pool_summary(&pool, [Some(60), None, Some(40)].into_iter());
+        assert_eq!(p["n"], 3);
+        assert_eq!(p["live"], 2);
+        assert_eq!(p["remaining_pct"], json!([27.0, 60.0]));
+        assert_eq!(p["resets_at_ms"], 1_000);
+        assert_eq!(p["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(p["accounts"][1]["remaining_pct"], 60.0);
+        assert_eq!(p["share_total"], 100);
+        assert_eq!(p["oversold"], false);
+        let over = pool_summary(&pool, [Some(60), None, Some(41)].into_iter());
+        assert_eq!(over["share_total"], 101);
+        assert_eq!(over["oversold"], true);
+        let none = pool_summary(&[open()], [None].into_iter());
+        assert_eq!(none["live"], 0);
+        assert!(none["remaining_pct"].is_null() && none["resets_at_ms"].is_null());
+        assert_eq!(none["share_total"], 0);
+    }
 }

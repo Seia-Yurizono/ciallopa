@@ -36,7 +36,8 @@ the same document from disk. A new file must be added there. All scripts share o
   Preact style objects with CSS custom properties (`{"--w": "40%"}`), which Preact sets through CSSOM.
 - **No domain computation**: numbers, labels and states come from the API (`/admin/v1/meta` error catalog
   and settings schema, `/usage/v1/summary`, `/admin/v1/accounts`, `/admin/v1/keys/status`, …). The UI only
-  formats them.
+  formats them. The share editor's quick shares and preview come from `/admin/v1/keys/status`
+  (`share_anchors`, and `?label=&share=` for an unsaved value).
 - **The URL is the state**: time scope `range` (24h / 7d / 30d) or fixed `from` / `to`; entities `account`,
   `model`, `key`, `instance` with `exact_model` / `exact_key` / `exact_instance=1`; request filters `problem`,
   `cause`, `failure_class`, `error`, `source`, `thread`, …; record `id`. A range in the URL always wins; the

@@ -192,7 +192,7 @@ The absolute limit always runs from login.
 | `GET /admin/v1/config` | Version and ETag, current key label, path, write permission, masked file and running values, defaults, pending restart, reload status, file error, overrides and egress. |
 | `GET /admin/v1/runtime` | Current `inflight`, `limit`, `ws_connections`, `ws_limit`, `buffered_bytes`, `buffered_limit`, `draining`, process counters in `refused_by_reason` and `rss_bytes` (null when unavailable). |
 | `GET /admin/v1/prices` | Read-only status of the local price table and recent unpriced models. |
-| `GET /admin/v1/keys/status` | Per-key subscription pool and cycle shares. |
+| `GET /admin/v1/keys/status` | Per-key subscription pool and cycle shares. Top-level `pool` has the routable (`n`) and live-cycle (`live`) subscription counts, their long-window `remaining_pct` range `[min, max]`, the earliest `resets_at_ms`, per-subscription `accounts`, and `share_total` (sum of set shares) with `oversold` above 100. Each key adds `share_anchors` (`unlock` / `keep10` / `keep5` / `fill`, from the saved share; `null` when not applicable) and each row adds `headroom_pct`. `?label=<L>&share=<1–100\|none>` previews one key at that share without saving: same shape, only that key, `pool.share_total` recomputed. One parameter alone or a bad share → 400, unknown label → 404. |
 | `POST /admin/v1/config/validate` | `{"changes": {"routing.strategy": "fill-first", …}}` → `{ok, errors, diff}`. Dry run; never writes. |
 | `PUT /admin/v1/config` | Same body plus `If-Match: "<version>"`. Missing → 428, stale → 412. Returns `applied`, `pending_restart`, new `version`. `null` removes the key (built-in default). |
 | `POST /admin/v1/config/reload` | Re-read the file and re-scan accounts. |

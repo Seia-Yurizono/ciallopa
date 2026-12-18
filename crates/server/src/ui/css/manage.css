@@ -103,6 +103,14 @@
   gap: var(--s2); padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r2); background: var(--surface-2);
 }
 .key-reveal code { padding: 0; background: none; font-size: var(--fs-body); user-select: all; }
+/* Share editor: quick shares fill the input; the preview dims while a newer one loads. */
+.share-anchors { display: flex; flex-wrap: wrap; gap: 8px; }
+.share-anchors .btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-tint); border-color: var(--accent-line); }
+.share-preview { display: grid; gap: 6px; min-width: 0; transition: opacity .15s; }
+.share-preview.stale { opacity: .55; }
+.share-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.share-row .trunc { flex: 1 1 auto; min-width: 0; }
+.share-row .num, .share-row .tag { flex: none; }
 .share-track { position: relative; height: 6px; border-radius: 4px; background: var(--surface-4); }
 .share-track.missing { background: none; border: 1px dashed var(--line-3); }
 .solid { display: block; height: 100%; background: var(--accent-solid); border-radius: 4px; }
@@ -125,6 +133,7 @@
   .summary > .grow { flex: none; }
   .summary .toolbar { gap: 6px; }
   .summary > .row > .btn:not(.btn-icon) { flex: 1; }
+  .share-anchors .btn { flex: 1 1 calc(50% - 4px); }
   .acct.headings { display: none; }
   .acct {
     position: relative; grid-template-columns: repeat(2, minmax(0,1fr)); padding: 14px 16px;
@@ -257,6 +266,7 @@
 .layer-b .card:not(.method) { padding: 12px; border-radius: var(--r2); }
 @media (min-width: 768px) {
   .summary > .row:last-child { margin-left: auto; }
+  .layer-popup.share-popup { width: 360px; }
   .history { --cyc-cols: 128px minmax(0, 1fr) 134px; }
 }
 @media (max-width: 767px) {
