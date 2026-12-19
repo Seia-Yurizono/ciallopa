@@ -259,4 +259,25 @@ mod tests {
         // An upstream that says 0 is passed on: it is the upstream's real limit.
         assert_eq!(advertised_max_message(&h(&["0"]), 16 * MIB), 0);
     }
+
+    // ---------------- TDD red phase (P1-5): per-model ETag ----------------
+
+    #[test]
+    fn handshake_headers_strip_per_model_etag() {
+        let mut upstream = HeaderMap::new();
+        upstream.insert(
+            "x-model-etag",
+            http::HeaderValue::from_static("model-etag-a"),
+        );
+        upstream.insert(
+            "x-models-etag",
+            http::HeaderValue::from_static("catalog-etag-a"),
+        );
+        upstream.insert("x-codex-turn-state", http::HeaderValue::from_static("turn"));
+        let mut downstream = HeaderMap::new();
+        copy_handshake_headers(&upstream, &mut downstream);
+        assert!(!downstream.contains_key("x-model-etag"));
+        assert!(!downstream.contains_key("x-models-etag"));
+        assert_eq!(downstream["x-codex-turn-state"], "turn");
+    }
 }

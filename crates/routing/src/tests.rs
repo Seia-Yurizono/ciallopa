@@ -3789,3 +3789,96 @@ fn model_output_resets_handshake_overload_streak() {
     r.report(&rq(""), &a, &overload);
     assert_eq!(r.cooling_until(&a), None);
 }
+
+// ---------------- TDD red phase (P1-3): named metered-limit windows ----------------
+
+/// `codex.rate_limits` with the account's long window at `pct`; `extra` adds limit fields.
+fn rate_limits_event(extra: &str, pct: u32, reached: bool) -> String {
+    format!(
+        r#"{{"type":"codex.rate_limits","plan_type":"pro"{extra},"rate_limits":{{"allowed":{allowed},"limit_reached":{reached},"primary":{{"used_percent":{pct},"window_minutes":10080,"reset_after_seconds":3600}},"secondary":null}},"credits":{{"has_credits":false,"unlimited":false,"balance":"0"}}}}"#,
+        allowed = !reached
+    )
+}
+
+/// The production path for an event: event headers, then the routing snapshot.
+fn observe_event(r: &CpaRouter, id: &AccountId, payload: &str, at: SystemTime) {
+    if let Some(h) = parse_quota_event_headers(payload.as_bytes()) {
+        if let Some(q) = parse_quota_at(&h, t0()) {
+            r.observe_quota(id, &q, at);
+        }
+    }
+}
+
+fn base_used(r: &CpaRouter, id: &AccountId) -> f64 {
+    r.quota_snapshot(id)
+        .and_then(|q| q.primary)
+        .map(|w| w.used_percent)
+        .unwrap_or(f64::NAN)
+}
+
+/// A window of a named metered limit (`metered_limit_name` / `limit_id` other than the
+/// base `codex`) describes that limit only. Arriving between base events it must not
+/// replace the account's base windows, mark the account full, or move the cycle-share
+/// baseline (which would charge the key shares for usage they did not cause).
+#[test]
+fn named_metered_limit_windows_do_not_overwrite_base_quota() {
+    let named = [
+        r#","metered_limit_name":"codex_bengalfox""#,
+        r#","limit_id":"codex_bengalfox""#,
+        r#","metered_limit_name":"codex_bengalfox","limit_id":"codex_bengalfox""#,
+    ];
+    let base = [
+        "",
+        r#","metered_limit_name":"codex""#,
+        r#","limit_id":"codex""#,
+    ];
+    for b in base {
+        for n in named {
+            let case = format!("base {b:?} named {n:?}");
+            let (r, _) = router(RoutingConfig::default());
+            let id: AccountId = "a".into();
+            observe_event(&r, &id, &rate_limits_event(b, 20, false), t0());
+            r.record_key_usage(&id, "rin", 1.0, t0());
+            assert_eq!(base_used(&r, &id), 20.0, "{case}");
+
+            let at = t0() + Duration::from_secs(1);
+            observe_event(&r, &id, &rate_limits_event(n, 99, true), at);
+            assert_eq!(base_used(&r, &id), 20.0, "{case}: base window replaced");
+            assert!(!r.has_full_window(&id), "{case}");
+            let snap = r.cycle_share_snapshot(&id).unwrap();
+            assert_eq!(snap.current_used_pct, 20.0, "{case}");
+            assert_eq!(snap.baseline_used_pct, 20.0, "{case}");
+            assert!(!r.key_share_exhausted(&limited("rin", 25), &id), "{case}");
+
+            // The base window keeps updating the account and its cycle.
+            let at = t0() + Duration::from_secs(2);
+            observe_event(&r, &id, &rate_limits_event(b, 35, false), at);
+            assert_eq!(base_used(&r, &id), 35.0, "{case}");
+            let snap = r.cycle_share_snapshot(&id).unwrap();
+            assert_eq!(snap.current_used_pct, 35.0, "{case}");
+            assert_eq!(snap.baseline_used_pct, 20.0, "{case}");
+            assert!(!r.key_share_exhausted(&limited("rin", 25), &id), "{case}");
+        }
+    }
+}
+
+/// Guard: base events (no limit name, or the base `codex` limit) update the account as
+/// before, including a full window.
+#[test]
+fn base_rate_limit_windows_still_update_quota_and_cycle() {
+    for b in ["", r#","metered_limit_name":"codex""#] {
+        let (r, _) = router(RoutingConfig::default());
+        let id: AccountId = "a".into();
+        observe_event(&r, &id, &rate_limits_event(b, 20, false), t0());
+        assert_eq!(base_used(&r, &id), 20.0, "{b}");
+        let at = t0() + Duration::from_secs(1);
+        observe_event(&r, &id, &rate_limits_event(b, 100, true), at);
+        assert_eq!(base_used(&r, &id), 100.0, "{b}");
+        assert!(r.has_full_window(&id), "{b}");
+        assert_eq!(
+            r.cycle_share_snapshot(&id).unwrap().current_used_pct,
+            100.0,
+            "{b}"
+        );
+    }
+}

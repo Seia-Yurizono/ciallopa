@@ -1092,4 +1092,23 @@ api_keys = ["sk-plain-0123456789abcdef", { label = "laptop", key = "sk-laptop-01
         assert!(v.contains("proxy_url"), "{v}");
         assert!(!v.contains("ftp://x") || v.contains("proxy_url")); // value may or may not appear in Invalid
     }
+
+    // ---------------- TDD red phase (P2-2): Codex 0.179.0 baseline ----------------
+
+    #[test]
+    fn default_images_user_agent_tracks_codex_0_179_0() {
+        assert_eq!(
+            ImagesConfig::default().default_user_agent,
+            "codex_exec/0.179.0"
+        );
+        let example = include_str!("../../../config.example.toml");
+        let line = example
+            .lines()
+            .find(|l| l.trim_start().starts_with("default_user_agent"))
+            .expect("config.example.toml documents images.default_user_agent");
+        assert!(line.contains("\"codex_exec/0.179.0\""), "{line}");
+        // The documented example still parses to the same default.
+        let c = Config::parse(&format!("[images]\n{line}")).unwrap();
+        assert_eq!(c.images.default_user_agent, "codex_exec/0.179.0");
+    }
 }

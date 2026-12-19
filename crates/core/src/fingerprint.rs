@@ -328,4 +328,15 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), writes);
         reset_for_tests();
     }
+
+    // ---------------- TDD red phase (P2-2): Codex 0.179.0 baseline ----------------
+
+    /// The gateway's own upstream calls use this UA until a client fingerprint is learned.
+    #[test]
+    fn builtin_user_agent_tracks_codex_0_179_0() {
+        assert_eq!(default_user_agent(), "codex_cli_rs/0.179.0");
+        let fp = Fingerprint::builtin();
+        assert_eq!(fp.user_agent, "codex_cli_rs/0.179.0");
+        assert_eq!(fp.source, "default");
+    }
 }

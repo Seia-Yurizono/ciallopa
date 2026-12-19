@@ -138,14 +138,12 @@ async fn learned_fingerprint_end_to_end() {
     // 1. default before anything is learned
     let v = fp().await;
     assert_eq!(v["source"], "default");
-    assert_eq!(v["user_agent"], "codex_cli_rs/0.177.3");
+    let builtin = ciallopa_core::fingerprint::default_user_agent();
+    assert_eq!(v["user_agent"], builtin.as_str());
     refresh_list().await;
     assert_eq!(
         last(&seen, "list"),
-        (
-            Some("codex_cli_rs/0.177.3".into()),
-            Some("codex_cli_rs".into())
-        )
+        (Some(builtin.clone()), Some("codex_cli_rs".into()))
     );
 
     // 2. rejected: curl, third party, pair mismatch, missing originator, dev build

@@ -1499,4 +1499,41 @@ mod tests {
         h.remove("x-codex-credits-unlimited");
         assert_eq!(quota_obs(&h).unwrap().cr_flags, None);
     }
+
+    // ---------------- TDD red phase (P1-1): observed event names ----------------
+
+    /// Codex event types the stream diagnostics name exactly (static strings, never the
+    /// upstream's own text).
+    #[test]
+    fn stream_observation_names_new_codex_events() {
+        for ty in [
+            "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done",
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_part.done",
+            "response.reasoning_summary_text.done",
+            "response.interrupt.accepted",
+            "response.interrupt.failed",
+        ] {
+            let mut obs = StreamObservation::new();
+            obs.event(ty);
+            assert_eq!(obs.last_event, Some(ty), "{ty}");
+            assert_eq!(obs.events, 1, "{ty}");
+        }
+    }
+
+    /// Guard: anything not on the list is still logged as `unknown`.
+    #[test]
+    fn stream_observation_keeps_unlisted_event_names_out_of_logs() {
+        for ty in [
+            "response.secret_custom_unlisted",
+            "response.custom_tool_call_input.deltax",
+            "response.interrupt",
+            "",
+        ] {
+            let mut obs = StreamObservation::new();
+            obs.event(ty);
+            assert_eq!(obs.last_event, Some("unknown"), "{ty:?}");
+        }
+    }
 }

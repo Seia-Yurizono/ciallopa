@@ -1704,4 +1704,47 @@ mod tests {
             );
         }
     }
+
+    // ---------------- TDD red phase (P0-1): Codex #67964 strong-session errors ----------------
+
+    fn switchable_or_soft(class: &Class) -> bool {
+        matches!(
+            class,
+            Class::SoftError
+                | Class::Terminal(
+                    Terminal::Quota(..) | Terminal::Overloaded(_) | Terminal::ModelUnsupported(_)
+                )
+        )
+    }
+
+    /// `daybreak_red_strong_session_required` is a terminal auth error Codex never retries. A
+    /// status-less WS `error` frame (nested or flat code) ends the turn: it is not a soft
+    /// notice that is forwarded while the turn goes on, and not a switch/replay class.
+    #[test]
+    fn daybreak_strong_session_error_frames_end_the_ws_turn() {
+        for frame in [
+            r#"{"type":"error","error":{"code":"daybreak_red_strong_session_required","message":"A strong session is required."}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","code":"daybreak_red_strong_session_required","message":"x"}}"#,
+            r#"{"type":"error","code":"daybreak_red_strong_session_required","message":"A strong session is required."}"#,
+        ] {
+            let c = ws_classify(frame);
+            assert!(c.ends_ws_turn(), "{frame}: {:?}", c.class);
+            assert!(!switchable_or_soft(&c.class), "{frame}: {:?}", c.class);
+        }
+        // Exact name only, like every other Codex terminal code.
+        let near = r#"{"type":"error","error":{"code":"daybreak_red_strong_session_required_x"}}"#;
+        assert!(!ws_classify(near).ends_ws_turn());
+    }
+
+    /// Guard: as `response.failed` (WS and SSE) the code is terminal and not switchable.
+    #[test]
+    fn daybreak_strong_session_response_failed_is_terminal_not_switchable() {
+        let frame = r#"{"type":"response.failed","response":{"id":"r1","error":{"code":"daybreak_red_strong_session_required","message":"x"}}}"#;
+        let ws = ws_classify(frame);
+        assert!(ws.ends_ws_turn(), "{:?}", ws.class);
+        assert!(!switchable_or_soft(&ws.class), "{:?}", ws.class);
+        let sse = classify(None, frame);
+        assert!(matches!(sse.class, Class::Terminal(_)), "{:?}", sse.class);
+        assert!(!switchable_or_soft(&sse.class), "{:?}", sse.class);
+    }
 }

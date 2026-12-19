@@ -3,6 +3,7 @@
 mod accounts_api;
 mod affinity_restart;
 mod auto_reset;
+mod codex_protocol_updates;
 mod compaction_concurrency;
 mod cooling;
 mod doctor;

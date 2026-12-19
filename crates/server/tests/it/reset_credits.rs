@@ -1634,3 +1634,95 @@ async fn restart_preserves_native_image_modality_credits_and_quota() {
     );
     restarted.usage.unwrap().shutdown();
 }
+
+// ---------------- TDD red phase (P2-2): `/wham/usage` refresh health ----------------
+
+/// The `reset_credits` row of `account` in the admin listing.
+async fn usage_health(e: &Env, account: &str) -> Value {
+    let l = e.get("/usage/v1/reset-credits").await;
+    l["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["account"] == account)
+        .unwrap_or_else(|| panic!("{account}: {l}"))["reset_credits"]
+        .clone()
+}
+
+fn is_unset(v: &Value) -> bool {
+    v.is_null() || v.as_str() == Some("")
+}
+
+/// `GET /wham/usage` health per account, next to the existing `usage_observed_ms`:
+/// `usage_error` / `usage_error_ms` describe the last failed fetch (cleared by the next
+/// success) and `usage_consecutive_failures` counts failures since the last success. A
+/// failure keeps the last good observation. Every `/wham/usage` fetch counts: the manual
+/// refresh and the one that follows a consumed card alike (the 30 s manual throttle is why
+/// the later steps go through consumes).
+#[tokio::test]
+async fn wham_usage_refresh_health_counts_failures_and_keeps_the_last_good_snapshot() {
+    let e = env(true).await;
+    e.mock.usage.lock().unwrap().extend([
+        week_usage(20.0),
+        Value::Null,
+        Value::Null,
+        week_usage(35.0),
+    ]);
+
+    // 1. success
+    let r: Value = e
+        .http
+        .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
+        .bearer_auth(KEY)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let h = usage_health(&e, "a").await;
+    let observed = h["usage_observed_ms"].as_i64().expect("observed");
+    assert_eq!(h["allowed"], true, "{h}");
+    assert_eq!(h["limit_reached"], false, "{h}");
+    assert!(is_unset(&h["usage_error"]), "{h}");
+    assert!(h["usage_error_ms"].is_null(), "{h}");
+    assert_eq!(h["usage_consecutive_failures"], 0, "{h}");
+
+    // 2–3. two failed fetches (502) after consumed cards
+    for failures in 1..=2u64 {
+        let (status, reply) = e.consume("a", json!({"confirm": "a"})).await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["code"], "reset", "{reply}");
+        let h = usage_health(&e, "a").await;
+        assert_eq!(h["usage_observed_ms"], observed, "last good kept: {h}");
+        assert_eq!(h["allowed"], true, "last good kept: {h}");
+        assert_eq!(h["limit_reached"], false, "last good kept: {h}");
+        assert!(
+            h["usage_error"].as_str().is_some_and(|s| !s.is_empty()),
+            "{h}"
+        );
+        assert!(h["usage_error_ms"].as_i64().is_some_and(|ms| ms > 0), "{h}");
+        assert_eq!(h["usage_consecutive_failures"], failures, "{h}");
+    }
+    assert_eq!(e.mock.usage_hits.lock().unwrap().len(), 3);
+
+    // 4. success again clears the failure state
+    while ciallopa_usage::now_ms() <= observed {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (status, reply) = e.consume("a", json!({"confirm": "a"})).await;
+    assert_eq!(status, 200, "{reply}");
+    let h = usage_health(&e, "a").await;
+    assert!(is_unset(&h["usage_error"]), "{h}");
+    assert!(h["usage_error_ms"].is_null(), "{h}");
+    assert_eq!(h["usage_consecutive_failures"], 0, "{h}");
+    assert!(
+        h["usage_observed_ms"]
+            .as_i64()
+            .is_some_and(|ms| ms > observed),
+        "{h}"
+    );
+    assert_eq!(e.mock.usage_hits.lock().unwrap().len(), 4);
+}

@@ -219,4 +219,19 @@ mod tests {
         let names: Vec<_> = o.keys().map(|k| k.as_str()).collect();
         assert_eq!(names, vec!["accept", "authorization", "chatgpt-account-id"]);
     }
+
+    // ---------------- TDD red phase (P1-5): per-model ETag ----------------
+
+    /// `x-model-etag` (one model, one account) is account-specific like `x-models-etag`.
+    #[test]
+    fn downstream_headers_strip_per_model_etag() {
+        let mut h = HeaderMap::new();
+        h.append("x-models-etag", HeaderValue::from_static("catalog-etag-a"));
+        h.append("x-model-etag", HeaderValue::from_static("model-etag-a"));
+        h.append("x-codex-turn-state", HeaderValue::from_static("ts"));
+        let o = downstream_headers(&h);
+        assert!(o.get("x-models-etag").is_none());
+        assert!(o.get("x-model-etag").is_none());
+        assert_eq!(o["x-codex-turn-state"], "ts");
+    }
 }
