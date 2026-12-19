@@ -283,7 +283,7 @@ struct Acc {
     n: Counts,
     hist: [Histogram; 3],
     cost: Option<f64>,
-    cost_error: f64,
+    cost_error: Option<f64>,
     unknown: u64,
     credits: Option<f64>,
     unknown_credits: u64,
@@ -296,16 +296,18 @@ fn add(dest: &mut Option<f64>, value: Option<f64>) {
 }
 impl Acc {
     fn add_usd(&mut self, usd: Option<f64>, samples: i64) {
-        if let Some(usd) = usd {
-            // Deferred bills arrive in price-key order. Compensate for rounding
-            // when small per-request amounts follow a large hourly subtotal.
-            let sum = self.cost.get_or_insert(0.);
-            let increment = usd - self.cost_error;
+        let Some(usd) = usd else {
+            self.unknown += samples as u64;
+            return;
+        };
+        let sum = self.cost.get_or_insert(0.);
+        if let Some(error) = &mut self.cost_error {
+            let increment = usd - *error;
             let next = *sum + increment;
-            self.cost_error = (next - *sum) - increment;
+            *error = (next - *sum) - increment;
             *sum = next;
         } else {
-            self.unknown += samples as u64;
+            *sum += usd;
         }
     }
     fn add_credits(&mut self, credits: Option<f64>, samples: i64) {
@@ -319,7 +321,7 @@ impl Acc {
         for (a, b) in self.hist.iter_mut().zip(&other.hist) {
             a.merge(b)
         }
-        self.add_usd(other.cost, 0);
+        add(&mut self.cost, other.cost);
         add(&mut self.credits, other.credits);
         self.unknown += other.unknown;
         self.unknown_credits += other.unknown_credits;
@@ -450,9 +452,13 @@ fn resolve<'p>(
     tier: i64,
     served: i64,
     image: ImageUsage,
-) -> rusqlite::Result<ResolvedPrice<'p>> {
+) -> rusqlite::Result<(ResolvedPrice<'p>, crate::Tier)> {
     let usd_model = image.usd_model(model, served);
-    names.load([Some(usd_model), Some(tier), Some(served)])?;
+    names.load([
+        Some(usd_model),
+        Some(tier),
+        (served != usd_model).then_some(served),
+    ])?;
     Ok(pricing.resolve(
         (Some(usd_model), Some(tier)),
         names.get(&usd_model).map(String::as_str),
@@ -568,6 +574,17 @@ pub(crate) type Cache = Mutex<[Option<Arc<Cached>>; 2]>;
 const MAX_GROUPS: usize = 512;
 
 impl Cached {
+    fn same_inputs(
+        &self,
+        prices: &Arc<crate::PriceTable>,
+        rates: &Arc<crate::credits::CreditTable>,
+        purge: i64,
+    ) -> bool {
+        self.revision.1 == purge
+            && Arc::ptr_eq(&self.prices, prices)
+            && Arc::ptr_eq(&self.rates, rates)
+    }
+
     fn fits_with(&self, other: &Self) -> bool {
         let groups = |d: &Interior| d.groups.len() + d.days.len();
         let views = |s: &Summary| s.groups.len() + s.buckets.as_ref().map_or(0, Vec::len);
@@ -668,9 +685,8 @@ pub(crate) fn query(
             let saved = cache.lock().expect("summary cache")[slot].clone();
             if let Some(saved) = saved.filter(|v| {
                 v.query == key
-                    && v.revision == revision
-                    && Arc::ptr_eq(&v.prices, prices)
-                    && Arc::ptr_eq(&v.rates, &rates.table)
+                    && v.revision.0 == revision.0
+                    && v.same_inputs(prices, &rates.table, revision.1)
             }) {
                 // Reuse the finished view only when the precise bounds and both
                 // boundary-hour row counts still match this transaction.
@@ -696,7 +712,7 @@ pub(crate) fn query(
                 format!(
                     "{},{},max_input,{}",
                     rollup::KEYS,
-                    Counts::COLUMNS.join(","),
+                    Counts::SUMMARY.join(","),
                     rollup::HIST
                 ),
                 "hourly_rollup",
@@ -721,7 +737,7 @@ pub(crate) fn query(
         let mut pending = Vec::new();
         while let Some(r) = rows.next()? {
             let (at, model, tier, price_model, state, n, latency) = if agg {
-                let n = Counts::read(r, 9)?;
+                let n = Counts::read_summary(r, 9)?;
                 (
                     r.get(0)?,
                     r.get(2)?,
@@ -765,7 +781,7 @@ pub(crate) fn query(
                         img_out: Some(n.img_out),
                     },
                 };
-                let price = resolve(&mut pricing, &mut names, model, tier, served, image)?;
+                let (price, speed) = resolve(&mut pricing, &mut names, model, tier, served, image)?;
                 let max_input = if agg { r.get(end - 4)? } else { n.in_tok };
                 let bill = Bill {
                     usage: Usage {
@@ -789,7 +805,6 @@ pub(crate) fn query(
                 deferred =
                     agg && Deferred::collect(&mut pending, r, bill, price, n.usage_samples, raw)?;
                 if !raw {
-                    let speed = pricing.tier(Some(tier), names.get(&tier).map(String::as_str));
                     charge = bill.charge(
                         rates,
                         names.get(&served).map(String::as_str),
@@ -870,6 +885,9 @@ pub(crate) fn query(
                 unknown.insert((model, tier));
             }
             let apply = |acc: &mut Acc| {
+                // Only deferred charges change summation order. Compensate for
+                // rounding here and on subsequent partial-hour additions.
+                acc.cost_error.get_or_insert(0.);
                 acc.add_usd(usd, 1);
                 if p.raw_credits {
                     acc.add_credits(credits, 1);
@@ -955,15 +973,16 @@ pub(crate) fn query(
                 result: result.clone(),
             };
             let mut slots = cache.lock().expect("summary cache");
-            if slots[1 - slot]
-                .as_ref()
-                .is_some_and(|other| !entry.fits_with(other))
-            {
-                // A large comparison must not evict the dashboard it accompanies.
-                if q.total_only {
-                    return Ok(result);
+            if let Some(other) = &slots[1 - slot] {
+                // Do not retain two generations of price/credit tables. Prefer
+                // the dashboard only while it belongs to the current generation.
+                let current = other.same_inputs(prices, &rates.table, revision.1);
+                if !current || !entry.fits_with(other) {
+                    if current && q.total_only {
+                        return Ok(result);
+                    }
+                    slots[1 - slot] = None;
                 }
-                slots[1] = None;
             }
             slots[slot] = Some(Arc::new(entry));
         }
@@ -1030,7 +1049,7 @@ pub fn account_usage(
                 let t = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
                 let image = ImageUsage::read(r, 11)?;
                 let served = r.get::<_, Option<i64>>(15)?.unwrap_or_default();
-                let price = resolve(&mut pricing, &mut names, m, t, served, image)?;
+                let (price, _) = resolve(&mut pricing, &mut names, m, t, served, image)?;
                 let max_input = if agg { r.get(16)? } else { r.get(7)? };
                 let usage = Usage {
                     input: r.get(7)?,

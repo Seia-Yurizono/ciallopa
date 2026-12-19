@@ -1235,6 +1235,38 @@ fn compare_keeps_both_interiors_hot() {
 }
 
 #[test]
+fn compare_shares_the_group_budget_and_releases_stale_tables() {
+    use crate::rollup::HOUR;
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let start = 1000 * HOUR;
+    for i in 0..512 {
+        rec(&r, start, "a", &format!("model-{i}"), 1, 10, 1);
+    }
+    r.flush_blocking().unwrap();
+    let c = crate::schema::open_ro(r.path()).unwrap();
+    let mut rates = crate::credits::CreditSnapshot::new();
+    let mut run = |from_ms, total_only| {
+        let q = SummaryQuery {
+            from_ms,
+            to_ms: from_ms + HOUR - 1,
+            total_only,
+            ..Default::default()
+        };
+        crate::summary::query(&c, &q, &r.prices(), &mut rates, Some(&r.summaries), true).unwrap();
+        r.summaries.lock().unwrap().each_ref().map(Option::is_some)
+    };
+    // The dashboard's 512 groups plus its total exhaust the original budget.
+    assert_eq!(run(start - HOUR, true), [false, true]);
+    assert_eq!(run(start, false), [true, false]);
+    assert_eq!(run(start - HOUR, true), [true, false]);
+    // A stale dashboard must neither pin an old price table nor block a new slot.
+    r.set_prices(PriceTable::default());
+    assert_eq!(run(start - HOUR, true), [false, true]);
+    r.shutdown();
+}
+
+#[test]
 fn compare_alternates_periods_after_writes_repricing_and_purge() {
     use crate::{
         credits::{CreditSnapshot, CreditTable},

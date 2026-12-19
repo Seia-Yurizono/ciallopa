@@ -163,19 +163,33 @@ impl Sparse {
     }
 }
 
-// Keep the column list, SQL bindings, reads and arithmetic in the same order.
+// The prefix feeds summaries. The suffix only feeds problem_counts, so a
+// dashboard refresh need not deserialize those columns for every key.
 macro_rules! counters {
-    ($($field:ident),+) => {
-        #[derive(Default,Clone,Copy)]
-        pub struct Counts {$(pub $field:i64,)+}
+    ($($field:ident),+ ; $($problem:ident),+) => {
+        #[derive(Default, Clone, Copy)]
+        pub struct Counts {
+            $(pub $field: i64,)+
+            $(pub $problem: i64,)+
+        }
         impl Counts {
-            pub const COLUMNS:&'static [&'static str]=&[$(stringify!($field)),+];
-            pub fn merge(&mut self,other:&Self){$(self.$field+=other.$field;)+}
-            pub fn read(r:&Row<'_>,offset:usize)->Result<Self>{
-                let mut indices=offset..;
-                Ok(Self{$($field:r.get(indices.next().expect("column"))?,)+})
+            pub const SUMMARY: &'static [&'static str] = &[$(stringify!($field)),+];
+            const COLUMNS: &'static [&'static str] = &[$(stringify!($field),)+ $(stringify!($problem),)+];
+            pub fn merge(&mut self, other: &Self) {
+                $(self.$field += other.$field;)+
+                $(self.$problem += other.$problem;)+
             }
-            fn bind(&self,ps:&mut Vec<Value>){$(ps.push(self.$field.into());)+}
+            pub fn read_summary(r: &Row<'_>, offset: usize) -> Result<Self> {
+                let mut indices = offset..;
+                Ok(Self {
+                    $($field: r.get(indices.next().expect("column"))?,)+
+                    ..Self::default()
+                })
+            }
+            fn bind(&self, ps: &mut Vec<Value>) {
+                $(ps.push(self.$field.into());)+
+                $(ps.push(self.$problem.into());)+
+            }
         }
     }
 }
@@ -220,7 +234,7 @@ counters!(
     raw_pricing,
     img_in,
     img_cached,
-    img_out,
+    img_out;
     rescued_count,
     unrescued_count,
     reconnect_count,

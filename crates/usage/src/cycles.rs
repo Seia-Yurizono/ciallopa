@@ -395,8 +395,8 @@ fn scan(
         names.load([tier, model])?;
         let name = |x: Option<i64>| x.and_then(|x| names.get(&x)).map(String::as_str);
         let bill = Bill::new(u, ImageUsage::read(r, 12)?);
-        let price = pricing.resolve((model, tier), name(model), name(tier), bill.image.state);
-        let tier = pricing.tier(tier, name(tier));
+        let (price, tier) =
+            pricing.resolve((model, tier), name(model), name(tier), bill.image.state);
         let model = name(model);
         let at = id >> SEQ_BITS;
         let pct: [Option<f64>; 2] = [r.get(7)?, r.get(9)?];
