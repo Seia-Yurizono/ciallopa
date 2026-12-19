@@ -380,6 +380,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         if let Some((outcome, code, next)) = failure {
             let cooled = outcome.and_then(|o| report_cooling(st, &route, &account, &o));
             let mut attempt = errors::attempt(&account, "stream");
+            attempt.upstream_request_id = errors::request_id(&up_headers);
             attempt.status = Some(status.as_u16());
             attempt.code = Some(code);
             attempt.body = errors::body_snippet(&prelude.buf);
@@ -421,6 +422,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 let value = serde_json::from_str::<serde_json::Value>(&event).ok();
                 tracing::info!(account = %ciallopa_core::a(&account), "upstream rejected the encrypted content in the request history");
                 let mut attempt = errors::attempt(&account, "stream");
+                attempt.upstream_request_id = errors::request_id(&up_headers);
                 attempt.status = Some(status.as_u16());
                 attempt.code = Some(crate::encrypted::CODE.into());
                 attempt.body = errors::body_snippet(event.as_bytes());
@@ -480,7 +482,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                     ),
                 };
                 prelude.progress.warn(
-                    "sse",
+                    None,
                     warn,
                     &account,
                     errors::request_id(&up_headers).as_deref(),

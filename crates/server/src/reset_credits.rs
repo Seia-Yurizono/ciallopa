@@ -65,6 +65,10 @@ pub struct Entry {
     /// From the same answer: `rate_limit.limit_reached`.
     pub limit_reached: Option<bool>,
     pub usage_observed_ms: Option<i64>,
+    /// Health of /wham/usage, independent of the reset-card listing above.
+    pub usage_error: Option<String>,
+    pub usage_error_ms: Option<i64>,
+    pub usage_consecutive_failures: u32,
 }
 
 #[path = "auto_reset.rs"]
@@ -152,6 +156,17 @@ impl ResetCredits {
         e.allowed = allowed;
         e.limit_reached = reached;
         e.usage_observed_ms = Some(now_ms());
+        e.usage_error = None;
+        e.usage_error_ms = None;
+        e.usage_consecutive_failures = 0;
+    }
+    fn note_usage_failure(&self, account: &str, kind: &str, status: Option<u16>) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let e = cache.entry(account.to_string()).or_default();
+        // Public health contains only the fixed error kind and optional HTTP status.
+        e.usage_error = Some(status.map_or_else(|| kind.to_owned(), |s| format!("{kind} {s}")));
+        e.usage_error_ms = Some(now_ms());
+        e.usage_consecutive_failures = e.usage_consecutive_failures.saturating_add(1);
     }
     pub(crate) fn snapshot(&self) -> HashMap<String, Entry> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -422,6 +437,9 @@ fn credits_public(e: &Entry, admin: bool) -> Value {
         "allowed": e.allowed,
         "limit_reached": e.limit_reached,
         "usage_observed_ms": e.usage_observed_ms,
+        "usage_error": e.usage_error,
+        "usage_error_ms": e.usage_error_ms,
+        "usage_consecutive_failures": e.usage_consecutive_failures,
     })
 }
 
@@ -917,6 +935,7 @@ async fn fetch_usage(
         .as_ref()
         .map(|rec| rec.ids.next_at_time(started_at));
     let fail = |kind: &str, status: Option<u16>, message: String| {
+        rc.note_usage_failure(account, kind, status);
         tracing::warn!(%account, kind, ?status, %message, "quota refresh failed");
         json!({"account": account, "ok": false, "error": {"kind": kind, "status": status, "message": message}})
     };
@@ -944,6 +963,7 @@ async fn fetch_usage(
         })
     };
     let quota = decoded.as_ref().map_or(Value::Null, quota_json);
+    rc.note_usage(account, v);
     if let Some(q) = decoded.or_else(plan_only) {
         st.router
             .observe_quota(&account.to_string(), &q.routing_snapshot(), started_at);
@@ -958,7 +978,6 @@ async fn fetch_usage(
         }
         flush_cycle_shares(st).await;
     }
-    rc.note_usage(account, v);
     let cleared = (clear && matches!(usage_extras(v), (_, Some(true), Some(false))))
         .then(|| st.router.clear_quota_cooldown(&account.to_string()));
     Ok((value, quota, cleared))

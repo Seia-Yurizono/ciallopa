@@ -35,6 +35,8 @@ pub(crate) struct Attempt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// `ok`, `retry`, `switch`, `cooldown(15s)+switch`, `stop`, …
     pub action: crate::attempt::Action,
@@ -95,6 +97,7 @@ pub(crate) fn attempt(account: &str, kind: &'static str) -> Attempt {
         t_ms: 0,
         kind,
         status: None,
+        upstream_request_id: None,
         code: None,
         action: Default::default(),
         body: None,
@@ -189,7 +192,7 @@ pub(crate) fn request_id(h: &HeaderMap) -> Option<String> {
     ]
     .iter()
     .find_map(|k| h.get(*k).and_then(|v| v.to_str().ok()))
-    .map(|v| v.chars().take(128).collect())
+    .and_then(ciallopa_usage::observation::clean_id)
 }
 
 /// Codex prints `x-request-id` (else `x-oai-request-id`) as "request id: …" on a non-2xx
@@ -810,6 +813,20 @@ mod tests {
         assert_eq!(request_id(&h).as_deref(), Some("openai-1"));
         h.insert("x-oai-request-id", "oai-1".parse().unwrap());
         assert_eq!(request_id(&h).as_deref(), Some("oai-1"));
+    }
+
+    #[test]
+    fn unsafe_request_ids_are_omitted_from_attempts() {
+        for raw in ["not an id", &"x".repeat(129)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-request-id", raw.parse().unwrap());
+            let mut a = attempt("a", "http");
+            a.upstream_request_id = request_id(&headers);
+            assert!(serde_json::to_value(&a)
+                .unwrap()
+                .get("upstream_request_id")
+                .is_none());
+        }
     }
 
     #[test]

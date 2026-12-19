@@ -59,12 +59,53 @@ pub fn parse_quota(headers: &HeaderMap) -> Option<QuotaSnapshot> {
 }
 
 pub fn parse_quota_at(headers: &HeaderMap, now: SystemTime) -> Option<QuotaSnapshot> {
+    // A named meter can reuse the same primary/secondary fields as the subscription.
+    // Native image selectors instead point at separate x-image-gen-* / x-imagegen-premium-* headers.
+    let named = |id: &str| !id.eq_ignore_ascii_case("codex");
+    if [
+        "x-codex-metered-limit-name",
+        "x-codex-limit-id",
+        "x-codex-limit-name",
+    ]
+    .iter()
+    .any(|key| hget(headers, key).is_some_and(named))
+        || hget(headers, "x-codex-active-limit").is_some_and(|id| {
+            named(id)
+                && !id.eq_ignore_ascii_case("image_gen")
+                && !id.eq_ignore_ascii_case("imagegen_premium")
+        })
+    {
+        return None;
+    }
     let s = QuotaSnapshot {
         primary: window(headers, "x-codex-primary", now),
         secondary: window(headers, "x-codex-secondary", now),
         plan: parse_plan(headers),
     };
     (s.primary.is_some() || s.secondary.is_some() || s.plan.is_some()).then_some(s)
+}
+
+#[test]
+fn named_headers_cannot_publish_subscription_windows_or_change_the_plan() {
+    let mut h = HeaderMap::new();
+    h.insert("x-codex-plan-type", HeaderValue::from_static("pro"));
+    h.insert(
+        "x-codex-secondary-used-percent",
+        HeaderValue::from_static("100"),
+    );
+    for key in [
+        "x-codex-active-limit",
+        "x-codex-limit-id",
+        "x-codex-metered-limit-name",
+    ] {
+        h.insert(key, HeaderValue::from_static("codex"));
+        assert!(parse_quota(&h).unwrap().secondary.is_some());
+        h.insert(key, HeaderValue::from_static("another_meter"));
+        assert!(parse_quota(&h).is_none(), "{key}");
+        h.remove(key);
+    }
+    let payload = br#"{"type":"codex.rate_limits","limit_id":"other","metered_limit_name":"codex","plan_type":"plus"}"#;
+    assert!(parse_quota(&parse_quota_event_headers(payload).unwrap()).is_none());
 }
 
 /// Only the live long cycle covers included quota for key shares.
@@ -484,7 +525,10 @@ fn is_quota_header_name(name: &str) -> bool {
     if l == "retry-after" || l.starts_with("x-ratelimit-") {
         return true;
     }
-    if l == "x-codex-active-limit" || l == "x-codex-plan-type" || l.starts_with("x-codex-credits-")
+    if matches!(
+        l.as_str(),
+        "x-codex-active-limit" | "x-codex-plan-type" | "x-codex-limit-id"
+    ) || l.starts_with("x-codex-credits-")
     {
         return true;
     }
@@ -603,6 +647,13 @@ fn quota_event_headers(root: &Value, kind: Kind) -> Option<HeaderMap> {
     if !has {
         return None;
     }
+    set_from(&mut h, "X-Codex-Limit-Id", root, &["limit_id", "limitId"]);
+    set_from(
+        &mut h,
+        "X-Codex-Metered-Limit-Name",
+        root,
+        &["metered_limit_name", "meteredLimitName"],
+    );
     if let Some(a) = first_str(
         root,
         &[

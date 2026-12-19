@@ -702,6 +702,9 @@ pub(crate) fn is_model_unsupported(body: &[u8]) -> bool {
 /// Anything else Codex ignores and keeps reading, so the proxy forwards it and the turn goes on.
 fn error_frame_ends_turn(v: &serde_json::Value) -> bool {
     let code = v.pointer("/error/code").and_then(|c| c.as_str());
+    if code.or_else(|| v.get("code")?.as_str()) == Some(ErrorCode::StrongSessionRequired.as_str()) {
+        return true;
+    }
     if matches!(
         code,
         Some("websocket_connection_limit_reached" | "previous_response_not_found")

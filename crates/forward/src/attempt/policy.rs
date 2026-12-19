@@ -217,6 +217,12 @@ pub(super) fn classify<C>(dialed: &Dialed<C>, opts: &UpstreamOpts, images: bool)
     let overload = crate::classify::overload_body(*status, body);
     let refusal = if *status == 401 {
         Refusal::Unauthorized
+    } else if *status == 403
+        && errors::body_code(body).as_deref()
+            == Some(ciallopa_core::catalog::ErrorCode::StrongSessionRequired.as_str())
+    {
+        // This request needs a stronger session even when the 403 includes Retry-After.
+        Refusal::Client
     } else if let Some(block) = egress::detect(*status, headers, body) {
         Refusal::EgressBlocked(block)
     } else if (images || overload.is_none())

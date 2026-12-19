@@ -89,7 +89,7 @@ allow_config_write = false        # true = allow settings / key / account change
 [images]
 enabled = true                         # enable both native JSON POST paths under each prefix
 default_originator = "codex_exec"       # /v1/images/* only, when originator is absent
-default_user_agent = "codex_exec/0.177.3" # /v1/images/* only, when no codex-prefixed User-Agent is supplied
+default_user_agent = "codex_exec/0.179.0" # /v1/images/* only, when no codex-prefixed User-Agent is supplied
 
 [upstream_opts]
 # Independent upload and response compression policies for direct HTTP POST /responses.

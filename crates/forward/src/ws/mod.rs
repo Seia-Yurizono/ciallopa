@@ -157,6 +157,7 @@ fn copy_handshake_headers(upstream: &HeaderMap, downstream: &mut HeaderMap) {
                     // upstream cookies belong to the shared account session (same as HTTP)
                     | "set-cookie"
                     | "set-cookie2"
+                    | "x-model-etag"
                     | "x-models-etag"
             )
             // replaced by the capped value below

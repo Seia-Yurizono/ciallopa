@@ -550,7 +550,7 @@ impl<'a> BodyPump<'a> {
         if let Some(reason) = result.warn {
             if let Some(progress) = self.observer.progress() {
                 progress.warn(
-                    "sse",
+                    None,
                     reason,
                     self.account,
                     self.upstream_request_id.as_deref(),

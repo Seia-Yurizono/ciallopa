@@ -125,6 +125,30 @@ impl Head {
                 .is_none_or(|p| p.trim().is_empty())
     }
 
+    /// Scope the original full create independently for each send, including redials.
+    pub(super) fn scope_turn_state(
+        &self,
+        text: &mut tungstenite::Utf8Bytes,
+        account: &str,
+        switched: bool,
+    ) -> Result<(), ()> {
+        let Some(state) = self
+            .client_metadata
+            .as_ref()
+            .and_then(|m| m.get(crate::turn_state::HEADER))
+        else {
+            return Ok(());
+        };
+        if self.replayable()
+            && !crate::turn_state::keep(state.as_str().unwrap_or_default(), account, switched)
+        {
+            *text = crate::turn_state::without_body_state(text)
+                .ok_or(())?
+                .into();
+        }
+        Ok(())
+    }
+
     pub(super) fn to_value(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("JSON envelope fields serialize")
     }
@@ -146,6 +170,22 @@ mod tests {
         assert!(!append.replayable());
         let control = Head::parse(r#"{"type":"session.update","note":"response.create"}"#).unwrap();
         assert!(!control.starts_turn());
+    }
+
+    #[test]
+    fn metadata_owner_applies_on_first_send_and_same_account_redial() {
+        let event = serde_json::json!({"type":"response.metadata","headers":{"X-Codex-Turn-State":"ts-ws-in-band"}});
+        crate::turn_state::learn_metadata(&event, "owner");
+        let original = r#"{"type":"response.create","client_metadata":{"x-codex-turn-state":"ts-ws-in-band"},"input":[]}"#;
+        let head = Head::parse(original).unwrap();
+        let mut text = tungstenite::Utf8Bytes::from_static(original);
+        head.scope_turn_state(&mut text, "owner", true).unwrap();
+        assert_eq!(text.as_ptr(), original.as_ptr());
+        head.scope_turn_state(&mut text, "other", false).unwrap();
+        assert_eq!(
+            text.as_str(),
+            r#"{"type":"response.create","client_metadata":{},"input":[]}"#
+        );
     }
 
     #[test]

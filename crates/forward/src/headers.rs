@@ -116,6 +116,7 @@ pub fn downstream_headers(up: &HeaderMap) -> HeaderMap {
                 // upstream cookies (__cf_bm, __oailb) belong to the shared account session
                 | "set-cookie"
                 | "set-cookie2"
+                | "x-model-etag"
                 | "x-models-etag"
         ) || n.starts_with("sec-websocket-")
         {

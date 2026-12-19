@@ -212,8 +212,11 @@ not forwarded as a complete upstream error: the client gets 502/504; the record 
 upstream status/request ID, an incomplete-body explanation and a redacted attempt prefix.
 Codes are `error_body_too_large` (source `local`), `error_body_timeout` or `error_body_read`.
 
-Successful `/models` responses are buffered under an 8 MiB / 10-second bound, then cached for
-five minutes (at most 64 query variants and 16 MiB total body bytes). Incomplete catalogs return 502/504 and are never cached.
+Each `/models` fetch accepts up to 8 MiB. The gateway caches the merged catalog for
+five minutes when all candidate accounts respond successfully and for 15 seconds
+when only some succeed. The cache holds at most
+64 query variants and 16 MiB of bodies. If all fetches fail, the gateway returns 502/504
+and leaves the result uncached.
 Normal response streams retain their idle timeout without an absolute generation time limit.
 Codex gives up on a silent stream after 300s (`stream_idle_timeout_ms`), so a
 `stream_idle_timeout_secs` above 300 is reported as a warning at startup and on reload: Codex
@@ -269,8 +272,12 @@ is left, the most meaningful upstream response goes back verbatim (see above).
 | any other 402 (payment / billing) | `payment_required_cooldown_secs` (default 1800) | account |
 | Confirmed model rejection on HTTP 400/404, SSE or WS (`model_not_found`, `model_not_supported`, `unsupported_model`, `invalid_model`, or a message naming the model as not supported / not found / not available / not existing) | 12 h, or upstream `Retry-After` | that model on that account |
 | any other 404 (e.g. `{"detail":"Not Found"}`) | `not_found_cooldown_secs` (default 600), or upstream `Retry-After` | that model on that account |
-| 401 after one token refresh, 403 (not a Cloudflare page, see below) | 30 min | account |
+| 401 after one token refresh, ordinary 403 (exceptions below) | 30 min | account |
 | Usage-limit 429 | from the body (`resets_at` / `resets_in_seconds`) or `Retry-After` | account |
+
+The gateway passes through a 403 with `daybreak_red_strong_session_required` immediately,
+even with `Retry-After`. It keeps the account available. On WS, the same code ends the
+current turn and leaves the connection open.
 
 A model rejection is confirmed immediately if another eligible account lists the model or
 has delivered output, `response.completed` or `response.incomplete` for it. This evidence
@@ -305,8 +312,6 @@ the host's egress (IP, egress proxy, TLS or HTTP fingerprint), which every accou
   `account`, `first_at_ms`, `last_at_ms`, `count`, `active`; `null` if none since start) and the
   overview shows a red banner while `active`, i.e. until the next normal upstream response. The
   state is in memory only.
-
-A real 403 from the upstream (JSON error body) keeps the 30 min account cooldown above.
 
 ### Successes that started before a cooldown
 Each upstream attempt (HTTP request, WS handshake) records when it was sent. A success only
@@ -382,6 +387,7 @@ the rejected attempt even when no other account could be tried.
   logged as a warning for read-side failures that interrupt a turn.
 - `attempts` (v9): JSON array, at most 8 entries (`{"dropped": n}` marks omitted middle ones):
   `account`, `t_ms` (since request start), `kind` (`http` / `transport` / `refresh` / `stream`), `status`,
+  `upstream_request_id` (when available from that response or WS handshake),
   `code`, `action` (`ok`, `retry(<ms>ms)`, `switch`, `cooldown(<s>s)+switch`, `cooldown+switch`, `refresh+retry`,
   `wait+retry`, `stop`) and `body` (first 512 bytes, redacted). Written by the same batched writer as the row.
 - `up_req_id` (v9): upstream `x-request-id` / `x-oai-request-id` / `cf-ray`.
@@ -422,7 +428,8 @@ zero to `raw_pricing` and do not force fallback to a scan of the raw request tab
 - Request-linked `quota_obs` rows are written when quota changes (for example, used %, window
   length or plan changes, or a reset time moves by more than 120 s). WS upgrade observations
   and `/wham/usage` snapshots have their own rows. Within an attempt, partial quota updates
-  for the same plan preserve live windows from earlier observations. On an account switch,
+  for the same plan preserve live windows from earlier observations. Named meters other
+  than `codex` leave the subscription windows and cycle-share baseline unchanged. On an account switch,
   including a WS redial or an HTTP SSE prelude switch, the tracker clears the old quota
   snapshot and provisional model/tier so they cannot be written under the replacement account.
   Purge keeps each account's latest row.
@@ -906,9 +913,13 @@ as a switch plus 最短–最长 and fills 5–10 when switched on.
 API (client key):
 - `GET /usage/v1/reset-credits` → `{consume_enabled, can_consume, is_admin, refresh_mins, refresh_max_mins, quota_refresh_mins, quota_refresh_max_mins, accounts: [{account, email,
   disabled, reset_credits: {fetched_ms, available_count, credits, nearest_expires_at, error,
-  error_ms, usage_available_count, allowed, limit_reached, usage_observed_ms} | null, auto, auto_next_ms, quota_auto}], attempts: [last 20
-  consume attempts]}`. The `usage_*` fields, `allowed` and `limit_reached` come from the last 刷新额度
-  (`/wham/usage`) answer; the listing fields stay authoritative for consuming. The 账号 page shows
+  error_ms, usage_available_count, allowed, limit_reached, usage_observed_ms, usage_error,
+  usage_error_ms, usage_consecutive_failures} | null, auto, auto_next_ms, quota_auto}], attempts: [last 20
+  consume attempts]}`. A failed `/wham/usage` fetch preserves the last successful observation
+  and its timestamp, records the error kind and optional HTTP status, and increments the
+  consecutive failure count. The next success clears the error and resets the count.
+  This includes manual, scheduled and post-consumption fetches. The card listing remains
+  authoritative for consumption. The 账号 page shows
   the newer of the two counts and 「已达额度上限」 until a newer quota observation replaces it. Cache is in memory (re-fetched
   after restart); `nearest_expires_at` = earliest expiry among `status == "available"`.
   `can_consume` = consume switch on **and** the calling key is admin (the page shows the button
@@ -958,7 +969,7 @@ Forwarded requests themselves are never changed.
   `codex_exec`, IDE/desktop originators and unauthenticated requests are ignored.
 - Latest valid one wins (one global value). Persisted in the usage DB (`kv`, schema v8) or, with
   `[usage] enabled = false`, `client_fingerprint.json` next to the usage path; re-validated on
-  restore. Fallback: `codex_cli_rs/0.177.3` + `codex_cli_rs`.
+  restore. The fallback uses `codex_cli_rs/0.179.0` + `codex_cli_rs`.
 - `GET /usage/v1/client-fingerprint` → `{user_agent, originator, source: learned|default,
   learned_at_ms, key}` (key = client key label).
 

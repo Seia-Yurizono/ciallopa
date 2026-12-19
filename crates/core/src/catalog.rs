@@ -162,6 +162,7 @@ catalog! {
     AccessProgramNotEnabled, "access_program_not_enabled", "upstream", [], "访问计划未启用", "Access program not enabled";
     InvalidWorkspaceSelected, "invalid_workspace_selected", "upstream", [], "工作区无效", "Invalid workspace";
     CodexWorkspaceAccessDenied, "codex_workspace_access_denied", "upstream", [], "工作区无权限", "Workspace access denied";
+    StrongSessionRequired, "daybreak_red_strong_session_required", "upstream", [], "需要强认证会话", "A strong session is required for this request";
     BudgetReached, "budget_reached", "upstream", [], "会话预算用尽", "Session budget reached";
     AudioTooLarge, "audio_too_large", "upstream", [], "音频过大", "Audio too large";
     AudioTooShort, "audio_too_short", "upstream", [], "音频太短", "Audio too short";

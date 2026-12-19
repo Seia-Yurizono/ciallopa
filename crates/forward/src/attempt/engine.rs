@@ -113,6 +113,7 @@ impl Phase {
         a.action = Next::Stop.into();
         if let Some((status, request_id)) = head {
             a.status = Some(status);
+            a.upstream_request_id.clone_from(request_id);
             if let Some(meta) = response.extensions_mut().get_mut::<errors::ErrMeta>() {
                 meta.upstream_status = Some(status);
                 meta.upstream_request_id.clone_from(request_id);
@@ -575,6 +576,10 @@ impl<T: Transport> Loop<'_, T> {
     ) {
         if self.policy.record_attempts {
             let mut attempt = errors::attempt(id, kind);
+            // HTTP records the response head before decoding either success or error bodies.
+            if let Phase::ReadingError { request_id, .. } = &self.info.phase {
+                attempt.upstream_request_id.clone_from(request_id);
+            }
             update(&mut attempt);
             self.info.attempts.push(attempt);
         }

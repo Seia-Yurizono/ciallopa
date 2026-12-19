@@ -7,7 +7,7 @@ use crate::attempt::{
 use crate::budget::PreparationBudget;
 use crate::classify::{classify, Class, Terminal};
 use crate::timing;
-use crate::usage::{endpoint_of, start_attempt, Created, End, StreamObservation, Tracker};
+use crate::usage::{endpoint_of, start_attempt, Created, End, StreamObservation, Tracker, WsEnd};
 use crate::ws_upgrade::DownWs;
 use crate::AppState;
 use ciallopa_core::catalog::ErrorCode;
@@ -19,7 +19,7 @@ use ciallopa_upstream::{UpstreamWs, WsMessage};
 use ciallopa_usage::Transport;
 use futures::{SinkExt, StreamExt};
 use http::HeaderMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Codex retries 1012 by reconnecting and replaying full input after an unreplayable quota failure.
 const CLOSE_REPLAY: u16 = 1012;
@@ -48,6 +48,7 @@ struct UpLink {
     account: AccountId,
     gen: u64,
     request_id: Option<String>,
+    connected_at: Instant,
 }
 
 impl UpLink {
@@ -60,6 +61,7 @@ impl UpLink {
             account,
             gen,
             request_id: crate::errors::request_id(&quota),
+            connected_at: Instant::now(),
         }
     }
 }
@@ -184,6 +186,7 @@ struct Turn {
     overload_waited: bool,
     overload_reported: bool,
     progress: StreamObservation,
+    output_seen: bool,
     phase: TurnPhase,
 }
 
@@ -405,10 +408,18 @@ impl Session {
         }
     }
 
-    fn warn(&self, class: &'static str) {
+    fn warn(&self, class: &'static str, close_code: Option<u16>) {
         if let Some(turn) = self.state.turn() {
             turn.progress.warn(
-                "ws",
+                Some(WsEnd {
+                    connected_at: self.up.connected_at,
+                    close_code,
+                    turn_phase: match turn.phase {
+                        TurnPhase::Prelude { .. } => "prelude",
+                        TurnPhase::Committed => "committed",
+                    },
+                    output_seen: turn.output_seen,
+                }),
                 class,
                 &self.up.account,
                 self.up.request_id.as_deref(),
@@ -503,10 +514,10 @@ impl Session {
         };
         tracing::info!(from = %self.up.account, to = %replacement.account, code, "ws redialed before output");
         if let Some(tracker) = turn.tracker.as_mut() {
-            tracker.obs_upstream_request_id(replacement.request_id.as_deref());
             if !matches!(why, Redial::ModelCooldown) || replacement.account != self.up.account {
                 tracker.replay(&self.up.account, &replacement.account, code);
             }
+            tracker.obs_upstream_request_id(replacement.request_id.as_deref());
         }
         let old = std::mem::replace(&mut self.up, replacement);
         if !old.queue.torn {
@@ -521,10 +532,18 @@ impl Session {
 
     async fn replay(
         &mut self,
-        request: tungstenite::Utf8Bytes,
+        mut request: tungstenite::Utf8Bytes,
         why: Redial<'_>,
     ) -> Result<(), RedialFailed> {
         self.redial(why).await?;
+        Head::parse(&request)
+            .ok_or(RedialFailed::WriteFailed)?
+            .scope_turn_state(
+                &mut request,
+                &self.up.account,
+                self.initial_account.is_none(),
+            )
+            .map_err(|_| RedialFailed::WriteFailed)?;
         self.st.router.note_attempt(&self.up.account);
         let turn = self.state.turn_mut().expect("replay needs a running turn");
         turn.overload_reported = false;
@@ -538,6 +557,7 @@ impl Session {
             &mut self.up.queue,
             &self.st.upstream.drain,
             &mut turn.progress,
+            self.up.connected_at,
             &self.up.account,
             self.up.request_id.as_deref(),
             turn.tracker.as_mut(),
@@ -698,7 +718,7 @@ impl Session {
     }
 
     async fn on_client(&mut self, item: Option<Result<Message, tungstenite::Error>>) -> Flow {
-        let message = match item {
+        let mut message = match item {
             Some(Ok(message)) => message,
             Some(Err(tungstenite::Error::Capacity(error))) => {
                 tracing::warn!(account = %ciallopa_core::a(&self.up.account), %error, "websocket message over ws_max_message_mb; closing 1009");
@@ -834,6 +854,7 @@ impl Session {
                     overload_waited: false,
                     overload_reported: false,
                     progress: StreamObservation::new(),
+                    output_seen: false,
                     phase: TurnPhase::Prelude {
                         request,
                         held: Held::default(),
@@ -849,6 +870,14 @@ impl Session {
                 }
                 if let Err(flow) = self.admit_turn(known_turn).await {
                     return flow;
+                }
+                if let (Some(head), Message::Text(text)) = (&head, &mut message) {
+                    if head
+                        .scope_turn_state(text, &self.up.account, self.initial_account.is_none())
+                        .is_err()
+                    {
+                        return Flow::Close(Close::Replay);
+                    }
                 }
                 if known_turn {
                     self.st.router.note_attempt(&self.up.account);
@@ -902,7 +931,7 @@ impl Session {
                         })));
                     }
                     if !forced {
-                        self.warn("write_error");
+                        self.warn("write_error", None);
                         self.fail(
                             ErrorCode::UpstreamWsSendError.as_str(),
                             crate::errors::SRC_NETWORK,
@@ -932,28 +961,35 @@ impl Session {
         self.reset_idle();
         let message = match item {
             Some(Ok(Message::Close(frame))) => {
-                self.warn("close_frame");
-                let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(1000);
+                let code = frame.as_ref().map(|f| u16::from(f.code));
+                self.warn("close_frame", code);
                 // 1009 is about the message, not the account (forwarded as is).
-                if code != 1000 && code != CLOSE_TOO_BIG {
+                if code.is_some_and(|c| c != 1000 && c != CLOSE_TOO_BIG) {
                     self.st
                         .router
                         .report(&self.route, &self.up.account, &Outcome::Transport);
                 }
                 let _ = self.flush_held(false).await;
                 let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
-                if code == CLOSE_TOO_BIG {
+                if code == Some(CLOSE_TOO_BIG) {
                     self.fail(
                         ErrorCode::UpstreamWsTooBig.as_str(),
                         crate::errors::SRC_UPSTREAM,
                         format!("upstream closed with 1009 (message too big) {reason}").trim_end(),
                     );
                 } else {
+                    let message = match code {
+                        Some(code) => {
+                            format!("upstream websocket closed mid-turn (code {code}) {reason}")
+                        }
+                        None => {
+                            "upstream websocket closed mid-turn without a status code".to_owned()
+                        }
+                    };
                     self.fail(
                         ErrorCode::UpstreamWsClose.as_str(),
                         crate::errors::SRC_STREAM,
-                        format!("upstream websocket closed mid-turn (code {code}) {reason}")
-                            .trim_end(),
+                        message.trim_end(),
                     );
                 }
                 return Flow::Close(Close::Upstream(frame));
@@ -961,7 +997,7 @@ impl Session {
             Some(Ok(message)) => message,
             other => {
                 let (class, code, message) = upstream_end(&other);
-                self.warn(class);
+                self.warn(class, None);
                 self.fail(code, crate::errors::SRC_NETWORK, message);
                 self.st
                     .router
@@ -976,22 +1012,31 @@ impl Session {
             }
         }
         let mut classified = match &message {
-            Message::Text(text) => Some(classify(None, text.as_str()).ws_view(text.as_str())),
+            Message::Text(text) => {
+                let mut event = classify(None, text).ws_view(text);
+                if event.ty.as_deref() == Some("response.metadata") {
+                    if let Some(value) = event.value(text) {
+                        crate::turn_state::learn_metadata(value, &self.up.account);
+                    }
+                }
+                Some(event)
+            }
             _ => None,
         };
-        if let Some(ty) = classified.as_ref().and_then(|c| c.ty.as_deref()) {
-            if let Some(turn) = self.state.turn_mut() {
-                turn.progress.event(ty);
-                if let Some(tracker) = turn.tracker.as_mut() {
-                    tracker.obs_event(ty);
-                }
-            }
-        }
         let class = classified
             .as_ref()
             .map(|c| &c.class)
             .unwrap_or(&Class::Preamble);
         let done = classified.as_ref().is_some_and(|c| c.ends_ws_turn());
+        if let Some(turn) = self.state.turn_mut() {
+            turn.output_seen |= matches!(class, Class::Output);
+            if let Some(ty) = classified.as_ref().and_then(|c| c.ty.as_deref()) {
+                turn.progress.observe_event(ty, done);
+                if let Some(tracker) = turn.tracker.as_mut() {
+                    tracker.obs_event(ty);
+                }
+            }
+        }
         if (done || matches!(class, Class::Created | Class::Output))
             && self
                 .state
@@ -1344,7 +1389,7 @@ impl Session {
     }
 
     fn on_idle(&mut self) -> Flow {
-        self.warn("idle_timeout");
+        self.warn("idle_timeout", None);
         self.fail(
             ErrorCode::IdleTimeout.as_str(),
             crate::errors::SRC_NETWORK,
@@ -1463,6 +1508,7 @@ async fn write_replay<F, R, E, U, UE, W>(
     up_queue: &mut UpQueue<UE>,
     drain: &ciallopa_upstream::drain::Drain,
     progress: &mut StreamObservation,
+    connected_at: Instant,
     account: &str,
     upstream_request_id: Option<&str>,
     tracker: Option<&mut Tracker>,
@@ -1476,7 +1522,12 @@ where
     let result = write_watched(write, rx, queued, up, up_queue).await;
     if matches!(&result, WriteResult::Sent(Err(_))) && drain.phase() != Phase::Force {
         progress.warn(
-            "ws",
+            Some(WsEnd {
+                connected_at,
+                close_code: None,
+                turn_phase: "prelude",
+                output_seen: false,
+            }),
             "write_error",
             account,
             upstream_request_id,
@@ -1986,6 +2037,7 @@ mod tests {
                         &mut up_queue,
                         &drain,
                         &mut progress,
+                        Instant::now(),
                         "b",
                         request_id.as_deref(),
                         None,

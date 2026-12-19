@@ -255,6 +255,14 @@ pub(crate) struct Started {
     at: Instant,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WsEnd {
+    pub connected_at: Instant,
+    pub close_code: Option<u16>,
+    pub turn_phase: &'static str,
+    pub output_seen: bool,
+}
+
 /// SSE comments and WS ping/pong are activity; only complete envelopes are events.
 #[derive(Clone, Copy)]
 pub(crate) struct StreamObservation {
@@ -289,9 +297,13 @@ impl StreamObservation {
     }
 
     pub(crate) fn event(&mut self, ty: &str) {
+        self.observe_event(ty, is_terminal_type(ty));
+    }
+
+    pub(crate) fn observe_event(&mut self, ty: &str, terminal: bool) {
         self.events = self.events.saturating_add(1);
         self.last_event_at = Some(Instant::now());
-        self.terminal |= is_terminal_type(ty);
+        self.terminal |= terminal;
         // Never reflect an arbitrary upstream type string into process logs.
         self.last_event = Some(match ty {
             "response.created" => "response.created",
@@ -305,9 +317,16 @@ impl StreamObservation {
             "response.output_text.delta" => "response.output_text.delta",
             "response.output_text.done" => "response.output_text.done",
             "response.reasoning_text.delta" => "response.reasoning_text.delta",
+            "response.reasoning_summary_part.added" => "response.reasoning_summary_part.added",
+            "response.reasoning_summary_part.done" => "response.reasoning_summary_part.done",
             "response.reasoning_summary_text.delta" => "response.reasoning_summary_text.delta",
+            "response.reasoning_summary_text.done" => "response.reasoning_summary_text.done",
             "response.function_call_arguments.delta" => "response.function_call_arguments.delta",
             "response.function_call_arguments.done" => "response.function_call_arguments.done",
+            "response.custom_tool_call_input.delta" => "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done" => "response.custom_tool_call_input.done",
+            "response.interrupt.accepted" => "response.interrupt.accepted",
+            "response.interrupt.failed" => "response.interrupt.failed",
             "response.completed" => "response.completed",
             "response.done" => "response.done",
             "response.failed" => "response.failed",
@@ -325,7 +344,7 @@ impl StreamObservation {
     /// Warn with static metadata only; never log upstream payloads or close reasons.
     pub(crate) fn warn(
         &self,
-        transport: &'static str,
+        ws: Option<WsEnd>,
         error_class: &'static str,
         account: &str,
         upstream_request_id: Option<&str>,
@@ -335,8 +354,13 @@ impl StreamObservation {
             return;
         }
         tracing::warn!(
-            transport,
+            transport = if ws.is_some() { "ws" } else { "sse" },
             error_class,
+            upstream_age_ms = ws.map(|w| elapsed_ms(w.connected_at)),
+            close_code = ws.and_then(|w| w.close_code),
+            close_frame_has_code = ws.map(|w| w.close_code.is_some()),
+            turn_phase = ws.map(|w| w.turn_phase),
+            output_seen = ws.map(|w| w.output_seen),
             account,
             upstream_request_id,
             record_id = tracker.map(Tracker::record_id),
@@ -486,6 +510,9 @@ impl Tracker {
             if let Some(t) = cm.get("thread_id").and_then(|v| v.as_str()).and_then(short) {
                 self.rec.thread_id = Some(t);
             }
+            if let Some(t) = cm.get("turn_id").and_then(Value::as_str).and_then(short) {
+                self.rec.turn_id = Some(t);
+            }
             if let Some(m) = cm.get("x-codex-turn-metadata").and_then(|v| v.as_str()) {
                 self.turn_metadata(m);
             }
@@ -538,6 +565,7 @@ impl Tracker {
             ..Default::default()
         });
         let mut a = crate::errors::attempt(account, "stream");
+        a.upstream_request_id = self.obs.upstream_request_id.take();
         a.code = Some(code.to_string());
         a.action = action.into();
         chain.push(a);
@@ -555,6 +583,8 @@ impl Tracker {
                 ..Default::default()
             });
         let mut a = crate::errors::attempt(account, "stream");
+        a.upstream_request_id
+            .clone_from(&self.obs.upstream_request_id);
         a.code = Some(code.to_owned());
         a.body = crate::errors::body_snippet(frame);
         a.action = crate::attempt::Next::Stop.into();
@@ -1070,6 +1100,7 @@ fn into_record(
     }
     if let Some(mut chain) = replays {
         let mut a = crate::errors::attempt(rec.account.as_deref().unwrap_or(""), "stream");
+        a.upstream_request_id.clone_from(&obs.upstream_request_id);
         a.code = rec.error.clone();
         a.action = if rec.error.is_none() {
             crate::attempt::Next::Ok

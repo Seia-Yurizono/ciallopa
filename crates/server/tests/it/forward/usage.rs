@@ -357,8 +357,10 @@ async fn usage_ws_turn_rows() {
     assert_eq!(
         v["attempts"],
         serde_json::json!([
-            {"account": "a", "t_ms": v["attempts"][0]["t_ms"], "kind": "stream", "code": "usage_limit", "action": "switch"},
-            {"account": "b", "t_ms": v["attempts"][1]["t_ms"], "kind": "stream", "action": "ok"},
+            {"account": "a", "t_ms": v["attempts"][0]["t_ms"], "kind": "stream", "code": "usage_limit",
+                "action": "switch", "upstream_request_id": "ws-diagnostic-upstream-id"},
+            {"account": "b", "t_ms": v["attempts"][1]["t_ms"], "kind": "stream",
+                "action": "ok", "upstream_request_id": "ws-diagnostic-upstream-id"},
         ]),
         "{v}"
     );

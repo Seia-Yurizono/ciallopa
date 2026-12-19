@@ -404,7 +404,7 @@ cloudflare_cookies = false # true = per-account in-memory jar of ChatGPT infrast
 [images]
 enabled = true                         # enable all four native Images POST routes
 default_originator = "codex_exec"       # /v1/images/* only, when originator is absent
-default_user_agent = "codex_exec/0.177.3" # /v1/images/* only, when no codex-prefixed User-Agent is supplied
+default_user_agent = "codex_exec/0.179.0" # /v1/images/* only, when no codex-prefixed User-Agent is supplied
 ```
 
 ## Codex CLI client
@@ -556,7 +556,7 @@ button after re-listing the cards upstream; disabled / re-login accounts are ski
 
 Internal upstream calls (token refresh, `/wham/*`, reset credits) reuse the `User-Agent` +
 `originator` of the latest validated Codex client request (`GET /usage/v1/client-fingerprint`;
-default `codex_cli_rs/0.177.3`). See docs/USAGE.md.
+default `codex_cli_rs/0.179.0`). See docs/USAGE.md.
 
 Details: docs/USAGE.md.
 

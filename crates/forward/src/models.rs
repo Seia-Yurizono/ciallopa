@@ -1,4 +1,4 @@
-//! Pool-wide Codex model catalog with local validators and a bounded five-minute cache.
+//! Pool-wide Codex model catalog with local validators and a bounded cache.
 use crate::headers::upstream_headers;
 use crate::limits::{read_body, BodyFailure, MODELS_BODY_LIMIT};
 use crate::{errors, map_path, pq, response_body, timing, AppState};
@@ -17,9 +17,11 @@ use sha2::{Digest, Sha256};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const TTL: Duration = Duration::from_secs(300);
+const PARTIAL_TTL: Duration = Duration::from_secs(15);
 const MAX_ENTRIES: usize = 64;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_MODEL_FETCHES: usize = 8;
@@ -35,7 +37,18 @@ struct CacheKey {
     plan_generation: u64,
 }
 
-type Entry = (Instant, HeaderMap, Bytes);
+struct Entry {
+    stored: Instant,
+    ttl: Duration,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Entry {
+    fn fresh(&self) -> bool {
+        self.stored.elapsed() < self.ttl
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ModelsCache(Arc<Mutex<HashMap<CacheKey, Entry>>>);
@@ -45,28 +58,37 @@ fn cache_response(
     key: CacheKey,
     headers: HeaderMap,
     body: Bytes,
+    ttl: Duration,
 ) {
-    cache.retain(|k, (t, _, _)| {
-        t.elapsed() < TTL
+    cache.retain(|k, entry| {
+        entry.fresh()
             && k.accounts_generation == key.accounts_generation
             && k.plan_generation == key.plan_generation
     });
     // Replacing one variant should not evict an unrelated entry unnecessarily.
     cache.remove(&key);
-    let mut bytes: usize = cache.values().map(|(_, _, b)| b.len()).sum();
+    let mut bytes: usize = cache.values().map(|entry| entry.body.len()).sum();
     while cache.len() >= MAX_ENTRIES || bytes + body.len() > MAX_CACHE_BYTES {
         let Some(oldest) = cache
             .iter()
-            .min_by_key(|(_, (t, _, _))| *t)
+            .min_by_key(|(_, entry)| entry.stored)
             .map(|(k, _)| k.clone())
         else {
             return;
         };
-        if let Some((_, _, old)) = cache.remove(&oldest) {
-            bytes -= old.len();
+        if let Some(old) = cache.remove(&oldest) {
+            bytes -= old.body.len();
         }
     }
-    cache.insert(key, (Instant::now(), headers, body));
+    cache.insert(
+        key,
+        Entry {
+            stored: Instant::now(),
+            ttl,
+            headers,
+            body,
+        },
+    );
 }
 
 fn etag(body: &[u8]) -> HeaderValue {
@@ -366,10 +388,8 @@ pub(crate) async fn handler(
         );
     }
     if let Ok(m) = cache.0.lock() {
-        if let Some((t, h, b)) = m.get(&key) {
-            if t.elapsed() < TTL {
-                return respond(&headers, h, b.clone());
-            }
+        if let Some(entry) = m.get(&key).filter(|entry| entry.fresh()) {
+            return respond(&headers, &entry.headers, entry.body.clone());
         }
     }
 
@@ -392,6 +412,7 @@ pub(crate) async fn handler(
             async move { (account, fetch(st, &account.id, url, h, timeout).await) }
         })
         .collect();
+    let candidates = requests.len();
     let mut replies = stream::iter(requests).buffer_unordered(MAX_CONCURRENT_MODEL_FETCHES);
     let mut results = Vec::new();
     let mut body_failure: Option<(BodyFailure, Box<HeaderMap>)> = None;
@@ -403,6 +424,7 @@ pub(crate) async fn handler(
             Err(_) => {
                 tracing::warn!(
                     successful = results.len(),
+                    candidates,
                     "model catalog refresh timed out"
                 );
                 if results.is_empty() {
@@ -465,6 +487,13 @@ pub(crate) async fn handler(
         };
     }
 
+    let successful = results.len();
+    let ttl = if successful < candidates {
+        PARTIAL_TTL
+    } else {
+        TTL
+    };
+    tracing::info!(successful, candidates, "merging model catalogs");
     let body = match encode_catalog(&merge_catalogs(results)) {
         Ok(body) => body,
         Err(e) => {
@@ -486,7 +515,7 @@ pub(crate) async fn handler(
                 plan_generation: st.router.plan_generation(),
                 ..key
             };
-            cache_response(&mut m, key, h.clone(), body.clone());
+            cache_response(&mut m, key, h.clone(), body.clone(), ttl);
         }
     }
     respond(&headers, &h, body)
@@ -681,29 +710,21 @@ mod tests {
     fn cache_evicts_oldest_to_keep_total_bytes_bounded() {
         let now = Instant::now();
         let large = Bytes::from(vec![b'x'; MODELS_BODY_LIMIT]);
+        let entry = |age| Entry {
+            stored: now - age,
+            ttl: TTL,
+            headers: HeaderMap::new(),
+            body: large.clone(),
+        };
         let mut cache = HashMap::from([
-            (
-                key("old"),
-                (
-                    now - Duration::from_secs(2),
-                    HeaderMap::new(),
-                    large.clone(),
-                ),
-            ),
-            (
-                key("recent"),
-                (
-                    now - Duration::from_secs(1),
-                    HeaderMap::new(),
-                    large.clone(),
-                ),
-            ),
+            (key("old"), entry(Duration::from_secs(2))),
+            (key("recent"), entry(Duration::from_secs(1))),
         ]);
-        cache_response(&mut cache, key("new"), HeaderMap::new(), large);
+        cache_response(&mut cache, key("new"), HeaderMap::new(), large, TTL);
         assert!(!cache.contains_key(&key("old")));
         assert!(cache.contains_key(&key("recent")) && cache.contains_key(&key("new")));
         assert_eq!(
-            cache.values().map(|(_, _, body)| body.len()).sum::<usize>(),
+            cache.values().map(|entry| entry.body.len()).sum::<usize>(),
             MAX_CACHE_BYTES
         );
         cache_response(
@@ -711,6 +732,7 @@ mod tests {
             key("recent"),
             HeaderMap::new(),
             Bytes::from_static(b"small"),
+            TTL,
         );
         assert_eq!(
             cache.len(),
@@ -722,7 +744,12 @@ mod tests {
     #[test]
     fn cache_isolates_variants_and_evicts_expired_old_generation_and_excess_entries() {
         let now = Instant::now();
-        let entry = |age| (now - age, HeaderMap::new(), Bytes::new());
+        let entry = |age| Entry {
+            stored: now - age,
+            ttl: TTL,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        };
         let cli = key("p");
         let other_cli = CacheKey {
             originator: "other".into(),
@@ -751,6 +778,7 @@ mod tests {
             other_cli.clone(),
             HeaderMap::new(),
             Bytes::new(),
+            TTL,
         );
         assert!(
             cache.contains_key(&cli)
@@ -764,6 +792,7 @@ mod tests {
                 key(&i.to_string()),
                 HeaderMap::new(),
                 Bytes::new(),
+                TTL,
             );
         }
         assert_eq!(cache.len(), MAX_ENTRIES);
