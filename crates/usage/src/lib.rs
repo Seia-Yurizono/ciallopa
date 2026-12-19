@@ -305,7 +305,7 @@ pub(crate) struct QuotaSnapshot {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
-    #[error("unsupported usage schema v{0} (expected v24, v25 or v26). For older databases, upgrade via v0.8.4 first or delete the database to rebuild it.")]
+    #[error("unsupported usage schema v{0} (expected v24 through v{SCHEMA_VERSION}). For older databases, upgrade via v0.8.4 first or delete the database to rebuild it.")]
     Schema(i64),
     #[error("sqlite: {0}")]
     Sql(#[from] rusqlite::Error),

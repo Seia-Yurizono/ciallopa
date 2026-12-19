@@ -689,15 +689,18 @@ fn full_scope_includes_values_older_than_two_hundred_thousand_rows() {
     let mut batch = Batch::default();
     for (id, count) in [(1, 1), (2, 200_000)] {
         let hour = HOUR * id;
-        batch.add(Sample {
-            id: (hour + 123) << SEQ_BITS,
-            key: [hour, id, id, id, id, 0, 0, 0, 0],
-            counts: Counts {
-                req_count: count,
-                ..Default::default()
+        batch.add(
+            Sample {
+                id: (hour + 123) << SEQ_BITS,
+                key: [hour, id, id, id, id, 0, 0, 0, 0],
+                counts: Counts {
+                    req_count: count,
+                    ..Default::default()
+                },
+                latency: [None; 3],
             },
-            latency: [None; 3],
-        });
+            hour + 123,
+        );
     }
     batch.flush(&db).unwrap();
     let recent = crate::records::scope_values(&db, 200_000).unwrap();
@@ -917,6 +920,7 @@ fn full_hour_counts_read_only_rollups_for_supported_filters() {
         q.exclude_prewarm = exclude;
         q.outcome = outcome;
         assert_eq!(crate::filter::recent_count(&c, &q).unwrap(), expected);
+        assert_eq!(crate::filter::problem_counts(&c, &q).unwrap().all, expected);
     }
     r.shutdown();
 }

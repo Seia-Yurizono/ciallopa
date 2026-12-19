@@ -8,6 +8,10 @@ use rusqlite::{params_from_iter, types::Value, Connection, OptionalExtension, Re
 use std::collections::HashMap;
 
 pub const HOUR: i64 = 3_600_000;
+pub fn hour(id: i64) -> i64 {
+    (id >> SEQ_BITS).div_euclid(HOUR) * HOUR
+}
+
 pub type Key = [i64; 9];
 pub const KEYS: &str = "hour_ms,account,model,key,instance,tier,prewarm,price_model,img_state";
 pub const HIST: &str = "ttft_hist,stream_ttft_hist,dur_hist";
@@ -216,7 +220,11 @@ counters!(
     raw_pricing,
     img_in,
     img_cached,
-    img_out
+    img_out,
+    rescued_count,
+    unrescued_count,
+    reconnect_count,
+    content_filter_count
 );
 
 pub struct Sample {
@@ -233,6 +241,7 @@ impl Sample {
         served: Option<i64>,
         f: &Facts<'_>,
         outcome: Outcome,
+        cause: Option<&str>,
         downgraded: bool,
         streaming: bool,
         ttft: Option<u32>,
@@ -244,7 +253,7 @@ impl Sample {
         let [account, model, key, instance, tier] = labels.map(Option::unwrap_or_default);
         let prewarm = outcome == Outcome::Prewarm;
         let key = [
-            (id >> SEQ_BITS).div_euclid(HOUR) * HOUR,
+            hour(id),
             account,
             model,
             key,
@@ -256,7 +265,12 @@ impl Sample {
         ];
         let [input, output, cached, reasoning, write] = tokens;
         let has_usage = input.is_some() || output.is_some();
+        let (rescued, unrescued) = problem::upstream(f, outcome, cause);
         let mut c = Counts {
+            rescued_count: rescued as i64,
+            unrescued_count: unrescued as i64,
+            reconnect_count: (cause == Some("reconnect")) as i64,
+            content_filter_count: (cause == Some("content_filter")) as i64,
             img_in: image.tokens.img_in.unwrap_or_default(),
             img_cached: image.tokens.img_cached.unwrap_or_default(),
             img_out: image.tokens.img_out.unwrap_or_default(),
@@ -333,7 +347,7 @@ impl Sample {
 }
 
 pub const RAW: &str = "id,account,model,key,instance,tier,resp_model,endpoint,status,error,err_source,up_status,
-    incomplete,retries,switches,req_tier,transport,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,cw_tok,outcome,img_in,img_cached,img_out,img_state";
+    incomplete,retries,switches,req_tier,transport,ttft_ms,duration_ms,in_tok,out_tok,cached_tok,reasoning_tok,cw_tok,outcome,img_in,img_cached,img_out,img_state,cause";
 pub fn raw(
     r: &Row<'_>,
     names: &mut LabelNames<'_>,
@@ -359,7 +373,7 @@ pub fn raw(
         retries: r.get(13)?,
         switches: r.get(14)?,
     };
-    let outcome = if let Some(st) = backfill {
+    let (outcome, cause) = if let Some(st) = backfill {
         let class = problem::classify(&f);
         if class.outcome != Outcome::Completed {
             st.execute(rusqlite::params![
@@ -368,9 +382,14 @@ pub fn raw(
                 id
             ])?;
         }
-        class.outcome
+        (class.outcome, class.cause)
     } else {
-        Outcome::from_id(r.get::<_, u8>(24)? as usize)?
+        (
+            Outcome::from_id(r.get::<_, u8>(24)? as usize)?,
+            r.get::<_, Option<u8>>(29)?
+                .map(usize::from)
+                .and_then(problem::cause_name),
+        )
     };
     Ok(Sample::new(
         id,
@@ -378,6 +397,7 @@ pub fn raw(
         r.get(6)?,
         &f,
         outcome,
+        cause,
         matches!(name(req), Some("priority" | "flex")) && req != labels[4],
         matches!(r.get::<_, i64>(16)?, 1 | 2),
         r.get(17)?,
@@ -389,10 +409,17 @@ pub fn raw(
 }
 
 #[derive(Default)]
-pub struct Batch(HashMap<Key, (Counts, [Sparse; 3], i64, i64)>);
+pub struct Batch {
+    hours: HashMap<Key, (Counts, [Sparse; 3], i64, i64)>,
+    sends: HashMap<[i64; 2], i64>,
+}
+
 impl Batch {
-    pub fn add(&mut self, row: Sample) {
-        let (counts, hist, last, max_input) = self.0.entry(row.key).or_default();
+    pub fn add(&mut self, row: Sample, sent_ms: i64) {
+        let [hour, account, ..] = row.key;
+        let last_sent = self.sends.entry([hour, account]).or_insert(sent_ms);
+        *last_sent = (*last_sent).max(sent_ms);
+        let (counts, hist, last, max_input) = self.hours.entry(row.key).or_default();
         *max_input = (*max_input).max(row.counts.in_tok);
         counts.merge(&row.counts);
         *last = (*last).max(row.id);
@@ -403,7 +430,7 @@ impl Batch {
         }
     }
     pub fn flush(&mut self, c: &Connection) -> Result<()> {
-        if self.0.is_empty() {
+        if self.hours.is_empty() {
             return Ok(());
         }
         let mut read = c.prepare_cached(
@@ -431,7 +458,7 @@ impl Batch {
         let mut put = c.prepare_cached(sql)?;
         let mut ps = Vec::with_capacity(cols.len() + 14);
         let mut scope = HashMap::<[i64; 4], (i64, i64)>::new();
-        for (key, (counts, mut hist, last, max_input)) in self.0.drain() {
+        for (key, (counts, mut hist, last, max_input)) in self.hours.drain() {
             let (rows, latest) = scope.entry([key[0], key[2], key[3], key[4]]).or_default();
             *rows += counts.req_count + counts.prewarm_count;
             *latest = (*latest).max(last);
@@ -457,6 +484,13 @@ impl Batch {
         for ([hour, model, key, instance], (rows, last)) in scope {
             st.execute([hour, model, key, instance, rows, last])?;
         }
+        let mut sent = c.prepare_cached(
+            "INSERT INTO hourly_send VALUES(?,?,?) ON CONFLICT DO UPDATE SET
+             max_sent_ms=max(max_sent_ms,excluded.max_sent_ms)",
+        )?;
+        for ([hour, account], max_sent) in self.sends.drain() {
+            sent.execute([hour, account, max_sent])?;
+        }
         Ok(())
     }
 }
@@ -470,12 +504,17 @@ pub fn rebuild(c: &Connection, lo: i64, hi: i64, migrate: bool) -> Result<()> {
         None
     };
     let mut st = c.prepare(&format!(
-        "SELECT {RAW} FROM requests WHERE id BETWEEN ? AND ? ORDER BY id"
+        "SELECT {RAW},{} AS sent_ms FROM requests r LEFT JOIN request_obs o USING(id)
+         WHERE r.id BETWEEN ? AND ? ORDER BY r.id",
+        crate::cycle_share::sent_ms("r")
     ))?;
     let mut rows = st.query([lo, hi])?;
     let mut n = 0;
     while let Some(r) = rows.next()? {
-        batch.add(raw(r, &mut names, false, update.as_mut())?);
+        batch.add(
+            raw(r, &mut names, false, update.as_mut())?,
+            r.get("sent_ms")?,
+        );
         n += 1;
         if n % 4096 == 0 {
             batch.flush(c)?;

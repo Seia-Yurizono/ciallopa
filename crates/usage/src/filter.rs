@@ -424,28 +424,24 @@ fn count_ranges(
         && matches!(q.problem, None | Some(Problem::All))
         && q.cause.is_none()
         && matches!(q.outcome, None | Some(Outcome::Prewarm));
-    if !supported {
+    // Unlike legacy rollups, hourly_send covers exactly the retained requests.
+    // Its earliest hour skips any archived, summary-only prefix.
+    let first: Option<i64> = if supported {
+        c.prepare_cached("SELECT min(hour_ms) FROM hourly_send")?
+            .query_row([], |r| r.get(0))?
+    } else {
+        None
+    };
+    let Some(first) = first else {
         if let Some((sql, args)) = recent_where(c, q)? {
             visit(false, &sql, &args)?;
         }
         return Ok(());
-    }
+    };
     let Some((filter, args)) = dimensions(c, q)? else {
         return Ok(());
     };
-    let from = match q.since_ms {
-        Some(ms) => ms.max(0),
-        // Older databases can retain summaries beyond the request list's retention.
-        None => {
-            let Some(id) = c
-                .prepare_cached("SELECT min(id) FROM requests")?
-                .query_row([], |r| r.get::<_, Option<i64>>(0))?
-            else {
-                return Ok(());
-            };
-            id >> SEQ_BITS
-        }
-    };
+    let from = q.since_ms.unwrap_or(0).max(first);
     let to = q
         .before_ms
         .map_or(i64::MAX >> SEQ_BITS, |ms| ms.saturating_sub(1));
@@ -500,40 +496,57 @@ pub(crate) fn problem_counts(
         ..q.clone()
     };
     let mut out = crate::ProblemCounts::zero();
-    let Some((w, ps)) = recent_where(c, &q)? else {
-        return Ok(out);
-    };
-    let mut st=c.prepare(&format!("SELECT cause, {RESCUED}, coalesce({UNRESCUED},0), count(*) FROM requests WHERE {w} GROUP BY 1,2,3"))?;
-    let mut rows = st.query(params_from_iter(ps))?;
-    while let Some(r) = rows.next()? {
-        let n = r.get::<_, i64>(3)? as u64;
-        out.all += n;
-        if let Some(id) = r.get::<_, Option<u8>>(0)?.map(usize::from) {
-            let (problem, cause) = if id < crate::problem::ERROR_CAUSES.len() {
-                out.error += n;
-                ("error", crate::problem::ERROR_CAUSES[id])
-            } else {
-                out.unfinished += n;
-                (
-                    "unfinished",
-                    crate::problem::UNFINISHED_CAUSES[id - crate::problem::ERROR_CAUSES.len()],
-                )
-            };
-            *out.causes
-                .entry(problem)
-                .or_default()
-                .entry(cause)
-                .or_default() += n;
+    count_ranges(c, &q, |agg, w, ps| {
+        if agg {
+            // Columns after the total follow ERROR_CAUSES, UNFINISHED_CAUSES,
+            // then UPSTREAM_CAUSES. Gateway combines the two local classes.
+            let mut st = c.prepare_cached(&format!(
+                "SELECT sum(req_count+prewarm_count),
+                 sum(fc_quota),sum(fc_rate_limit),sum(fc_request),sum(fc_upstream),
+                 sum(fc_network),sum(fc_local+fc_other),sum(fc_stream),
+                 sum(cancel_count-reconnect_count),sum(reconnect_count),
+                 sum(incomplete_count-content_filter_count),sum(content_filter_count),sum(unknown_count),
+                 sum(unrescued_count),sum(rescued_count)
+                 FROM hourly_rollup WHERE {w} HAVING count(*)>0"
+            ))?;
+            let mut rows = st.query(params_from_iter(ps))?;
+            if let Some(r) = rows.next()? {
+                out.all += r.get::<_, i64>(0)? as u64;
+                let mut col = 1;
+                for problem in [Problem::Error, Problem::Unfinished, Problem::Upstream] {
+                    for cause in problem.causes() {
+                        out.add(problem, cause, r.get(col)?);
+                        col += 1;
+                    }
+                }
+            }
+        } else {
+            let mut st = c.prepare_cached(&format!(
+                "SELECT cause, {RESCUED}, coalesce({UNRESCUED},0), count(*)
+                 FROM requests WHERE {w} GROUP BY 1,2,3"
+            ))?;
+            let mut rows = st.query(params_from_iter(ps))?;
+            while let Some(r) = rows.next()? {
+                let n: i64 = r.get(3)?;
+                out.all += n as u64;
+                if let Some(id) = r.get::<_, Option<u8>>(0)?.map(usize::from) {
+                    let problem = if id < crate::problem::ERROR_CAUSES.len() {
+                        Problem::Error
+                    } else {
+                        Problem::Unfinished
+                    };
+                    let cause =
+                        crate::problem::cause_name(id).ok_or(rusqlite::Error::InvalidQuery)?;
+                    out.add(problem, cause, n);
+                }
+                if r.get(1)? {
+                    out.add(Problem::Upstream, "rescued", n);
+                } else if r.get(2)? {
+                    out.add(Problem::Upstream, "unrescued", n);
+                }
+            }
         }
-        if r.get(1)? || r.get(2)? {
-            out.upstream += n;
-            let cause = if r.get(1)? { "rescued" } else { "unrescued" };
-            *out.causes
-                .entry("upstream")
-                .or_default()
-                .entry(cause)
-                .or_default() += n;
-        }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }

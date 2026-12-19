@@ -398,8 +398,8 @@ the rejected attempt even when no other account could be tried.
 
 ## Schema
 
-[The schema and migration](../crates/usage/src/schema.rs) define `user_version = 26`.
-An empty file starts at v26. Existing databases must be v24 (v0.8.4), v25 or v26.
+[The schema and migration](../crates/usage/src/schema.rs) define `user_version = 27`.
+An empty file starts at v27. Existing databases must be v24 (v0.8.4), v25, v26 or v27.
 Upgrade older databases with v0.8.4 first. Back up the database and ensure all account
 files are present and readable before the first start.
 
@@ -415,6 +415,12 @@ Schema v26 stores native image usage in four integer columns on `requests`.
 `img_in`, `img_cached` and `img_out` are nullable. `img_state` is `NOT NULL DEFAULT 0`.
 Image usage aggregates directly into `hourly_rollup`. Ordinary native image rows contribute
 zero to `raw_pricing` and do not force fallback to a scan of the raw request table.
+
+The v27 upgrade reads retained requests once to rebuild hourly problem counts and
+`hourly_send` in the migration transaction. It preserves older summary-only hours.
+For each account and ingress hour, `max_sent_ms` includes delayed attempts. Restart
+replay starts at the earliest hour that can reach the checkpoint and still filters and
+orders individual sends by time and request ID.
 
 - `attempt_at_ms` records the upstream attempt start. For older NULL values, replay uses
   the request ID time plus the available send offset or preparation time. Standalone
@@ -506,7 +512,9 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
   Use `before_id=<16-hex-id>` for exclusive ID pagination; it takes precedence over legacy offset.
   `before`/`since` remain time filters. Rows default to all records including prewarm;
   `exclude_prewarm=1` limits both rows and total to business requests, matching `summary.count`
-  within the same scope. Other request filters still intersect. Rows include
+  within the same scope. Other request filters still intersect. Each page and its total
+  share one read snapshot. Totals and problem counts use complete hours plus exact boundary
+  rows for scope, tier and prewarm filters. Thread and error filters use raw rows. Rows include
   `key`, `instance`, `plan`, `primary_used_pct`, `primary_reset_at`, `secondary_*`,
   `cache_write_tokens`, `service_tier`, `requested_service_tier`, `response_model`, `response_effort`, `incomplete`,
   `model_mismatch` (null = no response model; false = same ignoring case and a `-YYYY-MM-DD` snapshot

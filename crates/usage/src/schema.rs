@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
 /// Schema version this binary migrates to (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 pub(crate) const LATEST: &str = r#"
 CREATE TABLE IF NOT EXISTS labels(
@@ -136,8 +136,18 @@ CREATE TABLE IF NOT EXISTS hourly_rollup(
   img_out INTEGER NOT NULL DEFAULT 0,
   price_model INTEGER NOT NULL DEFAULT 0, -- labels.id, 0 uses the requested model
   img_state INTEGER NOT NULL DEFAULT 0,
+  rescued_count INTEGER NOT NULL DEFAULT 0, unrescued_count INTEGER NOT NULL DEFAULT 0,
+  reconnect_count INTEGER NOT NULL DEFAULT 0, content_filter_count INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(hour_ms, account, model, key, instance, tier, prewarm, price_model, img_state)
 ) WITHOUT ROWID;
+
+-- One send-time bound per ingress hour and account, independent of model/key cardinality.
+CREATE TABLE IF NOT EXISTS hourly_send(
+  hour_ms INTEGER NOT NULL, account INTEGER NOT NULL, max_sent_ms INTEGER NOT NULL,
+  PRIMARY KEY(account,hour_ms)
+) WITHOUT ROWID;
+-- Seek the retained prefix for counts and purge without scanning every account.
+CREATE INDEX IF NOT EXISTS hourly_send_hour ON hourly_send(hour_ms);
 
 -- Small covering projection of hourly_rollup for the newest-N selector.
 CREATE TABLE IF NOT EXISTS hourly_scope(
@@ -220,10 +230,10 @@ pub(crate) fn migrate(c: &mut Connection) -> Result<(), UsageError> {
                 ALTER TABLE requests ADD COLUMN cause INTEGER;",
             )?;
         }
-        25 => tx.execute_batch("ALTER TABLE hourly_rollup RENAME TO old_rollup;")?,
+        25 | 26 => tx.execute_batch("ALTER TABLE hourly_rollup RENAME TO old_rollup;")?,
         _ => return Err(UsageError::Schema(version)),
     }
-    if version != 0 {
+    if matches!(version, 24 | 25) {
         tx.execute_batch(
             "ALTER TABLE requests ADD COLUMN img_in INTEGER;
              ALTER TABLE requests ADD COLUMN img_cached INTEGER;
@@ -244,14 +254,21 @@ pub(crate) fn migrate(c: &mut Connection) -> Result<(), UsageError> {
              SELECT account,max(id),0 FROM quota_obs GROUP BY account
              ON CONFLICT(account) DO UPDATE SET last_id=max(last_id,excluded.last_id);",
         )?;
-        crate::rollup::rebuild(&tx, 0, i64::MAX, true)?;
-    } else if version == 25 {
-        // The v25 columns are an unchanged prefix. Older hours may have no raw
-        // rows left, so copy their counters and histograms and keep hourly_scope.
-        tx.execute_batch(
-            "INSERT INTO hourly_rollup SELECT *,0,0,0,0,0 FROM old_rollup;
-             DROP TABLE old_rollup;",
+    } else if matches!(version, 25 | 26) {
+        // Legacy retention may have kept an aggregate-only prefix. Preserve its
+        // histograms and scope, then rebuild retained hours exactly once.
+        let first: Option<i64> = tx.query_row("SELECT min(id) FROM requests", [], |r| r.get(0))?;
+        let first = first.map(crate::rollup::hour).unwrap_or(i64::MAX);
+        let images = if version == 25 { ",0,0,0,0,0" } else { "" };
+        tx.execute(
+            &format!("INSERT INTO hourly_rollup SELECT *{images},0,0,0,0 FROM old_rollup WHERE hour_ms<?"),
+            [first],
         )?;
+        tx.execute_batch("DROP TABLE old_rollup;")?;
+        tx.execute("DELETE FROM hourly_scope WHERE hour_ms>=?", [first])?;
+    }
+    if version != 0 {
+        crate::rollup::rebuild(&tx, 0, i64::MAX, version == 24)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;

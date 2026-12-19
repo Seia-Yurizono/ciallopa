@@ -10,7 +10,7 @@ fn verify(c: &Connection) {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        26
+        crate::SCHEMA_VERSION
     );
     assert_eq!(c.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('refusals','occupancy','quota_est_epochs','old_obs')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(
@@ -21,7 +21,10 @@ fn verify(c: &Connection) {
     );
     c.prepare("SELECT outcome,cause,img_in,img_cached,img_out,img_state FROM requests")
         .unwrap();
-    c.prepare("SELECT ttft_hist,dur_hist,img_in,img_cached,img_out FROM hourly_rollup")
+    c.prepare("SELECT ttft_hist,dur_hist,img_in,img_cached,img_out,
+               rescued_count,unrescued_count,reconnect_count,content_filter_count FROM hourly_rollup")
+        .unwrap();
+    c.prepare("SELECT account,hour_ms,max_sent_ms FROM hourly_send")
         .unwrap();
     let key: String = c.query_row(
         "SELECT group_concat(name, ',' ORDER BY pk) FROM pragma_table_info('hourly_rollup') WHERE pk>0",
@@ -35,10 +38,10 @@ fn verify(c: &Connection) {
 }
 
 #[test]
-fn fresh_v26_and_unsupported_versions() {
+fn fresh_v27_and_unsupported_versions() {
     let mut c = fresh();
     verify(&c);
-    for version in [1, 15, 23, 27] {
+    for version in [1, 15, 23, crate::SCHEMA_VERSION + 1] {
         c.pragma_update(None, "user_version", version).unwrap();
         let error = crate::schema::migrate(&mut c).unwrap_err();
         assert!(error.to_string().contains("v0.8.4"));
@@ -64,7 +67,7 @@ fn remove_image_columns(c: &Connection) {
 fn v24_preserves_diagnostics_and_backfills_classification_and_rollups_once() {
     let mut c = fresh();
     remove_image_columns(&c);
-    c.execute_batch("DROP TABLE hourly_rollup;DROP TABLE hourly_scope;DROP TABLE cycle_revision;
+    c.execute_batch("DROP TABLE hourly_rollup;DROP TABLE hourly_scope;DROP TABLE hourly_send;DROP TABLE cycle_revision;
         ALTER TABLE requests DROP COLUMN outcome; ALTER TABLE requests DROP COLUMN cause;
         CREATE TABLE refusals(id); CREATE TABLE occupancy(id); CREATE TABLE quota_est_epochs(id);
         DROP TABLE request_obs;
@@ -121,6 +124,15 @@ fn v24_preserves_diagnostics_and_backfills_classification_and_rollups_once() {
             ),
             (3, 1, 1, 1, 1, 30, Some(90))
         );
+        assert_eq!(
+            c.query_row("SELECT max_sent_ms FROM hourly_send", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            126
+        );
+        let counts = crate::filter::problem_counts(&c, &RecentQuery::default()).unwrap();
+        assert_eq!(counts.causes["error"]["quota"], 1);
+        assert_eq!(counts.causes["unfinished"]["client_closed"], 1);
     }
 }
 
@@ -139,6 +151,7 @@ fn v25_keeps_expired_hours_and_retained_requests_without_double_counting() {
     // Freeze the original v25 column order and simulate retention of only the second hour.
     c.execute_batch(
         "DELETE FROM requests WHERE id < (3600000 << 20);
+         DROP TABLE hourly_send;
          ALTER TABLE hourly_rollup RENAME TO seed;
          CREATE TABLE hourly_rollup AS SELECT
            hour_ms,account,model,key,instance,tier,prewarm,req_count,err_count,fail_count,
@@ -173,6 +186,19 @@ fn v25_keeps_expired_hours_and_retained_requests_without_double_counting() {
             )
             .unwrap();
         assert_eq!(retained, 1);
+        let q = RecentQuery {
+            since_ms: Some(0),
+            before_ms: Some(7_200_000),
+            ..Default::default()
+        };
+        assert_eq!(crate::filter::recent_count(&c, &q).unwrap(), 1);
+        assert_eq!(crate::filter::problem_counts(&c, &q).unwrap().all, 1);
+        assert_eq!(
+            c.query_row("SELECT max_sent_ms FROM hourly_send", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            3_600_000
+        );
         let summary =
             crate::summary::summary(&c, &SummaryQuery::default(), &PriceTable::default()).unwrap();
         assert_eq!(
@@ -189,6 +215,106 @@ fn v25_keeps_expired_hours_and_retained_requests_without_double_counting() {
             3
         );
     }
+}
+
+#[test]
+fn v26_backfills_problem_splits_and_send_bounds_atomically() {
+    use crate::rollup::HOUR;
+    let mut c = fresh();
+    c.execute_batch(
+        "INSERT INTO labels VALUES(1,'a'),(2,'stream'),(3,'websocket_connection_limit_reached'),
+            (4,'content_filter'),(5,'rate_limit_exceeded'),(6,'b');
+         INSERT INTO requests(id,account,transport,status,retries,switches,duration_ms,error,err_source,incomplete,outcome,cause,attempt_at_ms)
+         VALUES (1,1,2,200,1,0,50,NULL,NULL,NULL,0,NULL,8000000),
+                (2,1,2,200,0,0,60,5,2,NULL,1,1,400),
+                (3,1,2,200,0,0,70,3,2,NULL,2,8,NULL),
+                (4,1,2,200,0,0,80,NULL,NULL,4,3,10,NULL),
+                (5,6,2,200,0,0,90,NULL,NULL,NULL,0,NULL,NULL);
+         INSERT INTO request_obs(id,prep_ms,headers_at_ms,send_to_headers_ms)
+             VALUES(1,9000000,NULL,NULL),(3,300,601,1),(4,500,NULL,NULL),(5,1,800,2);
+         INSERT INTO kv VALUES ('cycle_share_state_v2','{}');"
+    ).unwrap();
+    crate::rollup::rebuild(&c, 0, i64::MAX, false).unwrap();
+    c.execute_batch(
+        "DROP TABLE hourly_send;
+         ALTER TABLE hourly_rollup DROP COLUMN rescued_count;
+         ALTER TABLE hourly_rollup DROP COLUMN unrescued_count;
+         ALTER TABLE hourly_rollup DROP COLUMN reconnect_count;
+         ALTER TABLE hourly_rollup DROP COLUMN content_filter_count;
+         PRAGMA user_version=26;",
+    )
+    .unwrap();
+    // A failed backfill must not strand a partially upgraded schema.
+    c.execute("UPDATE requests SET outcome=99 WHERE id=5", [])
+        .unwrap();
+    assert!(crate::schema::migrate(&mut c).is_err());
+    assert_eq!(
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        26
+    );
+    assert!(c
+        .prepare("SELECT rescued_count FROM hourly_rollup")
+        .is_err());
+    assert!(c.prepare("SELECT * FROM hourly_send").is_err());
+    c.execute("UPDATE requests SET outcome=0 WHERE id=5", [])
+        .unwrap();
+    let q = RecentQuery {
+        since_ms: Some(0),
+        before_ms: Some(HOUR),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        crate::schema::migrate(&mut c).unwrap();
+        verify(&c);
+        let counts = crate::filter::problem_counts(&c, &q).unwrap();
+        assert_eq!(
+            (counts.all, counts.upstream, counts.error, counts.unfinished),
+            (5, 2, 1, 2)
+        );
+        for (problem, cause) in [
+            ("upstream", "rescued"),
+            ("upstream", "unrescued"),
+            ("unfinished", "content_filter"),
+            ("unfinished", "reconnect"),
+        ] {
+            assert_eq!(counts.causes[problem][cause], 1);
+        }
+        let mut st = c
+            .prepare("SELECT account,max_sent_ms FROM hourly_send WHERE hour_ms=0 ORDER BY account")
+            .unwrap();
+        let sends = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(sends, [(1, 8_000_000), (6, 798)]);
+        assert_eq!(
+            c.query_row("SELECT v FROM kv WHERE k='cycle_share_state_v2'", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "{}"
+        );
+    }
+    assert_eq!(crate::write::purge_step(&mut c, 1, 1).unwrap().removed, 1);
+    assert_eq!(
+        c.query_row(
+            "SELECT max_sent_ms FROM hourly_send WHERE account=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        600
+    );
+    let counts = crate::filter::problem_counts(&c, &q).unwrap();
+    assert_eq!(
+        (
+            counts.all,
+            counts.upstream,
+            counts.causes["upstream"]["rescued"]
+        ),
+        (4, 1, 0)
+    );
 }
 
 #[test]

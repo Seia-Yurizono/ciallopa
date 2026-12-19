@@ -214,7 +214,14 @@ async fn doctor_distinguishes_migratable_current_and_future_usage_schemas() {
     let dir = tempfile::tempdir().unwrap();
     let (upstream, _) = mock_upstream().await;
     let config = fixture(dir.path(), &upstream, free_port());
-    for (version, expected) in [(24, "warn"), (25, "warn"), (26, "pass"), (27, "fail")] {
+    let current = ciallopa_usage::SCHEMA_VERSION;
+    for (version, expected) in [
+        (24, "warn"),
+        (25, "warn"),
+        (26, "warn"),
+        (current, "pass"),
+        (current + 1, "fail"),
+    ] {
         rusqlite::Connection::open(dir.path().join("usage.db"))
             .unwrap()
             .pragma_update(None, "user_version", version)

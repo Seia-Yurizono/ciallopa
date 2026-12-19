@@ -93,7 +93,9 @@ impl Recorder {
         }
         if merged {
             // Two accounts can now share an hourly primary key. Recompute once from raw rows.
-            tx.execute_batch("DELETE FROM hourly_rollup; DELETE FROM hourly_scope;")?;
+            tx.execute_batch(
+                "DELETE FROM hourly_rollup; DELETE FROM hourly_scope; DELETE FROM hourly_send;",
+            )?;
             crate::rollup::rebuild(&tx, 0, i64::MAX, false)?;
         }
         for key in [CHECKPOINTS_KEY, LEGACY_BASELINES_KEY] {
@@ -234,12 +236,25 @@ impl QuotaObs {
 
 /// Legacy request-linked rows estimate send time from ingress and request_obs.
 /// Standalone quota rows have no request_obs and fall back to the time in their id.
-fn sent_ms(row: &str) -> String {
+pub(crate) fn sent_ms(row: &str) -> String {
     format!(
         "coalesce({row}.attempt_at_ms, ({row}.id >> {}) +
          coalesce(max(0, o.headers_at_ms - o.send_to_headers_ms), o.prep_ms, 0))",
         crate::SEQ_BITS
     )
+}
+
+/// Writer equivalent of sent_ms("r"), before request_obs has been inserted.
+pub(crate) fn request_sent_ms(row: &crate::Record) -> i64 {
+    row.attempt_at_ms.unwrap_or_else(|| {
+        let delay = row.obs.as_deref().and_then(|o| {
+            o.headers_at_ms
+                .zip(o.send_to_headers_ms)
+                .map(|(headers, elapsed)| headers.saturating_sub(elapsed))
+                .or(o.prep_ms)
+        });
+        row.ts_ms() + i64::from(delay.unwrap_or_default())
+    })
 }
 
 fn quota_rows(
@@ -309,6 +324,26 @@ fn latest_quota(
     Ok(last.map(|at| (quota, at)))
 }
 
+fn usage_sql() -> String {
+    format!(
+        "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
+                coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
+                coalesce(r.in_tok,0), coalesce(r.cached_tok,0),
+                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id, r.img_in,r.img_cached,r.img_out,r.img_state
+         FROM requests r
+         LEFT JOIN request_obs o ON o.id=r.id
+         JOIN labels key ON key.id=r.key
+         LEFT JOIN labels resp ON resp.id=r.resp_model
+         LEFT JOIN labels model ON model.id=r.model
+         LEFT JOIN labels tier ON tier.id=r.tier
+         LEFT JOIN labels req_tier ON req_tier.id=r.req_tier
+         WHERE r.account=?1 AND r.id>=?3 AND sent_ms>=?2 AND r.outcome=0
+           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)
+         ORDER BY sent_ms, r.id",
+        sent_ms("r"),
+    )
+}
+
 fn usage_events(
     c: &Connection,
     rates: &mut CreditSnapshot,
@@ -325,25 +360,18 @@ fn usage_events(
     let mut legacy = baseline
         .checkpoint_usage_count
         .saturating_sub(baseline.checkpoint_usage_ids.len());
-    let sql = format!(
-        "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
-                coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
-                coalesce(r.in_tok,0), coalesce(r.cached_tok,0),
-                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id, r.img_in,r.img_cached,r.img_out,r.img_state
-         FROM requests r
-         LEFT JOIN request_obs o ON o.id=r.id
-         JOIN labels key ON key.id=r.key
-         LEFT JOIN labels resp ON resp.id=r.resp_model
-         LEFT JOIN labels model ON model.id=r.model
-         LEFT JOIN labels tier ON tier.id=r.tier
-         LEFT JOIN labels req_tier ON req_tier.id=r.req_tier
-         WHERE r.account=?1 AND sent_ms>=?2 AND r.outcome=0
-           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)
-         ORDER BY sent_ms, r.id",
-        sent_ms("r"),
-    );
-    let mut st = c.prepare_cached(&sql)?;
-    let mut rows = st.query(params![account, since_ms])?;
+    // Ingress can precede the send by hours (preparation, redial and retries).
+    // Only skip whole ingress hours whose latest send is before the cursor.
+    let earliest: Option<i64> = c
+        .prepare_cached(
+            "SELECT min(hour_ms) FROM hourly_send WHERE account=?1 AND max_sent_ms>=?2",
+        )?
+        .query_row(params![account, since_ms], |r| r.get(0))?;
+    let Some(hour) = earliest else {
+        return Ok(Vec::new());
+    };
+    let mut st = c.prepare_cached(&usage_sql())?;
+    let mut rows = st.query(params![account, since_ms, hour << crate::SEQ_BITS])?;
     let mut events = Vec::new();
     while let Some(r) = rows.next()? {
         let sent_ms = r.get(7)?;
@@ -452,6 +480,25 @@ mod tests {
                     if quota.primary.as_ref().is_some_and(|w| w.used_percent == pct) && *at == time(ms)
             ),
             "{event:?}"
+        );
+    }
+
+    #[test]
+    fn usage_replay_seeks_the_account_and_ingress_rowid() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::schema::LATEST).unwrap();
+        let mut plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", usage_sql()))
+            .unwrap();
+        let rows = plan
+            .query_map([1, 0, 0], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("requests_account (account=? AND rowid>?)")),
+            "{rows:?}"
         );
     }
 
