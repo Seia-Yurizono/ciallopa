@@ -87,7 +87,7 @@ enum Redial<'a> {
 enum RedialFailed {
     Budget,
     Refused(axum::response::Response),
-    ClientClosed,
+    Close(Close),
     WriteFailed,
 }
 
@@ -550,7 +550,7 @@ impl Session {
                 self.reset_idle();
                 Ok(())
             }
-            WriteResult::ClientClosed => Err(RedialFailed::ClientClosed),
+            WriteResult::Close(reason) => Err(RedialFailed::Close(reason)),
             WriteResult::Sent(Err(_)) => {
                 if self.st.upstream.drain.phase() == Phase::Force {
                     self.finish_turn(End::Forced);
@@ -562,7 +562,7 @@ impl Session {
 
     fn replay_failed(&mut self, failure: RedialFailed, code: &str, message: &str) -> Flow {
         match failure {
-            RedialFailed::ClientClosed => Flow::Close(Close::Interrupted),
+            RedialFailed::Close(reason) => Flow::Close(reason),
             RedialFailed::Budget => {
                 self.fail(
                     ErrorCode::PreparationTimeout.as_str(),
@@ -700,11 +700,8 @@ impl Session {
     async fn on_client(&mut self, item: Option<Result<Message, tungstenite::Error>>) -> Flow {
         let message = match item {
             Some(Ok(message)) => message,
-            Some(Err(tungstenite::Error::Capacity(error))) => {
-                tracing::warn!(account = %ciallopa_core::a(&self.up.account), %error, "websocket message over ws_max_message_mb; closing 1009");
-                return Flow::Close(Close::TooBig);
-            }
-            _ => return Flow::Close(Close::Interrupted),
+            Some(Err(error)) => return Flow::Close(client_read_error(error)),
+            None => return Flow::Close(Close::Interrupted),
         };
         if matches!(message, Message::Close(_)) {
             return Flow::Close(Close::ClientGone);
@@ -879,7 +876,7 @@ impl Session {
             match result {
                 // Torn link: the relay loop handles the queued answer, then closes or redials.
                 WriteResult::Sent(Ok(())) | WriteResult::UpstreamEnded => {}
-                WriteResult::ClientClosed => return Flow::Close(Close::Interrupted),
+                WriteResult::Close(reason) => return Flow::Close(reason),
                 WriteResult::Sent(Err(error)) => {
                     let forced = self.st.upstream.drain.phase() == Phase::Force;
                     if !forced
@@ -1376,7 +1373,7 @@ where
 
 enum WriteResult<T> {
     Sent(T),
-    ClientClosed,
+    Close(Close),
     /// The upstream closed, failed or sent a turn-ending error mid-write; the write was
     /// dropped (possibly mid-frame), the item is queued and the link is torn.
     UpstreamEnded,
@@ -1455,7 +1452,7 @@ fn ends_write<E>(item: &UpItem<E>) -> bool {
 /// A replay starts a new observed attempt even if its first write fails. Keep the
 /// old terminal error from suppressing that failure, and preserve cancellation.
 #[allow(clippy::too_many_arguments)]
-async fn write_replay<F, R, E, U, UE, W>(
+async fn write_replay<F, R, U, UE, W>(
     write: F,
     rx: &mut R,
     queued: &mut Option<WsMessage>,
@@ -1469,7 +1466,7 @@ async fn write_replay<F, R, E, U, UE, W>(
 ) -> WriteResult<Result<(), W>>
 where
     F: std::future::Future<Output = Result<(), W>>,
-    R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
+    R: futures::Stream<Item = Result<WsMessage, tungstenite::Error>> + Unpin,
     U: futures::Stream<Item = Result<WsMessage, UE>> + Unpin,
 {
     *progress = StreamObservation::new();
@@ -1510,7 +1507,7 @@ where
 ///
 /// Both are bounded lookahead, not a promise to find a Close behind arbitrarily many
 /// frames. A write is never timed out, and a dropped one is never resumed or restarted.
-async fn write_watched<F, R, E, U, UE>(
+async fn write_watched<F, R, U, UE>(
     write: F,
     rx: &mut R,
     queued: &mut Option<WsMessage>,
@@ -1519,7 +1516,7 @@ async fn write_watched<F, R, E, U, UE>(
 ) -> WriteResult<F::Output>
 where
     F: std::future::Future,
-    R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
+    R: futures::Stream<Item = Result<WsMessage, tungstenite::Error>> + Unpin,
     U: futures::Stream<Item = Result<WsMessage, UE>> + Unpin,
 {
     tokio::pin!(write);
@@ -1528,7 +1525,8 @@ where
             biased;
             result = &mut write => return WriteResult::Sent(result),
             message = rx.next(), if queued.is_none() => match message {
-                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => return WriteResult::ClientClosed,
+                Some(Err(error)) => return WriteResult::Close(client_read_error(error)),
+                Some(Ok(WsMessage::Close(_))) | None => return WriteResult::Close(Close::Interrupted),
                 Some(Ok(message)) => *queued = Some(message),
             },
             item = up.next(), if up_queue.has_room() => {
@@ -1550,7 +1548,7 @@ enum Close {
     Upstream(Option<UpCloseFrame>),
     Replay,
     Internal(&'static str),
-    TooBig,
+    TooBig(tungstenite::error::CapacityError),
     Egress,
     Shutdown(ShutdownClose),
 }
@@ -1558,23 +1556,37 @@ enum Close {
 type DownTx = futures::stream::SplitSink<DownWs, Message>;
 type DownRx = futures::stream::SplitStream<DownWs>;
 
-async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duration) {
-    let mut down = tx
-        .reunite(rx)
-        .expect("downstream halves belong to this session");
-    let frame = match &reason {
+fn client_read_error(error: tungstenite::Error) -> Close {
+    match error {
+        tungstenite::Error::Capacity(error) => Close::TooBig(error),
+        _ => Close::Interrupted,
+    }
+}
+
+fn downstream_close_frame(reason: &Close, account: &str) -> Message {
+    match reason {
         Close::ClientGone | Close::Interrupted => Message::Close(None),
         Close::Upstream(frame) => Message::Close(frame.clone()),
         Close::Replay => close_frame(CLOSE_REPLAY, CLOSE_REPLAY_REASON),
         Close::Internal(reason) => close_frame(CLOSE_INTERNAL, reason),
-        Close::TooBig => close_frame(CLOSE_TOO_BIG, "message too big"),
+        Close::TooBig(error) => {
+            tracing::warn!(account = %ciallopa_core::a(account), %error, "websocket message over ws_max_message_mb; closing 1009");
+            close_frame(CLOSE_TOO_BIG, "message too big")
+        }
         Close::Egress => {
-            tracing::info!(account = %ciallopa_core::a(&up.account), "egress proxy changed; closing the idle websocket session");
+            tracing::info!(account = %ciallopa_core::a(account), "egress proxy changed; closing the idle websocket session");
             close_frame(1000, "")
         }
         Close::Shutdown(ShutdownClose::BetweenTurns) => close_frame(1000, ""),
         Close::Shutdown(ShutdownClose::Cut | ShutdownClose::Refused) => close_frame(1001, ""),
-    };
+    }
+}
+
+async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duration) {
+    let mut down = tx
+        .reunite(rx)
+        .expect("downstream halves belong to this session");
+    let frame = downstream_close_frame(&reason, &up.account);
     let downstream = async {
         let _ = tokio::time::timeout(grace, async {
             if matches!(
@@ -1587,13 +1599,13 @@ async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duratio
                     ))
                     .await;
             }
-            close_downstream(&mut down, frame, matches!(reason, Close::TooBig)).await;
+            close_downstream(&mut down, frame, matches!(reason, Close::TooBig(_))).await;
         })
         .await;
     };
     let upstream = async {
         match reason {
-            Close::Interrupted | Close::TooBig => drop(up),
+            Close::Interrupted | Close::TooBig(_) => drop(up),
             _ if up.queue.torn => drop(up),
             _ => drain_close(up.tx, up.rx, grace).await,
         }
@@ -1968,8 +1980,7 @@ mod tests {
                 let server = server.unwrap();
                 let request_id = crate::errors::request_id(handshake.headers());
                 let drain = ciallopa_upstream::drain::Drain::default();
-                let (client_tx, mut client_rx) =
-                    futures::channel::mpsc::unbounded::<Result<WsMessage, ()>>();
+                let (client_tx, mut client_rx) = futures::channel::mpsc::unbounded();
                 let mut queued = None;
                 let request = format!(
                     r#"{{"type":"response.create","input":"{}"}}"#,
@@ -2011,7 +2022,7 @@ mod tests {
                     }
                 };
                 if cause == "client_close" {
-                    assert!(matches!(outcome, WriteResult::ClientClosed));
+                    assert!(matches!(outcome, WriteResult::Close(Close::Interrupted)));
                 } else {
                     assert!(matches!(outcome, WriteResult::Sent(Err(_))));
                 }
@@ -2040,8 +2051,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_upstream_write_closes_oversized_client_message_with_1009() {
+        use tungstenite::protocol::{Role, WebSocketConfig};
+        let (server, client) = tokio::io::duplex(1024);
+        let config = WebSocketConfig::default().max_message_size(Some(8));
+        let mut server =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server, Role::Server, Some(config))
+                .await;
+        let mut client =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        client.send(Message::text("too large")).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            write_watched(
+                std::future::pending::<()>(),
+                &mut server,
+                &mut None,
+                &mut futures::stream::pending::<Result<WsMessage, ()>>(),
+                &mut UpQueue::default(),
+            ),
+        )
+        .await
+        .expect("capacity must interrupt a blocked send");
+        let WriteResult::Close(reason) = result else {
+            panic!("expected downstream close");
+        };
+        server
+            .send(downstream_close_frame(&reason, "a"))
+            .await
+            .unwrap();
+        assert!(matches!(client.next().await,
+            Some(Ok(Message::Close(Some(f)))) if u16::from(f.code) == 1009));
+    }
+
+    #[tokio::test]
     async fn pending_upstream_write_observes_client_close_or_eof() {
-        for messages in [vec![Ok::<_, ()>(WsMessage::Close(None))], vec![]] {
+        for messages in [vec![Ok(WsMessage::Close(None))], vec![]] {
             let mut rx = futures::stream::iter(messages);
             let mut queued = None;
             let outcome = tokio::time::timeout(
@@ -2056,17 +2101,15 @@ mod tests {
             )
             .await
             .expect("client cancellation must not wait for a blocked write");
-            assert!(matches!(outcome, WriteResult::ClientClosed));
+            assert!(matches!(outcome, WriteResult::Close(Close::Interrupted)));
             assert!(queued.is_none());
         }
     }
 
     #[tokio::test]
     async fn pending_upstream_write_keeps_one_following_message_in_order() {
-        let mut rx = futures::stream::iter([
-            Ok::<_, ()>(WsMessage::text("first")),
-            Ok(WsMessage::text("second")),
-        ]);
+        let mut rx =
+            futures::stream::iter([Ok(WsMessage::text("first")), Ok(WsMessage::text("second"))]);
         let mut queued = None;
         let outcome = write_watched(
             tokio::time::sleep(Duration::from_millis(20)),
@@ -2133,7 +2176,7 @@ mod tests {
         }
         let (release, done, write) = gated_write();
         let mut queue = UpQueue::default();
-        let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+        let mut client = futures::stream::pending();
         let mut queued = None;
         let outcome = {
             let send = write_watched(write, &mut client, &mut queued, &mut up_rx, &mut queue);
@@ -2191,7 +2234,7 @@ mod tests {
             }
             let (_release, done, write) = gated_write();
             let mut queue = UpQueue::default();
-            let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+            let mut client = futures::stream::pending();
             let mut queued = None;
             let outcome = tokio::time::timeout(
                 Duration::from_secs(1),
@@ -2233,7 +2276,7 @@ mod tests {
             futures::stream::repeat_with(|| Ok::<_, ()>(WsMessage::Ping(Vec::new().into())));
         let (release, done, write) = gated_write();
         let mut queue = UpQueue::default();
-        let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+        let mut client = futures::stream::pending();
         let mut queued = None;
         let outcome = {
             let send = write_watched(write, &mut client, &mut queued, &mut up_rx, &mut queue);
