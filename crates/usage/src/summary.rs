@@ -486,7 +486,7 @@ fn usd_samples(
     )
 }
 
-// Retain one bounded, mergeable interior. A live dashboard can move both ends
+// Retain bounded, mergeable interiors. A live dashboard can move both ends
 // and receive new requests without invalidating the completed hours. Counts
 // only increase between purges, including for late inserts.
 #[derive(Clone, Default)]
@@ -505,7 +505,22 @@ pub(crate) struct Cached {
     edge_rows: i64,
     result: Summary,
 }
-pub(crate) type Cache = Mutex<Option<Arc<Cached>>>;
+pub(crate) type Cache = Mutex<[Option<Arc<Cached>>; 2]>;
+
+// Share the old single-entry budget, including each slot's total accumulator.
+const MAX_GROUPS: usize = 512;
+
+impl Cached {
+    fn fits_with(&self, other: &Self) -> bool {
+        let groups = |d: &Interior| d.groups.len() + d.days.len();
+        let views = |s: &Summary| s.groups.len() + s.buckets.as_ref().map_or(0, Vec::len);
+        groups(&self.data) + groups(&other.data) < MAX_GROUPS
+            && views(&self.result) + views(&other.result) < MAX_GROUPS
+            && self.data.unknown.len() + other.data.unknown.len() <= MAX_GROUPS
+            && self.result.unknown_price_models.len() + other.result.unknown_price_models.len()
+                <= MAX_GROUPS
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn summary(
@@ -567,6 +582,7 @@ pub(crate) fn query(
     let mut pricing = QueryPrices::new(prices);
     let mut data = Interior::default();
     let mut candidate = None;
+    let slot = usize::from(q.total_only);
     let parts = ranges(q.from_ms, q.to_ms, aggregate);
     let dim_sql: String = dims.iter().map(|d| format!(",{}", d.col())).collect();
     for (agg, lo, hi) in parts {
@@ -587,7 +603,7 @@ pub(crate) fn query(
                 to_ms: hi,
                 ..q.clone()
             };
-            let saved = cache.lock().expect("summary cache").clone();
+            let saved = cache.lock().expect("summary cache")[slot].clone();
             if let Some(saved) = saved.filter(|v| {
                 v.query == key
                     && v.revision == revision
@@ -767,7 +783,7 @@ pub(crate) fn query(
         }
         if let Some((key, revision, edge_rows, cache)) = stamp {
             // At most 513 accumulators with three 4 KiB histograms each.
-            if groups.len() + days.len() <= 512 && unknown.len() <= 512 {
+            if groups.len() + days.len() <= MAX_GROUPS && unknown.len() <= MAX_GROUPS {
                 candidate = Some((key, revision, edge_rows, Arc::new(data.clone()), cache));
             }
         }
@@ -818,8 +834,8 @@ pub(crate) fn query(
         .bucket_day
         .map(|_| days.into_values().map(BucketAcc::finish).collect());
     if let Some((query, revision, edge_rows, data, cache)) = candidate {
-        if result.groups.len() + result.buckets.as_ref().map_or(0, Vec::len) <= 512
-            && result.unknown_price_models.len() <= 512
+        if result.groups.len() + result.buckets.as_ref().map_or(0, Vec::len) <= MAX_GROUPS
+            && result.unknown_price_models.len() <= MAX_GROUPS
         {
             let entry = Cached {
                 query,
@@ -830,7 +846,18 @@ pub(crate) fn query(
                 rates: rates.table.clone(),
                 result: result.clone(),
             };
-            *cache.lock().expect("summary cache") = Some(Arc::new(entry));
+            let mut slots = cache.lock().expect("summary cache");
+            if slots[1 - slot]
+                .as_ref()
+                .is_some_and(|other| !entry.fits_with(other))
+            {
+                // A large comparison must not evict the dashboard it accompanies.
+                if q.total_only {
+                    return Ok(result);
+                }
+                slots[1] = None;
+            }
+            slots[slot] = Some(Arc::new(entry));
         }
     }
     Ok(result)

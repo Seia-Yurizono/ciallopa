@@ -534,16 +534,15 @@ impl Recorder {
     }
 
     /// Count ignores the exclusive keyset cursor, as on the HTTP records endpoint.
-    pub async fn records_page(&self, q: RecentQuery) -> Result<(u64, Vec<RecordRow>), UsageError> {
+    pub async fn records_page(
+        &self,
+        mut q: RecentQuery,
+    ) -> Result<(u64, Vec<RecordRow>), UsageError> {
         let prices = self.prices();
         self.read(move |c| {
-            let total = filter::recent_count(
-                c,
-                &RecentQuery {
-                    before_id: None,
-                    ..q.clone()
-                },
-            )?;
+            let cursor = q.before_id.take();
+            let total = filter::recent_count(c, &q)?;
+            q.before_id = cursor;
             Ok((total, records::recent(c, &q, &prices)?))
         })
         .await

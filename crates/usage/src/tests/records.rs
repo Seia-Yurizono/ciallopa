@@ -864,6 +864,63 @@ async fn scope_values_in_range_match_raw_rows_at_any_bounds() {
     r.shutdown();
 }
 
+#[test]
+fn full_hour_counts_read_only_rollups_for_supported_filters() {
+    use crate::rollup::HOUR;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(dir.path()), "edge-west").unwrap();
+    let at = 1000 * HOUR;
+    for (endpoint, tier) in [
+        ("responses", None),
+        ("responses", Some("priority")),
+        (PREWARM_ENDPOINT, None),
+    ] {
+        let mut row = Record::new(r.ids.next_at(at + 1), Transport::Ws, endpoint);
+        row.account = Some("a".into());
+        row.model = Some("m-plus".into());
+        row.key = Some("dev".into());
+        row.service_tier = tier.map(Into::into);
+        row.status = 200;
+        assert!(r.record(row));
+    }
+    r.flush_blocking().unwrap();
+    let mut c = crate::schema::open_ro(r.path()).unwrap();
+    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "requests",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    let mut q = RecentQuery {
+        since_ms: Some(at),
+        before_ms: Some(at + HOUR),
+        tier: Some("standard".into()),
+        filters: Filters {
+            account: vec!["a".into()],
+            model: vec!["M".into()],
+            key: vec!["ev".into()],
+            key_scope: Some("dev".into()),
+            instance: vec!["WEST".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (exclude, outcome, expected) in [
+        (false, None, 2),
+        (true, None, 1),
+        (false, Some(Outcome::Prewarm), 1),
+        (true, Some(Outcome::Prewarm), 0),
+    ] {
+        q.exclude_prewarm = exclude;
+        q.outcome = outcome;
+        assert_eq!(crate::filter::recent_count(&c, &q).unwrap(), expected);
+    }
+    r.shutdown();
+}
+
 /// Check every keyset page, including the empty tail. The expected IDs are in
 /// insertion order, so even two starts in the same millisecond remain distinct.
 async fn check_pages(r: &Recorder, mut q: RecentQuery, ids: &[i64]) {

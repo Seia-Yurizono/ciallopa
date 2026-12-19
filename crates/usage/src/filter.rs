@@ -189,13 +189,42 @@ pub struct RecentQuery {
     pub thread: Option<String>,
 }
 
+// Both tables use label ids. A missing tier is NULL on requests and 0 on
+// rollups, so both match the standard tier and neither matches a named tier.
+fn dimensions(c: &Connection, q: &RecentQuery) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
+    let Some((mut s, mut ps)) = q.filters.sql(c)? else {
+        return Ok(None);
+    };
+    let Some(tier) = q.tier.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(Some((s, ps)));
+    };
+    // Unknown label ⇒ -1 (never a valid id).
+    let prio = label_id(c, "priority")?.unwrap_or(-1);
+    let flex = label_id(c, "flex")?.unwrap_or(-1);
+    match tier.to_ascii_lowercase().as_str() {
+        "priority" | "fast" => {
+            s.push_str(" AND tier = ?");
+            ps.push(prio.into());
+        }
+        "flex" => {
+            s.push_str(" AND tier = ?");
+            ps.push(flex.into());
+        }
+        _ => {
+            s.push_str(" AND (tier IS NULL OR tier NOT IN (?, ?))");
+            ps.extend([Value::from(prio), Value::from(flex)]);
+        }
+    }
+    Ok(Some((s, ps)))
+}
+
 /// WHERE clause (without ORDER/LIMIT) + params for [`recent`] / [`recent_count`].
 /// `None` ⇒ nothing can match.
 pub(crate) fn recent_where(
     c: &Connection,
     q: &RecentQuery,
 ) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
-    let Some((fsql, fparams)) = q.filters.sql(c)? else {
+    let Some((fsql, fparams)) = dimensions(c, q)? else {
         return Ok(None);
     };
     let hi = q.before_ms.map(|b| (b << SEQ_BITS) - 1).unwrap_or(i64::MAX);
@@ -224,26 +253,9 @@ pub(crate) fn recent_where(
     if q.errors_only {
         s.push_str(" AND (error IS NOT NULL OR status >= 400)");
     }
-    // Unknown label ⇒ -1 (never a valid id).
-    let prio = label_id(c, "priority")?.unwrap_or(-1);
-    let flex = label_id(c, "flex")?.unwrap_or(-1);
-    match q.tier.as_deref().map(|t| t.trim().to_ascii_lowercase()) {
-        None => {}
-        Some(t) if t.is_empty() => {}
-        Some(t) if t == "priority" || t == "fast" => {
-            s.push_str(" AND tier = ?");
-            ps.push(prio.into());
-        }
-        Some(t) if t == "flex" => {
-            s.push_str(" AND tier = ?");
-            ps.push(flex.into());
-        }
-        Some(_) => {
-            s.push_str(" AND (tier IS NULL OR tier NOT IN (?, ?))");
-            ps.extend([Value::from(prio), Value::from(flex)]);
-        }
-    }
     if q.downgraded {
+        let prio = label_id(c, "priority")?.unwrap_or(-1);
+        let flex = label_id(c, "flex")?.unwrap_or(-1);
         s.push_str(" AND req_tier IN (?, ?) AND (tier IS NULL OR tier != req_tier)");
         ps.extend([Value::from(prio), Value::from(flex)]);
     }
@@ -394,17 +406,83 @@ pub(crate) fn resolve_thread(c: &Connection, input: &str) -> rusqlite::Result<Th
     })
 }
 
+// Only dimensions in the hourly primary key can be intersected freely.
+// All other predicates keep the exact request-level WHERE clause.
+fn count_ranges(
+    c: &Connection,
+    q: &RecentQuery,
+    mut visit: impl FnMut(bool, &str, &[Value]) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let supported = q.before_id.is_none()
+        && q.thread.is_none()
+        && q.error.is_none()
+        && q.sources.is_empty()
+        && !q.errors_only
+        && !q.retried
+        && !q.downgraded
+        && q.failure_class.is_none()
+        && matches!(q.problem, None | Some(Problem::All))
+        && q.cause.is_none()
+        && matches!(q.outcome, None | Some(Outcome::Prewarm));
+    if !supported {
+        if let Some((sql, args)) = recent_where(c, q)? {
+            visit(false, &sql, &args)?;
+        }
+        return Ok(());
+    }
+    let Some((filter, args)) = dimensions(c, q)? else {
+        return Ok(());
+    };
+    let from = match q.since_ms {
+        Some(ms) => ms.max(0),
+        // Older databases can retain summaries beyond the request list's retention.
+        None => {
+            let Some(id) = c
+                .prepare_cached("SELECT min(id) FROM requests")?
+                .query_row([], |r| r.get::<_, Option<i64>>(0))?
+            else {
+                return Ok(());
+            };
+            id >> SEQ_BITS
+        }
+    };
+    let to = q
+        .before_ms
+        .map_or(i64::MAX >> SEQ_BITS, |ms| ms.saturating_sub(1));
+    let mut ps = vec![Value::Null; 2];
+    ps.extend(args);
+    for (agg, lo, hi) in crate::summary::ranges(from, to, true) {
+        let column = if agg { "hour_ms" } else { "id" };
+        let prewarm = match (agg, q.exclude_prewarm, q.outcome) {
+            (_, true, Some(_)) => return Ok(()),
+            (true, true, _) => " AND prewarm=0",
+            (false, true, _) => " AND outcome!=5",
+            (true, _, Some(_)) => " AND prewarm=1",
+            (false, _, Some(_)) => " AND outcome=5",
+            _ => "",
+        };
+        let sql = format!("{column} BETWEEN ? AND ?{filter}{prewarm}");
+        [ps[0], ps[1]] = crate::summary::bounds(agg, lo, hi).map(Value::from);
+        visit(agg, &sql, &ps)?;
+    }
+    Ok(())
+}
+
 /// Total rows matching `q` (ignores `limit`/`offset`).
 pub(crate) fn recent_count(c: &Connection, q: &RecentQuery) -> Result<u64, UsageError> {
-    let Some((w, ps)) = recent_where(c, q)? else {
-        return Ok(0);
-    };
-    let n: i64 = c.query_row(
-        &format!("SELECT COUNT(*) FROM requests WHERE {w}"),
-        params_from_iter(ps),
-        |r| r.get(0),
-    )?;
-    Ok(n as u64)
+    let mut total = 0;
+    count_ranges(c, q, |agg, w, ps| {
+        let select = if agg {
+            "SELECT coalesce(sum(req_count+prewarm_count),0) FROM hourly_rollup"
+        } else {
+            "SELECT count(*) FROM requests"
+        };
+        total += c
+            .prepare_cached(&format!("{select} WHERE {w}"))?
+            .query_row(params_from_iter(ps), |r| r.get::<_, i64>(0))? as u64;
+        Ok(())
+    })?;
+    Ok(total)
 }
 
 // Materialized outcomes (v25). A completed retry also counts as an upstream fault.

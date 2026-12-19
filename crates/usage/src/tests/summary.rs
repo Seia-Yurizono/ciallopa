@@ -1195,6 +1195,46 @@ async fn image_rollup_matches_raw_without_reading_requests() {
 }
 
 #[test]
+fn compare_keeps_both_interiors_hot() {
+    use crate::rollup::HOUR;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let start = 1000 * HOUR;
+    for ms in [start, start + HOUR] {
+        rec(&r, ms, "a", "model", 1, 10, 1);
+    }
+    r.flush_blocking().unwrap();
+    let mut rates = crate::credits::CreditSnapshot::new();
+    for hot in [false, true] {
+        let mut c = crate::schema::open_ro(r.path()).unwrap();
+        if hot {
+            c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name: "hourly_rollup",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        }
+        for (from_ms, total_only) in [(start + HOUR, false), (start, true)] {
+            let q = SummaryQuery {
+                from_ms,
+                to_ms: from_ms + HOUR - 1,
+                total_only,
+                ..Default::default()
+            };
+            let result =
+                crate::summary::query(&c, &q, &r.prices(), &mut rates, Some(&r.summaries), true)
+                    .unwrap();
+            assert_eq!(result.total.count, 1);
+        }
+    }
+    r.shutdown();
+}
+
+#[test]
 fn compare_alternates_periods_after_writes_repricing_and_purge() {
     use crate::{
         credits::{CreditSnapshot, CreditTable},
