@@ -689,15 +689,18 @@ fn full_scope_includes_values_older_than_two_hundred_thousand_rows() {
     let mut batch = Batch::default();
     for (id, count) in [(1, 1), (2, 200_000)] {
         let hour = HOUR * id;
-        batch.add(Sample {
-            id: (hour + 123) << SEQ_BITS,
-            key: [hour, id, id, id, id, 0, 0, 0, 0],
-            counts: Counts {
-                req_count: count,
-                ..Default::default()
+        batch.add(
+            Sample {
+                id: (hour + 123) << SEQ_BITS,
+                key: [hour, id, id, id, id, 0, 0, 0, 0],
+                counts: Counts {
+                    req_count: count,
+                    ..Default::default()
+                },
+                latency: [None; 3],
             },
-            latency: [None; 3],
-        });
+            hour + 123,
+        );
     }
     batch.flush(&db).unwrap();
     let recent = crate::records::scope_values(&db, 200_000).unwrap();
@@ -861,5 +864,355 @@ async fn scope_values_in_range_match_raw_rows_at_any_bounds() {
         .await
         .unwrap();
     assert!(none.iter().all(Vec::is_empty));
+    r.shutdown();
+}
+
+#[test]
+fn full_hour_counts_read_only_rollups_for_supported_filters() {
+    use crate::rollup::HOUR;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(dir.path()), "edge-west").unwrap();
+    let at = 1000 * HOUR;
+    for (endpoint, tier) in [
+        ("responses", None),
+        ("responses", Some("priority")),
+        (PREWARM_ENDPOINT, None),
+    ] {
+        let mut row = Record::new(r.ids.next_at(at + 1), Transport::Ws, endpoint);
+        row.account = Some("a".into());
+        row.model = Some("m-plus".into());
+        row.key = Some("dev".into());
+        row.service_tier = tier.map(Into::into);
+        row.status = 200;
+        assert!(r.record(row));
+    }
+    r.flush_blocking().unwrap();
+    let mut c = crate::schema::open_ro(r.path()).unwrap();
+    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "requests",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    let mut q = RecentQuery {
+        since_ms: Some(at),
+        before_ms: Some(at + HOUR),
+        tier: Some("standard".into()),
+        filters: Filters {
+            account: vec!["a".into()],
+            model: vec!["M".into()],
+            key: vec!["ev".into()],
+            key_scope: Some("dev".into()),
+            instance: vec!["WEST".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (exclude, outcome, expected) in [
+        (false, None, 2),
+        (true, None, 1),
+        (false, Some(Outcome::Prewarm), 1),
+        (true, Some(Outcome::Prewarm), 0),
+    ] {
+        q.exclude_prewarm = exclude;
+        q.outcome = outcome;
+        assert_eq!(crate::filter::recent_count(&c, &q).unwrap(), expected);
+        assert_eq!(crate::filter::problem_counts(&c, &q).unwrap().all, expected);
+    }
+    r.shutdown();
+}
+
+/// Check every keyset page, including the empty tail. The expected IDs are in
+/// insertion order, so even two starts in the same millisecond remain distinct.
+async fn check_pages(r: &Recorder, mut q: RecentQuery, ids: &[i64]) {
+    q.limit = 2;
+    let mut expected = ids.iter().rev();
+    loop {
+        let (total, rows) = r.records_page(q.clone()).await.unwrap();
+        assert_eq!(total, ids.len() as u64, "{q:?}");
+        let page: Vec<_> = expected.by_ref().take(q.limit).collect();
+        assert_eq!(rows.len(), page.len(), "{q:?}");
+        for (row, id) in rows.iter().zip(&page) {
+            assert_eq!(row.request_id, format!("{id:016x}"), "{q:?}");
+        }
+        let Some(&&last) = page.last() else { break };
+        q.before_id = Some(last);
+    }
+}
+
+#[tokio::test]
+async fn records_page_counts_complete_and_partial_hours_without_cursor() {
+    use crate::rollup::HOUR;
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open_as(&cfg(dir.path()), "edge-west").unwrap();
+    let end = 1000 * HOUR;
+    let day = 24 * HOUR;
+    let mut ids = vec![];
+    for offset in [
+        -30 * day - 1,
+        -30 * day,
+        -7 * day,
+        -day,
+        -day + 1,
+        -2 * HOUR,
+        -2 * HOUR,
+        -HOUR,
+        -1,
+        0,
+        1,
+    ] {
+        let id = r.ids.next_at(end + offset);
+        let i = ids.len();
+        ids.push(id);
+        let mut x = Record::new(
+            id,
+            Transport::Ws,
+            if i == 5 {
+                PREWARM_ENDPOINT
+            } else {
+                "responses"
+            },
+        );
+        x.account = Some(if i == 6 { "ab" } else { "a" }.into());
+        x.key = Some(if i == 7 { "dev-extra" } else { "dev" }.into());
+        x.model = Some(if i == 8 { "m-plus" } else { "m" }.into());
+        x.status = if i == 4 { 503 } else { 200 };
+        if matches!(i, 3 | 4 | 6 | 7 | 8) {
+            x.service_tier = Some("priority".into());
+        }
+        assert!(r.record(x));
+    }
+    r.flush_blocking().unwrap();
+    for (days, first) in [(1, 3), (7, 2), (30, 1)] {
+        let q = RecentQuery {
+            since_ms: Some(end - days * day),
+            before_ms: Some(end),
+            ..Default::default()
+        };
+        check_pages(&r, q.clone(), &ids[first..9]).await;
+        check_pages(
+            &r,
+            RecentQuery {
+                since_ms: Some(end - days * day + 1),
+                before_ms: Some(end + 1),
+                ..q
+            },
+            &ids[first + 1..10],
+        )
+        .await;
+    }
+    let mut q = RecentQuery {
+        since_ms: Some(end - day + 1),
+        before_ms: Some(end + 1),
+        exclude_prewarm: true,
+        ..Default::default()
+    };
+    check_pages(&r, q.clone(), &[ids[4], ids[6], ids[7], ids[8], ids[9]]).await;
+    q.filters = Filters {
+        account: vec!["a".into(), "a".into(), "absent".into()],
+        model: vec!["M".into(), "m".into()],
+        key: vec!["DEV".into(), "dev-extra".into()],
+        key_scope: Some("dev".into()),
+        instance: vec!["WEST".into(), "east".into()],
+        ..Default::default()
+    };
+    check_pages(&r, q.clone(), &[ids[4], ids[8], ids[9]]).await;
+    q.filters.exact_model = true;
+    check_pages(&r, q.clone(), &[ids[4], ids[9]]).await;
+    q.filters.exact_model = false;
+    q.filters.exact_instance = true;
+    check_pages(&r, q.clone(), &[]).await;
+    q.filters.instance = vec!["edge-west".into()];
+    q.tier = Some("fast".into());
+    check_pages(&r, q.clone(), &[ids[4], ids[8]]).await;
+    q.errors_only = true;
+    check_pages(&r, q.clone(), &[ids[4]]).await;
+    q.errors_only = false;
+    q.outcome = Some(Outcome::Failed);
+    check_pages(&r, q.clone(), &[ids[4]]).await;
+    q.filters.key = vec!["dev-extra".into()];
+    check_pages(&r, q, &[]).await;
+    r.shutdown();
+}
+
+#[tokio::test]
+async fn problem_counts_across_edges_fallbacks_and_split_hour_purge() {
+    use crate::rollup::HOUR;
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let base = 1000 * HOUR;
+    let start = base - 10;
+    let end = base + HOUR + 10;
+    // The complete hour contains both rescued and ordinary successes, and
+    // failures with the same source that must fall in different problem chips.
+    let mut ids = vec![];
+    for (at, code, source) in [
+        (start - 1, "connect", "network"), // outside
+        (start, "", ""),                   // retry
+        (start + 1, "usage_limit_reached", "upstream"),
+        (base, "", ""), // switch
+        (base + 1, "rate_limit_exceeded", "stream"),
+        (base + 2, "context_length_exceeded", "stream"),
+        (base + 3, "upstream_status", "upstream"),
+        (base + 4, "connect", "network"),
+        (base + 5, "all_cooling", "local"),
+        (base + 6, "upstream_error_event", "stream"),
+        (base + 7, "client_closed", "client"),
+        (base + 8, "websocket_connection_limit_reached", "stream"),
+        (base + 9, "", ""),  // truncated
+        (base + 10, "", ""), // filtered
+        (base + 11, "observation_incomplete", "local"),
+        (base + 12, "connect", "network"), // prewarm
+        (base + 13, "", ""),               // ordinary
+        (end - 1, "connect", "network"),
+        (end, "connect", "network"), // outside
+    ] {
+        let i = ids.len();
+        let id = r.ids.next_at(at);
+        ids.push(id);
+        let mut x = Record::new(
+            id,
+            Transport::Ws,
+            if i == 15 {
+                PREWARM_ENDPOINT
+            } else {
+                "responses"
+            },
+        );
+        x.status = 200;
+        x.error = (!code.is_empty()).then(|| code.into());
+        x.err_source = (!source.is_empty()).then_some(source);
+        x.retries = u32::from(matches!(i, 1 | 7 | 10 | 15));
+        x.switches = u32::from(i == 3);
+        x.incomplete = match i {
+            12 => Some("max_output_tokens".into()),
+            13 => Some("content_filter".into()),
+            _ => None,
+        };
+        if matches!(i, 1 | 7 | 17) {
+            x.thread_id = Some("session-a".into());
+        }
+        assert!(r.record(x));
+    }
+    r.flush_blocking().unwrap();
+    let q = RecentQuery {
+        since_ms: Some(start),
+        before_ms: Some(end),
+        ..Default::default()
+    };
+    let mut expected = ProblemCounts {
+        all: 17,
+        error: 8,
+        upstream: 8,
+        unfinished: 5,
+        causes: [
+            (
+                "error",
+                [
+                    ("quota", 1),
+                    ("rate_limit", 1),
+                    ("request", 1),
+                    ("upstream", 1),
+                    ("network", 2),
+                    ("gateway", 1),
+                    ("stream", 1),
+                ]
+                .into(),
+            ),
+            ("upstream", [("rescued", 2), ("unrescued", 6)].into()),
+            (
+                "unfinished",
+                [
+                    ("client_closed", 1),
+                    ("reconnect", 1),
+                    ("truncated", 1),
+                    ("content_filter", 1),
+                    ("unconfirmed", 1),
+                ]
+                .into(),
+            ),
+        ]
+        .into(),
+    };
+    assert_eq!(r.problem_counts(q.clone()).await.unwrap(), expected);
+    for (cause, rows) in [
+        ("rescued", &[1, 3][..]),
+        ("unrescued", &[2, 4, 6, 7, 9, 17][..]),
+    ] {
+        let filtered = RecentQuery {
+            problem: Some(Problem::Upstream),
+            cause: Some(cause.into()),
+            ..q.clone()
+        };
+        check_pages(
+            &r,
+            filtered.clone(),
+            &rows.iter().map(|&i| ids[i]).collect::<Vec<_>>(),
+        )
+        .await;
+        // Selecting a chip or paging must not narrow the other chips.
+        assert_eq!(
+            r.problem_counts(RecentQuery {
+                before_id: Some(ids[3]),
+                ..filtered
+            })
+            .await
+            .unwrap(),
+            expected
+        );
+    }
+    let business = RecentQuery {
+        exclude_prewarm: true,
+        ..q.clone()
+    };
+    expected.all -= 1;
+    assert_eq!(r.problem_counts(business.clone()).await.unwrap(), expected);
+    let mut subset = ProblemCounts {
+        all: 2,
+        error: 2,
+        upstream: 2,
+        ..ProblemCounts::zero()
+    };
+    subset.causes.get_mut("error").unwrap().insert("network", 2);
+    subset
+        .causes
+        .get_mut("upstream")
+        .unwrap()
+        .insert("unrescued", 2);
+    let error = RecentQuery {
+        error: Some("connect".into()),
+        ..business.clone()
+    };
+    check_pages(&r, error.clone(), &[ids[7], ids[17]]).await;
+    assert_eq!(r.problem_counts(error).await.unwrap(), subset);
+    subset.all = 3;
+    subset.upstream = 3;
+    subset
+        .causes
+        .get_mut("upstream")
+        .unwrap()
+        .insert("rescued", 1);
+    let thread = RecentQuery {
+        thread: Some("session-a".into()),
+        ..q.clone()
+    };
+    check_pages(&r, thread.clone(), &[ids[1], ids[7], ids[17]]).await;
+    assert_eq!(r.problem_counts(thread).await.unwrap(), subset);
+
+    assert_eq!(purge_db(r.path(), base + 3, 2).unwrap(), 6);
+    expected.all = 11;
+    expected.error = 5;
+    expected.upstream = 4;
+    for cause in ["quota", "rate_limit", "request"] {
+        expected.causes.get_mut("error").unwrap().insert(cause, 0);
+    }
+    expected
+        .causes
+        .insert("upstream", [("rescued", 0), ("unrescued", 4)].into());
+    assert_eq!(r.problem_counts(business).await.unwrap(), expected);
+    check_pages(&r, q, &ids[6..18]).await;
     r.shutdown();
 }

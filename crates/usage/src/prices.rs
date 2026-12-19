@@ -320,14 +320,13 @@ impl ResolvedPrice<'_> {
     }
 }
 
+type PriceKey = (Option<i64>, Option<i64>, ImageModalityState);
+
 /// One query's label-id lookups, including unknown / ignored models.
 pub(crate) struct QueryPrices<'a> {
     prices: &'a PriceTable,
     tiers: std::collections::HashMap<Option<i64>, Tier>,
-    entries: std::collections::HashMap<
-        (Option<i64>, Option<i64>, ImageModalityState),
-        ResolvedPrice<'a>,
-    >,
+    entries: std::collections::HashMap<PriceKey, (ResolvedPrice<'a>, Tier)>,
 }
 impl<'a> QueryPrices<'a> {
     pub fn new(prices: &'a PriceTable) -> Self {
@@ -349,13 +348,15 @@ impl<'a> QueryPrices<'a> {
         model: Option<&str>,
         tier: Option<&str>,
         state: ImageModalityState,
-    ) -> ResolvedPrice<'a> {
+    ) -> (ResolvedPrice<'a>, Tier) {
+        let key = (ids.0, ids.1, state);
+        if let Some(entry) = self.entries.get(&key) {
+            return *entry;
+        }
         let parsed = self.tier(ids.1, tier);
-
-        *self
-            .entries
-            .entry((ids.0, ids.1, state))
-            .or_insert_with(|| self.prices.resolve_usage(model, parsed, state))
+        let entry = (self.prices.resolve_usage(model, parsed, state), parsed);
+        self.entries.insert(key, entry);
+        entry
     }
 }
 

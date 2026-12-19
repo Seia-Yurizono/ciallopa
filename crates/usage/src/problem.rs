@@ -244,6 +244,14 @@ pub(crate) fn error_cause(failure_class: &str) -> &'static str {
     }
 }
 
+pub(crate) fn upstream(f: &Facts<'_>, outcome: Outcome, cause: Option<&str>) -> (bool, bool) {
+    let rescued = outcome == Outcome::Completed && (f.retries > 0 || f.switches > 0);
+    let unrescued = outcome == Outcome::Failed
+        && cause.is_some_and(|c| c != "request")
+        && f.source.is_some_and(|s| UPSTREAM_SOURCES.contains(&s));
+    (rescued, unrescued)
+}
+
 pub fn classify(f: &Facts) -> Class {
     let outcome = outcome(f);
     let (problem, cause) = match outcome {
@@ -262,11 +270,8 @@ pub fn classify(f: &Facts) -> Class {
         Outcome::Unknown => (Some("unfinished"), Some("unconfirmed")),
         Outcome::Completed | Outcome::Prewarm => (None, None),
     };
-    let rescued = outcome == Outcome::Completed && (f.retries > 0 || f.switches > 0);
-    let upstream_fault = rescued
-        || (outcome == Outcome::Failed
-            && cause != Some("request")
-            && f.source.is_some_and(|s| UPSTREAM_SOURCES.contains(&s)));
+    let (rescued, unrescued) = upstream(f, outcome, cause);
+    let upstream_fault = rescued || unrescued;
     let code = f.error.unwrap_or("");
     let auth = |s: Option<u16>| matches!(s, Some(401 | 403));
     let next: Vec<&'static str> = if catalog::is_egress_error(code) {
@@ -326,6 +331,14 @@ pub(crate) fn cause_id(cause: &str) -> Option<i64> {
         .map(|n| n as i64)
 }
 
+pub(crate) fn cause_name(id: usize) -> Option<&'static str> {
+    ERROR_CAUSES
+        .iter()
+        .chain(UNFINISHED_CAUSES)
+        .nth(id)
+        .copied()
+}
+
 /// Request counts per problem and cause under one query (the request list's chips).
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct ProblemCounts {
@@ -342,24 +355,28 @@ impl ProblemCounts {
     /// Every count zero, every cause present.
     pub fn zero() -> Self {
         let mut out = Self::default();
-        for (problem, cause) in count_keys() {
-            if let Some(c) = cause {
-                out.causes.entry(problem.name()).or_default().insert(c, 0);
-            }
+        for p in [Problem::Error, Problem::Upstream, Problem::Unfinished] {
+            out.causes
+                .insert(p.name(), p.causes().iter().map(|&c| (c, 0)).collect());
         }
         out
     }
-}
 
-fn count_keys() -> Vec<(Problem, Option<&'static str>)> {
-    let mut v = vec![];
-    for p in [Problem::Error, Problem::Upstream, Problem::Unfinished] {
-        v.push((p, None));
-        for c in p.causes() {
-            v.push((p, Some(*c)));
+    pub(crate) fn add(&mut self, p: Problem, cause: &'static str, count: i64) {
+        let n = count as u64;
+        match p {
+            Problem::Error => self.error += n,
+            Problem::Upstream => self.upstream += n,
+            Problem::Unfinished => self.unfinished += n,
+            Problem::All => unreachable!("total has no causes"),
         }
+        *self
+            .causes
+            .entry(p.name())
+            .or_default()
+            .entry(cause)
+            .or_default() += n;
     }
-    v
 }
 
 #[cfg(test)]

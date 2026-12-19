@@ -89,7 +89,7 @@ enum Redial<'a> {
 enum RedialFailed {
     Budget,
     Refused(axum::response::Response),
-    ClientClosed,
+    Close(Close),
     WriteFailed,
 }
 
@@ -570,7 +570,7 @@ impl Session {
                 self.reset_idle();
                 Ok(())
             }
-            WriteResult::ClientClosed => Err(RedialFailed::ClientClosed),
+            WriteResult::Close(reason) => Err(RedialFailed::Close(reason)),
             WriteResult::Sent(Err(_)) => {
                 if self.st.upstream.drain.phase() == Phase::Force {
                     self.finish_turn(End::Forced);
@@ -582,7 +582,7 @@ impl Session {
 
     fn replay_failed(&mut self, failure: RedialFailed, code: &str, message: &str) -> Flow {
         match failure {
-            RedialFailed::ClientClosed => Flow::Close(Close::Interrupted),
+            RedialFailed::Close(reason) => Flow::Close(reason),
             RedialFailed::Budget => {
                 self.fail(
                     ErrorCode::PreparationTimeout.as_str(),
@@ -720,11 +720,8 @@ impl Session {
     async fn on_client(&mut self, item: Option<Result<Message, tungstenite::Error>>) -> Flow {
         let mut message = match item {
             Some(Ok(message)) => message,
-            Some(Err(tungstenite::Error::Capacity(error))) => {
-                tracing::warn!(account = %ciallopa_core::a(&self.up.account), %error, "websocket message over ws_max_message_mb; closing 1009");
-                return Flow::Close(Close::TooBig);
-            }
-            _ => return Flow::Close(Close::Interrupted),
+            Some(Err(error)) => return Flow::Close(client_read_error(error)),
+            None => return Flow::Close(Close::Interrupted),
         };
         if matches!(message, Message::Close(_)) {
             return Flow::Close(Close::ClientGone);
@@ -793,16 +790,10 @@ impl Session {
                 };
                 let known_turn = head.as_ref().is_some_and(Head::starts_turn);
                 let provisional_previous_model = (!known_turn).then(|| self.route.model.clone());
-                let value = head.as_ref().map(Head::to_value);
-                let is_prewarm = value
-                    .as_ref()
-                    .and_then(|v| v.get("generate"))
-                    .and_then(|g| g.as_bool())
-                    == Some(false);
+                let is_prewarm = head.as_ref().is_some_and(Head::is_prewarm);
                 if let Some(model) = head
                     .as_ref()
-                    .and_then(|h| h.model.as_ref())
-                    .and_then(|m| m.as_str())
+                    .and_then(Head::model)
                     .filter(|m| !m.is_empty())
                 {
                     self.route.model = model.to_owned();
@@ -819,7 +810,9 @@ impl Session {
                     })
                     .map(|mut tr| {
                         tr.headers(&self.ctx.headers);
-                        tr.meta(value.as_ref());
+                        if let Some(head) = &head {
+                            head.record(&mut tr);
+                        }
                         if !known_turn {
                             tr.require_terminal();
                         }
@@ -844,7 +837,9 @@ impl Session {
                     provisional_previous_model,
                     is_prewarm,
                     created: None,
-                    tier: crate::usage::request_tier(value.as_ref()),
+                    tier: ciallopa_usage::Tier::from_service_tier(
+                        head.as_ref().and_then(Head::tier),
+                    ),
                     _slot: slot,
                     tracker,
                     budget: PreparationBudget::new(self.ctx.preparation_limit),
@@ -908,7 +903,7 @@ impl Session {
             match result {
                 // Torn link: the relay loop handles the queued answer, then closes or redials.
                 WriteResult::Sent(Ok(())) | WriteResult::UpstreamEnded => {}
-                WriteResult::ClientClosed => return Flow::Close(Close::Interrupted),
+                WriteResult::Close(reason) => return Flow::Close(reason),
                 WriteResult::Sent(Err(error)) => {
                     let forced = self.st.upstream.drain.phase() == Phase::Force;
                     if !forced
@@ -1011,11 +1006,11 @@ impl Session {
                 tracker.upstream_activity();
             }
         }
-        let mut classified = match &message {
+        let classified = match &message {
             Message::Text(text) => {
-                let mut event = classify(None, text).ws_view(text);
+                let event = classify(None, text.as_str()).ws_view(text.as_str());
                 if event.ty.as_deref() == Some("response.metadata") {
-                    if let Some(value) = event.value(text) {
+                    if let Some(value) = event.value() {
                         crate::turn_state::learn_metadata(value, &self.up.account);
                     }
                 }
@@ -1255,23 +1250,16 @@ impl Session {
             Class::Preamble | Class::Created | Class::RateLimits(_) | Class::SoftError
         ) && !done;
         let encrypted = matches!(class, Class::Terminal(Terminal::Encrypted(_)));
-        if let (Some(turn), Some(classified), Message::Text(text)) =
-            (self.state.turn_mut(), classified.as_mut(), &message)
-        {
-            if !done && classified.class == Class::Created {
-                if let Some(value) = classified.value(text.as_str()) {
-                    Created::observe(&mut turn.created, value, turn.tracker.as_mut());
-                }
+        if let (Some(turn), Some(event)) = (self.state.turn_mut(), classified.as_ref()) {
+            if event.class == Class::Created {
+                event.observe(&mut turn.created, turn.tracker.as_mut(), None);
             }
         }
         let rewritten = if encrypted {
-            if let (Some(classified), Message::Text(text)) = (classified.as_mut(), &message) {
-                classified
-                    .value(text.as_str())
-                    .map(crate::encrypted::ws_frame)
-            } else {
-                None
-            }
+            classified
+                .as_ref()
+                .and_then(|c| c.value())
+                .map(crate::encrypted::ws_frame)
         } else {
             None
         };
@@ -1294,23 +1282,18 @@ impl Session {
             return Flow::Close(reason);
         }
         if done {
-            if let (Some(turn), Some(classified), Message::Text(text)) =
-                (self.state.turn_mut(), classified.as_mut(), &message)
-            {
-                if let Some(value) = classified.value(text.as_str()) {
-                    if !turn.is_prewarm {
-                        crate::usage::Attribution {
-                            router: self.st.router.as_ref(),
-                            account: &self.up.account,
-                            route: &self.route,
-                            tier: turn.tier,
-                        }
-                        .terminal(value, turn.created.as_ref());
-                    }
-                    if let Some(tracker) = turn.tracker.as_mut() {
-                        tracker.terminal_event(value);
-                    }
-                }
+            if let (Some(turn), Some(event)) = (self.state.turn_mut(), classified.as_ref()) {
+                let attribution = crate::usage::Attribution {
+                    router: self.st.router.as_ref(),
+                    account: &self.up.account,
+                    route: &self.route,
+                    tier: turn.tier,
+                };
+                event.observe(
+                    &mut turn.created,
+                    turn.tracker.as_mut(),
+                    (!turn.is_prewarm).then_some(&attribution),
+                );
             }
         }
         let mut finished = if done {
@@ -1421,7 +1404,7 @@ where
 
 enum WriteResult<T> {
     Sent(T),
-    ClientClosed,
+    Close(Close),
     /// The upstream closed, failed or sent a turn-ending error mid-write; the write was
     /// dropped (possibly mid-frame), the item is queued and the link is torn.
     UpstreamEnded,
@@ -1500,7 +1483,7 @@ fn ends_write<E>(item: &UpItem<E>) -> bool {
 /// A replay starts a new observed attempt even if its first write fails. Keep the
 /// old terminal error from suppressing that failure, and preserve cancellation.
 #[allow(clippy::too_many_arguments)]
-async fn write_replay<F, R, E, U, UE, W>(
+async fn write_replay<F, R, U, UE, W>(
     write: F,
     rx: &mut R,
     queued: &mut Option<WsMessage>,
@@ -1515,7 +1498,7 @@ async fn write_replay<F, R, E, U, UE, W>(
 ) -> WriteResult<Result<(), W>>
 where
     F: std::future::Future<Output = Result<(), W>>,
-    R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
+    R: futures::Stream<Item = Result<WsMessage, tungstenite::Error>> + Unpin,
     U: futures::Stream<Item = Result<WsMessage, UE>> + Unpin,
 {
     *progress = StreamObservation::new();
@@ -1561,7 +1544,7 @@ where
 ///
 /// Both are bounded lookahead, not a promise to find a Close behind arbitrarily many
 /// frames. A write is never timed out, and a dropped one is never resumed or restarted.
-async fn write_watched<F, R, E, U, UE>(
+async fn write_watched<F, R, U, UE>(
     write: F,
     rx: &mut R,
     queued: &mut Option<WsMessage>,
@@ -1570,7 +1553,7 @@ async fn write_watched<F, R, E, U, UE>(
 ) -> WriteResult<F::Output>
 where
     F: std::future::Future,
-    R: futures::Stream<Item = Result<WsMessage, E>> + Unpin,
+    R: futures::Stream<Item = Result<WsMessage, tungstenite::Error>> + Unpin,
     U: futures::Stream<Item = Result<WsMessage, UE>> + Unpin,
 {
     tokio::pin!(write);
@@ -1579,7 +1562,8 @@ where
             biased;
             result = &mut write => return WriteResult::Sent(result),
             message = rx.next(), if queued.is_none() => match message {
-                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => return WriteResult::ClientClosed,
+                Some(Err(error)) => return WriteResult::Close(client_read_error(error)),
+                Some(Ok(WsMessage::Close(_))) | None => return WriteResult::Close(Close::Interrupted),
                 Some(Ok(message)) => *queued = Some(message),
             },
             item = up.next(), if up_queue.has_room() => {
@@ -1601,7 +1585,7 @@ enum Close {
     Upstream(Option<UpCloseFrame>),
     Replay,
     Internal(&'static str),
-    TooBig,
+    TooBig(tungstenite::error::CapacityError),
     Egress,
     Shutdown(ShutdownClose),
 }
@@ -1609,23 +1593,37 @@ enum Close {
 type DownTx = futures::stream::SplitSink<DownWs, Message>;
 type DownRx = futures::stream::SplitStream<DownWs>;
 
-async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duration) {
-    let mut down = tx
-        .reunite(rx)
-        .expect("downstream halves belong to this session");
-    let frame = match &reason {
+fn client_read_error(error: tungstenite::Error) -> Close {
+    match error {
+        tungstenite::Error::Capacity(error) => Close::TooBig(error),
+        _ => Close::Interrupted,
+    }
+}
+
+fn downstream_close_frame(reason: &Close, account: &str) -> Message {
+    match reason {
         Close::ClientGone | Close::Interrupted => Message::Close(None),
         Close::Upstream(frame) => Message::Close(frame.clone()),
         Close::Replay => close_frame(CLOSE_REPLAY, CLOSE_REPLAY_REASON),
         Close::Internal(reason) => close_frame(CLOSE_INTERNAL, reason),
-        Close::TooBig => close_frame(CLOSE_TOO_BIG, "message too big"),
+        Close::TooBig(error) => {
+            tracing::warn!(account = %ciallopa_core::a(account), %error, "websocket message over ws_max_message_mb; closing 1009");
+            close_frame(CLOSE_TOO_BIG, "message too big")
+        }
         Close::Egress => {
-            tracing::info!(account = %ciallopa_core::a(&up.account), "egress proxy changed; closing the idle websocket session");
+            tracing::info!(account = %ciallopa_core::a(account), "egress proxy changed; closing the idle websocket session");
             close_frame(1000, "")
         }
         Close::Shutdown(ShutdownClose::BetweenTurns) => close_frame(1000, ""),
         Close::Shutdown(ShutdownClose::Cut | ShutdownClose::Refused) => close_frame(1001, ""),
-    };
+    }
+}
+
+async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duration) {
+    let mut down = tx
+        .reunite(rx)
+        .expect("downstream halves belong to this session");
+    let frame = downstream_close_frame(&reason, &up.account);
     let downstream = async {
         let _ = tokio::time::timeout(grace, async {
             if matches!(
@@ -1638,13 +1636,13 @@ async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duratio
                     ))
                     .await;
             }
-            close_downstream(&mut down, frame, matches!(reason, Close::TooBig)).await;
+            close_downstream(&mut down, frame, matches!(reason, Close::TooBig(_))).await;
         })
         .await;
     };
     let upstream = async {
         match reason {
-            Close::Interrupted | Close::TooBig => drop(up),
+            Close::Interrupted | Close::TooBig(_) => drop(up),
             _ if up.queue.torn => drop(up),
             _ => drain_close(up.tx, up.rx, grace).await,
         }
@@ -2019,8 +2017,7 @@ mod tests {
                 let server = server.unwrap();
                 let request_id = crate::errors::request_id(handshake.headers());
                 let drain = ciallopa_upstream::drain::Drain::default();
-                let (client_tx, mut client_rx) =
-                    futures::channel::mpsc::unbounded::<Result<WsMessage, ()>>();
+                let (client_tx, mut client_rx) = futures::channel::mpsc::unbounded();
                 let mut queued = None;
                 let request = format!(
                     r#"{{"type":"response.create","input":"{}"}}"#,
@@ -2063,7 +2060,7 @@ mod tests {
                     }
                 };
                 if cause == "client_close" {
-                    assert!(matches!(outcome, WriteResult::ClientClosed));
+                    assert!(matches!(outcome, WriteResult::Close(Close::Interrupted)));
                 } else {
                     assert!(matches!(outcome, WriteResult::Sent(Err(_))));
                 }
@@ -2092,8 +2089,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_upstream_write_closes_oversized_client_message_with_1009() {
+        use tungstenite::protocol::{Role, WebSocketConfig};
+        let (server, client) = tokio::io::duplex(1024);
+        let config = WebSocketConfig::default().max_message_size(Some(8));
+        let mut server =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server, Role::Server, Some(config))
+                .await;
+        let mut client =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        client.send(Message::text("too large")).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            write_watched(
+                std::future::pending::<()>(),
+                &mut server,
+                &mut None,
+                &mut futures::stream::pending::<Result<WsMessage, ()>>(),
+                &mut UpQueue::default(),
+            ),
+        )
+        .await
+        .expect("capacity must interrupt a blocked send");
+        let WriteResult::Close(reason) = result else {
+            panic!("expected downstream close");
+        };
+        server
+            .send(downstream_close_frame(&reason, "a"))
+            .await
+            .unwrap();
+        assert!(matches!(client.next().await,
+            Some(Ok(Message::Close(Some(f)))) if u16::from(f.code) == 1009));
+    }
+
+    #[tokio::test]
     async fn pending_upstream_write_observes_client_close_or_eof() {
-        for messages in [vec![Ok::<_, ()>(WsMessage::Close(None))], vec![]] {
+        for messages in [vec![Ok(WsMessage::Close(None))], vec![]] {
             let mut rx = futures::stream::iter(messages);
             let mut queued = None;
             let outcome = tokio::time::timeout(
@@ -2108,17 +2139,15 @@ mod tests {
             )
             .await
             .expect("client cancellation must not wait for a blocked write");
-            assert!(matches!(outcome, WriteResult::ClientClosed));
+            assert!(matches!(outcome, WriteResult::Close(Close::Interrupted)));
             assert!(queued.is_none());
         }
     }
 
     #[tokio::test]
     async fn pending_upstream_write_keeps_one_following_message_in_order() {
-        let mut rx = futures::stream::iter([
-            Ok::<_, ()>(WsMessage::text("first")),
-            Ok(WsMessage::text("second")),
-        ]);
+        let mut rx =
+            futures::stream::iter([Ok(WsMessage::text("first")), Ok(WsMessage::text("second"))]);
         let mut queued = None;
         let outcome = write_watched(
             tokio::time::sleep(Duration::from_millis(20)),
@@ -2185,7 +2214,7 @@ mod tests {
         }
         let (release, done, write) = gated_write();
         let mut queue = UpQueue::default();
-        let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+        let mut client = futures::stream::pending();
         let mut queued = None;
         let outcome = {
             let send = write_watched(write, &mut client, &mut queued, &mut up_rx, &mut queue);
@@ -2243,7 +2272,7 @@ mod tests {
             }
             let (_release, done, write) = gated_write();
             let mut queue = UpQueue::default();
-            let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+            let mut client = futures::stream::pending();
             let mut queued = None;
             let outcome = tokio::time::timeout(
                 Duration::from_secs(1),
@@ -2285,7 +2314,7 @@ mod tests {
             futures::stream::repeat_with(|| Ok::<_, ()>(WsMessage::Ping(Vec::new().into())));
         let (release, done, write) = gated_write();
         let mut queue = UpQueue::default();
-        let mut client = futures::stream::pending::<Result<WsMessage, ()>>();
+        let mut client = futures::stream::pending();
         let mut queued = None;
         let outcome = {
             let send = write_watched(write, &mut client, &mut queued, &mut up_rx, &mut queue);

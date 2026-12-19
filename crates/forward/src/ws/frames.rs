@@ -85,22 +85,15 @@ pub(super) fn stamp_error_frame(text: &str, record_id: &str) -> Option<String> {
 }
 
 /// Read replay/usage fields without materializing large input/tool payloads.
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize)]
 pub(super) struct Head {
     #[serde(rename = "type")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     ty: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     generate: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     client_metadata: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) model: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<serde_json::Value>,
     reasoning: Option<serde_json::Value>,
 }
 
@@ -149,8 +142,27 @@ impl Head {
         Ok(())
     }
 
-    pub(super) fn to_value(&self) -> serde_json::Value {
-        serde_json::to_value(self).expect("JSON envelope fields serialize")
+    pub(super) fn is_prewarm(&self) -> bool {
+        self.generate.as_ref().and_then(|v| v.as_bool()) == Some(false)
+    }
+
+    pub(super) fn model(&self) -> Option<&str> {
+        self.model.as_ref()?.as_str()
+    }
+
+    pub(super) fn tier(&self) -> Option<&str> {
+        self.service_tier.as_ref()?.as_str()
+    }
+
+    pub(super) fn record(&self, tracker: &mut Tracker) {
+        tracker.meta_fields(
+            self.model(),
+            self.reasoning
+                .as_ref()
+                .and_then(|r| r.get("effort")?.as_str()),
+            self.tier(),
+            self.client_metadata.as_ref(),
+        );
     }
 }
 
@@ -164,6 +176,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn create_replay_depends_on_nonblank_string_history_only() {
+        for (previous, replay) in [
+            ("null", true),
+            (r#"" \t""#, true),
+            ("false", true),
+            (r#"{"id":"nested"}"#, true),
+            (r#"" r-\u0031 ""#, false),
+        ] {
+            let text = format!(
+                r#"{{"input":[{{"type":"response.append"}}],"previous_response_id":{previous},"type":"response.cre\u0061te"}}"#
+            );
+            let head = Head::parse(&text).unwrap();
+            assert!(head.starts_turn());
+            assert_eq!(head.replayable(), replay, "{text}");
+        }
+        // A duplicate recognized request field invalidates the whole head.
+        assert!(Head::parse(r#"{"type":"response.create","model":"a","model":"b"}"#).is_none());
+    }
+
+    #[test]
     fn append_starts_a_turn_but_cannot_be_replayed() {
         let append = Head::parse(r#"{"type":"response.append"}"#).unwrap();
         assert!(append.starts_turn());
@@ -174,8 +206,11 @@ mod tests {
 
     #[test]
     fn metadata_owner_applies_on_first_send_and_same_account_redial() {
-        let event = serde_json::json!({"type":"response.metadata","headers":{"X-Codex-Turn-State":"ts-ws-in-band"}});
-        crate::turn_state::learn_metadata(&event, "owner");
+        let frame =
+            r#"{"type":"response.metadata","headers":{"X-Codex-Turn-State":"ts-ws-in-band"}}"#;
+        let event = crate::classify::classify(None, frame).ws_view(frame);
+        assert!(!event.ends_ws_turn());
+        crate::turn_state::learn_metadata(event.value().expect("WS metadata headers"), "owner");
         let original = r#"{"type":"response.create","client_metadata":{"x-codex-turn-state":"ts-ws-in-band"},"input":[]}"#;
         let head = Head::parse(original).unwrap();
         let mut text = tungstenite::Utf8Bytes::from_static(original);

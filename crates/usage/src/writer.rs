@@ -35,6 +35,7 @@ impl PurgeState {
     }
 }
 
+#[derive(Default)]
 struct Batch {
     rows: Vec<Record>,
     quotas: Vec<QuotaSnapshot>,
@@ -70,6 +71,7 @@ impl Writer {
         let mut saved_checkpoints = None;
         let mut purge = PurgeState::Idle(Instant::now());
         let mut next_checkpoint = Instant::now() + Duration::from_secs(60);
+        let mut batch = Batch::default();
         loop {
             if Instant::now() >= next_checkpoint {
                 if let Some(source) = cycle_share.get() {
@@ -89,7 +91,7 @@ impl Writer {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            let batch = self.collect_batch(first);
+            self.collect_batch(first, &mut batch);
             if !batch.rows.is_empty() || !batch.quotas.is_empty() {
                 let n = batch.rows.len() as u64;
                 let prices = self.prices.load_full();
@@ -117,7 +119,9 @@ impl Writer {
                     source.flush(&self.conn, &mut saved_checkpoints);
                 }
             }
-            for ack in batch.acks {
+            batch.rows.clear();
+            batch.quotas.clear();
+            for ack in batch.acks.drain(..) {
                 let _ = ack.send(());
             }
             if batch.stop {
@@ -127,13 +131,7 @@ impl Writer {
         }
     }
 
-    fn collect_batch(&self, first: Msg) -> Batch {
-        let mut batch = Batch {
-            rows: Vec::with_capacity(self.batch_size),
-            quotas: Vec::new(),
-            acks: Vec::new(),
-            stop: false,
-        };
+    fn collect_batch(&self, first: Msg, batch: &mut Batch) {
         batch.take(first);
         let deadline = Instant::now() + self.flush;
         while !batch.stop
@@ -159,7 +157,6 @@ impl Writer {
                 batch.take(msg);
             }
         }
-        batch
     }
 
     fn in_tx<T, E: From<rusqlite::Error>>(

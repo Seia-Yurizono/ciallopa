@@ -189,13 +189,42 @@ pub struct RecentQuery {
     pub thread: Option<String>,
 }
 
+// Both tables use label ids. A missing tier is NULL on requests and 0 on
+// rollups, so both match the standard tier and neither matches a named tier.
+fn dimensions(c: &Connection, q: &RecentQuery) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
+    let Some((mut s, mut ps)) = q.filters.sql(c)? else {
+        return Ok(None);
+    };
+    let Some(tier) = q.tier.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(Some((s, ps)));
+    };
+    // Unknown label ⇒ -1 (never a valid id).
+    let prio = label_id(c, "priority")?.unwrap_or(-1);
+    let flex = label_id(c, "flex")?.unwrap_or(-1);
+    match tier.to_ascii_lowercase().as_str() {
+        "priority" | "fast" => {
+            s.push_str(" AND tier = ?");
+            ps.push(prio.into());
+        }
+        "flex" => {
+            s.push_str(" AND tier = ?");
+            ps.push(flex.into());
+        }
+        _ => {
+            s.push_str(" AND (tier IS NULL OR tier NOT IN (?, ?))");
+            ps.extend([Value::from(prio), Value::from(flex)]);
+        }
+    }
+    Ok(Some((s, ps)))
+}
+
 /// WHERE clause (without ORDER/LIMIT) + params for [`recent`] / [`recent_count`].
 /// `None` ⇒ nothing can match.
 pub(crate) fn recent_where(
     c: &Connection,
     q: &RecentQuery,
 ) -> rusqlite::Result<Option<(String, Vec<Value>)>> {
-    let Some((fsql, fparams)) = q.filters.sql(c)? else {
+    let Some((fsql, fparams)) = dimensions(c, q)? else {
         return Ok(None);
     };
     let hi = q.before_ms.map(|b| (b << SEQ_BITS) - 1).unwrap_or(i64::MAX);
@@ -224,26 +253,9 @@ pub(crate) fn recent_where(
     if q.errors_only {
         s.push_str(" AND (error IS NOT NULL OR status >= 400)");
     }
-    // Unknown label ⇒ -1 (never a valid id).
-    let prio = label_id(c, "priority")?.unwrap_or(-1);
-    let flex = label_id(c, "flex")?.unwrap_or(-1);
-    match q.tier.as_deref().map(|t| t.trim().to_ascii_lowercase()) {
-        None => {}
-        Some(t) if t.is_empty() => {}
-        Some(t) if t == "priority" || t == "fast" => {
-            s.push_str(" AND tier = ?");
-            ps.push(prio.into());
-        }
-        Some(t) if t == "flex" => {
-            s.push_str(" AND tier = ?");
-            ps.push(flex.into());
-        }
-        Some(_) => {
-            s.push_str(" AND (tier IS NULL OR tier NOT IN (?, ?))");
-            ps.extend([Value::from(prio), Value::from(flex)]);
-        }
-    }
     if q.downgraded {
+        let prio = label_id(c, "priority")?.unwrap_or(-1);
+        let flex = label_id(c, "flex")?.unwrap_or(-1);
         s.push_str(" AND req_tier IN (?, ?) AND (tier IS NULL OR tier != req_tier)");
         ps.extend([Value::from(prio), Value::from(flex)]);
     }
@@ -394,17 +406,79 @@ pub(crate) fn resolve_thread(c: &Connection, input: &str) -> rusqlite::Result<Th
     })
 }
 
+// Only dimensions in the hourly primary key can be intersected freely.
+// All other predicates keep the exact request-level WHERE clause.
+fn count_ranges(
+    c: &Connection,
+    q: &RecentQuery,
+    mut visit: impl FnMut(bool, &str, &[Value]) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let supported = q.before_id.is_none()
+        && q.thread.is_none()
+        && q.error.is_none()
+        && q.sources.is_empty()
+        && !q.errors_only
+        && !q.retried
+        && !q.downgraded
+        && q.failure_class.is_none()
+        && matches!(q.problem, None | Some(Problem::All))
+        && q.cause.is_none()
+        && matches!(q.outcome, None | Some(Outcome::Prewarm));
+    // Unlike legacy rollups, hourly_send covers exactly the retained requests.
+    // Its earliest hour skips any archived, summary-only prefix.
+    let first: Option<i64> = if supported {
+        c.prepare_cached("SELECT min(hour_ms) FROM hourly_send")?
+            .query_row([], |r| r.get(0))?
+    } else {
+        None
+    };
+    let Some(first) = first else {
+        if let Some((sql, args)) = recent_where(c, q)? {
+            visit(false, &sql, &args)?;
+        }
+        return Ok(());
+    };
+    let Some((filter, args)) = dimensions(c, q)? else {
+        return Ok(());
+    };
+    let from = q.since_ms.unwrap_or(0).max(first);
+    let to = q
+        .before_ms
+        .map_or(i64::MAX >> SEQ_BITS, |ms| ms.saturating_sub(1));
+    let mut ps = vec![Value::Null; 2];
+    ps.extend(args);
+    for (agg, lo, hi) in crate::summary::ranges(from, to, true) {
+        let column = if agg { "hour_ms" } else { "id" };
+        let prewarm = match (agg, q.exclude_prewarm, q.outcome) {
+            (_, true, Some(_)) => return Ok(()),
+            (true, true, _) => " AND prewarm=0",
+            (false, true, _) => " AND outcome!=5",
+            (true, _, Some(_)) => " AND prewarm=1",
+            (false, _, Some(_)) => " AND outcome=5",
+            _ => "",
+        };
+        let sql = format!("{column} BETWEEN ? AND ?{filter}{prewarm}");
+        [ps[0], ps[1]] = crate::summary::bounds(agg, lo, hi).map(Value::from);
+        visit(agg, &sql, &ps)?;
+    }
+    Ok(())
+}
+
 /// Total rows matching `q` (ignores `limit`/`offset`).
 pub(crate) fn recent_count(c: &Connection, q: &RecentQuery) -> Result<u64, UsageError> {
-    let Some((w, ps)) = recent_where(c, q)? else {
-        return Ok(0);
-    };
-    let n: i64 = c.query_row(
-        &format!("SELECT COUNT(*) FROM requests WHERE {w}"),
-        params_from_iter(ps),
-        |r| r.get(0),
-    )?;
-    Ok(n as u64)
+    let mut total = 0;
+    count_ranges(c, q, |agg, w, ps| {
+        let select = if agg {
+            "SELECT coalesce(sum(req_count+prewarm_count),0) FROM hourly_rollup"
+        } else {
+            "SELECT count(*) FROM requests"
+        };
+        total += c
+            .prepare_cached(&format!("{select} WHERE {w}"))?
+            .query_row(params_from_iter(ps), |r| r.get::<_, i64>(0))? as u64;
+        Ok(())
+    })?;
+    Ok(total)
 }
 
 // Materialized outcomes (v25). A completed retry also counts as an upstream fault.
@@ -422,40 +496,57 @@ pub(crate) fn problem_counts(
         ..q.clone()
     };
     let mut out = crate::ProblemCounts::zero();
-    let Some((w, ps)) = recent_where(c, &q)? else {
-        return Ok(out);
-    };
-    let mut st=c.prepare(&format!("SELECT cause, {RESCUED}, coalesce({UNRESCUED},0), count(*) FROM requests WHERE {w} GROUP BY 1,2,3"))?;
-    let mut rows = st.query(params_from_iter(ps))?;
-    while let Some(r) = rows.next()? {
-        let n = r.get::<_, i64>(3)? as u64;
-        out.all += n;
-        if let Some(id) = r.get::<_, Option<u8>>(0)?.map(usize::from) {
-            let (problem, cause) = if id < crate::problem::ERROR_CAUSES.len() {
-                out.error += n;
-                ("error", crate::problem::ERROR_CAUSES[id])
-            } else {
-                out.unfinished += n;
-                (
-                    "unfinished",
-                    crate::problem::UNFINISHED_CAUSES[id - crate::problem::ERROR_CAUSES.len()],
-                )
-            };
-            *out.causes
-                .entry(problem)
-                .or_default()
-                .entry(cause)
-                .or_default() += n;
+    count_ranges(c, &q, |agg, w, ps| {
+        if agg {
+            // Columns after the total follow ERROR_CAUSES, UNFINISHED_CAUSES,
+            // then UPSTREAM_CAUSES. Gateway combines the two local classes.
+            let mut st = c.prepare_cached(&format!(
+                "SELECT sum(req_count+prewarm_count),
+                 sum(fc_quota),sum(fc_rate_limit),sum(fc_request),sum(fc_upstream),
+                 sum(fc_network),sum(fc_local+fc_other),sum(fc_stream),
+                 sum(cancel_count-reconnect_count),sum(reconnect_count),
+                 sum(incomplete_count-content_filter_count),sum(content_filter_count),sum(unknown_count),
+                 sum(unrescued_count),sum(rescued_count)
+                 FROM hourly_rollup WHERE {w} HAVING count(*)>0"
+            ))?;
+            let mut rows = st.query(params_from_iter(ps))?;
+            if let Some(r) = rows.next()? {
+                out.all += r.get::<_, i64>(0)? as u64;
+                let mut col = 1;
+                for problem in [Problem::Error, Problem::Unfinished, Problem::Upstream] {
+                    for cause in problem.causes() {
+                        out.add(problem, cause, r.get(col)?);
+                        col += 1;
+                    }
+                }
+            }
+        } else {
+            let mut st = c.prepare_cached(&format!(
+                "SELECT cause, {RESCUED}, coalesce({UNRESCUED},0), count(*)
+                 FROM requests WHERE {w} GROUP BY 1,2,3"
+            ))?;
+            let mut rows = st.query(params_from_iter(ps))?;
+            while let Some(r) = rows.next()? {
+                let n: i64 = r.get(3)?;
+                out.all += n as u64;
+                if let Some(id) = r.get::<_, Option<u8>>(0)?.map(usize::from) {
+                    let problem = if id < crate::problem::ERROR_CAUSES.len() {
+                        Problem::Error
+                    } else {
+                        Problem::Unfinished
+                    };
+                    let cause =
+                        crate::problem::cause_name(id).ok_or(rusqlite::Error::InvalidQuery)?;
+                    out.add(problem, cause, n);
+                }
+                if r.get(1)? {
+                    out.add(Problem::Upstream, "rescued", n);
+                } else if r.get(2)? {
+                    out.add(Problem::Upstream, "unrescued", n);
+                }
+            }
         }
-        if r.get(1)? || r.get(2)? {
-            out.upstream += n;
-            let cause = if r.get(1)? { "rescued" } else { "unrescued" };
-            *out.causes
-                .entry("upstream")
-                .or_default()
-                .entry(cause)
-                .or_default() += n;
-        }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }

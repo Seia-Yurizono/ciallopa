@@ -1,4 +1,6 @@
 //! Per-request/turn usage: Drop submits without waiting for persistence.
+pub(crate) mod event;
+use self::event::{Response, Tokens};
 use crate::AppState;
 use ciallopa_core::catalog::{lookup, ErrorCode};
 use ciallopa_core::{AccountId, RouteRequest, Router};
@@ -38,36 +40,6 @@ pub(crate) struct Created {
     tier: Option<String>,
 }
 
-impl Created {
-    pub(crate) fn observe(slot: &mut Option<Self>, event: &Value, tracker: Option<&mut Tracker>) {
-        if slot.is_some() {
-            return;
-        }
-        let r = &event["response"];
-        let (model, tier) = served(r);
-        *slot = Some(Self {
-            model: model.map(str::to_owned),
-            tier: tier.map(str::to_owned),
-        });
-        if let Some(t) = tracker {
-            t.response_meta(r);
-        }
-    }
-}
-
-fn served(response: &Value) -> (Option<&str>, Option<&str>) {
-    let field = |k: &str| {
-        response
-            .get(k)
-            .and_then(Value::as_str)
-            .and_then(short_token)
-    };
-    (
-        field("model"),
-        field("service_tier").filter(|s| !s.eq_ignore_ascii_case("auto")),
-    )
-}
-
 /// Attempt-local attribution also runs without a database recorder.
 pub(crate) struct Attribution<'a> {
     pub router: &'a dyn Router,
@@ -86,46 +58,18 @@ impl Attribution<'_> {
         }
     }
 
-    /// Match the completed rows selected by usage::cycle_share, including interruptions.
-    pub fn terminal(&self, event: &Value, created: Option<&Created>) {
-        match event.get("type").and_then(Value::as_str) {
-            Some("response.completed" | "response.done") => {}
-            Some("response.incomplete")
-                if event
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                    == Some(ciallopa_usage::problem::INCOMPLETE_INTERRUPTED) => {}
-            _ => return,
-        }
-        let response = &event["response"];
-        if let Some(u) = response
-            .get("usage")
-            .or_else(|| response.pointer("/tool_usage/image_gen"))
-        {
-            let (model, tier) = served(response);
-            self.record(
-                u,
-                model.or_else(|| created?.model.as_deref()),
-                tier.or_else(|| created?.tier.as_deref()),
-            );
-        }
-    }
-
-    fn record(&self, u: &Value, model: Option<&str>, tier: Option<&str>) {
+    fn record(&self, tokens: &Tokens, model: Option<&str>, tier: Option<&str>) {
         let (Some(label), Some(at)) = (&self.route.client_key_label, self.route.attempt_at) else {
             return;
         };
-        let input = u.get("input_tokens").and_then(Value::as_i64);
-        let output = u.get("output_tokens").and_then(Value::as_i64);
-        if input.is_none() && output.is_none() {
+        if tokens.input.is_none() && tokens.output.is_none() {
             return;
         }
-        let n = |v: Option<&Value>| v.and_then(Value::as_i64).unwrap_or_default();
         let usage = Usage {
-            input: input.unwrap_or_default(),
-            cached: n(u.pointer("/input_tokens_details/cached_tokens")),
-            cache_write: n(u.pointer("/input_tokens_details/cache_write_tokens")),
-            output: output.unwrap_or_default(),
+            input: tokens.input.unwrap_or_default(),
+            cached: tokens.cached.unwrap_or_default(),
+            cache_write: tokens.write.unwrap_or_default(),
+            output: tokens.output.unwrap_or_default(),
         };
         let model = model.filter(|m| !m.is_empty()).unwrap_or(&self.route.model);
         let tier = tier
@@ -184,9 +128,10 @@ impl Attribution<'_> {
             service_tier: Option<String>,
         }
         if let Ok(r) = serde_json::from_slice::<Response>(bytes) {
-            self.record(&r.usage, r.model.as_deref(), r.service_tier.as_deref());
+            let tokens = Tokens::from_value(&r.usage);
+            self.record(&tokens, r.model.as_deref(), r.service_tier.as_deref());
             if let Some(t) = tracker {
-                t.tokens(&r.usage);
+                t.tokens(&tokens);
                 if let Some(model) = r.model.as_deref().and_then(short) {
                     t.rec.resp_model = Some(model);
                 }
@@ -493,11 +438,22 @@ impl Tracker {
     /// request body or WS `response.create` (body values win over handshake headers).
     pub(crate) fn meta(&mut self, body: Option<&Value>) {
         let Some(b) = body else { return };
-        if let Some(t) = b
-            .get("service_tier")
-            .and_then(Value::as_str)
-            .and_then(short)
-        {
+        self.meta_fields(
+            b.get("model").and_then(Value::as_str),
+            b.pointer("/reasoning/effort").and_then(Value::as_str),
+            b.get("service_tier").and_then(Value::as_str),
+            b.get("client_metadata"),
+        );
+    }
+
+    pub(crate) fn meta_fields(
+        &mut self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        tier: Option<&str>,
+        client_metadata: Option<&Value>,
+    ) {
+        if let Some(t) = tier.and_then(short) {
             let t = if t.eq_ignore_ascii_case("fast") {
                 "priority".to_string()
             } else {
@@ -506,7 +462,7 @@ impl Tracker {
             self.rec.req_tier = Some(t.clone());
             self.rec.service_tier = Some(t);
         }
-        if let Some(cm) = b.get("client_metadata") {
+        if let Some(cm) = client_metadata {
             if let Some(t) = cm.get("thread_id").and_then(|v| v.as_str()).and_then(short) {
                 self.rec.thread_id = Some(t);
             }
@@ -517,10 +473,10 @@ impl Tracker {
                 self.turn_metadata(m);
             }
         }
-        if let Some(m) = b.get("model").and_then(|v| v.as_str()) {
+        if let Some(m) = model {
             self.rec.model = Some(m.to_string());
         }
-        if let Some(e) = b.pointer("/reasoning/effort").and_then(|v| v.as_str()) {
+        if let Some(e) = effort {
             self.rec.effort = Some(e.to_string());
         }
     }
@@ -600,12 +556,6 @@ impl Tracker {
 
     pub(crate) fn obs_upstream_request_id(&mut self, id: Option<&str>) {
         self.obs.upstream_request_id = id.and_then(clean_id);
-    }
-
-    fn obs_response_id(&mut self, r: &Value) {
-        if let Some(id) = r.get("id").and_then(|v| v.as_str()).and_then(clean_id) {
-            self.obs.response_id = Some(id);
-        }
     }
 
     pub(crate) fn obs_ws_sent(&mut self, ok: bool) {
@@ -802,115 +752,131 @@ impl Tracker {
         self.detail().set_body(b);
     }
 
-    /// Terminal fields override response.created independently. Missing fields retain it.
-    fn response_meta(&mut self, r: &Value) {
-        self.obs_response_id(r);
-        let (model, tier) = served(r);
-        if let Some(m) = model {
-            self.rec.resp_model = Some(m.to_owned());
-        }
-        if let Some(e) = r
-            .pointer("/reasoning/effort")
-            .and_then(Value::as_str)
-            .and_then(short)
-        {
-            self.rec.resp_effort = Some(e);
-        }
-        if let Some(t) = tier {
-            self.rec.service_tier = Some(t.to_owned());
-        }
+    fn tokens(&mut self, tokens: &Tokens) {
+        self.rec.input_tokens = tokens.input;
+        self.rec.output_tokens = tokens.output;
+        self.rec.cached_tokens = tokens.cached;
+        self.rec.cache_write_tokens = tokens.write;
+        self.rec.reasoning_tokens = tokens.reasoning;
     }
 
-    pub(crate) fn terminal_event(&mut self, v: &Value) {
-        if self.outcome == Outcome::Settled {
+    // WS and SSE share both pricing hints and token extraction. Only the first
+    // created event counts. A terminal can override each of its fields independently.
+    pub(crate) fn observe_response(
+        ty: &str,
+        response: Option<&Response<'_>>,
+        event: Option<&Value>,
+        created: &mut Option<Created>,
+        tracker: Option<&mut Self>,
+        attribution: Option<&Attribution<'_>>,
+    ) {
+        let first = ty == "response.created";
+        if first && created.is_some() {
             return;
         }
-        self.terminal_outcome(v);
-        self.outcome = Outcome::Settled;
-    }
-
-    fn tokens(&mut self, u: &Value) {
-        let n = |v: Option<&Value>| v.and_then(|x| x.as_i64());
-        self.rec.input_tokens = n(u.get("input_tokens"));
-        self.rec.output_tokens = n(u.get("output_tokens"));
-        self.rec.cached_tokens = n(u.pointer("/input_tokens_details/cached_tokens"));
-        self.rec.reasoning_tokens = n(u.pointer("/output_tokens_details/reasoning_tokens"));
-        self.rec.cache_write_tokens = n(u.pointer("/input_tokens_details/cache_write_tokens"));
-    }
-
-    /// Keep the terminal usage and model together for startup cycle-share replay.
-    pub(crate) fn response_usage(&mut self, response: &Value) {
-        if let Some(u) = response
-            .get("usage")
-            .or_else(|| response.pointer("/tool_usage/image_gen"))
+        let fallback;
+        let r = match response {
+            Some(r) => r,
+            None => {
+                fallback = event
+                    .and_then(|v| v.get("response"))
+                    .map(Response::from_value)
+                    .unwrap_or_default();
+                &fallback
+            }
+        };
+        let model = r.model.as_deref().and_then(short_token);
+        let tier = r
+            .tier
+            .as_deref()
+            .and_then(short_token)
+            .filter(|s| !s.eq_ignore_ascii_case("auto"));
+        if first {
+            *created = Some(Created {
+                model: model.map(str::to_owned),
+                tier: tier.map(str::to_owned),
+            });
+        } else if matches!(ty, "response.completed" | "response.done")
+            || (ty == "response.incomplete"
+                && r.reason.as_deref() == Some(ciallopa_usage::problem::INCOMPLETE_INTERRUPTED))
         {
-            self.tokens(u);
+            if let (Some(a), Some(tokens)) = (attribution, &r.usage) {
+                a.record(
+                    tokens,
+                    model.or_else(|| created.as_ref()?.model.as_deref()),
+                    tier.or_else(|| created.as_ref()?.tier.as_deref()),
+                );
+            }
         }
-        self.response_meta(response);
-    }
-
-    fn terminal_outcome(&mut self, v: &Value) {
-        let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if let Some(response) = v.get("response") {
-            self.response_usage(response);
+        let Some(t) = tracker.filter(|t| first || t.outcome != Outcome::Settled) else {
+            return;
+        };
+        if let Some(id) = r.id.as_deref().and_then(clean_id) {
+            t.obs.response_id = Some(id);
+        }
+        if let Some(m) = model {
+            t.rec.resp_model = Some(m.to_owned());
+        }
+        if let Some(effort) = r.effort.as_deref().and_then(short) {
+            t.rec.resp_effort = Some(effort);
+        }
+        if let Some(tier) = tier {
+            t.rec.service_tier = Some(tier.to_owned());
+        }
+        if first {
+            return;
+        }
+        if let Some(tokens) = &r.usage {
+            t.tokens(tokens);
         }
         match ty {
             "response.completed" | "response.done" => {}
-            // Terminal for Codex (bc9cad3) but not a proxy/upstream failure: keep tokens, flag it.
-            "response.incomplete" => self.rec.incomplete = Some(incomplete_reason(v)),
+            "response.incomplete" => {
+                t.rec.incomplete = Some(
+                    r.reason
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown")
+                        .chars()
+                        .take(64)
+                        .collect(),
+                );
+            }
             _ => {
-                let text = v.to_string();
-                // A request-content problem the upstream reports in-stream: upstream source.
-                if let Some(msg) = crate::encrypted::rejection(v) {
-                    self.encrypted_rejected(&msg, text.as_bytes(), &HeaderMap::new());
-                    return;
-                }
-                let msg = v
-                    .pointer("/error/message")
-                    .or_else(|| v.pointer("/response/error/message"))
-                    .and_then(|m| m.as_str())
-                    .map(str::to_string);
-                let d = self.detail();
-                d.set_body(text.as_bytes());
-                if d.message.is_none() {
-                    d.message = msg.or_else(|| Some(format!("upstream event {ty}")));
-                }
-                self.source(crate::errors::SRC_STREAM);
-                // Same split as the router outcome: quota code or usage-limit text cools
-                // the account (`usage_limit`); any other 429 is a rate limit.
-                if crate::classify::quota_event(v).is_some()
-                    && ciallopa_routing::is_usage_limit(text.as_bytes())
-                {
-                    self.fail(ErrorCode::UsageLimit.as_str());
-                } else {
-                    self.fail(&crate::errors::event_code(v));
+                if let Some(v) = event {
+                    t.terminal_error(ty, v);
                 }
             }
         }
+        t.outcome = Outcome::Settled;
     }
 
-    /// Only created/terminal events need a JSON tree; the forwarder owns the bounded event buffer.
-    pub(crate) fn sse_event(
-        trk: &mut Option<Self>,
-        text: &str,
-        ty: &str,
-        attribution: &Attribution<'_>,
-        created: &mut Option<Created>,
-    ) {
-        if let Some(t) = trk.as_mut() {
-            t.obs_event(ty);
+    fn terminal_error(&mut self, ty: &str, v: &Value) {
+        let text = v.to_string();
+        // A request-content problem the upstream reports in-stream: upstream source.
+        if let Some(msg) = crate::encrypted::rejection(v) {
+            self.encrypted_rejected(&msg, text.as_bytes(), &HeaderMap::new());
+            return;
         }
-        if is_terminal_type(ty) {
-            if let Ok(v) = serde_json::from_str::<Value>(text) {
-                attribution.terminal(&v, created.as_ref());
-                if let Some(t) = trk.as_mut() {
-                    t.terminal_event(&v);
-                }
-            }
-        } else if ty == "response.created" {
-            if let Ok(v) = serde_json::from_str(text) {
-                Created::observe(created, &v, trk.as_mut());
-            }
+        let msg = v
+            .pointer("/error/message")
+            .or_else(|| v.pointer("/response/error/message"))
+            .and_then(|m| m.as_str())
+            .map(str::to_string);
+        let d = self.detail();
+        d.set_body(text.as_bytes());
+        if d.message.is_none() {
+            d.message = msg.or_else(|| Some(format!("upstream event {ty}")));
+        }
+        self.source(crate::errors::SRC_STREAM);
+        // Same split as the router outcome: quota code or usage-limit text cools
+        // the account (`usage_limit`); any other 429 is a rate limit.
+        if crate::classify::quota_event(v).is_some()
+            && ciallopa_routing::is_usage_limit(text.as_bytes())
+        {
+            self.fail(ErrorCode::UsageLimit.as_str());
+        } else {
+            self.fail(&crate::errors::event_code(v));
         }
     }
 }
@@ -1179,17 +1145,6 @@ fn describe(kind: &str, status: u16) -> String {
         None if status > 0 => format!("HTTP {status} ({kind})"),
         None => kind.to_string(),
     }
-}
-
-/// `response.incomplete_details.reason`, bounded; `unknown` when missing.
-pub(crate) fn incomplete_reason(v: &Value) -> String {
-    v.pointer("/response/incomplete_details/reason")
-        .and_then(|r| r.as_str())
-        .filter(|r| !r.is_empty())
-        .unwrap_or("unknown")
-        .chars()
-        .take(64)
-        .collect()
 }
 
 #[cfg(test)]
@@ -1546,6 +1501,13 @@ mod tests {
             "response.interrupt.accepted",
             "response.interrupt.failed",
         ] {
+            let text = format!(r#"{{"type":"{ty}"}}"#);
+            let ws = crate::classify::classify(None, &text).ws_view(&text);
+            assert_eq!(ws.ty.as_deref(), Some(ty));
+            assert!(!ws.ends_ws_turn(), "{ty}");
+            let sse = crate::classify::sse_observation(&text);
+            assert_eq!(sse.ty.as_deref(), Some(ty));
+            assert!(!is_terminal_type(ty), "{ty}");
             let mut obs = StreamObservation::new();
             obs.event(ty);
             assert_eq!(obs.last_event, Some(ty), "{ty}");

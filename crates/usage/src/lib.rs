@@ -305,7 +305,7 @@ pub(crate) struct QuotaSnapshot {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
-    #[error("unsupported usage schema v{0} (expected v24, v25 or v26). For older databases, upgrade via v0.8.4 first or delete the database to rebuild it.")]
+    #[error("unsupported usage schema v{0} (expected v24 through v{SCHEMA_VERSION}). For older databases, upgrade via v0.8.4 first or delete the database to rebuild it.")]
     Schema(i64),
     #[error("sqlite: {0}")]
     Sql(#[from] rusqlite::Error),
@@ -534,16 +534,15 @@ impl Recorder {
     }
 
     /// Count ignores the exclusive keyset cursor, as on the HTTP records endpoint.
-    pub async fn records_page(&self, q: RecentQuery) -> Result<(u64, Vec<RecordRow>), UsageError> {
+    pub async fn records_page(
+        &self,
+        mut q: RecentQuery,
+    ) -> Result<(u64, Vec<RecordRow>), UsageError> {
         let prices = self.prices();
         self.read(move |c| {
-            let total = filter::recent_count(
-                c,
-                &RecentQuery {
-                    before_id: None,
-                    ..q.clone()
-                },
-            )?;
+            let cursor = q.before_id.take();
+            let total = filter::recent_count(c, &q)?;
+            q.before_id = cursor;
             Ok((total, records::recent(c, &q, &prices)?))
         })
         .await

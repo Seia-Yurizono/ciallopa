@@ -244,7 +244,7 @@ fn database(cfg: &Config, full: bool) -> Check {
     }
     match version {
         ciallopa_usage::SCHEMA_VERSION => pass(ID, format!("schema v{version}")),
-        0 | 24 | 25 => warn(
+        0 | 24..=26 => warn(
             ID,
             format!("schema v{version} requires initialization or migration"),
         ),

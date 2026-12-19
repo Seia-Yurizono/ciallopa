@@ -285,26 +285,30 @@ pub(crate) fn insert_batch(
             if n == 0 {
                 continue;
             }
-            rollup.add(crate::rollup::Sample::new(
-                r.id,
-                [account, model, key, instance, tier],
-                resp_model,
-                &facts,
-                class.outcome,
-                matches!(r.req_tier.as_deref(), Some("priority" | "flex")) && req_tier != tier,
-                r.transport != crate::Transport::Http,
-                r.ttft_ms,
-                r.duration_ms,
-                [
-                    r.input_tokens,
-                    r.output_tokens,
-                    r.cached_tokens,
-                    r.reasoning_tokens,
-                    r.cache_write_tokens,
-                ],
-                image,
-                false,
-            ));
+            rollup.add(
+                crate::rollup::Sample::new(
+                    r.id,
+                    [account, model, key, instance, tier],
+                    resp_model,
+                    &facts,
+                    class.outcome,
+                    class.cause,
+                    matches!(r.req_tier.as_deref(), Some("priority" | "flex")) && req_tier != tier,
+                    r.transport != crate::Transport::Http,
+                    r.ttft_ms,
+                    r.duration_ms,
+                    [
+                        r.input_tokens,
+                        r.output_tokens,
+                        r.cached_tokens,
+                        r.reasoning_tokens,
+                        r.cache_write_tokens,
+                    ],
+                    image,
+                    false,
+                ),
+                crate::cycle_share::request_sent_ms(r),
+            );
             if let Some(d) = r.detail.as_deref() {
                 if r.status >= 400 || r.error.is_some() || d.attempts.is_some() {
                     let s = d.finish();
@@ -443,15 +447,10 @@ pub(crate) fn purge_step(
     if let Some(end) = end {
         tx.execute("UPDATE cycle_revision SET generation=generation+1 WHERE account IN (SELECT account FROM requests WHERE id<=?)",[end])?;
         n = tx.execute("DELETE FROM requests WHERE id<=?", [end])? as u64;
-        let hour = (end >> SEQ_BITS).div_euclid(crate::rollup::HOUR) * crate::rollup::HOUR;
-        tx.execute(
-            "DELETE FROM hourly_rollup WHERE hour_ms < ?1",
-            [hour + crate::rollup::HOUR],
-        )?;
-        tx.execute(
-            "DELETE FROM hourly_scope WHERE hour_ms < ?1",
-            [hour + crate::rollup::HOUR],
-        )?;
+        let hour = crate::rollup::hour(end);
+        for table in ["hourly_rollup", "hourly_scope", "hourly_send"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE hour_ms <= ?"), [hour])?;
+        }
         tx.execute(
             "INSERT INTO kv(k,v) VALUES('usage_purge',1) ON CONFLICT DO UPDATE SET v=v+1",
             [],

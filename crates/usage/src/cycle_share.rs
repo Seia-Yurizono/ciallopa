@@ -93,7 +93,9 @@ impl Recorder {
         }
         if merged {
             // Two accounts can now share an hourly primary key. Recompute once from raw rows.
-            tx.execute_batch("DELETE FROM hourly_rollup; DELETE FROM hourly_scope;")?;
+            tx.execute_batch(
+                "DELETE FROM hourly_rollup; DELETE FROM hourly_scope; DELETE FROM hourly_send;",
+            )?;
             crate::rollup::rebuild(&tx, 0, i64::MAX, false)?;
         }
         for key in [CHECKPOINTS_KEY, LEGACY_BASELINES_KEY] {
@@ -234,12 +236,25 @@ impl QuotaObs {
 
 /// Legacy request-linked rows estimate send time from ingress and request_obs.
 /// Standalone quota rows have no request_obs and fall back to the time in their id.
-fn sent_ms(row: &str) -> String {
+pub(crate) fn sent_ms(row: &str) -> String {
     format!(
         "coalesce({row}.attempt_at_ms, ({row}.id >> {}) +
          coalesce(max(0, o.headers_at_ms - o.send_to_headers_ms), o.prep_ms, 0))",
         crate::SEQ_BITS
     )
+}
+
+/// Writer equivalent of sent_ms("r"), before request_obs has been inserted.
+pub(crate) fn request_sent_ms(row: &crate::Record) -> i64 {
+    row.attempt_at_ms.unwrap_or_else(|| {
+        let delay = row.obs.as_deref().and_then(|o| {
+            o.headers_at_ms
+                .zip(o.send_to_headers_ms)
+                .map(|(headers, elapsed)| headers.saturating_sub(elapsed))
+                .or(o.prep_ms)
+        });
+        row.ts_ms() + i64::from(delay.unwrap_or_default())
+    })
 }
 
 fn quota_rows(
@@ -309,6 +324,26 @@ fn latest_quota(
     Ok(last.map(|at| (quota, at)))
 }
 
+fn usage_sql() -> String {
+    format!(
+        "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
+                coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
+                coalesce(r.in_tok,0), coalesce(r.cached_tok,0),
+                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id, r.img_in,r.img_cached,r.img_out,r.img_state
+         FROM requests r
+         LEFT JOIN request_obs o ON o.id=r.id
+         JOIN labels key ON key.id=r.key
+         LEFT JOIN labels resp ON resp.id=r.resp_model
+         LEFT JOIN labels model ON model.id=r.model
+         LEFT JOIN labels tier ON tier.id=r.tier
+         LEFT JOIN labels req_tier ON req_tier.id=r.req_tier
+         WHERE r.account=?1 AND r.id>=?3 AND sent_ms>=?2 AND r.outcome=0
+           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)
+         ORDER BY sent_ms, r.id",
+        sent_ms("r"),
+    )
+}
+
 fn usage_events(
     c: &Connection,
     rates: &mut CreditSnapshot,
@@ -325,25 +360,18 @@ fn usage_events(
     let mut legacy = baseline
         .checkpoint_usage_count
         .saturating_sub(baseline.checkpoint_usage_ids.len());
-    let sql = format!(
-        "SELECT key.name, coalesce(nullif(resp.name,''), model.name),
-                coalesce(nullif(tier.name COLLATE NOCASE,'auto'), req_tier.name),
-                coalesce(r.in_tok,0), coalesce(r.cached_tok,0),
-                coalesce(r.cw_tok,0), coalesce(r.out_tok,0), {} AS sent_ms, r.id, r.img_in,r.img_cached,r.img_out,r.img_state
-         FROM requests r
-         LEFT JOIN request_obs o ON o.id=r.id
-         JOIN labels key ON key.id=r.key
-         LEFT JOIN labels resp ON resp.id=r.resp_model
-         LEFT JOIN labels model ON model.id=r.model
-         LEFT JOIN labels tier ON tier.id=r.tier
-         LEFT JOIN labels req_tier ON req_tier.id=r.req_tier
-         WHERE r.account=?1 AND sent_ms>=?2 AND r.outcome=0
-           AND (r.in_tok IS NOT NULL OR r.out_tok IS NOT NULL)
-         ORDER BY sent_ms, r.id",
-        sent_ms("r"),
-    );
-    let mut st = c.prepare_cached(&sql)?;
-    let mut rows = st.query(params![account, since_ms])?;
+    // Ingress can precede the send by hours (preparation, redial and retries).
+    // Only skip whole ingress hours whose latest send is before the cursor.
+    let earliest: Option<i64> = c
+        .prepare_cached(
+            "SELECT min(hour_ms) FROM hourly_send WHERE account=?1 AND max_sent_ms>=?2",
+        )?
+        .query_row(params![account, since_ms], |r| r.get(0))?;
+    let Some(hour) = earliest else {
+        return Ok(Vec::new());
+    };
+    let mut st = c.prepare_cached(&usage_sql())?;
+    let mut rows = st.query(params![account, since_ms, hour << crate::SEQ_BITS])?;
     let mut events = Vec::new();
     while let Some(r) = rows.next()? {
         let sent_ms = r.get(7)?;
@@ -452,6 +480,25 @@ mod tests {
                     if quota.primary.as_ref().is_some_and(|w| w.used_percent == pct) && *at == time(ms)
             ),
             "{event:?}"
+        );
+    }
+
+    #[test]
+    fn usage_replay_seeks_the_account_and_ingress_rowid() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::schema::LATEST).unwrap();
+        let mut plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", usage_sql()))
+            .unwrap();
+        let rows = plan
+            .query_map([1, 0, 0], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("requests_account (account=? AND rowid>?)")),
+            "{rows:?}"
         );
     }
 
@@ -784,6 +831,92 @@ mod tests {
             assert_usage(event, key, weight, at);
         }
         reopened.shutdown();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_uses_send_time_even_for_previous_hour_ingress_after_purge() {
+        use crate::rollup::HOUR;
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tests::cfg(dir.path());
+        let r = Recorder::open(&config).unwrap();
+        let cursor = (crate::now_ms() / HOUR - 1) * HOUR + 10;
+        let start = cursor - 4 * HOUR;
+        let ingress = cursor - 2 * HOUR;
+        assert!(r.record(completion(r.ids.next_at(start), "old", start)));
+        let mut ws = completion(r.ids.next_at(ingress), "redial", cursor + 1);
+        ws.transport = Transport::Ws;
+        ws.switches = 1;
+        ws.first_account = Some("other".into());
+        ws.quota = Some(week(20., start));
+        let mut prep = completion(r.ids.next_at(ingress), "prep", cursor);
+        prep.attempt_at_ms = None;
+        prep.obs = Some(Box::new(Observation {
+            prep_ms: Some((2 * HOUR) as u32),
+            ..Default::default()
+        }));
+        let mut headers = completion(r.ids.next_at(ingress), "headers", cursor);
+        headers.attempt_at_ms = None;
+        headers.obs = Some(Box::new(Observation {
+            prep_ms: Some(1),
+            headers_at_ms: Some((2 * HOUR + 5) as u32),
+            send_to_headers_ms: Some(5),
+            ..Default::default()
+        }));
+        let saved = completion(r.ids.next_at(cursor), "saved", cursor);
+        let tail = completion(r.ids.next_at(cursor), "tail", cursor);
+        let saved_id = saved.id;
+        let ids = [prep.id, headers.id, tail.id, ws.id];
+        assert!(r.record(saved));
+        r.flush_blocking().unwrap();
+        let mut checkpoint = serde_json::json!({ ACCOUNT: {
+            "window_minutes":10080, "resets_at_ms":start+604_800_000,
+            "baseline_started_ms":start, "baseline_used_pct":0., "fresh_reset":false,
+            "checkpoint_at_ms":cursor,"checkpoint_usage_count":1,
+            "checkpoint_usage_ids":[saved_id], "key_credits_complete":false
+        }});
+        r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+        for row in [tail, headers, prep, ws] {
+            assert!(r.record(row));
+        }
+        r.shutdown();
+
+        // Upgrade backfills the prefix once. An incremental checkpoint then
+        // preserves that balance even after retention removes the old request.
+        for phase in ["upgrade", "incremental", "purged"] {
+            if phase == "purged" {
+                assert_eq!(crate::purge_db(&config.path, ingress, 1).unwrap(), 1);
+            }
+            let r = Recorder::open(&config).unwrap();
+            let data = load(&r).await;
+            assert!(data.baseline.key_credits_complete);
+            assert_eq!(
+                data.baseline.key_credits,
+                [("old".into(), 50.), ("saved".into(), 50.)].into()
+            );
+            let events = &data.events;
+            assert_eq!(events.len(), 5, "{phase}: {events:?}");
+            assert_quota(&events[3], 20., cursor + 1);
+            for ((index, key, at), id) in [
+                (0, "prep", cursor),
+                (1, "headers", cursor),
+                (2, "tail", cursor),
+                (4, "redial", cursor + 1),
+            ]
+            .into_iter()
+            .zip(ids)
+            {
+                assert_usage(&events[index], key, 50., at);
+                assert!(
+                    matches!(events[index], CycleShareEvent::Usage { request_id:Some(got),.. } if got == id)
+                );
+            }
+            if phase == "upgrade" {
+                checkpoint[ACCOUNT]["key_credits_complete"] = true.into();
+                checkpoint[ACCOUNT]["key_credits"] = serde_json::json!({"old":50.,"saved":50.});
+                r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+            }
+            r.shutdown();
+        }
     }
 
     #[tokio::test]

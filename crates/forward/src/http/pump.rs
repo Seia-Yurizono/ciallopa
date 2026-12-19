@@ -1,5 +1,5 @@
 use crate::attempt::{overload_outcome, Chosen, SendInfo};
-use crate::classify::{classify, Class, Terminal};
+use crate::classify::{sse_observation, Class, Terminal};
 use crate::errors;
 use crate::headers::downstream_headers;
 use crate::sse::{Frame, Framer};
@@ -175,8 +175,8 @@ impl ResponsesObserver {
     ) -> Option<Outcome> {
         let text = String::from_utf8_lossy(event);
         let data = crate::sse::data(text.as_bytes()).unwrap_or_default();
-        let ty = crate::usage::event_type(&data);
-        if let Some(ty) = ty.as_deref() {
+        let event = sse_observation(&data);
+        if let Some(ty) = event.ty.as_deref() {
             let in_prelude = *observed > 0;
             if in_prelude {
                 *observed -= 1;
@@ -194,19 +194,25 @@ impl ResponsesObserver {
                 }
             }
             if self.seen == Seen::Open {
-                Tracker::sse_event(trk, &data, ty, attribution, &mut self.created);
-                if crate::usage::is_terminal_type(ty) {
+                if let Some(t) = trk.as_mut() {
+                    t.obs_event(ty);
+                }
+                let done = crate::usage::is_terminal_type(ty);
+                if done || ty == "response.created" {
+                    event.observe(&mut self.created, trk.as_mut(), Some(attribution));
+                }
+                if done {
                     self.seen = Seen::Terminal;
                 }
             }
         }
         if !self.account_reported
             && matches!(
-                ty.as_deref(),
+                event.ty.as_deref(),
                 None | Some("error" | "response.failed" | "service_unavailable_error")
             )
         {
-            match classify(ty.as_deref(), &data).class {
+            match event.class {
                 Class::Terminal(Terminal::Quota(outcome, code)) => {
                     self.account_reported = true;
                     if let Some(t) = trk.as_mut() {

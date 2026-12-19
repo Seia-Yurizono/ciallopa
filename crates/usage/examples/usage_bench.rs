@@ -2,7 +2,8 @@
 //!   writer   <rows> <batch...>        — writer throughput per batch size
 //!   enqueue  <rows> <queue> <batch>   — producer try_send latency + drops under overload
 //!   gen      <db> <rows> <days> <accounts> <models> [--threads N] [--quota-every K] [--image-every K]
-//!   query    <db> [--account-index]   — summary/records/quota/history/session timings
+//!   query    <db> [--account-index] [--as-of-ms N] — summary/records/quota/history/session timings
+//!   Cycle-share replay requires a fixture with v2 checkpoints; gen has none.
 //!   gen/query default to realistic models; use --synthetic-models for legacy fixtures.
 //!   Run query via /usr/bin/time -v to report peak RSS.
 //!   purge    <db> <days_to_drop> <chunk> — purge oldest days (chunked)
@@ -461,7 +462,7 @@ fn main() {
             );
             let r = Recorder::open(&cfg(p, 1024, 256, 50)).unwrap();
             r.set_prices(prices(a.iter().any(|arg| arg == "--synthetic-models")));
-            let now = now_ms();
+            let now = option(&a, "--as-of-ms", now_ms() as u64) as i64;
             let mut day_requests = 0;
             for (name, ms, mode) in [
                 ("24h", 86_400_000i64, "full"),
@@ -593,6 +594,66 @@ fn main() {
                 rt.block_on(r.resolve_thread("0000000000000001".into()))
                     .unwrap()
             });
+            for days in [1, 7, 30] {
+                let span = days * 86_400_000;
+                let current = SummaryQuery {
+                    from_ms: now - span + 1,
+                    to_ms: now,
+                    exclude_prewarm: true,
+                    ..Default::default()
+                };
+                let previous = SummaryQuery {
+                    from_ms: current.from_ms - span,
+                    to_ms: current.from_ms - 1,
+                    group_by: vec![],
+                    total_only: true,
+                    ..current.clone()
+                };
+                let page = RecentQuery {
+                    since_ms: Some(current.from_ms),
+                    before_ms: Some(now + 1),
+                    exclude_prewarm: true,
+                    limit: 100,
+                    ..Default::default()
+                };
+                let (total, _) = measure(&format!("records_page_{days}d"), || {
+                    rt.block_on(r.records_page(page.clone())).unwrap()
+                });
+                let counts = measure(&format!("problem_counts_{days}d"), || {
+                    rt.block_on(r.problem_counts(page.clone())).unwrap()
+                });
+                let (this, last) = measure(&format!("compare_{days}d"), || {
+                    rt.block_on(async {
+                        let this = r.summary(current.clone()).await.unwrap();
+                        let last = r.summary(previous.clone()).await.unwrap();
+                        (this, last)
+                    })
+                });
+                assert_eq!(total, counts.all);
+                assert_eq!(total, this.total.count);
+                println!(
+                    "{}",
+                    serde_json::json!({"days":days,"as_of_ms":now,"current":total,"previous":last.total.count})
+                );
+            }
+            if let Some(raw) = r.kv_get("cycle_share_state_v2").unwrap() {
+                let saved: std::collections::BTreeMap<String, serde::de::IgnoredAny> =
+                    serde_json::from_str(&raw).unwrap();
+                if !saved.is_empty() {
+                    let (restored, mut result) = timings(|| {
+                        rt.block_on(r.load_cycle_shares(saved.keys().cloned()))
+                            .unwrap()
+                    });
+                    result["bench"] = "load_cycle_shares".into();
+                    result["accounts"] = restored.len().into();
+                    result["events"] = restored
+                        .iter()
+                        .map(|(_, h)| h.events.len())
+                        .sum::<usize>()
+                        .into();
+                    println!("{result}");
+                }
+            }
             let wal_bytes = std::fs::metadata(format!("{p}-wal"))
                 .map(|m| m.len())
                 .unwrap_or(0);
