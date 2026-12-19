@@ -422,6 +422,11 @@ For each account and ingress hour, `max_sent_ms` includes delayed attempts. Rest
 replay starts at the earliest hour that can reach the checkpoint and still filters and
 orders individual sends by time and request ID.
 
+Summary comparisons cache current and total-only results separately within one shared
+budget. Long-context thresholds, signed token corrections and mixed image output can
+require per-request pricing. Summaries and account totals read those bills only for
+the affected hours and dimensions, retaining the other hourly metrics.
+
 - `attempt_at_ms` records the upstream attempt start. For older NULL values, replay uses
   the request ID time plus the available send offset or preparation time. Standalone
   observations fall back to the time encoded in the ID.

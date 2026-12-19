@@ -283,6 +283,7 @@ struct Acc {
     n: Counts,
     hist: [Histogram; 3],
     cost: Option<f64>,
+    cost_error: f64,
     unknown: u64,
     credits: Option<f64>,
     unknown_credits: u64,
@@ -294,12 +295,31 @@ fn add(dest: &mut Option<f64>, value: Option<f64>) {
     }
 }
 impl Acc {
+    fn add_usd(&mut self, usd: Option<f64>, samples: i64) {
+        if let Some(usd) = usd {
+            // Deferred bills arrive in price-key order. Compensate for rounding
+            // when small per-request amounts follow a large hourly subtotal.
+            let sum = self.cost.get_or_insert(0.);
+            let increment = usd - self.cost_error;
+            let next = *sum + increment;
+            self.cost_error = (next - *sum) - increment;
+            *sum = next;
+        } else {
+            self.unknown += samples as u64;
+        }
+    }
+    fn add_credits(&mut self, credits: Option<f64>, samples: i64) {
+        add(&mut self.credits, credits);
+        if credits.is_none() {
+            self.unknown_credits += samples as u64;
+        }
+    }
     fn merge(&mut self, other: &Self) {
         self.n.merge(&other.n);
         for (a, b) in self.hist.iter_mut().zip(&other.hist) {
             a.merge(b)
         }
-        add(&mut self.cost, other.cost);
+        self.add_usd(other.cost, 0);
         add(&mut self.credits, other.credits);
         self.unknown += other.unknown;
         self.unknown_credits += other.unknown_credits;
@@ -421,69 +441,106 @@ pub(crate) fn bounds(agg: bool, lo: i64, hi: i64) -> [i64; 2] {
     }
 }
 
-// Text output has no list price. Only a multi-request Known group containing
-// text output can hide a priced subset. Recover that subset within this exact
-// hour and key, keeping the original rollup for credits and all other metrics.
-fn usd_samples(
-    c: &Connection,
-    row: &rusqlite::Row<'_>,
-    price: ResolvedPrice<'_>,
-    cost: Option<f64>,
-    samples: i64,
-) -> rusqlite::Result<(Option<f64>, i64)> {
-    if cost.is_some() {
-        return Ok((cost, 0));
+// One label lookup path for summary and account bills. Text USD follows the
+// requested model, while native image prices and credits follow the served one.
+fn resolve<'p>(
+    pricing: &mut QueryPrices<'p>,
+    names: &mut LabelNames<'_>,
+    model: i64,
+    tier: i64,
+    served: i64,
+    image: ImageUsage,
+) -> rusqlite::Result<ResolvedPrice<'p>> {
+    let usd_model = image.usd_model(model, served);
+    names.load([Some(usd_model), Some(tier), Some(served)])?;
+    Ok(pricing.resolve(
+        (Some(usd_model), Some(tier)),
+        names.get(&usd_model).map(String::as_str),
+        names.get(&tier).map(String::as_str),
+        image.state,
+    ))
+}
+
+struct Deferred<'p> {
+    hour: i64,
+    dims: [i64; 8],
+    price: ResolvedPrice<'p>,
+    raw_credits: bool,
+}
+
+impl<'p> Deferred<'p> {
+    // Only signed or stray tokens can invalidate the linear credit total.
+    // Long contexts and mixed priced/unpriced image outputs affect USD alone.
+    fn collect(
+        pending: &mut Vec<Self>,
+        row: &rusqlite::Row<'_>,
+        bill: Bill,
+        price: ResolvedPrice<'p>,
+        samples: i64,
+        raw: bool,
+    ) -> rusqlite::Result<bool> {
+        // A single valid sample already has its own threshold and image split.
+        let mixed = matches!(price, ResolvedPrice::Image)
+            && bill.image.tokens.img_out != Some(bill.usage.output);
+        if !raw && (samples == 1 || (!price.needs_rows(bill.max_input) && !mixed)) {
+            return Ok(false);
+        }
+        pending.push(Self {
+            hour: row.get("hour_ms")?,
+            dims: [
+                row.get("account")?,
+                row.get("model")?,
+                row.get("key")?,
+                row.get("instance")?,
+                row.get("tier")?,
+                row.get("prewarm")?,
+                row.get("price_model")?,
+                row.get("img_state")?,
+            ],
+            price,
+            raw_credits: raw,
+        });
+        Ok(true)
     }
-    if samples <= 1 || !matches!(price, ResolvedPrice::Image) {
-        return Ok((None, samples));
-    }
-    let hour: i64 = row.get("hour_ms")?;
-    let [lo, hi] = bounds(false, hour, hour + HOUR - 1);
-    let id = |name: &str| row.get::<_, i64>(name);
-    c.prepare_cached(
-        "SELECT count(*),sum(in_tok),sum(cached_tok),sum(out_tok),sum(img_in),sum(img_cached)
-         FROM requests WHERE id BETWEEN ? AND ? AND account IS nullif(?,0)
-           AND model IS nullif(?,0) AND key IS nullif(?,0) AND instance IS nullif(?,0)
-           AND tier IS nullif(?,0) AND (outcome=5)=?
-           AND coalesce(resp_model,model,0)=coalesce(nullif(?,0),model,0)
-           AND img_state=1 AND img_out=coalesce(out_tok,0)
-           AND (in_tok IS NOT NULL OR out_tok IS NOT NULL)",
-    )?
-    .query_row(
-        [
-            lo,
-            hi,
-            id("account")?,
-            id("model")?,
-            id("key")?,
-            id("instance")?,
-            id("tier")?,
-            id("prewarm")?,
-            id("price_model")?,
-        ],
-        |r| {
-            let priced: i64 = r.get(0)?;
-            if priced == 0 {
-                return Ok((None, samples));
+
+    fn visit(
+        pending: &mut [Self],
+        c: &Connection,
+        mut apply: impl FnMut(&Self, Bill),
+    ) -> rusqlite::Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // Merge consecutive hours of the same exact rollup key. Retain each
+        // hour's credit flag and bucket even when one SQL range covers both.
+        pending.sort_unstable_by_key(|p| (p.dims, p.hour));
+        let mut st = c.prepare_cached(
+            "SELECT id,coalesce(in_tok,0),coalesce(cached_tok,0),coalesce(cw_tok,0),
+                    coalesce(out_tok,0),img_in,img_cached,img_out,img_state
+             FROM requests WHERE id BETWEEN ? AND ? AND account IS nullif(?,0)
+               AND model IS nullif(?,0) AND key IS nullif(?,0) AND instance IS nullif(?,0)
+               AND tier IS nullif(?,0) AND (outcome=5)=?
+               AND coalesce(resp_model,model,0)=coalesce(nullif(?,0),model,0)
+               AND img_state=? AND (in_tok IS NOT NULL OR out_tok IS NOT NULL)",
+        )?;
+        for run in pending.chunk_by(|a, b| a.dims == b.dims && a.hour + HOUR == b.hour) {
+            let start = run[0].hour;
+            let ids = bounds(false, start, run[run.len() - 1].hour + HOUR - 1);
+            let mut rows = st.query(params_from_iter(ids.iter().chain(&run[0].dims)))?;
+            while let Some(r) = rows.next()? {
+                let hour = rollup::hour(r.get(0)?);
+                let usage = Usage {
+                    input: r.get(1)?,
+                    cached: r.get(2)?,
+                    cache_write: r.get(3)?,
+                    output: r.get(4)?,
+                };
+                let bill = Bill::new(usage, ImageUsage::read(r, 5)?);
+                apply(&run[((hour - start) / HOUR) as usize], bill);
             }
-            let sum = |i| r.get::<_, Option<i64>>(i).map(Option::unwrap_or_default);
-            let u = Usage {
-                input: sum(1)?,
-                cached: sum(2)?,
-                output: sum(3)?,
-                cache_write: 0,
-            };
-            let image = ImageUsage {
-                state: ImageModalityState::Known,
-                tokens: ImageTokens {
-                    img_in: r.get(4)?,
-                    img_cached: r.get(5)?,
-                    img_out: Some(u.output),
-                },
-            };
-            Ok((Bill::new(u, image).usd(price), samples - priced))
-        },
-    )
+        }
+        Ok(())
+    }
 }
 
 // Retain bounded, mergeable interiors. A live dashboard can move both ends
@@ -569,15 +626,20 @@ pub(crate) fn query(
     let cap = q.error.as_deref() == Some("key_account_cap");
     let offset = i64::from(q.bucket_day.unwrap_or(0)) * 60_000;
     let width = if q.bucket_hour { HOUR } else { 24 * HOUR };
-    let aggregate = use_rollup
-        && q.error.is_none()
-        && offset % HOUR == 0
-        && dims.iter().all(|d| {
-            matches!(
-                d,
-                Dim::Account | Dim::Model | Dim::Key | Dim::Instance | Dim::Tier
-            )
-        });
+    // Positions within Deferred::dims, excluding the timestamp.
+    let rollup_dims: Vec<_> = dims
+        .iter()
+        .filter_map(|d| match d {
+            Dim::Account => Some(0),
+            Dim::Model => Some(1),
+            Dim::Key => Some(2),
+            Dim::Instance => Some(3),
+            Dim::Tier => Some(4),
+            _ => None,
+        })
+        .collect();
+    let aggregate =
+        use_rollup && q.error.is_none() && offset % HOUR == 0 && rollup_dims.len() == dims.len();
     let mut names = LabelNames::new(c);
     let mut pricing = QueryPrices::new(prices);
     let mut data = Interior::default();
@@ -642,15 +704,21 @@ pub(crate) fn query(
                 " AND prewarm=0",
             )
         } else {
-            (rollup::RAW.to_owned(), "requests", "id", " AND outcome!=5")
+            (
+                format!("{}{dim_sql}", rollup::RAW),
+                "requests",
+                "id",
+                " AND outcome!=5",
+            )
         };
         let exclusion = if q.exclude_prewarm { prewarm } else { "" };
         let mut st = c.prepare_cached(&format!(
-            "SELECT {cols}{dim_sql} FROM {table} WHERE {ts} BETWEEN ? AND ?{filter}{exclusion}"
+            "SELECT {cols} FROM {table} WHERE {ts} BETWEEN ? AND ?{filter}{exclusion}"
         ))?;
-        let dim0 = st.column_count() - dims.len();
+        let end = st.column_count();
         let params = bounds(agg, lo, hi).map(Value::from);
         let mut rows = st.query(params_from_iter(params.iter().chain(&args)))?;
+        let mut pending = Vec::new();
         while let Some(r) = rows.next()? {
             let (at, model, tier, price_model, state, n, latency) = if agg {
                 let n = Counts::read(r, 9)?;
@@ -677,11 +745,16 @@ pub(crate) fn query(
             };
             let mut key = [0; 11];
             for (i, k) in key[..dims.len()].iter_mut().enumerate() {
-                *k = r.get::<_, Option<i64>>(dim0 + i)?.unwrap_or(0)
+                let pos = if agg {
+                    1 + rollup_dims[i]
+                } else {
+                    end - dims.len() + i
+                };
+                *k = r.get::<_, Option<i64>>(pos)?.unwrap_or(0)
             }
-            let mut cost = None;
-            let mut credits = None;
-            let mut unpriced = 0;
+            let mut charge = crate::Charge::default();
+            let mut deferred = false;
+            let raw = agg && n.raw_pricing > 0;
             if n.usage_samples > 0 {
                 let served = if price_model == 0 { model } else { price_model };
                 let image = ImageUsage {
@@ -692,21 +765,8 @@ pub(crate) fn query(
                         img_out: Some(n.img_out),
                     },
                 };
-                let usd_model = image.usd_model(model, served);
-                names.load([Some(model), Some(tier), Some(served)])?;
-                let lbl = |i| names.get(&i).map(String::as_str);
-                let price = pricing.resolve(
-                    (Some(usd_model), Some(tier)),
-                    lbl(usd_model),
-                    lbl(tier),
-                    state,
-                );
-                let speed = pricing.tier(Some(tier), lbl(tier));
-                // Per-request long-context thresholds are not linear.
-                let max_input = if agg { r.get(dim0 - 4)? } else { n.in_tok };
-                if agg && (n.raw_pricing > 0 || price.needs_rows(max_input)) {
-                    return query(c, q, prices, rates, None, false);
-                }
+                let price = resolve(&mut pricing, &mut names, model, tier, served, image)?;
+                let max_input = if agg { r.get(end - 4)? } else { n.in_tok };
                 let bill = Bill {
                     usage: Usage {
                         input: if agg {
@@ -726,24 +786,33 @@ pub(crate) fn query(
                     image,
                     max_input,
                 };
-                let charge = bill.charge(rates, lbl(served), speed, at, price);
-                (cost, unpriced) = usd_samples(c, r, price, charge.usd, n.usage_samples)?;
-                credits = charge.included;
-                if unpriced > 0 {
+                deferred =
+                    agg && Deferred::collect(&mut pending, r, bill, price, n.usage_samples, raw)?;
+                if !raw {
+                    let speed = pricing.tier(Some(tier), names.get(&tier).map(String::as_str));
+                    charge = bill.charge(
+                        rates,
+                        names.get(&served).map(String::as_str),
+                        speed,
+                        at,
+                        price,
+                    );
+                }
+                if !deferred && charge.usd.is_none() {
                     unknown.insert((model, tier));
                 }
             }
             let apply = |acc: &mut Acc| -> rusqlite::Result<()> {
                 acc.n.merge(&n);
-                add(&mut acc.cost, cost);
-                add(&mut acc.credits, credits);
-                acc.unknown += unpriced as u64;
-                if credits.is_none() {
-                    acc.unknown_credits += n.usage_samples as u64
+                if !deferred {
+                    acc.add_usd(charge.usd, n.usage_samples);
+                }
+                if !raw {
+                    acc.add_credits(charge.included, n.usage_samples);
                 }
                 for (i, h) in acc.hist.iter_mut().enumerate() {
                     if agg {
-                        h.decode(r.get_ref(dim0 - 3 + i)?.as_blob()?)?
+                        h.decode(r.get_ref(end - 3 + i)?.as_blob()?)?
                     } else if let Some(ms) = latency[i] {
                         h.sample(ms)
                     }
@@ -781,6 +850,45 @@ pub(crate) fn query(
                 apply(&mut b.acc)?;
             }
         }
+        Deferred::visit(&mut pending, c, |p, bill| {
+            let [_, model, _, _, tier, _, price_model, _] = p.dims;
+            let (usd, credits) = if p.raw_credits {
+                let served = if price_model == 0 { model } else { price_model };
+                let speed = pricing.tier(Some(tier), names.get(&tier).map(String::as_str));
+                let charge = bill.charge(
+                    rates,
+                    names.get(&served).map(String::as_str),
+                    speed,
+                    p.hour,
+                    p.price,
+                );
+                (charge.usd, charge.included)
+            } else {
+                (bill.usd(p.price), None)
+            };
+            if usd.is_none() {
+                unknown.insert((model, tier));
+            }
+            let apply = |acc: &mut Acc| {
+                acc.add_usd(usd, 1);
+                if p.raw_credits {
+                    acc.add_credits(credits, 1);
+                }
+            };
+            if q.total_only {
+                apply(total);
+            } else {
+                let mut key = [0; 11];
+                for (id, &pos) in key.iter_mut().zip(&rollup_dims) {
+                    *id = p.dims[pos];
+                }
+                apply(groups.get_mut(&key).expect("deferred group"));
+            }
+            if q.bucket_day.is_some() {
+                let k = (p.hour + offset).div_euclid(width);
+                apply(&mut days.get_mut(&k).expect("deferred bucket").acc);
+            }
+        })?;
         if let Some((key, revision, edge_rows, cache)) = stamp {
             // At most 513 accumulators with three 4 KiB histograms each.
             if groups.len() + days.len() <= MAX_GROUPS && unknown.len() <= MAX_GROUPS {
@@ -882,9 +990,8 @@ pub fn account_usage(
     let mut names = LabelNames::new(c);
     let mut pricing = QueryPrices::new(prices);
     let mut accounts = HashMap::<i64, AccountUsage>::new();
-    let mut parts = ranges(from, to, true);
-    parts.reverse();
-    while let Some((agg, lo, hi)) = parts.pop() {
+    for (agg, lo, hi) in ranges(from, to, true) {
+        let mut pending = Vec::new();
         let (sql, exclude_clause) = if agg {
             (
                 "SELECT account,model,tier,req_count,err_count,in_tok,out_tok,
@@ -922,21 +1029,9 @@ pub fn account_usage(
                 let m = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
                 let t = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
                 let image = ImageUsage::read(r, 11)?;
-                let m = image.usd_model(m, r.get::<_, Option<i64>>(15)?.unwrap_or_default());
-                names.load([Some(m), Some(t)])?;
-                let price = pricing.resolve(
-                    (Some(m), Some(t)),
-                    names.get(&m).map(String::as_str),
-                    names.get(&t).map(String::as_str),
-                    image.state,
-                );
+                let served = r.get::<_, Option<i64>>(15)?.unwrap_or_default();
+                let price = resolve(&mut pricing, &mut names, m, t, served, image)?;
                 let max_input = if agg { r.get(16)? } else { r.get(7)? };
-                if agg && (price.needs_rows(max_input) || r.get::<_, i64>(17)? > 0) {
-                    // Re-read the interior once at request granularity before either edge.
-                    accounts.clear();
-                    parts.push((false, lo, hi));
-                    break;
-                }
                 let usage = Usage {
                     input: r.get(7)?,
                     cached: r.get(8)?,
@@ -949,10 +1044,16 @@ pub fn account_usage(
                     image,
                     max_input,
                 };
-                let (usd, _) = usd_samples(c, r, price, bill.usd(price), samples)?;
-                add(&mut a.cost_usd, usd);
+                let raw = agg && r.get::<_, i64>(17)? > 0;
+                if !agg || !Deferred::collect(&mut pending, r, bill, price, samples, raw)? {
+                    add(&mut a.cost_usd, bill.usd(price));
+                }
             }
         }
+        Deferred::visit(&mut pending, c, |p, bill| {
+            let a = accounts.get_mut(&p.dims[0]).expect("deferred account");
+            add(&mut a.cost_usd, bill.usd(p.price));
+        })?;
     }
     names.load(accounts.keys().copied().map(Some))?;
     Ok(accounts

@@ -1476,3 +1476,150 @@ async fn mixed_hour_pricing_keeps_per_request_charges_and_histograms() {
     );
     r.shutdown();
 }
+
+#[test]
+fn nonlinear_pricing_reads_only_affected_hours_and_dimensions() {
+    use crate::rollup::HOUR;
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let start = 1000 * HOUR;
+    r.set_prices(
+        PriceTable::parse(
+            "[[model]]\nmodel='alias'\nin=2\nout=4\nlong={threshold=1000000,in_x=2.0,out_x=3.0}",
+        )
+        .unwrap(),
+    );
+    let mut linear = Vec::new();
+    for (hour, key, input, cached, write, is_linear) in [
+        (0, "x", Some(2), 0, 0, false),
+        (0, "x", Some(1), 0, 0, false),
+        (0, "y", Some(1), 0, 0, true), // same hour, different key
+        (1, "x", Some(1), -1, 0, false),
+        (1, "x", Some(1), 1, -1, false),
+        (1, "x", None, 1, 0, false),   // no usage sample
+        (2, "x", Some(1), 0, 0, true), // same key, gap between affected hours
+        (3, "x", Some(2), 0, 0, false),
+        (3, "x", Some(1), 0, 0, false),
+    ] {
+        let id = r.ids.next_at(start + hour * HOUR);
+        let mut x = Record::new(id, Transport::Ws, "responses");
+        x.status = 200;
+        x.account = Some("a".into());
+        x.model = Some("alias".into());
+        x.resp_model = Some("gpt-6.2-sol".into());
+        x.key = Some(key.into());
+        x.input_tokens = input.map(|n| n * 1_000_000);
+        x.cached_tokens = Some(cached * 1_000_000);
+        x.cache_write_tokens = Some(write * 1_000_000);
+        x.duration_ms = 10;
+        assert!(r.record(x));
+        if is_linear {
+            linear.push(id);
+        }
+    }
+    r.flush_blocking().unwrap();
+    let c = rusqlite::Connection::open(r.path()).unwrap();
+    let q = SummaryQuery {
+        from_ms: start,
+        to_ms: start + 4 * HOUR - 1,
+        bucket_day: Some(480),
+        bucket_hour: true,
+        group_by: vec![Dim::Key, Dim::Model, Dim::Tier, Dim::Instance, Dim::Account],
+        ..Default::default()
+    };
+    let query = |q: &SummaryQuery, rollup| {
+        crate::summary::query(
+            &c,
+            q,
+            &r.prices(),
+            &mut crate::credits::CreditSnapshot::new(),
+            None,
+            rollup,
+        )
+        .unwrap()
+    };
+    let expected = query(&q, false);
+    // Make a raw read of either unaffected bill fail, keeping both rollups intact.
+    for id in linear {
+        c.execute("UPDATE requests SET in_tok='linear' WHERE id=?", [id])
+            .unwrap();
+    }
+    assert_eq!(query(&q, true), expected);
+    let accounts =
+        crate::summary::account_usage(&c, &r.prices(), q.from_ms, q.to_ms, false).unwrap();
+    assert_eq!(accounts["a"].cost_usd, expected.total.cost_usd);
+    assert_eq!(accounts["a"].input_tokens, expected.total.input_tokens);
+    assert_eq!(
+        query(
+            &SummaryQuery {
+                total_only: true,
+                ..q
+            },
+            true
+        )
+        .total,
+        expected.total
+    );
+    r.shutdown();
+}
+
+#[test]
+fn deferred_bills_preserve_unpriced_image_and_prewarm_samples() {
+    use crate::rollup::HOUR;
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let start = 1000 * HOUR;
+    r.set_prices(PriceTable::parse("[[model]]\nmodel='alias'\nin=1\nout=2").unwrap());
+    for (i, output) in [1, 2, -1].into_iter().enumerate() {
+        let image = output > 0;
+        let endpoint = if image { "images" } else { PREWARM_ENDPOINT };
+        let mut x = Record::new(r.ids.next_at(start + i as i64), Transport::Ws, endpoint);
+        x.account = Some("a".into());
+        x.status = 200;
+        x.model = Some(if image { "alias" } else { "unlisted" }.into());
+        x.input_tokens = Some(1_000_000);
+        x.output_tokens = Some(output * 1_000_000);
+        if image {
+            x.resp_model = Some("gpt-image-2".into());
+            x.image_usage = Some(ImageUsage {
+                state: ImageModalityState::Known,
+                tokens: ImageTokens {
+                    img_in: Some(1_000_000),
+                    img_cached: Some(0),
+                    img_out: Some(1_000_000),
+                },
+            });
+        }
+        assert!(r.record(x));
+    }
+    r.flush_blocking().unwrap();
+    let c = crate::schema::open_ro(r.path()).unwrap();
+    for exclude_prewarm in [false, true] {
+        let q = SummaryQuery {
+            from_ms: start,
+            to_ms: start + HOUR - 1,
+            bucket_day: Some(0),
+            exclude_prewarm,
+            ..Default::default()
+        };
+        let s = crate::summary::summary(&c, &q, &r.prices()).unwrap();
+        let raw = crate::summary::query(
+            &c,
+            &q,
+            &r.prices(),
+            &mut crate::credits::CreditSnapshot::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(s, raw);
+        assert_eq!(s.total.cost_usd, Some(38.));
+        assert_eq!(s.total.unknown_price, if exclude_prewarm { 1 } else { 2 });
+        assert_eq!(s.total.credits, Some(2150.));
+        let accounts =
+            crate::summary::account_usage(&c, &r.prices(), q.from_ms, q.to_ms, exclude_prewarm)
+                .unwrap();
+        assert_eq!(accounts["a"].cost_usd, s.total.cost_usd);
+    }
+    r.shutdown();
+}
