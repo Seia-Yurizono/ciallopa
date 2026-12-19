@@ -787,6 +787,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkpoint_uses_send_time_even_for_previous_hour_ingress_after_purge() {
+        use crate::rollup::HOUR;
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tests::cfg(dir.path());
+        let r = Recorder::open(&config).unwrap();
+        let cursor = (crate::now_ms() / HOUR - 1) * HOUR + 10;
+        let start = cursor - 4 * HOUR;
+        let ingress = cursor - 2 * HOUR;
+        assert!(r.record(completion(r.ids.next_at(start), "old", start)));
+        let mut ws = completion(r.ids.next_at(ingress), "redial", cursor + 1);
+        ws.transport = Transport::Ws;
+        ws.switches = 1;
+        ws.first_account = Some("other".into());
+        ws.quota = Some(week(20., start));
+        let mut prep = completion(r.ids.next_at(ingress), "prep", cursor);
+        prep.attempt_at_ms = None;
+        prep.obs = Some(Box::new(Observation {
+            prep_ms: Some((2 * HOUR) as u32),
+            ..Default::default()
+        }));
+        let mut headers = completion(r.ids.next_at(ingress), "headers", cursor);
+        headers.attempt_at_ms = None;
+        headers.obs = Some(Box::new(Observation {
+            prep_ms: Some(1),
+            headers_at_ms: Some((2 * HOUR + 5) as u32),
+            send_to_headers_ms: Some(5),
+            ..Default::default()
+        }));
+        let saved = completion(r.ids.next_at(cursor), "saved", cursor);
+        let tail = completion(r.ids.next_at(cursor), "tail", cursor);
+        let saved_id = saved.id;
+        let ids = [prep.id, headers.id, tail.id, ws.id];
+        assert!(r.record(saved));
+        r.flush_blocking().unwrap();
+        let mut checkpoint = serde_json::json!({ ACCOUNT: {
+            "window_minutes":10080, "resets_at_ms":start+604_800_000,
+            "baseline_started_ms":start, "baseline_used_pct":0., "fresh_reset":false,
+            "checkpoint_at_ms":cursor,"checkpoint_usage_count":1,
+            "checkpoint_usage_ids":[saved_id], "key_credits_complete":false
+        }});
+        r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+        for row in [tail, headers, prep, ws] {
+            assert!(r.record(row));
+        }
+        r.shutdown();
+
+        // Upgrade backfills the prefix once. An incremental checkpoint then
+        // preserves that balance even after retention removes the old request.
+        for phase in ["upgrade", "incremental", "purged"] {
+            if phase == "purged" {
+                assert_eq!(crate::purge_db(&config.path, ingress, 1).unwrap(), 1);
+            }
+            let r = Recorder::open(&config).unwrap();
+            let data = load(&r).await;
+            assert!(data.baseline.key_credits_complete);
+            assert_eq!(
+                data.baseline.key_credits,
+                [("old".into(), 50.), ("saved".into(), 50.)].into()
+            );
+            let events = &data.events;
+            assert_eq!(events.len(), 5, "{phase}: {events:?}");
+            assert_quota(&events[3], 20., cursor + 1);
+            for ((index, key, at), id) in [
+                (0, "prep", cursor),
+                (1, "headers", cursor),
+                (2, "tail", cursor),
+                (4, "redial", cursor + 1),
+            ]
+            .into_iter()
+            .zip(ids)
+            {
+                assert_usage(&events[index], key, 50., at);
+                assert!(
+                    matches!(events[index], CycleShareEvent::Usage { request_id:Some(got),.. } if got == id)
+                );
+            }
+            if phase == "upgrade" {
+                checkpoint[ACCOUNT]["key_credits_complete"] = true.into();
+                checkpoint[ACCOUNT]["key_credits"] = serde_json::json!({"old":50.,"saved":50.});
+                r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+            }
+            r.shutdown();
+        }
+    }
+
+    #[tokio::test]
     async fn reverse_completion_at_checkpoint_replays_only_the_earlier_request_id() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::tests::cfg(dir.path());

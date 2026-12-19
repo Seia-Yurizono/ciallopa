@@ -1193,3 +1193,246 @@ async fn image_rollup_matches_raw_without_reading_requests() {
     assert_eq!(r.summary(q.clone()).await.unwrap(), raw(&q));
     r.shutdown();
 }
+
+#[test]
+fn compare_alternates_periods_after_writes_repricing_and_purge() {
+    use crate::{
+        credits::{CreditSnapshot, CreditTable},
+        rollup::HOUR,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let now = 1000 * HOUR + 100;
+    let current = SummaryQuery {
+        from_ms: now - 24 * HOUR + 1,
+        to_ms: now,
+        bucket_day: Some(0),
+        ..Default::default()
+    };
+    let previous = SummaryQuery {
+        from_ms: current.from_ms - 24 * HOUR,
+        to_ms: current.from_ms - 1,
+        total_only: true,
+        ..Default::default()
+    };
+    let insert = |ms: i64, millions: i64| {
+        // Preserve original ingress time even for a late backfill.
+        let mut x = Record::new(ms << SEQ_BITS, Transport::Ws, "responses");
+        x.account = Some("a".into());
+        x.model = Some("compare-test".into());
+        x.status = 200;
+        x.input_tokens = Some(millions * 1_000_000);
+        assert!(r.record(x));
+        r.flush_blocking().unwrap();
+    };
+    let prices = |rate| {
+        PriceTable::parse(&format!(
+            "[[model]]\nmodel='compare-test'\nin={rate}\nout=1"
+        ))
+        .unwrap()
+    };
+    let rates = |rate| {
+        Arc::new(
+            CreditTable::parse(&format!(
+                "[models.compare-test]\ninput={rate}\ncached=1\noutput=2\nspeed='standard_fast'"
+            ))
+            .unwrap(),
+        )
+    };
+    let check = |table: &Arc<CreditTable>, totals: [(f64, f64); 2]| {
+        let c = crate::schema::open_ro(r.path()).unwrap();
+        let query = |q, cached: bool| {
+            // Pin a local override, without racing the process-wide credit table.
+            let mut snapshot = CreditSnapshot::new();
+            snapshot.table = table.clone();
+            crate::summary::query(
+                &c,
+                q,
+                &r.prices(),
+                &mut snapshot,
+                cached.then_some(&r.summaries),
+                cached,
+            )
+            .unwrap()
+        };
+        for i in [0, 1, 0, 1, 1, 0, 0] {
+            let q = [&current, &previous][i];
+            let got = query(q, true);
+            assert_eq!(got, query(q, false));
+            assert_eq!(got.groups.is_empty(), q.total_only);
+            assert_eq!(
+                (got.total.cost_usd, got.total.credits),
+                (Some(totals[i].0), Some(totals[i].1))
+            );
+        }
+    };
+    insert(now - 40 * HOUR, 2);
+    insert(now - 4 * HOUR, 1);
+    r.set_prices(prices(2));
+    let first = rates(5);
+    check(&first, [(2., 5.), (4., 10.)]);
+    insert(now, 3);
+    check(&first, [(8., 20.), (4., 10.)]);
+    insert(now - 30 * HOUR, 4);
+    check(&first, [(8., 20.), (12., 30.)]);
+    r.set_prices(prices(3));
+    check(&first, [(12., 20.), (18., 30.)]);
+    let second = rates(7);
+    check(&second, [(12., 28.), (18., 42.)]);
+    assert_eq!(purge_db(r.path(), now - 35 * HOUR, 1).unwrap(), 1);
+    check(&second, [(12., 28.), (12., 28.)]);
+    r.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_hour_pricing_keeps_per_request_charges_and_histograms() {
+    use crate::rollup::HOUR;
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    let start = 1000 * HOUR;
+    let sol = "gpt-6.2-sol";
+    r.set_prices(PriceTable::parse(
+        "[[model]]\nmodel='gpt-6.2-sol'\nin=2\nout=4\nlong={threshold=1000000,in_x=2.0,out_x=3.0}"
+    ).unwrap());
+    // Millions of tokens. Each pair shares a rollup key. USD / credits per row:
+    for (i, (hour, model, input, output)) in [
+        (0, sol, 1, 0),           // 2 / 50 (sum of inputs exceeds threshold, neither row does)
+        (0, sol, 1, 1),           // 6 / 300
+        (1, sol, 1, 0),           // 2 / 50
+        (1, sol, 2, 1),           // 20 / 350 (only this row is long)
+        (2, sol, 1, -1),          // 2 / 50 (raw_pricing: clamp for billing, retain signed totals)
+        (2, sol, 1, 1),           // 6 / 300
+        (3, "gpt-image-2", 2, 1), // 5+8+30 / 125+200+750
+        (4, "unlisted", 1, 1),    // unknown for both
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut x = Record::new(
+            r.ids.next_at(start + hour * HOUR),
+            Transport::Ws,
+            "responses",
+        );
+        x.status = 200;
+        x.account = Some(if model == sol { "a" } else { "b" }.into());
+        x.model = Some(model.into());
+        x.input_tokens = Some(input * 1_000_000);
+        x.output_tokens = Some(output * 1_000_000);
+        x.ttft_ms = Some(1 + i as u32);
+        x.duration_ms = 10 * (1 + i as u32);
+        if model == "gpt-image-2" {
+            x.image_usage = Some(ImageUsage {
+                state: ImageModalityState::Known,
+                tokens: ImageTokens {
+                    img_in: Some(1_000_000),
+                    img_cached: Some(0),
+                    img_out: Some(1_000_000),
+                },
+            });
+        }
+        assert!(r.record(x));
+    }
+    r.flush_blocking().unwrap();
+    let q = SummaryQuery {
+        from_ms: start,
+        to_ms: start + 5 * HOUR - 1,
+        bucket_day: Some(0),
+        bucket_hour: true,
+        group_by: vec![Dim::Account],
+        ..Default::default()
+    };
+    let got = r.summary(q.clone()).await.unwrap();
+    let t = &got.total;
+    assert_eq!(
+        (t.count, t.usage_samples, t.input_tokens, t.output_tokens),
+        (8, 8, 10_000_000, 4_000_000)
+    );
+    // Isolate raw_pricing so the earlier long request cannot force a full
+    // rescan and hide a missing per-row clamp in the third hour.
+    let tail = SummaryQuery {
+        from_ms: start + 2 * HOUR,
+        total_only: true,
+        ..q.clone()
+    };
+    let tail_total = r.summary(tail.clone()).await.unwrap().total;
+    assert_eq!(
+        (tail_total.cost_usd, tail_total.credits),
+        (Some(51.), Some(1425.))
+    );
+    let tail_accounts = r
+        .account_usage_24h(tail.from_ms, tail.to_ms, false)
+        .await
+        .unwrap();
+    assert_eq!(tail_accounts["a"].cost_usd, Some(8.));
+    assert_eq!(
+        (t.cost_usd, t.unknown_price, t.credits, t.unknown_credits),
+        (Some(81.), 1, Some(2175.), 1)
+    );
+    assert_eq!(
+        (
+            t.duration_samples,
+            t.duration_p50_ms,
+            t.duration_p90_ms,
+            t.duration_p99_ms
+        ),
+        (8, Some(40), Some(80), Some(80))
+    );
+    assert_eq!(
+        (
+            t.stream_ttft_samples,
+            t.stream_ttft_p50_ms,
+            t.stream_ttft_p90_ms,
+            t.stream_ttft_p99_ms
+        ),
+        (8, Some(4), Some(8), Some(8))
+    );
+    assert_eq!(
+        got.buckets
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|b| (b.count, b.cost_usd, b.unknown_price))
+            .collect::<Vec<_>>(),
+        [
+            (2, Some(8.), 0),
+            (2, Some(22.), 0),
+            (2, Some(8.), 0),
+            (1, Some(43.), 0),
+            (1, None, 1)
+        ]
+    );
+    let accounts = r
+        .account_usage_24h(q.from_ms, q.to_ms, false)
+        .await
+        .unwrap();
+    assert_eq!(accounts.len(), 2);
+    for (id, n, input, out, usd) in [
+        ("a", 6, 7_000_000, 2_000_000, 38.),
+        ("b", 2, 3_000_000, 2_000_000, 43.),
+    ] {
+        assert_eq!(
+            accounts[id],
+            AccountUsage {
+                requests: n,
+                input_tokens: input,
+                output_tokens: out,
+                cost_usd: Some(usd),
+                errors: 0
+            }
+        );
+    }
+    let c = crate::schema::open_ro(r.path()).unwrap();
+    assert_eq!(
+        got,
+        crate::summary::query(
+            &c,
+            &q,
+            &r.prices(),
+            &mut crate::credits::CreditSnapshot::new(),
+            None,
+            false
+        )
+        .unwrap()
+    );
+    r.shutdown();
+}

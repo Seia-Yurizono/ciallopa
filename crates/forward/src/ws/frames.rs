@@ -140,6 +140,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn create_replay_depends_on_nonblank_string_history_only() {
+        for (previous, replay) in [
+            ("null", true),
+            (r#"" \t""#, true),
+            ("false", true),
+            (r#"{"id":"nested"}"#, true),
+            (r#"" r-\u0031 ""#, false),
+        ] {
+            let text = format!(
+                r#"{{"input":[{{"type":"response.append"}}],"previous_response_id":{previous},"type":"response.cre\u0061te"}}"#
+            );
+            let head = Head::parse(&text).unwrap();
+            assert!(head.starts_turn());
+            assert_eq!(head.replayable(), replay, "{text}");
+        }
+        // A duplicate recognized request field invalidates the whole head.
+        assert!(Head::parse(r#"{"type":"response.create","model":"a","model":"b"}"#).is_none());
+    }
+
+    #[test]
     fn append_starts_a_turn_but_cannot_be_replayed() {
         let append = Head::parse(r#"{"type":"response.append"}"#).unwrap();
         assert!(append.starts_turn());

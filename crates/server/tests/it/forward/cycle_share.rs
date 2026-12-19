@@ -1003,6 +1003,10 @@ mod edges {
         let created = json!({"type":"response.created","response":{"model":"gpt-6.2-astra","service_tier":"priority"}});
         let usage = json!({"input_tokens":100,"output_tokens":25});
         Some(match mode {
+            "model_not_found" | "usage_limit_reached" | "server_is_overloaded" => vec![
+                json!({"type":"response.output_text.delta","delta":"first"}),
+                json!({"type":"response.failed","response":{"error":{"code":mode}}}),
+            ],
             "interrupted" | "max_output_tokens" | "content_filter" => vec![
                 created,
                 json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":mode},"usage":usage}}),
@@ -1116,7 +1120,40 @@ mod edges {
         super::sse(&data)
     }
 
-    async fn ws(h: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    // Preserve duplicates and escaping on the wire, including a fake terminal
+    // event inside the delta. Serializing a Value here would erase both cases.
+    fn wire_events(kind: &str) -> [String; 3] {
+        let usage = r#""output_tokens_details":{"reasoning_tokens":11},"output_tokens":100000,"input_tokens_details":{"cache_write_tokens":100000,"cached_tokens":200000},"input_tokens":1000000"#;
+        let metadata = match kind {
+            "done" => {
+                format!(r#""service_tier":"default","tool_usage":{{"image_gen":{{{usage}}}}}"#)
+            }
+            "completed" => format!(
+                r#""model":"wrong","model":"gpt-6.2-s\u006fl","service_tier":"auto","reasoning":{{"effort":"high"}},"usage":{{"input_tokens":1,{usage}}}"#
+            ),
+            "incomplete" => {
+                format!(r#""incomplete_details":{{"reason":"content_filter"}},"usage":{{{usage}}}"#)
+            }
+            _ => unreachable!(),
+        };
+        let duplicate = if kind == "completed" {
+            r#""type":"response.queued","#
+        } else {
+            ""
+        };
+        let body = r#"abc\"\\\n"#.repeat(32_768);
+        [
+            r#"{"response":{"model":"gpt-6.2-astra","service_tier":"priority","reasoning":{"effort":"medium"}},"type":"response.cre\u0061ted"}"#.into(),
+            r#"{"delta":"{\"type\":\"response.completed\"}","extra":{"type":"response.failed","error":{"code":"usage_limit_reached"}},"type":"response.output_text.delta"}"#.into(),
+            format!(r#"{{{duplicate}"response":{{"output":[{{"text":"{body}"}}],{metadata}}},"unknown":[true,null],"type":"response.{kind}"}}"#),
+        ]
+    }
+
+    async fn ws(
+        h: HeaderMap,
+        upgrade: WebSocketUpgrade,
+        axum::Extension(hits): axum::Extension<Arc<AtomicUsize>>,
+    ) -> Response {
         let id = h["chatgpt-account-id"]
             .to_str()
             .unwrap()
@@ -1124,15 +1161,22 @@ mod edges {
             .to_string();
         let full = id == "full";
         let mut response = upgrade.on_upgrade(move |mut socket| async move {
-        while let Some(Ok(Message::Text(text))) = socket.recv().await {
-            let request: Value = serde_json::from_str(&text).expect("turn");
-            let mode = request["model"].as_str().unwrap_or_default();
-            let done = json!({"type":"response.completed","response":{"id":id,"usage":{"output_tokens":50}}});
-            for v in scenario(mode).unwrap_or_else(|| vec![limits(60),done]) {
-                if socket.send(Message::Text(v.to_string().into())).await.is_err() { return; }
+            while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let request: Value = serde_json::from_str(&text).expect("turn");
+                if let Some(kind) = request["wire"].as_str() {
+                    for frame in wire_events(kind) {
+                        socket.send(Message::Text(frame.into())).await.unwrap();
+                    }
+                    continue;
+                }
+                let mode = request["model"].as_str().unwrap_or_default();
+                let done = json!({"type":"response.completed","response":{"id":id,"usage":{"output_tokens":50}}});
+                for v in scenario(mode).unwrap_or_else(|| vec![limits(60),done]) {
+                    if socket.send(Message::Text(v.to_string().into())).await.is_err() { return; }
+                }
             }
-        }
-    });
+        });
         if full {
             let headers = response.headers_mut();
             headers.insert(
@@ -1309,6 +1353,20 @@ mod edges {
                     let db =
                         ciallopa_usage::Recorder::open_as(&e.state.config.load().usage, "test")
                             .unwrap();
+                    if mode != "native-conflict" {
+                        let rows = db
+                            .recent(ciallopa_usage::RecentQuery {
+                                limit: 1,
+                                ..Default::default()
+                            })
+                            .await
+                            .unwrap();
+                        let split = rows[0].image_usage.unwrap();
+                        assert_eq!(
+                            (split.input, split.cached, split.output),
+                            (Some(400), Some(100), Some(100))
+                        );
+                    }
                     let (_, hydration) = db
                         .load_cycle_shares(["a".to_owned()])
                         .await
@@ -1596,6 +1654,135 @@ mod edges {
     }
 
     #[tokio::test]
+    async fn ws_large_terminals_preserve_bytes_metadata_and_live_share() {
+        for record in [true, false] {
+            // Sol priority: (0.8*50 + 0.2*2.5 + 0.1*250)*2.
+            // Astra standard: 0.8*200 + 0.2*10 + 0.1*1000.
+            for (kind, model, tier, effort, weight) in [
+                ("completed", "gpt-6.2-sol", "priority", "high", Some(131.)),
+                ("done", "gpt-6.2-astra", "default", "medium", Some(262.)),
+                ("incomplete", "gpt-6.2-astra", "priority", "medium", None),
+            ] {
+                let env = Env::configured(&["a"], record).await;
+                let (mut ws, _) = connect_async(env.ws_url()).await.unwrap();
+                let request = json!({"type":"response.create","wire":kind,"model":"requested",
+                    "generate":"false","service_tier":"fast","reasoning":{"effort":"low"},
+                    "client_metadata":{"thread_id":"old","x-codex-turn-metadata":r#"{"thread_id":"thread","turn_id":"turn"}"#}});
+                ws.send(Frame::text(request.to_string())).await.unwrap();
+                for expected in wire_events(kind) {
+                    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        matches!(frame, Frame::Text(ref text) if text.as_str() == expected),
+                        "{kind} changed on the wire"
+                    );
+                }
+                let ledger = &env.state.router.cycle_share_baselines()["a"];
+                assert_eq!(
+                    ledger.interval_weights.get("rin").copied(),
+                    weight,
+                    "{record} {kind}"
+                );
+                if let Some(db) = &env.state.usage {
+                    let events = env.replay("a").await;
+                    match weight {
+                        Some(expected) => assert!(
+                            matches!(events.as_slice(), [CycleShareEvent::Usage { weight, .. }] if *weight == expected)
+                        ),
+                        None => assert!(events.is_empty()),
+                    }
+                    let rows = db
+                        .recent(ciallopa_usage::RecentQuery {
+                            limit: 2,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    let [row] = rows.as_slice() else {
+                        panic!("{rows:?}")
+                    };
+                    assert_eq!(row.model.as_deref(), Some("requested"));
+                    assert_eq!(row.reasoning_effort.as_deref(), Some("low"));
+                    assert_eq!(row.requested_service_tier.as_deref(), Some("priority"));
+                    assert_eq!(row.thread_id.as_deref(), Some("thread"));
+                    assert_eq!(row.turn_id.as_deref(), Some("turn"));
+                    assert_eq!(row.response_model.as_deref(), Some(model));
+                    assert_eq!(row.response_effort.as_deref(), Some(effort));
+                    assert_eq!(row.service_tier.as_deref(), Some(tier));
+                    assert_eq!(
+                        row.incomplete.as_deref(),
+                        (kind == "incomplete").then_some("content_filter")
+                    );
+                    assert!(row.ttft_ms.is_some());
+                    assert_eq!(
+                        (
+                            row.input_tokens,
+                            row.output_tokens,
+                            row.cached_tokens,
+                            row.reasoning_tokens,
+                            row.cache_write_tokens
+                        ),
+                        (
+                            Some(1_000_000),
+                            Some(100_000),
+                            Some(200_000),
+                            Some(11),
+                            Some(100_000)
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_output_never_replays_on_another_available_account() {
+        for code in [
+            "usage_limit_reached",
+            "server_is_overloaded",
+            "model_not_found",
+        ] {
+            let env = Env::new(&["a", "b"]).await;
+            let (mut ws, _) = connect_async(env.ws_url()).await.unwrap();
+            let delta = send_turn(&mut ws, json!({"type":"response.create","model":code})).await;
+            assert_eq!(delta["delta"], "first");
+            let next = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if code == "usage_limit_reached" {
+                assert!(
+                    matches!(next, Frame::Close(Some(ref f)) if u16::from(f.code) == 1012),
+                    "{next:?}"
+                );
+            } else {
+                assert_eq!(
+                    next.to_text().unwrap(),
+                    scenario(code).unwrap()[1].to_string()
+                );
+            }
+            assert_eq!(env.hits.load(Ordering::Relaxed), 1, "WS {code}");
+        }
+        // SSE already covers late quota and overload in committed_errors_are_forwarded_and_recorded.
+        let env = Env::new(&["a", "b"]).await;
+        let body = env
+            .post("/v1/responses", "m", "model_not_found")
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            body.contains("first") && body.contains("model_not_found"),
+            "{body}"
+        );
+        assert_eq!(env.hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn ws_prewarm_never_consumes_share() {
         for record in [false, true] {
             let env = Env::configured(&["a"], record).await;
@@ -1614,6 +1801,18 @@ mod edges {
                     env.replay("a").await.as_slice(),
                     [CycleShareEvent::Quota { .. }]
                 ));
+                let rows = env
+                    .state
+                    .usage
+                    .as_ref()
+                    .unwrap()
+                    .recent(ciallopa_usage::RecentQuery {
+                        limit: 1,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(rows[0].outcome, ciallopa_usage::Outcome::Prewarm);
             }
             assert_eq!(turn(&mut ws, false).await["type"], "response.completed");
             assert_cap(&turn(&mut ws, false).await);
