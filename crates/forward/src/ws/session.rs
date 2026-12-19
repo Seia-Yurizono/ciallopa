@@ -770,16 +770,10 @@ impl Session {
                 };
                 let known_turn = head.as_ref().is_some_and(Head::starts_turn);
                 let provisional_previous_model = (!known_turn).then(|| self.route.model.clone());
-                let value = head.as_ref().map(Head::to_value);
-                let is_prewarm = value
-                    .as_ref()
-                    .and_then(|v| v.get("generate"))
-                    .and_then(|g| g.as_bool())
-                    == Some(false);
+                let is_prewarm = head.as_ref().is_some_and(Head::is_prewarm);
                 if let Some(model) = head
                     .as_ref()
-                    .and_then(|h| h.model.as_ref())
-                    .and_then(|m| m.as_str())
+                    .and_then(Head::model)
                     .filter(|m| !m.is_empty())
                 {
                     self.route.model = model.to_owned();
@@ -796,7 +790,9 @@ impl Session {
                     })
                     .map(|mut tr| {
                         tr.headers(&self.ctx.headers);
-                        tr.meta(value.as_ref());
+                        if let Some(head) = &head {
+                            head.record(&mut tr);
+                        }
                         if !known_turn {
                             tr.require_terminal();
                         }
@@ -821,7 +817,9 @@ impl Session {
                     provisional_previous_model,
                     is_prewarm,
                     created: None,
-                    tier: crate::usage::request_tier(value.as_ref()),
+                    tier: ciallopa_usage::Tier::from_service_tier(
+                        head.as_ref().and_then(Head::tier),
+                    ),
                     _slot: slot,
                     tracker,
                     budget: PreparationBudget::new(self.ctx.preparation_limit),
@@ -972,7 +970,7 @@ impl Session {
                 tracker.upstream_activity();
             }
         }
-        let mut classified = match &message {
+        let classified = match &message {
             Message::Text(text) => Some(classify(None, text.as_str()).ws_view(text.as_str())),
             _ => None,
         };
@@ -1207,23 +1205,16 @@ impl Session {
             Class::Preamble | Class::Created | Class::RateLimits(_) | Class::SoftError
         ) && !done;
         let encrypted = matches!(class, Class::Terminal(Terminal::Encrypted(_)));
-        if let (Some(turn), Some(classified), Message::Text(text)) =
-            (self.state.turn_mut(), classified.as_mut(), &message)
-        {
-            if !done && classified.class == Class::Created {
-                if let Some(value) = classified.value(text.as_str()) {
-                    Created::observe(&mut turn.created, value, turn.tracker.as_mut());
-                }
+        if let (Some(turn), Some(event)) = (self.state.turn_mut(), classified.as_ref()) {
+            if event.class == Class::Created {
+                event.observe(&mut turn.created, turn.tracker.as_mut(), None);
             }
         }
         let rewritten = if encrypted {
-            if let (Some(classified), Message::Text(text)) = (classified.as_mut(), &message) {
-                classified
-                    .value(text.as_str())
-                    .map(crate::encrypted::ws_frame)
-            } else {
-                None
-            }
+            classified
+                .as_ref()
+                .and_then(|c| c.value())
+                .map(crate::encrypted::ws_frame)
         } else {
             None
         };
@@ -1246,23 +1237,18 @@ impl Session {
             return Flow::Close(reason);
         }
         if done {
-            if let (Some(turn), Some(classified), Message::Text(text)) =
-                (self.state.turn_mut(), classified.as_mut(), &message)
-            {
-                if let Some(value) = classified.value(text.as_str()) {
-                    if !turn.is_prewarm {
-                        crate::usage::Attribution {
-                            router: self.st.router.as_ref(),
-                            account: &self.up.account,
-                            route: &self.route,
-                            tier: turn.tier,
-                        }
-                        .terminal(value, turn.created.as_ref());
-                    }
-                    if let Some(tracker) = turn.tracker.as_mut() {
-                        tracker.terminal_event(value);
-                    }
-                }
+            if let (Some(turn), Some(event)) = (self.state.turn_mut(), classified.as_ref()) {
+                let attribution = crate::usage::Attribution {
+                    router: self.st.router.as_ref(),
+                    account: &self.up.account,
+                    route: &self.route,
+                    tier: turn.tier,
+                };
+                event.observe(
+                    &mut turn.created,
+                    turn.tracker.as_mut(),
+                    (!turn.is_prewarm).then_some(&attribution),
+                );
             }
         }
         let mut finished = if done {

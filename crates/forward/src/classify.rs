@@ -1,3 +1,4 @@
+use crate::usage::event::{Event, Response};
 use ciallopa_core::catalog::{lookup, ErrorCode, IMAGE_CLIENT_CODES};
 use ciallopa_core::retry_after::{parse as parse_retry_after, Format};
 use ciallopa_core::{AccountId, Outcome};
@@ -35,20 +36,36 @@ pub(crate) struct Classified<'a> {
     pub(crate) ty: Option<Cow<'a, str>>,
     pub(crate) class: Class,
     value: Option<serde_json::Value>,
+    response: Option<Box<Response<'a>>>,
 }
 
 impl Classified<'_> {
-    pub(crate) fn value(&mut self, text: &str) -> Option<&serde_json::Value> {
-        if self.value.is_none() {
-            self.value = serde_json::from_str(text).ok();
-        }
+    pub(crate) fn value(&self) -> Option<&serde_json::Value> {
         self.value.as_ref()
+    }
+
+    pub(crate) fn observe(
+        &self,
+        created: &mut Option<crate::usage::Created>,
+        tracker: Option<&mut crate::usage::Tracker>,
+        attribution: Option<&crate::usage::Attribution<'_>>,
+    ) {
+        crate::usage::Tracker::observe_response(
+            self.ty.as_deref().expect("created or terminal event"),
+            self.response.as_deref(),
+            self.value.as_ref(),
+            created,
+            tracker,
+            attribution,
+        );
     }
 
     pub(crate) fn ws_view(mut self, text: &str) -> Self {
         // Preserve the legacy WS view of unrelated frames. This adjusts protocol
         // semantics after classification; it never selects the JSON-tree parsing path.
-        if !text.contains("response.")
+        let ordinary = matches!(&self.ty, Some(Cow::Borrowed(ty)) if ty.starts_with("response."));
+        if !ordinary
+            && !text.contains("response.")
             && !text.contains("codex.rate_limits")
             && !text.contains("\"error\"")
         {
@@ -286,38 +303,51 @@ fn simple_class(ty: &str) -> Class {
     }
 }
 
-/// Reuses a known envelope type; ordinary deltas only deserialize the borrowed envelope.
-/// The pre-check selects structured events, rather than matching every `response.*` frame.
+fn simple<'a>(ty: Cow<'a, str>, response: Option<Box<Response<'a>>>) -> Classified<'a> {
+    Classified {
+        class: simple_class(&ty),
+        ty: Some(ty),
+        response,
+        value: None,
+    }
+}
+
+/// Successful events and deltas skip the response output. Structured
+/// classifications and noncanonical envelopes retain the JSON tree.
 pub(crate) fn classify<'a>(ty: Option<&'a str>, text: &'a str) -> Classified<'a> {
-    let structured = ty.map(needs_value).unwrap_or_else(|| {
-        [
-            "\"error\"",
-            "response.failed",
-            "response.output_item.added",
-            "response.content_part.added",
-            "response.reasoning_summary_part.added",
-            "codex.rate_limits",
-        ]
-        .iter()
-        .chain(OVERLOAD_CODES.iter())
-        .any(|needle| text.contains(needle))
-    });
-    if !structured {
-        let ty = ty
-            .map(Cow::Borrowed)
-            .or_else(|| crate::usage::event_type(text));
-        if let Some(ty) = ty.filter(|ty| !needs_value(ty)) {
-            return Classified {
-                class: simple_class(&ty),
-                ty: Some(ty),
-                value: None,
+    if ty.is_some_and(needs_value) {
+        return structured(text);
+    }
+    if let Some(event) = Event::parse(text) {
+        if let Some(ty) = event.ty.filter(|ty| !needs_value(ty)) {
+            return simple(ty, event.response);
+        }
+    }
+    structured(text)
+}
+
+// The SSE pump only needs structured errors. Preserve its strict envelope
+// check (including duplicate type rejection), even on a mistyped response.
+pub(crate) fn sse_observation(text: &str) -> Classified<'_> {
+    if let Some(event) = Event::parse(text).filter(|e| !e.duplicate_type) {
+        if let Some(ty) = event.ty {
+            return match ty.as_ref() {
+                "error" | "response.failed" | "service_unavailable_error" => structured(text),
+                _ => simple(ty, event.response),
             };
         }
     }
+    let mut parsed = structured(text);
+    parsed.ty = crate::usage::event_type(text);
+    parsed
+}
+
+fn structured(text: &str) -> Classified<'_> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
         return Classified {
             ty: None,
             class: Class::Output,
+            response: None,
             value: None,
         };
     };
@@ -326,6 +356,7 @@ pub(crate) fn classify<'a>(ty: Option<&'a str>, text: &'a str) -> Classified<'a>
     Classified {
         ty: ty.map(|ty| Cow::Owned(ty.to_owned())),
         class,
+        response: None,
         value: Some(v),
     }
 }
@@ -1428,6 +1459,23 @@ mod tests {
         assert_eq!(quota.plan.as_deref(), Some("pro"));
         assert_eq!(quota.primary.unwrap().used_percent, 37.0);
         assert_eq!(headers["x-codex-credits-balance"], "50");
+    }
+
+    #[test]
+    fn ws_success_frames_ignore_large_output_and_quoted_errors() {
+        let output = r#"\"error\" response.failed "#.repeat(16_384);
+        for ty in ["created", "completed", "done", "incomplete"] {
+            let text = format!(
+                r#"{{"type":"response.queued","response":{{"output":[{{"text":"{output}"}}],"model":"old","model":"n\u0065w","usage":{{"input_tokens":1,"input_tokens":42}}}},"type":"response.{ty}"}}"#
+            );
+            let event = ws_classify(&text);
+            assert_eq!(event.ends_ws_turn(), ty != "created");
+            assert!(event.value.is_none(), "materialized output for {ty}");
+        }
+        let delta =
+            ws_classify(r#"{"type":"response.output_text.delta","extra":{"type":"error"}}"#);
+        assert_eq!(delta.class, Class::Output);
+        assert!(delta.value.is_none());
     }
 
     #[test]

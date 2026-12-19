@@ -85,22 +85,15 @@ pub(super) fn stamp_error_frame(text: &str, record_id: &str) -> Option<String> {
 }
 
 /// Read replay/usage fields without materializing large input/tool payloads.
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize)]
 pub(super) struct Head {
     #[serde(rename = "type")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     ty: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     generate: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     client_metadata: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) model: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<serde_json::Value>,
     reasoning: Option<serde_json::Value>,
 }
 
@@ -125,8 +118,27 @@ impl Head {
                 .is_none_or(|p| p.trim().is_empty())
     }
 
-    pub(super) fn to_value(&self) -> serde_json::Value {
-        serde_json::to_value(self).expect("JSON envelope fields serialize")
+    pub(super) fn is_prewarm(&self) -> bool {
+        self.generate.as_ref().and_then(|v| v.as_bool()) == Some(false)
+    }
+
+    pub(super) fn model(&self) -> Option<&str> {
+        self.model.as_ref()?.as_str()
+    }
+
+    pub(super) fn tier(&self) -> Option<&str> {
+        self.service_tier.as_ref()?.as_str()
+    }
+
+    pub(super) fn record(&self, tracker: &mut Tracker) {
+        tracker.meta_fields(
+            self.model(),
+            self.reasoning
+                .as_ref()
+                .and_then(|r| r.get("effort")?.as_str()),
+            self.tier(),
+            self.client_metadata.as_ref(),
+        );
     }
 }
 
