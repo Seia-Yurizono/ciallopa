@@ -531,6 +531,92 @@ async fn usage_captures_response_model_effort_and_tier() {
     );
 }
 
+#[tokio::test]
+async fn usage_normalizes_persistent_wire_effort_without_rewriting_upstream() {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as M};
+    let d = tempfile::tempdir().unwrap();
+    let e = env_usage(300, Some(usage_recorder(d.path()))).await;
+
+    // HTTP/SSE: Codex sends reasoning.effort = "disabled" on the wire for persistent mode.
+    let r = e
+        .post("/v1/responses")
+        .header("x-test-mode", "persistent")
+        .body(r#"{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"},"stream":true,"input":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    let sse_out = r.text().await.unwrap();
+    assert!(sse_out.contains("response.completed"), "{sse_out}");
+
+    // Forwarded HTTP payload to upstream must remain untouched ("disabled").
+    {
+        let seen = e.mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let decoded = if hdr(&seen[0].0, "content-encoding") == Some("zstd") {
+            zstd::decode_all(seen[0].1.as_ref()).unwrap()
+        } else {
+            seen[0].1.to_vec()
+        };
+        let up_body = std::str::from_utf8(&decoded).unwrap();
+        assert!(up_body.contains(r#""effort":"disabled""#), "{up_body}");
+    }
+
+    // WS: response.create also carries reasoning.effort = "disabled" and must pass through raw.
+    let mut req = format!("ws://{}/v1/responses", e.proxy)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(M::text(
+        r#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"disabled"},"tag":"persistent_wire"}"#,
+    ))
+    .await
+    .unwrap();
+    let ws_completed = loop {
+        let t = ws
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .to_string();
+        if t.contains("response.completed") {
+            break t;
+        }
+    };
+    drop(ws);
+    assert!(
+        ws_completed.contains(r#""effort":"disabled""#),
+        "upstream WS frame must keep raw disabled wire value: {ws_completed}"
+    );
+
+    let rows = wait_rows(&e, 2).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["reasoning_effort"], "persistent", "{row}");
+        assert_eq!(row["response_effort"], "persistent", "{row}");
+    }
+
+    let summary: serde_json::Value = e
+        .http
+        .get(format!("http://{}/usage/v1/summary?group=effort", e.proxy))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gs = summary["summary"]["groups"].as_array().unwrap();
+    assert!(
+        gs.iter()
+            .any(|g| g["group"]["reasoning_effort"] == "persistent" && g["count"] == 2),
+        "{summary}"
+    );
+}
+
 /// Item 3: response.incomplete passes through, tokens recorded, flagged, not an error, no cooldown.
 #[tokio::test]
 async fn incomplete_passthrough_recorded_no_cooldown() {

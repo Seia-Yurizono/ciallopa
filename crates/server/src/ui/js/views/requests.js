@@ -397,9 +397,12 @@ function RecordTable({rows, onRow, active, empty}) {
     {label: "时间", cls: cx("stamp", multiDay && "wide"), render: r => html`<span class="num muted" title=${Fmt.full(r.ts_ms)}>${
       multiDay ? Fmt.time(r.ts_ms, true) : Fmt.full(r.ts_ms).slice(-8)}</span>`},
     {label: "状态", cls: "result", render: r => html`<${Status} r=${r} />`},
-    {label: "模型", cls: "model", render: r => html`<div class="row"><span class="trunc" title=${r.model}>${r.model || Fmt.NONE}</span>
-      <span class="muted small">${r.reasoning_effort}</span>${["priority", "fast", "flex"].includes(r.service_tier) &&
-        html`<${Tag} tone="outline">${TIER_LABEL[r.service_tier]}</${Tag}>`}</div>`},
+    {label: "模型", cls: "model", render: r => {
+      const effort = r.response_effort || r.reasoning_effort;
+      return html`<div class="row"><span class="trunc" title=${r.model}>${r.model || Fmt.NONE}</span>
+        ${effort && html`<span class="muted small">${effort}</span>`}${["priority", "fast", "flex"].includes(r.service_tier) &&
+          html`<${Tag} tone="outline">${TIER_LABEL[r.service_tier]}</${Tag}>`}</div>`;
+    }},
     {label: "耗时", num: true, cls: "elapsed", render: r => html`${Fmt.ms(r.duration_ms)} <${Elapsed} r=${r} peak=${peak} />`},
     {label: "订阅", cls: "subscription", render: r => html`<span class="trunc" title=${r.account}>${r.account || Fmt.NONE}</span>`},
     {label: "Token 入 / 出", cls: "volume", num: true, render: r => Fmt.isNum(r.input_tokens) || Fmt.isNum(r.output_tokens) ?

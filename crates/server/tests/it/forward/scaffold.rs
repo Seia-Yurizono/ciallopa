@@ -215,6 +215,11 @@ pub(super) async fn up_responses_inner(State(m): State<Mock>, h: HeaderMap, b: B
         ("meta_created_only",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-c\",\"model\":\"gpt-5.5\",\"service_tier\":\"auto\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
         ),
+        ("persistent", concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-p\",\"model\":\"gpt-6.3-astra\",\"service_tier\":\"default\",\"reasoning\":{\"effort\":\"disabled\"}}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-p\",\"model\":\"gpt-6.3-astra\",\"service_tier\":\"default\",\"reasoning\":{\"effort\":\"disabled\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n"
+        )),
         ("incomplete", concat!(
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-i\"}}\n\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
@@ -1158,6 +1163,14 @@ pub(super) async fn up_ws(State(m): State<Mock>, h: HeaderMap, ws: WebSocketUpgr
                     tokio::time::sleep(millis(300)).await;
                     let _ = s.send(Message::Text(r#"{"type":"response.reasoning_summary_text.delta","delta":"x"}"#.into())).await;
                     let _ = s.send(Message::Text(r#"{"type":"response.completed","response":{"id":"r-x","usage":{"input_tokens":5,"output_tokens":1}}}"#.into())).await;
+                } else if t.as_str().contains("\"persistent_wire\"") {
+                    for f in [
+                        r#"{"type":"response.created","response":{"id":"r-wp","model":"gpt-6.3-astra","service_tier":"default","reasoning":{"effort":"disabled"}}}"#.to_string(),
+                        r#"{"type":"response.output_text.delta","delta":"ok"}"#.to_string(),
+                        format!(r#"{{"type":"response.completed","echo":{t},"response":{{"id":"r-wp","model":"gpt-6.3-astra","service_tier":"default","reasoning":{{"effort":"disabled"}},"usage":{{"input_tokens":10,"output_tokens":4,"output_tokens_details":{{"reasoning_tokens":3}}}}}}}}"#),
+                    ] {
+                        let _ = s.send(Message::Text(f.into())).await;
+                    }
                 } else if t.as_str().contains("\"meta\"") {
                     for f in [
                         r#"{"type":"response.created","response":{"id":"r-m","model":"gpt-5.5","service_tier":"auto","reasoning":{"effort":"high"}}}"#,

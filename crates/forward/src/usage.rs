@@ -476,8 +476,8 @@ impl Tracker {
         if let Some(m) = model {
             self.rec.model = Some(m.to_string());
         }
-        if let Some(e) = effort {
-            self.rec.effort = Some(e.to_string());
+        if let Some(e) = effort.and_then(normalize_effort) {
+            self.rec.effort = Some(e);
         }
     }
 
@@ -817,7 +817,7 @@ impl Tracker {
         if let Some(m) = model {
             t.rec.resp_model = Some(m.to_owned());
         }
-        if let Some(effort) = r.effort.as_deref().and_then(short) {
+        if let Some(effort) = r.effort.as_deref().and_then(normalize_effort) {
             t.rec.resp_effort = Some(effort);
         }
         if let Some(tier) = tier {
@@ -988,6 +988,19 @@ fn short_token(s: &str) -> Option<&str> {
 
 fn short(s: &str) -> Option<String> {
     short_token(s).map(str::to_owned)
+}
+
+/// Canonicalize `reasoning.effort` for usage storage and display.
+///
+/// Codex sends `"disabled"` on the Responses wire for its `persistent` mode (and upstream echoes
+/// `"disabled"` in `response.reasoning.effort`), while true disabled reasoning uses `"none"`.
+fn normalize_effort(s: &str) -> Option<String> {
+    let s = short_token(s)?;
+    if s.eq_ignore_ascii_case("disabled") {
+        Some("persistent".to_owned())
+    } else {
+        Some(s.to_owned())
+    }
 }
 
 fn elapsed_ms(t: Instant) -> u32 {
@@ -1513,6 +1526,33 @@ mod tests {
             assert_eq!(obs.last_event, Some(ty), "{ty}");
             assert_eq!(obs.events, 1, "{ty}");
         }
+    }
+
+    #[test]
+    fn normalize_effort_maps_persistent_wire_alias_and_bounds_tokens() {
+        for raw in ["disabled", "DISABLED", " disabled "] {
+            assert_eq!(
+                normalize_effort(raw).as_deref(),
+                Some("persistent"),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ] {
+            assert_eq!(normalize_effort(raw).as_deref(), Some(raw), "{raw:?}");
+        }
+        assert_eq!(normalize_effort(""), None);
+        assert_eq!(normalize_effort("   "), None);
+        assert_eq!(normalize_effort(&"x".repeat(129)), None);
     }
 
     /// Guard: anything not on the list is still logged as `unknown`.

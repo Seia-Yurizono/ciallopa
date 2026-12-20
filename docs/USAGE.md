@@ -67,7 +67,7 @@ limits add no share. SQLite startup replay uses the same eligibility rules.
 | `id` | request id = `start_ms << 20 \| seq` — unique, time-ordered, the rowid. API shows it as 16 hex chars. Duplicate ids are ignored (`INSERT OR IGNORE`). |
 | `attempt_at_ms` | v24, exact upstream attempt start (Unix ms) for cycle-share replay. A replayed WS turn uses the start of the frame send on the new connection. NULL on legacy rows and requests with no recorded attempt. |
 | `account` / `first_account` | final selected account; first selected account only when failover changed it. HTTP and initial WS handshake cancellation before headers retain the selected candidate, even if credential acquisition or the network attempt has not completed; null when none was selected. Successful WS handshakes add no separate business row |
-| `model`, `effort` | from body / `response.create` (`reasoning.effort`) |
+| `model`, `effort` | from body / `response.create` (`reasoning.effort`; `disabled` stored as `persistent`) |
 | `transport` | 1 sse, 2 ws, 3 http (ordinary JSON/non-stream; Images follows its actual reply) |
 | `endpoint` | `responses`, `compact`, `images`, `prewarm` (Codex WS `response.create` with `generate:false`). For prewarm summary filters, see [API](#api-behind-the-same-client-key). |
 | `status` | recorded HTTP response status (WS turn: 200 or the status of a local error frame); 0 when no status was recorded, such as cancellation before response headers. |
@@ -83,7 +83,7 @@ limits add no share. SQLite startup replay uses the same eligibility rules.
 | `cw_tok` | `input_tokens_details.cache_write_tokens` (part of `in_tok`) |
 | `tier` | `service_tier` actually served: terminal event's `response.service_tier` (wins), else `response.created`'s, else the request body's; `auto` from a response is ignored (`priority` = Fast mode, `flex`, `default`/`auto` = standard). Pricing uses this. |
 | `req_tier` | v5: request body's `service_tier` (`fast` stored as `priority`), kept even when downgraded |
-| `resp_model`, `resp_effort` | v5: `response.model` / `response.reasoning.effort` (terminal event wins over `response.created`; SSE and WS) |
+| `resp_model`, `resp_effort` | v5: `response.model` / `response.reasoning.effort` (`disabled` stored as `persistent`; terminal event wins over `response.created`; SSE and WS) |
 | `incomplete` | `response.incomplete` reason (`incomplete_details.reason`, else `unknown`). Passed through untouched, tokens recorded, **not** an error and never a cooldown (Codex treats it as a terminal turn and still counts its tokens). `interrupted` is a normal end (outcome `completed`, shown as `interrupted`); `content_filter` is its own 未完成 cause; any other reason is 上游截断, shown as `incomplete_<reason>`. |
 | `thread`, `turn` | Codex thread / turn id from the `thread-id` header, `x-codex-turn-metadata` (JSON `thread_id`, `turn_id`) or body `client_metadata` (WS `response.create`). Stored for a future authoritative cost lookup; nothing queries upstream yet. Values > 128 chars are ignored. |
 | `key` | **label** of the client key that made the request (`[[api_keys]] label`, or `key-<sha256[..8]>` for plain keys). The raw key is never stored. |
