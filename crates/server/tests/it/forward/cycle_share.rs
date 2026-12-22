@@ -17,6 +17,8 @@ use std::{
 };
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
+mod external_credits;
+
 const LIMITED_KEY: &str = "sk-rin-0123456789abcdef";
 const MODEL: &str = "gpt-6.3-astra";
 const CAP: &str = "api_key_spend_limit_exceeded";
@@ -655,11 +657,29 @@ reset_credits_refresh_mins = 0
                 account.plan_type = Some("pro".into());
             }
         });
-        let router = Arc::new(CpaRouter::new(self.config.routing.clone()));
-        let usage = ciallopa_usage::Recorder::open(&self.config.usage).unwrap();
+        ReplayProxy::start(&self.config, Arc::new(accounts), hydrate).await
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.config.usage.path).unwrap()
+    }
+}
+
+struct ReplayProxy {
+    addr: std::net::SocketAddr,
+    router: Arc<CpaRouter>,
+    usage: Arc<ciallopa_usage::Recorder>,
+    state: ciallopa_forward::AppState,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl ReplayProxy {
+    async fn start(config: &Config, accounts: Arc<Store>, hydrate: bool) -> Self {
+        let router = Arc::new(CpaRouter::new(config.routing.clone()));
+        let usage = ciallopa_usage::Recorder::open(&config.usage).unwrap();
         let state = proxy_state(
-            self.config.clone(),
-            Arc::new(accounts),
+            config.clone(),
+            accounts,
             router.clone(),
             Some(usage.clone()),
         );
@@ -686,20 +706,6 @@ reset_credits_refresh_mins = 0
         }
     }
 
-    fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(&self.config.usage.path).unwrap()
-    }
-}
-
-struct ReplayProxy {
-    addr: std::net::SocketAddr,
-    router: Arc<CpaRouter>,
-    usage: Arc<ciallopa_usage::Recorder>,
-    state: ciallopa_forward::AppState,
-    server: tokio::task::JoinHandle<()>,
-}
-
-impl ReplayProxy {
     async fn post(&self, key: &str, model: &str, mode: &str, tier: &str) -> reqwest::Response {
         http_client()
             .post(format!("http://{}/v1/responses", self.addr))
