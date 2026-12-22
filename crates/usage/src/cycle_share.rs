@@ -806,7 +806,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'checkpoint rejected'); END;",
         )
         .unwrap();
-        router.0.lock().unwrap().unsettled_weight = 20.;
+        router.0.lock().unwrap().unsettled_weight = Some(20.);
         router.1.store(2, std::sync::atomic::Ordering::Release);
         for _ in 0..2 {
             let error = recorder.flush_blocking().unwrap_err();

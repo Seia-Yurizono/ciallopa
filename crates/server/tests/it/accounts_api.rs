@@ -10,6 +10,86 @@ use tokio::sync::Notify;
 use super::support::{http_client, serve, start_server};
 
 #[tokio::test]
+async fn mixed_external_credits_stop_at_the_same_share_in_routing_and_status() {
+    use super::support::{proxy_state, FixedStore};
+    use ciallopa_core::{
+        AccountStore, Config, ExternalCreditsUpdate, RouteError, RouteRequest, Router as _,
+    };
+    use ciallopa_routing::CpaRouter;
+    use ciallopa_usage::{now_ms, QuotaObs};
+
+    const ADMIN: &str = "sk-share-admin-0123456789";
+    let cfg = Config::parse(&format!(
+        "api_keys = [{{label='illya', key='{ADMIN}', admin=true, quota_share_percent=30}}]"
+    ))
+    .unwrap();
+    let accounts = Arc::new(FixedStore::new(&["a"]));
+    let router = Arc::new(CpaRouter::new(cfg.routing.clone()));
+    let state = proxy_state(cfg, accounts.clone(), router.clone(), None);
+    let addr = serve(ciallopa::build_app(state)).await;
+    let id = "a".to_owned();
+    let start = now_ms();
+    let at = std::time::UNIX_EPOCH + Duration::from_millis(start as u64);
+    let reset = start / 1000 + 3600;
+    let quota = |pct| {
+        QuotaObs {
+            p_pct: Some(pct),
+            p_window_min: Some(10080),
+            p_reset: Some(reset),
+            ..Default::default()
+        }
+        .routing_snapshot()
+    };
+    router.observe_quota(&id, &quota(0.), at);
+    router.record_key_usage(&id, "rin", 670., at);
+    router.observe_quota(&id, &quota(50.), at);
+    let req = RouteRequest {
+        client_key_label: Some("illya".into()),
+        quota_share_percent: Some(30),
+        ..Default::default()
+    };
+    // The first case lands exactly at 30. Also exercise a rounding error
+    // after division and a real 0.001-point gap that must still route.
+    for (credits, spent) in [(3000., true), (3000_f64.next_down(), true), (2999.9, false)] {
+        let update = ExternalCreditsUpdate {
+            baseline_started_ms: start,
+            resets_at_ms: reset * 1000,
+            other: 4330. - credits,
+            by_key: [("illya".into(), credits)].into(),
+        };
+        let snapshot = router
+            .set_external_credits(&id, update, None, start)
+            .unwrap();
+        let result = router.select(&req, &accounts.accounts());
+        let status: Value = http_client()
+            .get(format!("http://{addr}/admin/v1/keys/status"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let key = &status["keys"][0];
+        let row = &key["accounts"][0];
+        assert_eq!(row["spent"], spent, "{row}, selection {result:?}");
+        assert_eq!(row["available"], !spent);
+        assert_eq!(key["share_anchors"]["unlock"].as_u64(), spent.then_some(31));
+        if spent {
+            assert_eq!(result, Err(RouteError::KeyQuotaShareExhausted));
+            assert_eq!(row["headroom_pct"], 0.);
+        } else {
+            assert_eq!(result.unwrap().account, id);
+        }
+        if credits == 3000. {
+            assert_eq!(snapshot.keys[0].used_pct, 30.);
+        }
+    }
+}
+
+#[tokio::test]
 async fn external_credits_retry_after_failed_checkpoint_persists_the_unchanged_overlay() {
     use super::support::{proxy_state, FixedStore};
     use ciallopa_core::{Config, Router as _};

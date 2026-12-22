@@ -157,6 +157,12 @@ pub fn is_long_window(window_minutes: Option<i64>) -> bool {
     window_minutes.is_some_and(|minutes| minutes > 1440)
 }
 
+/// Compare percentage points consistently at share limits and editor thresholds.
+pub fn share_at_least(points: f64, threshold: f64) -> bool {
+    const SHARE_EPS: f64 = 1e-12;
+    points + SHARE_EPS >= threshold
+}
+
 #[test]
 fn quota_boundaries() {
     assert!(same_reset(None, None));
@@ -302,9 +308,10 @@ pub struct CycleShareCheckpoint {
     /// Cumulative attribution weights per key for the current cycle.
     #[serde(default)]
     pub key_credits: BTreeMap<String, f64>,
-    /// Credits that have never contributed to a local settlement.
-    #[serde(default)]
-    pub unsettled_weight: f64,
+    /// Credits that have never contributed to a local settlement. Only old
+    /// checkpoints lack this count, which is reconstructed before replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsettled_weight: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<ExternalCredits>,
     /// Older checkpoints may only contain credits accumulated since the last upgrade.
@@ -347,7 +354,7 @@ impl Default for CycleShareCheckpoint {
             interval_weights: BTreeMap::new(),
             iw_all_priced: true,
             key_credits: BTreeMap::new(),
-            unsettled_weight: 0.0,
+            unsettled_weight: Some(0.0),
             external: None,
             key_credits_complete: false,
             settled_at_ms: None,

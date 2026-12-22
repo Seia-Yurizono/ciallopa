@@ -980,6 +980,18 @@ impl Router for CpaRouter {
         let a = st.accounts.entry(id.clone()).or_default();
         let previous_cycle = a.cycle.take();
         let mut baseline = data.baseline;
+        // Infer the legacy interval before replay can advance either cursor.
+        // A same-tick pending owner without a slope may already have settled.
+        baseline.unsettled_weight.get_or_insert_with(|| {
+            if !baseline.interval_weights.is_empty()
+                && (baseline.ref_slope.is_some()
+                    || baseline.settled_at_ms != baseline.checkpoint_at_ms)
+            {
+                baseline.interval_weights.values().sum()
+            } else {
+                0.0
+            }
+        });
         let start =
             SystemTime::UNIX_EPOCH + Duration::from_millis(baseline.baseline_started_ms as u64);
         a.quota_at = Some(start);

@@ -15,8 +15,8 @@ use axum::{
 use ciallopa_auth::file::valid_account_id;
 use ciallopa_core::config::ApiKey;
 use ciallopa_core::{
-    same_reset_ms, AccountPatch, AuthError, CycleShareSnapshot, ExternalCreditsError,
-    ExternalCreditsUpdate, ImportOutcome,
+    same_reset_ms, share_at_least, AccountPatch, AuthError, CycleShareSnapshot,
+    ExternalCreditsError, ExternalCreditsUpdate, ImportOutcome,
 };
 use ciallopa_forward::ClientKey;
 use serde::Deserialize;
@@ -319,7 +319,7 @@ fn key_status(key: &ApiKey, share: Option<u8>, pool: &[PoolAccount]) -> Value {
             let full = share.is_some() && (a.full || long_full);
             let spent = budget
                 .zip(used)
-                .is_some_and(|(b, u)| u >= b && (b > 0.0 || !full));
+                .is_some_and(|(b, u)| share_at_least(u, b) && (b > 0.0 || !full));
             let fractions = limit_fractions(budget, used, current);
             KeyRow {
                 account: &a.id,
@@ -329,10 +329,13 @@ fn key_status(key: &ApiKey, share: Option<u8>, pool: &[PoolAccount]) -> Value {
                 ratio: fractions.map(|f| f.0),
                 reachable: fractions.map(|f| f.1),
                 remaining_pct,
-                headroom_pct: budget
-                    .zip(used)
-                    .zip(remaining_pct)
-                    .map(|((b, u), r)| (b - u).min(r).max(0.0)),
+                headroom_pct: budget.zip(used).zip(remaining_pct).map(|((b, u), r)| {
+                    if spent {
+                        0.0
+                    } else {
+                        (b - u).min(r).max(0.0)
+                    }
+                }),
                 baseline_used_pct: cycle.map(|c| c.baseline_used_pct),
                 spent,
                 full,
@@ -363,7 +366,7 @@ fn share_anchors(label: &str, saved: Option<u8>, pool: &[PoolAccount]) -> Value 
     let shares = || 1u8..=100;
     let unlock = subs
         .iter()
-        .filter_map(|&(d, u, _)| shares().find(|&s| u < budget(d, s)))
+        .filter_map(|&(d, u, _)| shares().find(|&s| !share_at_least(u, budget(d, s))))
         .min();
     let every = |pick: &dyn Fn(f64, f64, f64) -> Option<u8>| {
         (!subs.is_empty())
@@ -374,13 +377,13 @@ fn share_anchors(label: &str, saved: Option<u8>, pool: &[PoolAccount]) -> Value 
             })
             .flatten()
     };
-    let fill = every(&|d, u, r| shares().find(|&s| budget(d, s) >= u + r))
+    let fill = every(&|d, u, r| shares().find(|&s| share_at_least(budget(d, s), u + r)))
         .and_then(|v| v.into_iter().max());
     let keep = |n: f64| {
         every(&|d, u, r| {
             shares().rev().find(|&s| {
                 let b = budget(d, s);
-                r > n && b > u && r - (b - u).max(0.0) >= n
+                r > n && !share_at_least(u, b) && share_at_least(r - (b - u), n)
             })
         })
         .and_then(|v| v.into_iter().min())

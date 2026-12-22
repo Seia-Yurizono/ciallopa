@@ -248,7 +248,7 @@ impl CycleShareState {
         for (label, weight) in std::mem::take(&mut ledger.interval_weights) {
             *ledger.settled_pct.entry(label).or_default() += local * (weight / total);
         }
-        ledger.unsettled_weight = 0.0;
+        ledger.unsettled_weight = Some(0.0);
         ledger.settled_at_ms = ledger.checkpoint_at_ms;
         true
     }
@@ -346,7 +346,7 @@ impl CycleShareState {
         } else {
             // Without a slope a pending owner also joins the next interval,
             // but its weight has already explained the pending increase.
-            ledger.unsettled_weight += weight;
+            *ledger.unsettled_weight.get_or_insert(0.0) += weight;
         }
         *ledger.settled_pct.entry(label.to_owned()).or_default() += settled;
         // With a reference, any unspent part is already in carry_pct.
@@ -403,7 +403,7 @@ impl CycleShareState {
         let settled: f64 = b.settled_pct.values().sum();
         let unassigned = (growth - settled).max(0.0);
         let local = if b.key_credits_complete {
-            (b.key_credits.values().sum::<f64>() - b.unsettled_weight).max(0.0)
+            (b.key_credits.values().sum::<f64>() - b.unsettled_weight.unwrap_or_default()).max(0.0)
         } else {
             0.0
         };
@@ -417,7 +417,8 @@ impl CycleShareState {
                 points * (part / whole)
             }
         };
-        let assigned = portion(growth, total, local + total);
+        let combined = local + total; // Positive because a zero replacement cleared the overlay.
+        let assigned = portion(growth, total, combined);
         if b.key_credits_complete && settled > 0.0 {
             let reduction = (assigned - unassigned).max(0.0);
             for (key, pct) in &b.settled_pct {
@@ -426,9 +427,10 @@ impl CycleShareState {
                     .insert(key.clone(), -portion(reduction, *pct, settled));
             }
         }
+        // Cancel the external total before dividing to avoid rounding twice.
         for (key, credits) in &external.by_key {
             *external.adjustment_pct.entry(key.clone()).or_default() +=
-                portion(assigned, *credits, total);
+                portion(growth, *credits, combined);
         }
         self.baseline.external = Some(external);
         Ok(true)
@@ -448,7 +450,7 @@ impl CycleShareState {
     pub fn exhausted(&self, label: Option<&str>, share: u8) -> bool {
         let available = self.distributable();
         let used = label.map_or(0.0, |label| self.effective_used(label));
-        used >= (available * f64::from(share)) / 100.0
+        ciallopa_core::share_at_least(used, available * f64::from(share) / 100.0)
     }
 
     pub fn snapshot(&self) -> CycleShareSnapshot {

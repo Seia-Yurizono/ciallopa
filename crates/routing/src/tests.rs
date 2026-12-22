@@ -2770,7 +2770,7 @@ fn external_counts_only_weights_that_have_settled_at_least_once() {
     let b = &r.cycle_share_baselines()[id];
     // Both are pending the next interval, but rin already settled 40 points.
     assert_eq!(b.interval_weights, b.key_credits);
-    assert_eq!(b.unsettled_weight, 300.);
+    assert_eq!(b.unsettled_weight, Some(300.));
     let s = r
         .set_external_credits(id, external(100.), None, ms(t0()))
         .unwrap();
@@ -2778,7 +2778,7 @@ fn external_counts_only_weights_that_have_settled_at_least_once() {
     assert_eq!(s.unattributed_pct, 20.);
     r.observe_quota(id, &cycle(44.), t0());
     let b = &r.cycle_share_baselines()[id];
-    assert_eq!(b.unsettled_weight, 0.);
+    assert_eq!(b.unsettled_weight, Some(0.));
     assert_eq!(b.settled_pct["rin"], 41.);
     assert_eq!(r.cycle_share_snapshot(id).unwrap().keys[1].used_pct, 21.);
 
@@ -2788,7 +2788,7 @@ fn external_counts_only_weights_that_have_settled_at_least_once() {
     r.record_key_usage_with_id(id, "rin", 10., at, Some(3));
     let b = &r.cycle_share_baselines()[id];
     assert!(b.interval_weights.is_empty());
-    assert_eq!(b.unsettled_weight, 0.);
+    assert_eq!(b.unsettled_weight, Some(0.));
 }
 
 #[test]
@@ -2874,6 +2874,56 @@ fn external_retry_keeps_fit_and_generation_and_clear_matches_unedited_router() {
 }
 
 #[test]
+fn legacy_external_credits_distinguish_unsettled_weights_from_pending_owners() {
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    let start = ms(t0());
+    for (lag, slope, credits, stored, unsettled) in [
+        (1, None, 4100., None, 100.),
+        (0, Some(80.), 4100., None, 100.),
+        // Without a slope the same completion can settle a pending increase
+        // and remain in the interval. Its 100 credits already count in 4000.
+        (0, None, 4000., None, 0.),
+        // A later plateau advances the cursor. Preserve an explicit zero.
+        (1, None, 4000., Some(0.), 0.),
+    ] {
+        let (r, _) = router(RoutingConfig::default());
+        let mut checkpoint = json!({
+            "window_minutes": 10080, "resets_at_ms": start + 3_600_000,
+            "baseline_used_pct": 0., "baseline_started_ms": start, "fresh_reset": false,
+            "high_water_pct": 50., "settled_pct": {"rin": 50.}, "ref_slope": slope,
+            "key_credits": {"rin": credits}, "key_credits_complete": true,
+            "interval_weights": {"rin": 100.}, "settled_at_ms": start, "checkpoint_at_ms": start + lag
+        });
+        if let Some(weight) = stored {
+            checkpoint["unsettled_weight"] = json!(weight);
+        }
+        r.hydrate_cycle_share(
+            id,
+            CycleShareHydration {
+                baseline: serde_json::from_value(checkpoint).unwrap(),
+                quota: Some((cycle(50.), t0())),
+                ..Default::default()
+            },
+        );
+        let mut update = external(0.);
+        update.by_key.insert("illya".into(), 6000.);
+        let s = r
+            .set_external_credits(id, update, None, start + lag)
+            .unwrap();
+        assert_eq!(s.keys[0].used_pct, 30., "{s:?}");
+        assert_eq!(
+            r.select(&limited("illya", 30), &accounts),
+            Err(RouteError::KeyQuotaShareExhausted)
+        );
+        assert_eq!(
+            json!(r.cycle_share_baselines()[id])["unsettled_weight"],
+            unsettled
+        );
+    }
+}
+
+#[test]
 fn external_does_not_reduce_incomplete_v2_or_survive_a_reset() {
     let (r, _) = router(RoutingConfig::default());
     let id = &"a".to_owned();
@@ -2884,7 +2934,7 @@ fn external_does_not_reduce_incomplete_v2_or_survive_a_reset() {
         "checkpoint_at_ms": ms(t0())
     }))
     .unwrap();
-    assert_eq!((baseline.unsettled_weight, &baseline.external), (0., &None));
+    assert!(baseline.unsettled_weight.is_none() && baseline.external.is_none());
     r.hydrate_cycle_share(
         id,
         CycleShareHydration {
@@ -2896,6 +2946,7 @@ fn external_does_not_reduce_incomplete_v2_or_survive_a_reset() {
     let s = r
         .set_external_credits(id, external(6000.), None, ms(t0()))
         .unwrap();
+    assert_eq!(r.cycle_share_baselines()[id].unsettled_weight, Some(0.));
     assert_eq!(s.keys.len(), 1);
     assert_eq!(s.keys[0].used_pct, 42.);
     r.reset_account_quota(id, t0());
