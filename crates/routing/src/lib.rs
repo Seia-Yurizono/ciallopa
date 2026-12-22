@@ -983,13 +983,25 @@ impl Router for CpaRouter {
         // Infer the legacy interval before replay can advance either cursor.
         // A same-tick pending owner without a slope may already have settled.
         baseline.unsettled_weight.get_or_insert_with(|| {
-            if !baseline.interval_weights.is_empty()
-                && (baseline.ref_slope.is_some()
-                    || baseline.settled_at_ms != baseline.checkpoint_at_ms)
+            if baseline.interval_weights.is_empty() {
+                0.0
+            } else if baseline.ref_slope.is_some()
+                || baseline.settled_at_ms != baseline.checkpoint_at_ms
+                || !baseline.recent_clean_steps.is_empty()
             {
                 baseline.interval_weights.values().sum()
             } else {
-                0.0
+                // Without a slope on the exact settlement tick and with no clean-step
+                // history, only a key with positive settled_pct could have kept its
+                // pending-settled weight in interval_weights.
+                baseline
+                    .interval_weights
+                    .iter()
+                    .filter(|(label, _)| {
+                        baseline.settled_pct.get(*label).copied().unwrap_or(0.0) <= 0.0
+                    })
+                    .map(|(_, weight)| *weight)
+                    .sum()
             }
         });
         let start =

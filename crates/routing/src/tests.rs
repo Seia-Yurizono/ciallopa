@@ -2924,6 +2924,85 @@ fn legacy_external_credits_distinguish_unsettled_weights_from_pending_owners() {
 }
 
 #[test]
+fn legacy_external_credits_infer_same_tick_clean_step_and_cross_key_intervals() {
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    let start = ms(t0());
+
+    // Case 1: Normal same-attempt_at forwarding without a learned slope yet.
+    // Header settles previous interval (populating recent_clean_steps) and
+    // completion records new interval weight at the exact same attempt_at.
+    let (live, _) = router(RoutingConfig::default());
+    live.observe_quota(id, &cycle(0.), t0());
+    live.record_key_usage(id, "rin", 3800., t0());
+    live.observe_quota(id, &cycle(49.), t0() + Duration::from_secs(1));
+    live.record_key_usage(id, "rin", 200., t0() + Duration::from_secs(1));
+    let at = t0() + Duration::from_secs(2);
+    live.observe_quota_for_attempt(id, &cycle(50.), at, Some(10));
+    live.record_key_usage_with_id(id, "rin", 100., at, Some(10));
+    let mut legacy = serde_json::to_value(&live.cycle_share_baselines()[id]).unwrap();
+    legacy.as_object_mut().unwrap().remove("unsettled_weight");
+    assert!(!live.cycle_share_baselines()[id]
+        .recent_clean_steps
+        .is_empty());
+
+    let (restored, _) = router(RoutingConfig::default());
+    restored.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: serde_json::from_value(legacy).unwrap(),
+            quota: Some((cycle(50.), at)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        restored.cycle_share_baselines()[id].unsettled_weight,
+        Some(100.)
+    );
+    let mut update = external(0.);
+    update.by_key.insert("illya".into(), 6000.);
+    let s = restored
+        .set_external_credits(id, update, None, ms(at))
+        .unwrap();
+    assert_eq!(s.keys[0].used_pct, 30.);
+    assert_eq!(
+        restored.select(&limited("illya", 30), &accounts),
+        Err(RouteError::KeyQuotaShareExhausted)
+    );
+
+    // Case 2: Cross-key unsettled interval weight on the same settlement tick
+    // (recent_clean_steps empty, ref_slope None) where tail key has settled_pct == 0.
+    let (cross, _) = router(RoutingConfig::default());
+    let cross_cp = json!({
+        "window_minutes": 10080, "resets_at_ms": start + 3_600_000,
+        "baseline_used_pct": 0., "baseline_started_ms": start, "fresh_reset": false,
+        "high_water_pct": 50., "settled_pct": {"rin": 50.}, "ref_slope": null,
+        "key_credits": {"rin": 4000., "other": 100.}, "key_credits_complete": true,
+        "interval_weights": {"other": 100.}, "settled_at_ms": start, "checkpoint_at_ms": start
+    });
+    cross.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: serde_json::from_value(cross_cp).unwrap(),
+            quota: Some((cycle(50.), t0())),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        cross.cycle_share_baselines()[id].unsettled_weight,
+        Some(100.)
+    );
+    let mut update = external(0.);
+    update.by_key.insert("illya".into(), 6000.);
+    let s = cross.set_external_credits(id, update, None, start).unwrap();
+    assert_eq!(s.keys[0].used_pct, 30.);
+    assert_eq!(
+        cross.select(&limited("illya", 30), &accounts),
+        Err(RouteError::KeyQuotaShareExhausted)
+    );
+}
+
+#[test]
 fn external_does_not_reduce_incomplete_v2_or_survive_a_reset() {
     let (r, _) = router(RoutingConfig::default());
     let id = &"a".to_owned();
