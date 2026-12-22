@@ -210,6 +210,28 @@ mod tests {
         assert!(!CSP.contains("unsafe"));
     }
 
+    #[tokio::test]
+    async fn ui_paths_serve_the_same_embedded_html() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = routes();
+        assert!(PATHS.contains(&"/ui/system"));
+        for path in PATHS {
+            let req = Request::get(path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8",
+                "{path}"
+            );
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert!(body.as_ref() == PAGE.as_bytes(), "{path} HTML differs");
+        }
+    }
+
     async fn check_image(path: &str, mime: &str, signature: &[u8]) {
         use axum::body::{to_bytes, Body};
         use axum::http::Request;

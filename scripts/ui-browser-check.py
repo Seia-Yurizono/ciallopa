@@ -14,7 +14,7 @@ detail, the 请求内容 failure class and an overview total that matches the li
 distribution refresh shows no stale chart, subscription and user maintenance, reset-card
 refresh and consume results, the share editor's live preview, quick shares and hints, settings search / `@modified` grouped by section, save, the leave guard
 (links and Back) and restart-only field names, runtime counters, a full-sidebar icon hover that the icon
-rail and reduced motion skip, no sideways scrolling at 390 px and 1280 px, two fuzzy-picked models
+rail and reduced motion skip, no sideways scrolling from 390 to 1920 px, two fuzzy-picked models
 whose link, reload and chip removals keep list / counts / distribution totals equal, 筛选 and search
 candidates limited to the active time range, no main-column
 shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
@@ -53,7 +53,7 @@ except ImportError:
 
 DEMO_KEY = "sk-demo-0123456789abcdef"  # crates/server/examples/ui_demo.rs
 EVIL = '<img src=x onerror="window.__xss=1">'  # the demo's account email, key label and model name
-PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/accounts?tab=keys", "/ui/settings", "/ui/settings#runtime"]
+PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/accounts?tab=keys", "/ui/settings", "/ui/system"]
 WAIT_MS = 15_000  # watchdog for one user-visible result, not a speed requirement
 
 
@@ -267,8 +267,10 @@ async def check_session(run, fault=None):
     async with page.expect_response(lambda r: urlsplit(r.url).path == "/usage/v1/records"):
         await page.get_by_role("radiogroup", name="时间范围", exact=True).get_by_role("radio", name="7 天", exact=True).click()
     run.step("runtime poll")
-    await nav(page).get_by_role("link", name="运行状态", exact=True).click()
-    await page.get_by_role("region", name="运行状态", exact=True).wait_for()
+    system = nav(page).get_by_role("link", name="系统", exact=True)
+    run.check(await system.is_visible(), "missing 系统 navigation link")
+    await system.click()
+    await page.get_by_role("region", name="实时指标", exact=True).wait_for()
     await page.wait_for_function("typeof window.fireRuntimePoll === 'function'")
     async with page.expect_request("**/admin/v1/runtime") as runtime:
         await page.evaluate("window.fireRuntimePoll()")
@@ -290,7 +292,7 @@ async def check_session(run, fault=None):
 
 
 async def check_clean_and_redirects(run, fault=None):
-    """Every page loads without console / CSP errors; /ui/keys and /ui/system land on their new homes."""
+    """Every page loads without console / CSP errors; /ui/keys still opens the users tab."""
     page = await run.open(init_script=INLINE_STYLE if fault == "inline-style" else None)
     await login(run)
     for path in PAGES:
@@ -304,13 +306,104 @@ async def check_clean_and_redirects(run, fault=None):
     await tab.wait_for()
     run.check(urlsplit(page.url).path == "/ui/accounts" and query(page).get("tab") == "keys", f"landed on {page.url}")
     run.check(await tab.get_attribute("aria-current") == "page", "the 用户配额 tab is not selected")
-    run.step("/ui/system")
-    await page.goto(run.base + "/ui/system")
-    runtime = page.get_by_role("region", name="运行状态", exact=True)
-    await runtime.get_by_text("并发上限").wait_for()
-    run.check(urlsplit(page.url).path == "/ui/settings" and urlsplit(page.url).fragment == "runtime", f"landed on {page.url}")
-    await page.wait_for_function("() => { const r = document.getElementById('runtime').getBoundingClientRect();"
-                                 " return r.top < innerHeight && r.bottom > 0; }")
+    await run.assert_clean()
+
+
+async def check_navigation(run, fault=None):
+    page = await run.open()
+    requested = []
+    page.on("request", lambda r: requested.append(urlsplit(r.url).path))
+    await login(run)
+    await page.get_by_role("table", name="分组明细").wait_for()
+    await page.wait_for_load_state("networkidle")
+    labels = ["概览", "请求", "订阅", "用户", "设置", "系统"]
+    links = nav(page).get_by_role("link")
+    desktop = await links.evaluate_all("es => es.map(e => e.ariaLabel || e.innerText.trim())")
+    top = await page.locator(".topbar").text_content()
+    load = await page.get_by_text("实时负载", exact=True).count()
+    runtime = requested.count("/admin/v1/runtime")
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await nav(page).get_by_role("link", name="更多", exact=True).click()
+    more = page.locator("main").get_by_role("link")
+    await more.first.wait_for()
+    mobile = [s.strip() for s in await more.all_inner_texts()]
+    run.check(desktop == labels and mobile == labels[3:] and "出口：" not in top and not load and not runtime,
+              f"navigation {desktop}, 更多 {mobile}, topbar {top!r}, 实时负载 {load}, runtime requests {runtime}")
+    run.check(await more.last.get_attribute("href") == "/ui/system", "更多 → 系统 has the wrong target")
+    await run.assert_clean()
+
+
+async def check_system_redirects(run, fault=None):
+    page = await run.open(viewport=(1280, 480))
+    await login(run)
+    errors = []
+    for old, target in [("runtime", "/ui/system"), ("prices", "/ui/system#prices")]:
+        run.step(f"legacy #{old}")
+        before = await page.evaluate("history.length")
+        await page.goto(run.base + "/ui/settings#" + old)
+        await nav(page).wait_for()
+        if page.url != run.base + target:
+            errors.append(f"#{old} landed on {page.url}, want {target}")
+            continue
+        run.check(await page.evaluate("history.length") == before + 1, "redirect added a history entry")
+        if old == "prices":
+            prices = page.get_by_role("region", name="本地价格表", exact=True)
+            await prices.get_by_text("未定价模型", exact=True).wait_for()
+            await page.wait_for_function("""e => {
+                const r = e.getBoundingClientRect();
+                return r.top < innerHeight && r.bottom > 0;
+            }""", arg=await prices.element_handle())
+    run.check(not errors, "; ".join(errors))
+    await run.assert_clean()
+
+
+async def check_system(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/system")
+    await page.wait_for_load_state("networkidle")
+    run.step("system status")
+    names = ["实时指标", "配置状态", "出口与客户端标识", "用量记录", "拒绝次数", "本地价格表"]
+    cards = {name: page.get_by_role("region", name=name, exact=True) for name in names}
+    missing = [name for name, card in cards.items() if not await card.is_visible()]
+    run.check(page.url == run.base + "/ui/system" and not missing, f"landed on {page.url}, missing regions {missing}")
+    system = nav(page).get_by_role("link", name="系统", exact=True)
+    run.check(await system.get_attribute("aria-current") == "page" and await system.get_attribute("href") == "/ui/system",
+              "系统 is not the current navigation link")
+    for value in ["2 / 64", "1 / 24"]:
+        run.check(await cards["实时指标"].get_by_text(value, exact=True).is_visible(), f"missing runtime capacity {value}")
+    refused = await cards["拒绝次数"].locator(".kv-row").filter(has_text="并发上限").locator("dd").text_content()
+    run.check(refused.strip() == "1", f"inflight refusals show {refused!r}, the demo made 1")
+    fp = api(run.base, "/usage/v1/client-fingerprint")
+    identity = await cards["出口与客户端标识"].inner_text()
+    run.check("直连" in identity and fp["user_agent"] in identity, f"missing egress or client identity: {identity}")
+    directory = api(run.base, "/admin/v1/accounts")["auth_files"]["dir"]
+    run.check(directory in await page.locator("main").inner_text(), "missing subscription directory")
+    run.step("reload settings")
+    async with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/config/reload")) as reload:
+        await cards["配置状态"].get_by_role("button", name="重新加载配置", exact=True).click()
+    run.check((await reload.value).ok, "config reload failed")
+    await run.assert_clean()
+
+
+async def check_reload_failure(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/system")
+    await page.wait_for_load_state("networkidle")
+    run.step("failed reload still refreshes system data")
+    button = page.get_by_role("region", name="配置状态", exact=True).get_by_role("button", name="重新加载配置")
+    run.check(await button.is_visible(), "system has no reload button in 配置状态")
+    run.expect_5xx = "/admin/v1/config/reload"
+    message = "demo reload rejected"
+    await page.route("**" + run.expect_5xx, lambda r: r.fulfill(status=500, json={"error": {"message": message}}))
+    reads = []
+    page.on("request", lambda r: reads.append(urlsplit(r.url).path) if r.method == "GET" else None)
+    async with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/config/reload")) as reply:
+        await button.click()
+    run.check((await reply.value).status == 500, "reload failure was not injected")
+    await page.get_by_text(message, exact=False).first.wait_for()
+    await page.wait_for_load_state("networkidle")
+    missing = {"/admin/v1/" + key for key in ("config", "prices", "accounts")} - set(reads)
+    run.check(not missing, f"missing GET after reload failed: {sorted(missing)}")
     await run.assert_clean()
 
 
@@ -319,19 +412,25 @@ INLINE_STYLE = "document.addEventListener('DOMContentLoaded', () => document.bod
 
 
 async def check_names_as_text(run, fault=None):
-    """Overview, requests and both account tabs show markup-looking names as text."""
+    """Names stay text, including the unpriced model on the system page."""
     page = await run.open(init_script={"names-as-html": NAMES_AS_HTML, "uncaught": UNCAUGHT}.get(fault))
     await login(run)
-    for path in ["/ui", "/ui/requests?range=7d&model=" + EVIL, "/ui/accounts", "/ui/accounts?tab=keys"]:
+    for path in ["/ui", "/ui/requests?range=7d&model=" + EVIL, "/ui/accounts", "/ui/accounts?tab=keys", "/ui/system"]:
         run.step(path.split("&")[0])
         await page.goto(run.base + path)
         if path == "/ui":
             await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
+        if path == "/ui/system":
+            await page.wait_for_load_state("networkidle")
+            prices = page.get_by_role("region", name="本地价格表", exact=True)
+            run.check(await prices.is_visible(), "missing system price table")
         # Rendered either way: as visible text, or as an element built from the name's markup.
         await page.wait_for_function(NAME_RENDERED, arg=EVIL)
         made = await page.evaluate("() => document.querySelectorAll('img[src=\"x\"], [onerror]').length")
         run.check(made == 0, f"{made} element(s) were built from a name's markup")
         run.check(await page.evaluate("() => window.__xss") is None, "a rendered name executed markup")
+        if path == "/ui/system":
+            run.check(EVIL in await prices.inner_text(), "unpriced model missing from system prices")
     await run.assert_clean()
 
 
@@ -436,6 +535,75 @@ DROP_RANGE = """(() => { const u = new URL(location.href); if (u.searchParams.ha
   u.searchParams.delete('range'); history.replaceState(null, '', u); } })();"""
 
 
+async def check_request_layout(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/requests?range=7d")
+    await record_rows(page)
+    top = page.locator(".topbar")
+    time_range = await top.get_by_role("radiogroup", name="时间范围", exact=True).is_visible()
+    filters = await top.get_by_role("button", name="筛选", exact=True).is_visible()
+    dist = page.get_by_role("region", name="请求分布", exact=True)
+    svg = dist.locator(".chart-box svg").first
+    await svg.wait_for()
+    tabs = page.get_by_role("tablist", name="问题分组", exact=True)
+    nested = await results(page).get_by_role("region", name="请求分布", exact=True).count()
+    height = (await svg.bounding_box())["height"]
+    gap = (await tabs.bounding_box())["y"] - await dist.evaluate("e => e.getBoundingClientRect().bottom")
+    run.check(time_range and filters and not nested and height <= 80 and gap >= 0,
+              f"topbar range={time_range}, filter={filters}, distribution inside results={nested}, "
+              f"SVG {height}px, gap before tabs {gap}px")
+    await run.assert_clean()
+
+
+async def check_request_columns(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/requests?range=7d&key=dev-test&exact_key=1")
+    rows = await record_rows(page)
+    table = results(page).get_by_role("table", name="请求列表")
+    want = ["时间", "状态", "模型", "用户", "订阅", "耗时"]
+    errors = []
+    for width in [768, 1024, 1280, 1440]:
+        run.step(f"request columns at {width}px")
+        await page.set_viewport_size({"width": width, "height": 900})
+        await settled(page)
+        heads = [s.strip() for s in await table.get_by_role("columnheader").all_inner_texts()]
+        if width >= 1280 and heads != want:
+            errors.append(f"{width}px headers {heads}, want {want}")
+        sub = table.get_by_role("columnheader", name="订阅", exact=True)
+        stamp = table.get_by_role("columnheader", name="时间", exact=True)
+        run.check(await sub.is_visible() and await stamp.is_visible(), f"missing 订阅 or 时间 in {heads}")
+        if fault == "narrow-subscription" and width == 768:
+            await sub.evaluate(NARROW_SUBSCRIPTION)
+        w = await sub.evaluate("e => e.getBoundingClientRect().width")
+        if w < 96:
+            errors.append(f"{width}px subscription column too narrow: {w}px < 96px")
+        i = await stamp.evaluate("e => e.cellIndex + 1")
+        cells = rows.locator(f"td:nth-child({i})")
+        stamps = [t.strip() for t in await cells.all_inner_texts()]
+        run.check(len(stamps) == await rows.count() and all(re.fullmatch(r"\d\d-\d\d \d\d:\d\d:\d\d", s) for s in stamps),
+                  f"missing multi-day timestamps: {stamps[:3]}")
+        clipped = await cells.evaluate_all("""cells => cells.filter(c => {
+            const r = document.createRange(); r.selectNodeContents(c);
+            const text = r.getBoundingClientRect(), box = c.getBoundingClientRect();
+            return !c.clientWidth || c.scrollWidth > c.clientWidth || text.right > box.right || text.left < box.left ||
+              [...c.querySelectorAll('*')].some(e => e.clientWidth && e.scrollWidth > e.clientWidth);
+        }).map(c => c.innerText)""")
+        if clipped:
+            errors.append(f"{width}px clipped timestamps: {clipped[:3]}")
+    run.check(not errors, "; ".join(errors))
+    await run.assert_clean()
+
+
+# Let the other columns absorb the freed space even in a fixed-layout table.
+NARROW_SUBSCRIPTION = """th => {
+    const sheet = document.styleSheets[0], row = 'main table[aria-label="请求列表"] tr > ';
+    const column = ':nth-child(' + (th.cellIndex + 1) + ')';
+    sheet.insertRule(row + ':not(' + column + ') { width: auto !important }', sheet.cssRules.length);
+    sheet.insertRule(row + column + ' { width: 26px !important; min-width: 0 !important; ' +
+        'max-width: 26px !important; padding-inline: 0 !important }', sheet.cssRules.length);
+}"""
+
+
 async def check_request_search(run, fault=None):
     """Search picks a user exactly, a 16-hex id opens its record, problem tabs and chips change one filter."""
     page = await run.open()
@@ -459,7 +627,7 @@ async def check_request_search(run, fault=None):
     run.step("multi-day request timestamps")
     run.check(min(r["ts_ms"] for r in records) < (time.time() - 86400) * 1000,
               "the demo did not supply a record from an earlier day")
-    stamps = [s.strip() for s in await results(page).locator("td.stamp").all_text_contents()]
+    stamps = await column_texts(page, results(page).get_by_role("table", name="请求列表"), "时间")
     run.check(len(stamps) == len(records) and all(re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}", s) for s in stamps),
               f"expected MM-DD HH:MM:SS throughout the timestamp column, got {stamps}")
     run.step("remove the chip")
@@ -563,6 +731,84 @@ async def check_request_search(run, fault=None):
     await run.assert_clean()
 
 
+async def check_observation(run, card, observation):
+    fields = ["prep_ms", "cred_ms", "hold_ms", "headers_at_ms", "send_to_headers_ms",
+              "response_id", "upstream_request_id", "down_incomplete"]
+    expected = [k for k in fields if observation.get(k) not in (None, "")]
+    n = await card.locator("dt:visible").count()
+    run.check(n == len(expected), f"诊断耗时 lists {n} rows for {expected}")
+    run.check(not await card.get_by_text("—", exact=True).count(), "empty observation value shown")
+
+
+async def check_sparse_detail(run, fault=None):
+    """The demo timings are complete. Supply a sparse observation, including a zero and a false."""
+    page = await run.open()
+    await login(run, "/ui/requests?range=7d&thread=demo-obs-thread")
+    rows = await record_rows(page)
+    rid = await rows.first.get_attribute("data-key")
+    path = f"/usage/v1/records/{rid}/observation"
+    data = api(run.base, path)
+    data.update(prep_ms=0, cred_ms=None, response_id="", down_incomplete=False)
+    await page.route("**" + path, answering(data))
+    await rows.first.click()
+    dialog = page.get_by_role("dialog", name="请求 " + rid, exact=True)
+    obs = dialog.get_by_role("region", name="诊断耗时", exact=True)
+    await obs.wait_for()
+    await check_observation(run, obs, data)
+    await run.assert_clean()
+
+
+async def check_next_steps(run, fault=None):
+    """Use the demo's connect timeout and its real attempt chain, varying just the action and account."""
+    page = await run.open()
+    record = api(run.base, "/usage/v1/records?from=0&error=timeout_connect&limit=1")["records"][0]
+    rid = record["request_id"]
+    path = "/usage/v1/records/" + rid
+    reply = api(run.base, path)
+    await page.route("**" + path, answering(reply))
+    await login(run, "/ui/requests?range=7d&error=timeout_connect")
+    row = results(page).locator(f'tr[data-key="{rid}"]')
+    dialog = page.get_by_role("dialog", name="请求 " + rid, exact=True)
+    cases = [("egress", "alice", "/ui/settings#network"), ("/ui/keys", None, "/ui/accounts?tab=keys")]
+    for action in ["refresh_quota", "account", "cooldown"]:
+        cases.extend([(action, "alice", "/ui/accounts?account=alice"), (action, None, "/ui/accounts")])
+    missing = []
+    for action, account, href in cases:
+        run.step(f"next step {action}, account {account}")
+        reply["record"].update(next=[action], account=account)
+        await row.click()
+        await dialog.get_by_text("HTTP 状态", exact=True).wait_for()
+        link = dialog.locator(f'a[href="{href}"]')
+        if not await link.is_visible():
+            missing.append(f"{action}/{account} → {href}")
+        await page.keyboard.press("Escape")
+        await dialog.wait_for(state="detached")
+    run.check(not missing, f"missing next steps: {missing}")
+    await run.assert_clean()
+
+
+async def check_flat_detail(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/requests?range=7d&error=timeout_connect")
+    await (await record_rows(page)).first.click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_text("HTTP 状态", exact=True).wait_for()
+    # Each section has visible content before any expand/click. Raw bodies may still be collapsible.
+    parts = [dialog.locator('a[href="/ui/settings#network"]'), dialog.get_by_text("总耗时", exact=True),
+             dialog.get_by_role("list", name="尝试链"), dialog.get_by_text("请求详情", exact=True)]
+    positions = [(await part.bounding_box())["y"] if await part.is_visible() else None for part in parts]
+    details = dialog.locator("dl").filter(has=page.get_by_text("HTTP 状态", exact=True))
+    run.check(await details.locator("dd:visible").count(), "request details have no key/value rows")
+    empty = await details.locator("dd").evaluate_all("""values => values.filter(dd => {
+        const label = dd.previousElementSibling.textContent.trim();
+        return dd.innerText.trim() === '—' && !(label === '参考费用' &&
+            (dd.title.trim() || dd.querySelector('[title]')?.title.trim()));
+    }).map(dd => dd.previousElementSibling.textContent.trim())""")
+    run.check(None not in positions and positions == sorted(positions) and not empty,
+              f"drawer section positions {positions}, empty detail rows {empty}")
+    await run.assert_clean()
+
+
 async def check_detail(run, fault=None):
     """Narrow screens: detail is a drawer that takes focus, Esc returns it to the row; observation timings show."""
     page = await run.open(viewport=(1100, 900), init_script=FOCUS_LOST if fault == "focus-lost" else None)
@@ -570,11 +816,13 @@ async def check_detail(run, fault=None):
     rows = await record_rows(page)
     rid = await rows.first.get_attribute("data-key")
     run.step("open the first record")
-    await rows.first.click()
+    async with page.expect_response("**/records/" + rid + "/observation") as response:
+        await rows.first.click()
+    observation = await (await response.value).json()
     dialog = page.get_by_role("dialog", name="请求 " + rid, exact=True)
     obs = dialog.get_by_role("region", name="诊断耗时", exact=True)
     await obs.wait_for()
-    run.check(await obs.locator("dt").count() == 8, "the observation card does not list 8 fields")
+    await check_observation(run, obs, observation)
     run.check(await page.evaluate("() => !!document.activeElement?.closest('dialog[open],[role=dialog]')"), "focus is not inside the drawer")
     await dialog.dispatch_event("keydown", {"key": "Escape", "isComposing": True})
     await settled(page)
@@ -640,22 +888,25 @@ async def check_images(run, fault=None):
     split = (await kv(dialog, "图片 Token").locator("dd").text_content()).strip()
     run.check(split == "入 1,000（缓存 200）→ 出 4,160", f"图片 Token reads {split!r}")
     run.check(await kv(dialog, "输出速度").count() == 0, "an image request shows 输出速度")
-    shown = (await dialog.locator(".timings > div").filter(has_text="参考费用").locator("b").text_content()).strip()
+    cost = dialog.get_by_text("参考费用", exact=True).locator("..")
+    shown = (await cost.locator("b, dd").first.text_content()).strip()
     run.check(shown == "$0.13", f"the priced image request costs {shown!r}")
     run.step("unknown image split")
     dialog = await detail(unknown["request_id"])
     split = (await kv(dialog, "图片 Token").locator("dd").text_content()).strip()
     run.check(split == "入 1,000（缓存 —）→ 出 4,160 拆分未知", f"图片 Token reads {split!r}")
-    dash = dialog.locator(".timings > div").filter(has_text="参考费用").locator("b span")
+    dash = dialog.get_by_text("参考费用", exact=True).locator("..").get_by_text("—", exact=True)
     run.check((await dash.text_content()).strip() == "—" and await dash.get_attribute("title") == "无价格或无法拆分图片 Token",
               "an unpriced image request has no cost tooltip")
     run.step("missing image output")
     dialog = await detail(missing["request_id"])
     await dialog.get_by_text("未返回图片").first.wait_for()
     run.check(await kv(dialog, "图片 Token").count() == 0, "a request without image usage shows 图片 Token")
-    run.step("settings prices")
-    await page.goto(run.base + "/ui/settings#prices")
+    run.step("system prices")
+    await page.goto(run.base + "/ui/system#prices")
     card = page.get_by_role("region", name="本地价格表", exact=True)
+    await page.wait_for_load_state("networkidle")
+    run.check(await card.is_visible(), "missing 本地价格表 on 系统")
     builtin = (await kv(card, "内置图片价").locator("dd").text_content()).strip()
     run.check(builtin.startswith("gpt-image-2、") and "$8 / $2 / $30" in builtin and "$5 / $1.25" in builtin and "已启用" in builtin,
               f"内置图片价 reads {builtin!r}")
@@ -681,6 +932,18 @@ async def check_failed_distribution(run, fault=None):
     run.check(await dist.locator(".chart-box").count() == 0, "the previous range's chart is still shown")
     await run.assert_clean()
 
+
+
+async def subscription_action(page, label):
+    """Global maintenance actions may be direct buttons or inside 订阅维护."""
+    action = page.get_by_role("button", name=label, exact=True).or_(page.get_by_role("menuitem", name=label, exact=True))
+    menu = page.get_by_role("button", name="订阅维护", exact=True)
+    await action.or_(menu).first.wait_for()
+    if not await action.is_visible():
+        await menu.click()
+    await action.click()
+    if await page.get_by_role("dialog", name="订阅维护", exact=True).is_visible():
+        await page.keyboard.press("Escape")
 
 
 async def check_accounts(run, fault=None):
@@ -719,7 +982,7 @@ async def check_accounts(run, fault=None):
     await drawer.wait_for(state="detached")
     run.step("refresh reset cards")
     async with page.expect_response(lambda r: urlsplit(r.url).path == "/usage/v1/reset-credits/refresh") as refreshed:
-        await page.get_by_role("button", name="刷新重置卡", exact=True).click()
+        await subscription_action(page, "刷新重置卡")
     run.check((await refreshed.value).ok, f"reset-card refresh answered {(await refreshed.value).status}")
     await alice.click()
     await drawer.get_by_text(re.compile(r"\d+ 张可用")).wait_for()
@@ -890,7 +1153,10 @@ async def check_maintenance(run, fault=None):
     async def write(label, path, method="POST", body=None):
         run.step(label)
         async with page.expect_response(lambda r: urlsplit(r.url).path == base + path):
-            await button(label).click()
+            if label in ("刷新全部额度", "重新扫描目录"):
+                await subscription_action(page, label)
+            else:
+                await button(label).click()
         run.check(writes[-1] == (method, path, body or {}), f"unexpected write for {path}")
 
     await write("刷新全部额度", "quota-refresh")
@@ -942,6 +1208,75 @@ async def check_maintenance(run, fault=None):
     await run.assert_clean()
 
 
+async def check_settings_sections(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/settings#usage")
+    search = page.get_by_role("searchbox", name="搜索设置", exact=True)
+    await search.wait_for()
+    run.step("prices belong to 用量")
+    sections = page.get_by_role("navigation", name="设置分区")
+    prices = await sections.get_by_text("模型价格", exact=False).count()
+    usage = await page.locator('.setting[data-key="usage.prices"]').is_visible()
+    reload = await page.get_by_role("button", name="重新加载配置", exact=True).count()
+    run.check(not prices and usage and not reload, f"模型价格 sections={prices}, usage.prices visible={usage}, reload={reload}")
+    schema = api(run.base, "/admin/v1/meta")["settings_schema"]
+    config = api(run.base, "/admin/v1/config")
+    for text, keep in [("超时", lambda f: "超时" in " ".join([f["key"], f["desc"], f["help"]])),
+                       ("@modified", lambda f: config["values"][f["key"]] != config["defaults"][f["key"]])]:
+        run.step(f"{text} results grouped by section")
+        await search.fill(text)
+        hits = [f for f in schema if keep(f)]
+        want = [[title, [f["key"] for f in hits if f["section"] == k]] for k, title in SETTING_SECTIONS]
+        want = [g for g in want if g[1]]
+        run.check(len(want) > 1, f"{text!r} should hit more than one section: {want}")
+        try:
+            await page.wait_for_function(f"want => JSON.stringify(({SETTING_GROUPS})()) === JSON.stringify(want)", arg=want)
+        except PlaywrightTimeout:
+            run.check(False, f"groups {await page.evaluate(SETTING_GROUPS)}, want {want}")
+    await run.assert_clean()
+
+
+async def save_config(run, status):
+    page = run.page
+    bar = page.get_by_role("region", name="未保存的修改", exact=True)
+    await bar.get_by_role("button", name="检查并保存").click()
+    review = page.get_by_role("dialog", name="确认配置变更")
+    await review.get_by_text(re.compile("→")).first.wait_for()
+    if status != 200:
+        await page.route("**/admin/v1/config", lambda r: r.fulfill(status=status, json={}), times=1)
+    async with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/config")) as reply:
+        await review.get_by_role("button", name="保存并应用").click()
+    response = await reply.value
+    run.check(response.status == status and response.request.headers.get("if-match"), f"expected {status} with If-Match")
+    await review.wait_for(state="detached")
+
+
+async def check_config_conflicts(run, fault=None):
+    page = await run.open()
+    await login(run, "/ui/settings")
+    await page.get_by_role("searchbox", name="搜索设置", exact=True).fill("shutdown_drain_secs")
+    box = page.locator("#set-shutdown_drain_secs")
+    await box.fill("7")
+    bar = page.get_by_role("region", name="未保存的修改", exact=True)
+    reads, errors = [], []
+    page.on("request", lambda r: reads.append(r) if r.method == "GET" and r.url.endswith("/config") else None)
+    for status in [412, 428]:
+        run.step(f"recover from {status}")
+        reads.clear()
+        await save_config(run, status)
+        await page.wait_for_load_state("networkidle")
+        run.check(await bar.is_visible() and await box.input_value() == "7", "conflict lost the draft")
+        notice = page.get_by_text(re.compile("配置.*外部更新")).last
+        message = await notice.inner_text() if await notice.is_visible() else ""
+        if len(reads) != 1 or not re.search(r"已.*(?:载入|加载|刷新).*最新", message):
+            errors.append(f"{status}: {len(reads)} config GETs, notice {message!r}")
+        close = page.get_by_role("button", name="关闭提示", exact=True).last
+        if await close.is_visible():
+            await close.click()
+    run.check(not errors, "; ".join(errors))
+    await run.assert_clean()
+
+
 async def check_settings(run, fault=None):
     """D5: @modified follows edits at once; saving writes the file; leaving with edits asks first."""
     page = await run.open()
@@ -957,21 +1292,6 @@ async def check_settings(run, fault=None):
     side_bg = await nav(page).locator(".side-link[aria-current]").evaluate("e => getComputedStyle(e).backgroundColor")
     sec_bg = await current.evaluate("e => getComputedStyle(e).backgroundColor")
     run.check(sec_bg == side_bg, f"current settings section is {sec_bg}, the sidebar's current link {side_bg}")
-    schema = api(run.base, "/admin/v1/meta")["settings_schema"]
-    config = api(run.base, "/admin/v1/config")
-    for text, keep in [("超时", lambda f: "超时" in " ".join([f["key"], f["desc"], f["help"]])),
-                       ("@modified", lambda f: config["values"][f["key"]] != config["defaults"][f["key"]])]:
-        run.step(f"{text} results grouped by section")
-        await search.fill(text)
-        hits = [f for f in schema if keep(f)]
-        want = [[title, [f["key"] for f in hits if ("prices" if f["key"] == "usage.prices" else f["section"]) == k]]
-                for k, title in SETTING_SECTIONS]
-        want = [g for g in want if g[1]]
-        run.check(len(want) > 1, f"{text!r} should hit more than one section: {want}")
-        try:
-            await page.wait_for_function(f"want => JSON.stringify(({SETTING_GROUPS})()) === JSON.stringify(want)", arg=want)
-        except PlaywrightTimeout:
-            run.check(False, f"groups {await page.evaluate(SETTING_GROUPS)}, want {want}")
     run.step("@modified")
     await search.fill("@modified")
     await page.locator('.setting[data-key="usage.retention_days"]').wait_for()
@@ -998,34 +1318,25 @@ async def check_settings(run, fault=None):
     run.check(urlsplit(page.url).path == "/ui/settings", f"Back left the page with unsaved edits: {page.url}")
     run.check(await box.input_value() == "7", "Back lost the unsaved edit")
 
-    async def save(status=200):
-        if status != 200:
-            await page.route("**/admin/v1/config", lambda r: r.fulfill(status=status, json={}), times=1)
-        await bar.get_by_role("button", name="检查并保存").click()
-        review = page.get_by_role("dialog", name="确认配置变更")
-        await review.get_by_text(re.compile("→")).first.wait_for()
-        async with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/config")) as reply:
-            await review.get_by_role("button", name="保存并应用").click()
-        response = await reply.value
-        run.check(response.status == status and response.request.headers.get("if-match"), f"expected {status} with If-Match")
-        if status != 200:
-            await review.wait_for(state="detached")
-            await page.get_by_text(re.compile("配置文件已在外部更新")).last.wait_for()
-            run.check(await bar.is_visible() and await box.input_value() == "7", "conflict lost the draft")
-            return
+    run.step("leave guard on a legacy hash change")
+    before_url = page.url
+    await page.evaluate("location.hash = '#runtime'")
+    await guard.get_by_role("button", name="取消", exact=True).click()
+    await guard.wait_for(state="detached")
+    await settled(page)
+    run.check(page.url == before_url and await box.input_value() == "7", f"hash change lost the draft: {page.url}")
+
+    async def save():
+        await save_config(run, 200)
         await bar.wait_for(state="detached")
 
     run.step("save")
     bar = page.get_by_role("region", name="未保存的修改", exact=True)
-    await save(412)
-    await save(428)
     await save()
-    await bar.wait_for(state="detached")
     run.check(api(run.base, "/admin/v1/config")["values"][field] == 7, "the saved value is not in the config")
     run.step("restore the default")
     await row.get_by_role("button", name=re.compile("^恢复默认")).click()
     await save()
-    await bar.wait_for(state="detached")
     run.check(api(run.base, "/admin/v1/config")["values"][field] == 5, "the default was not saved back")
     run.step("pending restart names its fields")
     restart = "usage.flush_ms"  # takes effect after a restart
@@ -1034,11 +1345,20 @@ async def check_settings(run, fault=None):
     await search.fill(restart)
     await rbox.fill(str(before + 1))
     await save()
-    await bar.wait_for(state="detached")
-    pending = page.locator(".banner").filter(has_text="以下修改需重启后生效")
+    pending = page.get_by_role("link", name=re.compile(r"1\s*项修改待重启"))
+    await page.wait_for_load_state("networkidle")
+    run.check(await pending.count() == 1 and await pending.get_attribute("href") == "/ui/system",
+              "settings must link a single 1 项修改待重启 notice to 系统")
+    await search.fill("")
+    run.check(restart not in await page.locator("main").inner_text(), "settings still shows restart details")
+    await pending.click()
+    status = page.get_by_role("region", name="配置状态", exact=True)
+    await status.get_by_text(restart, exact=True).wait_for()
+    text = await status.inner_text()
+    run.check(re.search(rf"\b{before}\s*→\s*{before + 1}\b", text), f"missing old → new restart values: {text}")
+    await nav(page).get_by_role("link", name="设置", exact=True).click()
     await pending.wait_for()
-    names = [t.strip() for t in await pending.locator("code").all_text_contents()]
-    run.check(names == [restart], f"pending restart shows {names}, want [{restart!r}]")
+    await search.fill(restart)
     await rbox.fill(str(before))
     await save()
     await pending.wait_for(state="detached")
@@ -1054,23 +1374,12 @@ async def check_settings(run, fault=None):
     await guard.get_by_role("button", name="放弃修改", exact=True).click()
     await bar.wait_for(state="detached")
     run.check(await rbox.input_value() == str(before), "discarding did not restore the saved value")
-    run.step("reload settings")
-    async with page.expect_response(lambda r: r.url.endswith("/config/reload")) as reload:
-        await page.get_by_role("button", name="重新加载配置").click()
-    run.check((await reload.value).ok, "config reload failed")
-    run.step("runtime counters")
-    await nav(page).get_by_role("link", name="运行状态", exact=True).click()
-    runtime = page.get_by_role("region", name="运行状态", exact=True)
-    await runtime.get_by_text("2 / 64", exact=True).wait_for()
-    run.check(await runtime.get_by_text("1 / 24").count() == 1, "WebSocket connections are not 1 / 24")
-    refused = await runtime.locator(".kv-row").filter(has_text="并发上限").locator("dd").text_content()
-    run.check(refused.strip() == "1", f"inflight refusals show {refused!r}, the demo made 1")
     await run.assert_clean()
 
 
 # The settings directory in order; search results show one titled card per section that has hits.
 SETTING_SECTIONS = [("routing", "订阅调度"), ("network", "网络与出口"), ("forward", "限流与容错"), ("images", "图片接口"),
-                    ("usage", "用量"), ("prices", "模型价格"), ("ui", "管理页与重置卡"), ("general", "常规")]
+                    ("usage", "用量"), ("ui", "管理页与重置卡"), ("general", "常规")]
 SETTING_GROUPS = """() => [...document.querySelectorAll('.settings-body h3')].map(h => [h.textContent.trim(),
   [...h.parentElement.querySelectorAll('.fields .setting')].map(s => s.dataset.key)])"""
 
@@ -1104,11 +1413,61 @@ async def check_side_hover(run, fault=None):
     await run.assert_clean()
 
 
+async def check_card_layers(run, fault=None):
+    page = await run.open()
+    await login(run)
+    errors = []
+    for theme in ["light", "dark"]:
+        await page.evaluate("t => localStorage.setItem('ciallopa_theme', t)", theme)
+        for path in PAGES:
+            run.step(f"{theme} {path}")
+            await page.goto(run.base + path)
+            await page.locator("main .card").first.wait_for()
+            await page.wait_for_load_state("networkidle")
+            run.check(await page.locator("html").get_attribute("data-theme") == theme, f"{theme} theme not active")
+            cards = await page.locator("main .card:visible").evaluate_all("""cards => {
+                const bg = e => getComputedStyle(e).backgroundColor;
+                const page = [bg(document.body), bg(document.querySelector('main')), 'rgba(0, 0, 0, 0)'];
+                return cards.flatMap(c => {
+                    const style = getComputedStyle(c);
+                    const widths = ['Top','Right','Bottom','Left'].map(side => style['border'+side+'Width']);
+                    return widths.some(w => w !== '0px') || page.includes(bg(c))
+                        ? [c.className + ' border=' + style.borderWidth + ' bg=' + bg(c)] : [];
+                });
+            }""")
+            if cards:
+                errors.append(f"{theme} {path}: {cards[0]}")
+    run.check(not errors, "; ".join(errors))
+    await run.assert_clean()
+
+
+async def check_info_alignment(run, fault=None):
+    """Compare the button and adjacent label line boxes, preserving fractional CSS pixels."""
+    page = await run.open()
+    await login(run)
+    errors = []
+    for path in ["/ui", "/ui/settings", "/ui/accounts?tab=keys"]:
+        run.step(path)
+        await page.goto(run.base + path)
+        await page.wait_for_load_state("networkidle")
+        deltas = await page.locator("main .info-tip:visible").evaluate_all("""tips => tips.map(tip => {
+            const label = tip.previousElementSibling;
+            const center = e => { const r = e.getBoundingClientRect(); return r.top + r.height / 2; };
+            return [tip.ariaLabel || tip.title, label?.innerText?.trim() ? center(tip) - center(label) : null];
+        })""")
+        run.check(deltas, "no visible ⓘ controls")
+        for label, dy in deltas:
+            if dy is None or abs(dy) > 1:
+                errors.append(f"{path} {label[:20]}: {dy}px")
+    run.check(not errors, "ⓘ offset exceeds 1px or missing adjacent label: " + "; ".join(errors))
+    await run.assert_clean()
+
+
 async def check_widths(run, fault=None):
-    """At 390 px and 1280 px no page scrolls sideways; wide tables scroll inside their own container."""
+    """No page scrolls sideways; wide tables scroll inside their own container."""
     page = await run.open(viewport=(390, 844), init_script={"too-wide": TOO_WIDE, "tabs-overflow": TABS_OVERFLOW}.get(fault))
     await login(run)
-    for width in [390, 1280]:
+    for width in [390, 768, 1024, 1280, 1440, 1920]:
         await page.set_viewport_size({"width": width, "height": 900})
         for path in PAGES:
             run.step(f"{path} at {width} px")
@@ -1119,7 +1478,7 @@ async def check_widths(run, fault=None):
             run.check(page_w <= view_w, f"page is {page_w} px wide in a {view_w} px viewport")
             run.check(not outside, f"cut off at the right edge (not in a horizontal scroller): {outside}")
             if width == 390 and path == "/ui/requests":
-                tabs = page.locator(".rq .tabs")
+                tabs = page.get_by_role("tablist", name="问题分组", exact=True)
                 run.check(await tabs.get_by_role("tab").count() == 4, "expected four request problem tabs")
                 scroll_w, client_w = await tabs.evaluate("t => [t.scrollWidth, t.clientWidth]")
                 run.check(scroll_w <= client_w, f"request tabs scroll {scroll_w} px inside {client_w} px")
@@ -1137,7 +1496,7 @@ OUTSIDE_VIEWPORT = """() => { const w = document.documentElement.clientWidth, ou
 # Through CSSOM: the pages' CSP blocks an injected <style> element.
 TOO_WIDE = "document.addEventListener('DOMContentLoaded', () => document.getElementById('root').style.setProperty('min-width', '1400px'));"
 TABS_OVERFLOW = """document.addEventListener('DOMContentLoaded', () =>
-  document.styleSheets[0].insertRule('.rq .tabs [role=tab] { min-width: 100px !important; }'));"""
+  document.styleSheets[0].insertRule('[role=tablist][aria-label="问题分组"] [role=tab] { min-width: 100px !important; }'));"""
 
 
 async def check_bucket_bounds(run, fault=None):
@@ -1200,14 +1559,13 @@ async def check_readonly(run, fault=None):
 async def check_refresh_snapshot(run, fault=None):
     page = await run.open()
     await login(run, "/ui/accounts")
-    button = page.get_by_role("button", name="刷新重置卡", exact=True)
-    await button.wait_for()
+    await page.get_by_role("article", name="订阅 alice", exact=True).wait_for()
     snapshot = api(run.base, "/usage/v1/reset-credits")
     next(a for a in snapshot["accounts"] if a["account"] == "alice")["reset_credits"]["available_count"] = 17
     await page.route("**/reset-credits/refresh", answering(snapshot))
     extra = []
     page.on("request", lambda r: extra.append(r.url) if r.url.endswith("/reset-credits") else None)
-    await button.click()
+    await subscription_action(page, "刷新重置卡")
     await page.get_by_text("重置卡已刷新", exact=True).wait_for()
     await settled(page)
     run.check(not extra, f"redundant GET after refresh: {extra}")
@@ -1480,19 +1838,32 @@ CHECKS = {
     "dev-document": (check_dev_document, []),
     "login": (check_login, ["api-401"]),
     "session": (check_session, []),
+    "navigation": (check_navigation, []),
+    "system-redirects": (check_system_redirects, []),
+    "system": (check_system, []),
+    "reload-failure": (check_reload_failure, []),
     "clean-and-redirects": (check_clean_and_redirects, ["inline-style"]),
     "names-as-text": (check_names_as_text, ["names-as-html", "uncaught"]),
     "overview-drilldown": (check_overview_drilldown, ["exact-dropped"]),
     "range-survives": (check_range_survives, ["range-dropped"]),
     "request-search": (check_request_search, []),
+    "request-layout": (check_request_layout, []),
+    "request-columns": (check_request_columns, ["narrow-subscription"]),
+    "next-steps": (check_next_steps, []),
+    "sparse-detail": (check_sparse_detail, []),
+    "flat-detail": (check_flat_detail, []),
     "detail": (check_detail, ["focus-lost"]),
     "images": (check_images, []),
     "failed-distribution": (check_failed_distribution, []),
     "accounts": (check_accounts, []),
     "share-edit": (check_share_edit, []),
     "maintenance": (check_maintenance, []),
+    "settings-sections": (check_settings_sections, []),
+    "config-conflicts": (check_config_conflicts, []),
     "settings": (check_settings, []),
     "side-hover": (check_side_hover, []),
+    "card-layers": (check_card_layers, []),
+    "info-alignment": (check_info_alignment, []),
     "widths": (check_widths, ["too-wide", "tabs-overflow"]),
     "multi-model": (check_multi_model, []),
     "scoped-candidates": (check_scoped_candidates, ["unscoped-candidates"]),
@@ -1509,6 +1880,7 @@ FAULT_FAILURES = {
     "range-dropped": "range=24h did not survive",
     "unscoped-candidates": "listed outside the window",
     "focus-lost": "close with Escape: focus went to",
+    "narrow-subscription": "subscription column too narrow:",
     "too-wide": "px wide in a 390 px viewport",
     "tabs-overflow": "request tabs scroll",
     "gutter-dropped": "subscription drawer: opening a subscription drawer moved main",
