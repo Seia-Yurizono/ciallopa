@@ -14,7 +14,7 @@ const LEGACY_BASELINES_KEY: &str = "cycle_share_baselines_v1";
 type Checkpoints = BTreeMap<AccountId, CycleShareCheckpoint>;
 
 pub(crate) struct Source {
-    router: Arc<dyn Router>,
+    pub(crate) router: Arc<dyn Router>,
 }
 
 impl Source {
@@ -36,12 +36,18 @@ impl Source {
         Ok(Some((generation, checkpoints)))
     }
 
-    pub(crate) fn flush(&self, conn: &Connection, saved: &mut Option<(u64, Checkpoints)>) {
-        match self.persist(conn, saved.as_ref()) {
-            Ok(Some(checkpoints)) => *saved = Some(checkpoints),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "cycle share checkpoint write failed"),
+    pub(crate) fn flush(
+        &self,
+        conn: &Connection,
+        saved: &mut Option<(u64, Checkpoints)>,
+    ) -> Result<(), UsageError> {
+        let changed = self.persist(conn, saved.as_ref()).inspect_err(|error| {
+            tracing::warn!(%error, "cycle share checkpoint write failed");
+        })?;
+        if let Some(checkpoints) = changed {
+            *saved = Some(checkpoints);
         }
+        Ok(())
     }
 }
 
@@ -782,6 +788,38 @@ mod tests {
         let before = c.total_changes();
         assert!(source.persist(&c, Some(&saved)).unwrap().is_none());
         assert_eq!(before, c.total_changes());
+    }
+
+    #[test]
+    fn failed_checkpoint_flush_reports_sql_error_and_retries_the_same_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::open(&crate::tests::cfg(dir.path())).unwrap();
+        let router = Arc::new(CheckpointRouter::new(Default::default()));
+        router.1.store(1, std::sync::atomic::Ordering::Release);
+        recorder.track_cycle_share_baselines(router.clone());
+        recorder.flush_blocking().unwrap();
+        let before = recorder.kv_get(CHECKPOINTS_KEY).unwrap();
+        let c = Connection::open(recorder.path()).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER reject_share BEFORE INSERT ON kv
+             WHEN NEW.k='cycle_share_state_v2'
+             BEGIN SELECT RAISE(ABORT,'checkpoint rejected'); END;",
+        )
+        .unwrap();
+        router.0.lock().unwrap().unsettled_weight = 20.;
+        router.1.store(2, std::sync::atomic::Ordering::Release);
+        for _ in 0..2 {
+            let error = recorder.flush_blocking().unwrap_err();
+            assert!(matches!(error, UsageError::Sql(_)), "{error}");
+            assert!(error.to_string().contains("checkpoint rejected"));
+            assert_eq!(recorder.kv_get(CHECKPOINTS_KEY).unwrap(), before);
+        }
+        c.execute_batch("DROP TRIGGER reject_share").unwrap();
+        recorder.flush_blocking().unwrap();
+        let saved: Checkpoints =
+            serde_json::from_str(&recorder.kv_get(CHECKPOINTS_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(saved, router.cycle_share_baselines());
+        recorder.shutdown();
     }
 
     #[tokio::test]

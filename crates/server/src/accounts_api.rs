@@ -6,15 +6,18 @@
 use crate::http::{csrf, err};
 use crate::settings::{actor, Settings};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use ciallopa_auth::file::valid_account_id;
 use ciallopa_core::config::ApiKey;
-use ciallopa_core::{AccountPatch, AuthError, CycleShareSnapshot, ImportOutcome};
+use ciallopa_core::{
+    same_reset_ms, AccountPatch, AuthError, CycleShareSnapshot, ExternalCreditsError,
+    ExternalCreditsUpdate, ImportOutcome,
+};
 use ciallopa_forward::ClientKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,6 +41,10 @@ pub fn routes(s: S) -> Router {
             axum::routing::patch(update).delete(remove),
         )
         .route("/admin/v1/accounts/{id}/refresh", post(refresh))
+        .route(
+            "/admin/v1/accounts/{id}/external-credits",
+            put(external_credits),
+        )
         .route(
             "/admin/v1/accounts/{id}/clear-cooldown",
             post(clear_cooldown),
@@ -233,9 +240,7 @@ async fn keys_status(State(s): State<S>, Query(q): Query<StatusQ>) -> Response {
                         ciallopa_core::is_long_window(w.window_minutes)
                             && w.resets_at.is_some_and(|t| {
                                 let reset = t.saturating_mul(1000);
-                                reset > now
-                                    && reset.abs_diff(c.resets_at_ms)
-                                        <= (ciallopa_core::RESET_TOLERANCE_SECS * 1000) as u64
+                                reset > now && same_reset_ms(reset, c.resets_at_ms)
                             })
                     })
                     .max_by_key(|w| w.window_minutes == Some(i64::from(c.window_minutes)))?
@@ -521,6 +526,99 @@ fn pool_share(rows: &[KeyRow<'_>], capped: bool) -> Value {
     pool["icon"] = json!(icon);
     pool["kind"] = json!(kind);
     pool
+}
+
+async fn external_credits(
+    State(s): State<S>,
+    key: Option<axum::Extension<ClientKey>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<ExternalCreditsUpdate>, JsonRejection>,
+) -> Response {
+    if let Some(r) = s.write_guard(&headers).or_else(|| bad_id(&id)) {
+        return r;
+    }
+    if let Err(r) = crate::http::require_account(&s.st, &id).await {
+        return r;
+    }
+    let Ok(Json(update)) = body else {
+        return err(StatusCode::BAD_REQUEST, "invalid external credits");
+    };
+    let invalid = || {
+        err(
+            StatusCode::BAD_REQUEST,
+            "expected finite non-negative credits",
+        )
+    };
+    let Ok(total) = update.checked_total() else {
+        return invalid();
+    };
+    let keys = s.st.config.keys();
+    if update
+        .by_key
+        .keys()
+        .any(|label| !keys.iter().any(|k| k.label == *label))
+    {
+        return err(StatusCode::BAD_REQUEST, "unknown key label");
+    }
+    let Some(rec) = &s.st.usage else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "usage log disabled");
+    };
+    let conflict = || {
+        err(
+            StatusCode::CONFLICT,
+            "no matching live cycle; refresh the account",
+        )
+    };
+    let Some(cycle) = s.st.router.cycle_share_snapshot(&id) else {
+        return conflict();
+    };
+    if cycle.baseline_started_ms != update.baseline_started_ms
+        || !same_reset_ms(cycle.resets_at_ms, update.resets_at_ms)
+    {
+        return conflict();
+    }
+    let fit = if total > 0. {
+        // Include completions still queued in the single writer before sampling.
+        if rec.flush().await.is_err() {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "usage log unavailable");
+        }
+        match rec
+            .open_cycle_fit_snapshot(&id, cycle.baseline_started_ms, cycle.resets_at_ms)
+            .await
+        {
+            Ok(fit) => fit,
+            Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "cannot read usage cycle"),
+        }
+    } else {
+        None
+    };
+    let detail = json!({"other": update.other, "by_key": update.by_key});
+    let saved = match s
+        .st
+        .router
+        .set_external_credits(&id, update, fit, ciallopa_usage::now_ms())
+    {
+        Ok(saved) => saved,
+        Err(ExternalCreditsError::InvalidAmount) => return invalid(),
+        Err(ExternalCreditsError::NoLiveCycle | ExternalCreditsError::StaleCycle) => {
+            return conflict()
+        }
+    };
+    s.audit_account(
+        actor(&key).as_deref(),
+        "external-credits",
+        &crate::usage_api::mask_account(&id),
+        detail,
+    );
+    // Even an identical replacement may be retrying a failed checkpoint.
+    if rec.flush().await.is_err() {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cycle checkpoint failed; retry the same amounts",
+        );
+    }
+    Json(json!({"ok": true, "cycle_share": saved})).into_response()
 }
 
 async fn update(
@@ -1121,6 +1219,7 @@ mod share_tests {
                 distributable_pct: (100.0 - baseline).max(0.0),
                 unattributed_pct: 0.0,
                 baseline_started_ms: 0,
+                external: None,
                 keys: used
                     .iter()
                     .map(|&(label, used_pct)| CycleShareKeyUsage {
@@ -1128,6 +1227,7 @@ mod share_tests {
                         weight_share: 0.0,
                         used_pct,
                         credits: 0.0,
+                        external_credits: None,
                     })
                     .collect(),
             }),

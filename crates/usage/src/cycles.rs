@@ -6,8 +6,9 @@ use crate::{
     filter::LabelNames,
     images::Bill,
     prices::{PriceTable, QueryPrices, Usage},
-    Charge, ImageUsage, WindowKind, SEQ_BITS,
+    Charge, ImageUsage, Recorder, WindowKind, SEQ_BITS,
 };
+use ciallopa_core::{is_long_window, AccountId, ExternalCredits, ExternalFit, Router};
 use rusqlite::{Connection, OptionalExtension, Result};
 use std::{
     collections::HashMap,
@@ -47,6 +48,7 @@ impl Entry {
     }
 }
 pub(crate) struct Read {
+    router: Option<Arc<dyn Router>>,
     cache: Arc<Mutex<Cache>>,
     prices: Arc<PriceTable>,
     rates: CreditSnapshot,
@@ -60,12 +62,37 @@ impl Read {
     }
     pub fn new(cache: Arc<Mutex<Cache>>, prices: Arc<PriceTable>) -> Self {
         Self {
+            router: None,
             cache,
             prices,
             rates: CreditSnapshot::new(),
             pending: Vec::new(),
             bytes: 0,
         }
+    }
+    pub fn for_recorder(rec: &Recorder) -> Self {
+        Self {
+            router: rec.cycle_share.get().map(|source| source.router.clone()),
+            ..Self::new(rec.cycles.clone(), rec.prices())
+        }
+    }
+
+    /// The cached SQLite scan never owns a manual adjustment. Read it from
+    /// the same live cycle that enforces the key limits, even on a cache hit.
+    pub fn external(
+        &self,
+        account: Option<&AccountId>,
+        minutes: Option<i64>,
+        reset: Option<i64>,
+    ) -> Option<ExternalCredits> {
+        if !is_long_window(minutes) {
+            return None;
+        }
+        let reset_ms = reset?.saturating_mul(1000);
+        if reset_ms <= crate::now_ms() {
+            return None;
+        }
+        self.router.as_ref()?.external_credits(account?, reset_ms)
     }
     pub fn publish(self) {
         if self.pending.is_empty() {
@@ -280,6 +307,65 @@ impl CycleData {
     }
     pub fn capacity(&self) -> &Capacity {
         self.cap.as_ref().expect("fit after scan")
+    }
+
+    /// Like the native estimator, only the first arrival on a plateau counts.
+    /// Charges after that observation are still part of local usage.
+    fn last_point(&self) -> Option<&Point> {
+        let points = &self.ledger.points;
+        let pct = points.last()?.pct;
+        points.iter().rev().take_while(|p| p.pct == pct).last()
+    }
+
+    pub fn external_fit(&self) -> Option<ExternalFit> {
+        if self.capacity().confidence == Confidence::Unpriced
+            || self.obs.last()?.1 >= estimate::FULL_PCT
+        {
+            return None;
+        }
+        let first = self.ledger.points.first()?;
+        let last = self.last_point()?;
+        let delta_pct = last.pct - first.pct;
+        (delta_pct >= estimate::MIN_PAIR_DELTA_PCT).then_some(ExternalFit {
+            local_credits: last.credits - first.credits,
+            delta_pct,
+        })
+    }
+
+    pub fn open_capacity(&self, external: Option<&ExternalCredits>) -> Capacity {
+        let mut cap = self.capacity().clone();
+        let Some(external) = external else { return cap };
+        let extra = external.total();
+        let total = cap.credits_used + extra;
+        if cap.capacity.is_none() {
+            cap.lo = Some(total);
+        }
+        let Some(fit) = external.fit else { return cap };
+        if cap.confidence == Confidence::Unpriced || fit.delta_pct < estimate::MIN_PAIR_DELTA_PCT {
+            return cap;
+        }
+        let slope = (fit.local_credits + extra) / fit.delta_pct;
+        let capacity = (100. * slope).max(total);
+        if !capacity.is_finite() {
+            return cap;
+        }
+        let used = self.obs.last().expect("open cycle").1;
+        let tail = self
+            .last_point()
+            .map_or(0., |p| (cap.credits_used - p.credits).max(0.));
+        let remaining = if used >= estimate::FULL_PCT {
+            0.
+        } else {
+            ((100. - used).max(0.) * slope - tail)
+                .max(0.)
+                .min((capacity - total).max(0.))
+        };
+        cap.capacity = Some(capacity);
+        cap.lo = Some(total);
+        cap.hi = None;
+        cap.remaining = Some(remaining);
+        cap.confidence = Confidence::Fallback;
+        cap
     }
     pub fn delta_pct(&self) -> Option<f64> {
         self.obs

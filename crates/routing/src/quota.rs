@@ -3,11 +3,13 @@
 //! `codex_executor_terminal.go` (`parseCodexRetryAfter`, `isCodexUsageLimitError`).
 use ciallopa_core::{
     retry_after::{parse, Format},
-    CycleShareBaseline, CycleShareKeyUsage, CycleShareSnapshot, QuotaSnapshot, QuotaWindow,
+    CycleShareBaseline, CycleShareKeyUsage, CycleShareSnapshot, ExternalCredits,
+    ExternalCreditsError, ExternalCreditsUpdate, ExternalFit, QuotaSnapshot, QuotaWindow,
     RESET_TOLERANCE_SECS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 // Relative reset headers can carry subsecond precision.
@@ -246,6 +248,7 @@ impl CycleShareState {
         for (label, weight) in std::mem::take(&mut ledger.interval_weights) {
             *ledger.settled_pct.entry(label).or_default() += local * (weight / total);
         }
+        ledger.unsettled_weight = 0.0;
         ledger.settled_at_ms = ledger.checkpoint_at_ms;
         true
     }
@@ -340,6 +343,10 @@ impl CycleShareState {
             settled = local.unwrap_or(pending);
             consumed = local.is_some();
             ledger.settled_at_ms = ledger.checkpoint_at_ms;
+        } else {
+            // Without a slope a pending owner also joins the next interval,
+            // but its weight has already explained the pending increase.
+            ledger.unsettled_weight += weight;
         }
         *ledger.settled_pct.entry(label.to_owned()).or_default() += settled;
         // With a reference, any unspent part is already in carry_pct.
@@ -354,18 +361,132 @@ impl CycleShareState {
         (100.0 - self.baseline.baseline_used_pct).max(0.0)
     }
 
+    fn growth(&self) -> f64 {
+        let b = &self.baseline;
+        (b.high_water_pct - b.baseline_used_pct - b.pending_pct).max(0.0)
+    }
+
+    pub fn set_external(
+        &mut self,
+        update: ExternalCreditsUpdate,
+        fit: Option<ExternalFit>,
+        as_of_ms: i64,
+    ) -> Result<bool, ExternalCreditsError> {
+        let b = &self.baseline;
+        if update.baseline_started_ms != b.baseline_started_ms
+            || !ciallopa_core::same_reset_ms(update.resets_at_ms, b.resets_at_ms)
+        {
+            return Err(ExternalCreditsError::StaleCycle);
+        }
+        let total = update.checked_total()?;
+        if total == 0.0 {
+            return Ok(self.baseline.external.take().is_some());
+        }
+        let mut external = ExternalCredits {
+            other: update.other,
+            by_key: update.by_key,
+            as_of_ms,
+            adjustment_pct: Default::default(),
+            fit,
+        };
+        external.by_key.retain(|_, v| *v != 0.0);
+        if b.external
+            .as_ref()
+            .is_some_and(|old| old.other == external.other && old.by_key == external.by_key)
+        {
+            return Ok(false);
+        }
+
+        // Consume unattributed growth first. Never take points away from
+        // settled keys if the checkpoint lacks complete local credit totals.
+        let growth = self.growth();
+        let settled: f64 = b.settled_pct.values().sum();
+        let unassigned = (growth - settled).max(0.0);
+        let local = if b.key_credits_complete {
+            (b.key_credits.values().sum::<f64>() - b.unsettled_weight).max(0.0)
+        } else {
+            0.0
+        };
+        // Multiply first so an exact cap (e.g. 50 * 58 / 100 = 29) stays
+        // reachable. Scale first only for inputs that overflow the product.
+        let portion = |points: f64, part: f64, whole: f64| {
+            let product = points * part;
+            if product.is_finite() {
+                product / whole
+            } else {
+                points * (part / whole)
+            }
+        };
+        let assigned = portion(growth, total, local + total);
+        if b.key_credits_complete && settled > 0.0 {
+            let reduction = (assigned - unassigned).max(0.0);
+            for (key, pct) in &b.settled_pct {
+                external
+                    .adjustment_pct
+                    .insert(key.clone(), -portion(reduction, *pct, settled));
+            }
+        }
+        for (key, credits) in &external.by_key {
+            *external.adjustment_pct.entry(key.clone()).or_default() +=
+                portion(assigned, *credits, total);
+        }
+        self.baseline.external = Some(external);
+        Ok(true)
+    }
+
+    fn effective_used(&self, label: &str) -> f64 {
+        let b = &self.baseline;
+        let adjustment = b
+            .external
+            .as_ref()
+            .and_then(|e| e.adjustment_pct.get(label));
+        (b.settled_pct.get(label).copied().unwrap_or_default()
+            + adjustment.copied().unwrap_or_default())
+        .max(0.0)
+    }
+
     pub fn exhausted(&self, label: Option<&str>, share: u8) -> bool {
         let available = self.distributable();
-        let used = label
-            .and_then(|label| self.baseline.settled_pct.get(label))
-            .copied()
-            .unwrap_or_default();
+        let used = label.map_or(0.0, |label| self.effective_used(label));
         used >= (available * f64::from(share)) / 100.0
     }
 
     pub fn snapshot(&self) -> CycleShareSnapshot {
         let ledger = &self.baseline;
-        let total: f64 = ledger.settled_pct.values().sum();
+        let mut labels: BTreeSet<_> = ledger
+            .settled_pct
+            .keys()
+            .chain(ledger.key_credits.keys())
+            .collect();
+        if let Some(e) = &ledger.external {
+            labels.extend(e.by_key.keys().chain(e.adjustment_pct.keys()));
+        }
+        let mut keys = Vec::with_capacity(labels.len());
+        let mut total = 0.0;
+        for label in labels {
+            let used_pct = self.effective_used(label);
+            let credits = ledger.key_credits.get(label).copied().unwrap_or_default();
+            let external_credits = ledger
+                .external
+                .as_ref()
+                .and_then(|e| e.by_key.get(label).copied());
+            if used_pct == 0.0 && credits == 0.0 && external_credits.unwrap_or_default() == 0.0 {
+                continue;
+            }
+            total += used_pct;
+            keys.push(CycleShareKeyUsage {
+                label: label.clone(),
+                weight_share: 0.0,
+                used_pct,
+                credits,
+                external_credits,
+            });
+        }
+        if total > 0.0 {
+            for key in &mut keys {
+                key.weight_share = key.used_pct / total;
+            }
+        }
         CycleShareSnapshot {
             window_minutes: ledger.window_minutes,
             resets_at_ms: ledger.resets_at_ms,
@@ -373,21 +494,9 @@ impl CycleShareState {
             baseline_used_pct: ledger.baseline_used_pct,
             current_used_pct: self.current_used_pct,
             distributable_pct: self.distributable(),
-            unattributed_pct: (ledger.high_water_pct
-                - ledger.baseline_used_pct
-                - total
-                - ledger.pending_pct)
-                .max(0.0),
-            keys: ledger
-                .settled_pct
-                .iter()
-                .map(|(label, &used_pct)| CycleShareKeyUsage {
-                    label: label.clone(),
-                    weight_share: if total > 0.0 { used_pct / total } else { 0.0 },
-                    used_pct,
-                    credits: ledger.key_credits.get(label).copied().unwrap_or(0.0),
-                })
-                .collect(),
+            unattributed_pct: (self.growth() - total).max(0.0),
+            keys,
+            external: ledger.external.clone(),
         }
     }
 }

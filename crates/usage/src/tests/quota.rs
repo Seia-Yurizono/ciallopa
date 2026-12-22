@@ -109,6 +109,91 @@ const OUT_TOKENS: i64 = 40_000;
 const PRICES: &str = "[[model]]\nmodel=\"gpt-6.1-sol\"\nin=5.0\ncache=0.5\nout=25.0\n\
      [[model]]\nmodel=\"no-credits\"\nin=1000.0\ncache=1000.0\nout=1000.0\n";
 
+#[tokio::test]
+async fn external_fit_uses_send_time_and_excludes_unobserved_tail_and_unpriced_growth() {
+    use ciallopa_core::{ExternalCredits, ExternalFit};
+
+    let dir = tempfile::tempdir().unwrap();
+    let r = Recorder::open(&cfg(dir.path())).unwrap();
+    r.set_prices(PriceTable::parse(PRICES).unwrap());
+    let start = now_ms() - 30_000;
+    let reset = now_ms() / 1000 + 3600;
+    let obs = |pct| QuotaObs {
+        s_pct: Some(pct),
+        s_reset: Some(reset),
+        s_window_min: Some(10080),
+        ..Default::default()
+    };
+    let spend = |ms, model: &str, output| {
+        let mut row = Record::new(r.ids.next_at(ms), Transport::Sse, "responses");
+        row.account = Some("a".into());
+        row.model = Some(model.into());
+        row.output_tokens = Some(output);
+        row.status = 200;
+        assert!(r.record_blocking(row));
+    };
+    assert!(r.observe_quota_with_id_at(
+        r.ids.next_at(start - 1000),
+        "a",
+        "manual",
+        obs(20.),
+        Some(start)
+    ));
+    spend(start + 1, "gpt-6.1-sol", OUT_TOKENS);
+    assert!(r.observe_quota_with_id(r.ids.next_at(start + 2), "a", "manual", obs(30.)));
+    spend(start + 3, "gpt-6.1-sol", OUT_TOKENS);
+    assert!(r.observe_quota_with_id(r.ids.next_at(start + 4), "a", "manual", obs(30.)));
+    r.flush_blocking().unwrap();
+    let fit = r
+        .open_cycle_fit_snapshot("a", start, reset * 1000 + 120_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        fit,
+        Some(ExternalFit {
+            local_credits: 10.,
+            delta_pct: 10.
+        })
+    );
+    for (baseline, end) in [(start + 1, reset * 1000), (start, reset * 1000 - 120_001)] {
+        assert_eq!(
+            r.open_cycle_fit_snapshot("a", baseline, end).await.unwrap(),
+            None
+        );
+    }
+    let external = ExternalCredits {
+        other: 90.,
+        by_key: Default::default(),
+        as_of_ms: start + 5,
+        adjustment_pct: Default::default(),
+        fit,
+    };
+    let read = || {
+        let c = crate::schema::open_ro(r.path()).unwrap();
+        let id = crate::filter::label_id(&c, "a").unwrap().unwrap();
+        let mut cache = crate::cycles::Read::for_recorder(&r);
+        let data = cache.load(&c, id, [None, Some(Some(reset))]).unwrap();
+        let e = crate::quota::estimate(&data[1], Some(&external));
+        cache.publish();
+        e
+    };
+    let e = read();
+    assert_eq!((e.credits_used, e.total_credits), (Some(20.), Some(110.)));
+    assert_eq!(
+        (e.capacity_credits, e.remaining_credits),
+        (Some(1000.), Some(690.))
+    );
+    assert_eq!((e.capacity_api_usd, e.capacity_api_lo), (Some(100.), None));
+    assert_eq!(e.api_cost_usd, Some(2.));
+    spend(start + 6, "codex-auto-review", 500_000);
+    r.flush_blocking().unwrap();
+    let e = read();
+    assert_eq!(e.confidence, Some("unpriced"));
+    assert_eq!((e.capacity_credits, e.remaining_credits), (None, None));
+    assert_eq!((e.capacity_lo, e.capacity_api_lo), (Some(110.), Some(11.)));
+    r.shutdown();
+}
+
 /// Ten 10-credit requests on a 100-credit window, preceded by one request per extra (model, output tokens).
 async fn weekly_estimate(prices: Option<&str>, extra: &[(&str, i64)]) -> Estimate {
     // The extras come first at 0%, so they sit inside the cycle without adding an observation.

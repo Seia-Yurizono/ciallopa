@@ -149,6 +149,10 @@ pub fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
     }
 }
 
+pub fn same_reset_ms(a: i64, b: i64) -> bool {
+    a.abs_diff(b) <= (RESET_TOLERANCE_SECS * 1000) as u64
+}
+
 pub fn is_long_window(window_minutes: Option<i64>) -> bool {
     window_minutes.is_some_and(|minutes| minutes > 1440)
 }
@@ -213,6 +217,59 @@ impl QuotaSnapshot {
     }
 }
 
+/// Replacement amounts for a particular live cycle. Only the router can
+/// compute the adjustments, and only the usage ledger supplies the fit.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalCreditsUpdate {
+    pub baseline_started_ms: i64,
+    pub resets_at_ms: i64,
+    pub other: f64,
+    pub by_key: BTreeMap<String, f64>,
+}
+
+impl ExternalCreditsUpdate {
+    pub fn checked_total(&self) -> Result<f64, ExternalCreditsError> {
+        let total = self.other + self.by_key.values().sum::<f64>();
+        if !total.is_finite() || self.other < 0.0 || self.by_key.values().any(|&v| v < 0.0) {
+            return Err(ExternalCreditsError::InvalidAmount);
+        }
+        Ok(total)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalCreditsError {
+    NoLiveCycle,
+    StaleCycle,
+    InvalidAmount,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalCredits {
+    pub other: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_key: BTreeMap<String, f64>,
+    pub as_of_ms: i64,
+    /// Fixed at replacement time. Later local settlements accrue normally.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adjustment_pct: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<ExternalFit>,
+}
+
+impl ExternalCredits {
+    pub fn total(&self) -> f64 {
+        self.other + self.by_key.values().sum::<f64>()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExternalFit {
+    pub local_credits: f64,
+    pub delta_pct: f64,
+}
+
 /// One account's complete cycle_share_state_v2 entry. An old v1 baseline
 /// deserializes with an empty ledger and no replay cursor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,6 +302,11 @@ pub struct CycleShareCheckpoint {
     /// Cumulative attribution weights per key for the current cycle.
     #[serde(default)]
     pub key_credits: BTreeMap<String, f64>,
+    /// Credits that have never contributed to a local settlement.
+    #[serde(default)]
+    pub unsettled_weight: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalCredits>,
     /// Older checkpoints may only contain credits accumulated since the last upgrade.
     #[serde(default)]
     pub key_credits_complete: bool,
@@ -285,6 +347,8 @@ impl Default for CycleShareCheckpoint {
             interval_weights: BTreeMap::new(),
             iw_all_priced: true,
             key_credits: BTreeMap::new(),
+            unsettled_weight: 0.0,
+            external: None,
             key_credits_complete: false,
             settled_at_ms: None,
             checkpoint_at_ms: None,
@@ -353,6 +417,8 @@ pub struct CycleShareSnapshot {
     pub unattributed_pct: f64,
     pub baseline_started_ms: i64,
     pub keys: Vec<CycleShareKeyUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalCredits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -360,11 +426,13 @@ pub struct CycleShareKeyUsage {
     pub label: String,
     /// Fraction of settled points, zero before the first distribution.
     pub weight_share: f64,
-    /// Settled percentage points of the account window.
+    /// Effective percentage points of the account window, including adjustments.
     pub used_pct: f64,
     /// Cumulative attribution weight in credits, including token-based estimates.
     #[serde(default)]
     pub credits: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_credits: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -984,11 +984,9 @@ async fn fetch_usage(
 }
 
 async fn flush_cycle_shares(st: &AppState) {
-    if let Some(rec) = st.usage.clone() {
-        match tokio::task::spawn_blocking(move || rec.flush_blocking()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "cycle share flush failed"),
-            Err(error) => tracing::warn!(%error, "cycle share flush task failed"),
+    if let Some(rec) = &st.usage {
+        if let Err(error) = rec.flush().await {
+            tracing::warn!(%error, "cycle share flush failed");
         }
     }
 }

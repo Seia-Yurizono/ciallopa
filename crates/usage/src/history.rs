@@ -7,7 +7,8 @@ use crate::credits::CreditSnapshot;
 use crate::cycles::{load_cycle, CycleData, Read};
 use crate::estimate;
 use crate::prices::PriceTable;
-use crate::{QuotaObs, UsageError, SEQ_BITS};
+use crate::{QuotaObs, Recorder, UsageError, SEQ_BITS};
+use ciallopa_core::{is_long_window, same_reset_ms, ExternalFit};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -320,8 +321,18 @@ pub struct CycleRow {
     pub capacity_credits: Option<f64>,
     pub capacity_lo: Option<f64>,
     pub capacity_hi: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_api_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_api_lo: Option<f64>,
     pub delta_pct: Option<f64>,
     pub credits_used: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_credits: Option<f64>,
     /// API list price of the included (额度) requests; 点数-funded ones are in over_api_usd.
     /// Cycles closed before v19 have no split and may include them.
     pub api_cost_usd: Option<f64>,
@@ -415,8 +426,13 @@ pub(crate) fn history(
                     capacity_credits: r.get(7)?,
                     capacity_lo: r.get(8)?,
                     capacity_hi: r.get(9)?,
+                    remaining_credits: None,
+                    capacity_api_usd: None,
+                    capacity_api_lo: None,
                     delta_pct: r.get(10)?,
                     credits_used: r.get(11)?,
+                    external_credits: None,
+                    total_credits: None,
                     api_cost_usd: r.get(12)?,
                     requests: r.get(13)?,
                     snapshots: r.get(14)?,
@@ -463,20 +479,13 @@ pub(crate) fn history(
         cycles.entry(id).or_default().push((row, regime));
     }
     for id in targets {
-        let mut latest = [None, None];
-        for which in WindowKind::ALL {
-            latest[which.index()] = latest_window(c, id, which)?;
-        }
-        let data = cache.load(
-            c,
-            id,
-            latest
-                .each_ref()
-                .map(|w| w.as_ref().map(|(_, reset, _)| *reset)),
-        )?;
+        let (latest, data) = open_windows(c, cache, id)?;
         for (which, window) in WindowKind::ALL.into_iter().zip(latest) {
             if let Some((last, reset, regime)) = window {
-                if let Some(open) = open_cycle(&data[which.index()], which, last, reset) {
+                let external = cache.external(names.get(&id), regime.1, reset);
+                if let Some(open) =
+                    open_cycle(&data[which.index()], which, last, reset, external.as_ref())
+                {
                     if open.ended_ms >= from_ms && open.started_ms <= to_ms {
                         cycles.entry(id).or_default().push((open, regime));
                     }
@@ -538,6 +547,58 @@ fn closed_regime(
 }
 
 type LatestWindow = (i64, Option<i64>, Regime);
+
+fn open_windows(
+    c: &Connection,
+    cache: &mut Read,
+    account: i64,
+) -> rusqlite::Result<([Option<LatestWindow>; 2], crate::cycles::View)> {
+    let mut latest = [None, None];
+    for which in WindowKind::ALL {
+        latest[which.index()] = latest_window(c, account, which)?;
+    }
+    let resets = latest
+        .each_ref()
+        .map(|w| w.as_ref().map(|(_, reset, _)| *reset));
+    Ok((latest, cache.load(c, account, resets)?))
+}
+
+impl Recorder {
+    /// Capture only the observed, included portion of the current long cycle.
+    /// The request id times ingress, while routing uses the actual send time.
+    pub async fn open_cycle_fit_snapshot(
+        &self,
+        account: &str,
+        baseline_started_ms: i64,
+        resets_at_ms: i64,
+    ) -> Result<Option<ExternalFit>, UsageError> {
+        let account = account.to_owned();
+        let mut read = Read::new(self.cycles.clone(), self.prices());
+        self.read(move |c| {
+            let Some(id) = crate::filter::label_id(c, &account)? else { return Ok(None) };
+            let (latest, data) = open_windows(c, &mut read, id)?;
+            for (window, cycle) in latest.into_iter().zip(data.iter()) {
+                let Some((_, Some(reset), (_, minutes))) = window else { continue };
+                let reset_ms = reset.saturating_mul(1000);
+                if !is_long_window(minutes) || reset_ms <= crate::now_ms()
+                    || !same_reset_ms(reset_ms, resets_at_ms) {
+                    continue;
+                }
+                let Some(&(first, _)) = cycle.obs.first() else { continue };
+                let start: i64 = c.query_row(
+                    &format!("SELECT {} FROM quota_obs q LEFT JOIN request_obs o ON o.id=q.id WHERE q.id=?",
+                        crate::cycle_share::sent_ms("q")),
+                    [first], |r| r.get(0),
+                )?;
+                if start >= baseline_started_ms {
+                    return Ok(cycle.external_fit());
+                }
+            }
+            Ok(None)
+        }).await
+    }
+}
+
 fn latest_window(
     c: &Connection,
     account_id: i64,
@@ -569,13 +630,14 @@ fn open_cycle(
     which: WindowKind,
     last_id: i64,
     reset: Option<i64>,
+    external: Option<&ciallopa_core::ExternalCredits>,
 ) -> Option<CycleRow> {
     let window = which.as_str();
-    let cap = data.capacity();
     let start_id = data.obs.first()?.0;
-    if start_id == last_id && cap.credits_used <= 0.0 {
+    if start_id == last_id && data.capacity().credits_used <= 0.0 && external.is_none() {
         return None;
     }
+    let estimate = crate::quota::estimate(data, external);
     let row = CycleRow {
         id: None,
         window: window.to_string(),
@@ -583,16 +645,21 @@ fn open_cycle(
         ended_ms: last_id >> SEQ_BITS,
         cycle_reset_at: reset,
         close_kind: "open".into(),
-        capacity_credits: cap.capacity,
-        capacity_lo: cap.lo,
-        capacity_hi: cap.hi,
-        delta_pct: data.delta_pct(),
-        credits_used: Some(cap.credits_used),
-        api_cost_usd: data.api_cost(),
+        capacity_credits: estimate.capacity_credits,
+        capacity_lo: estimate.capacity_lo,
+        capacity_hi: estimate.capacity_hi,
+        remaining_credits: estimate.remaining_credits,
+        capacity_api_usd: estimate.capacity_api_usd,
+        capacity_api_lo: estimate.capacity_api_lo,
+        delta_pct: estimate.delta_pct,
+        credits_used: estimate.credits_used,
+        external_credits: estimate.external_credits,
+        total_credits: estimate.total_credits,
+        api_cost_usd: estimate.api_cost_usd,
         requests: Some(data.requests),
         snapshots: None,
-        coverage_gap: cap.coverage_gap,
-        confidence: cap.confidence.as_str().into(),
+        coverage_gap: estimate.coverage_gap,
+        confidence: estimate.confidence.expect("open cycle").into(),
         card_source: None,
         trend: None,
         open: true,

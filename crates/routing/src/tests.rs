@@ -2750,6 +2750,162 @@ fn burn(r: &CpaRouter, id: &AccountId, pct: f64) {
     r.observe_quota(id, &cycle(pct), t0());
 }
 
+fn external(other: f64) -> ExternalCreditsUpdate {
+    ExternalCreditsUpdate {
+        baseline_started_ms: ms(t0()),
+        resets_at_ms: ms(t0()) + 3_600_000,
+        other,
+        by_key: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn external_counts_only_weights_that_have_settled_at_least_once() {
+    let id = &"a".to_owned();
+    let (r, _) = router(RoutingConfig::default());
+    r.observe_quota(id, &cycle(0.), t0());
+    r.observe_quota_for_attempt(id, &cycle(40.), t0(), Some(1));
+    r.record_key_usage_with_id(id, "other", 300., t0(), Some(2));
+    r.record_key_usage_with_id(id, "rin", 100., t0(), Some(1));
+    let b = &r.cycle_share_baselines()[id];
+    // Both are pending the next interval, but rin already settled 40 points.
+    assert_eq!(b.interval_weights, b.key_credits);
+    assert_eq!(b.unsettled_weight, 300.);
+    let s = r
+        .set_external_credits(id, external(100.), None, ms(t0()))
+        .unwrap();
+    assert_eq!(s.keys[1].used_pct, 20.);
+    assert_eq!(s.unattributed_pct, 20.);
+    r.observe_quota(id, &cycle(44.), t0());
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!(b.unsettled_weight, 0.);
+    assert_eq!(b.settled_pct["rin"], 41.);
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().keys[1].used_pct, 21.);
+
+    let r = dense_local_cycle([12.; 5]);
+    let at = (r.clock)();
+    r.observe_quota_for_attempt(id, &cycle(6.), at, Some(3));
+    r.record_key_usage_with_id(id, "rin", 10., at, Some(3));
+    let b = &r.cycle_share_baselines()[id];
+    assert!(b.interval_weights.is_empty());
+    assert_eq!(b.unsettled_weight, 0.);
+}
+
+#[test]
+fn external_integer_cap_is_not_rounded_below_the_limit() {
+    let id = &"a".to_owned();
+    let (r, _) = router(RoutingConfig::default());
+    r.observe_quota(id, &cycle(0.), t0());
+    r.record_key_usage(id, "rin", 42., t0());
+    r.observe_quota(id, &cycle(50.), t0());
+    let mut update = external(0.);
+    update.by_key.insert("illya".into(), 58.);
+    let s = r.set_external_credits(id, update, None, ms(t0())).unwrap();
+    assert_eq!(s.keys[0].used_pct, 29.);
+    assert!(r.key_share_exhausted(&limited("illya", 29), id));
+}
+
+#[test]
+fn external_uses_unattributed_growth_before_reducing_settlements() {
+    let id = &"a".to_owned();
+    let (r, _) = router(RoutingConfig::default());
+    r.observe_quota(id, &cycle(0.), t0());
+    r.record_key_usage(id, "rin", 4000., t0());
+    r.observe_quota(id, &cycle(42.), t0());
+    r.observe_quota(id, &cycle(50.), t0());
+    r.observe_quota_for_attempt(id, &cycle(55.), t0(), Some(1));
+    let s = r
+        .set_external_credits(id, external(100.), None, ms(t0()))
+        .unwrap();
+    assert_eq!((s.keys[0].used_pct, s.unattributed_pct), (42., 8.));
+    let s = r
+        .set_external_credits(id, external(6000.), None, ms(t0()))
+        .unwrap();
+    assert_eq!((s.keys[0].used_pct, s.unattributed_pct), (20., 30.));
+    assert_eq!(r.cycle_share_baselines()[id].pending_attempt_id, Some(1));
+}
+
+#[test]
+fn external_retry_keeps_fit_and_generation_and_clear_matches_unedited_router() {
+    let id = &"a".to_owned();
+    let (r, _) = router(RoutingConfig::default());
+    let (control, _) = router(RoutingConfig::default());
+    for router in [&r, &control] {
+        router.observe_quota(id, &cycle(0.), t0());
+        router.record_key_usage(id, "rin", 4000., t0());
+        router.observe_quota(id, &cycle(50.), t0());
+    }
+    let fit = Some(ExternalFit {
+        local_credits: 4000.,
+        delta_pct: 50.,
+    });
+    r.set_external_credits(id, external(6000.), fit, ms(t0()))
+        .unwrap();
+    r.set_external_credits(id, external(7500.), fit, ms(t0()))
+        .unwrap();
+    for router in [&r, &control] {
+        for n in 1..=6 {
+            let at = t0() + Duration::from_millis(n);
+            router.record_key_usage_with_id(id, "illya", 30., at, Some(n as i64));
+            router.observe_quota(id, &cycle(50. + n as f64), at);
+        }
+        let at = t0() + Duration::from_millis(7);
+        router.observe_quota_for_attempt(id, &cycle(61.), at, Some(7));
+        router.record_key_usage_with_id(id, "rin", 10., at, Some(8));
+    }
+    let before = r.cycle_share_baselines();
+    let generation = r.cycle_share_generation();
+    let mut retry = external(7500.);
+    retry.by_key.insert("illya".into(), 0.);
+    r.set_external_credits(id, retry, None, ms(t0()) + 10)
+        .unwrap();
+    assert_eq!(r.cycle_share_generation(), generation);
+    assert_eq!(r.cycle_share_baselines(), before);
+    let mut native = before;
+    native.get_mut(id).unwrap().external = None;
+    assert_eq!(native, control.cycle_share_baselines());
+    for _ in 0..2 {
+        r.set_external_credits(id, external(0.), None, ms(t0()) + 20)
+            .unwrap();
+        assert_eq!(r.cycle_share_generation(), generation + 1);
+        assert_eq!(r.cycle_share_baselines(), control.cycle_share_baselines());
+        assert_eq!(r.cycle_share_snapshot(id), control.cycle_share_snapshot(id));
+    }
+}
+
+#[test]
+fn external_does_not_reduce_incomplete_v2_or_survive_a_reset() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let baseline: CycleShareBaseline = serde_json::from_value(json!({
+        "window_minutes": 10080, "resets_at_ms": ms(t0()) + 3_600_000,
+        "baseline_used_pct": 0., "baseline_started_ms": ms(t0()), "fresh_reset": false,
+        "high_water_pct": 42., "settled_pct": {"rin": 42., "ghost": 0.},
+        "checkpoint_at_ms": ms(t0())
+    }))
+    .unwrap();
+    assert_eq!((baseline.unsettled_weight, &baseline.external), (0., &None));
+    r.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline,
+            quota: Some((cycle(42.), t0())),
+            ..Default::default()
+        },
+    );
+    let s = r
+        .set_external_credits(id, external(6000.), None, ms(t0()))
+        .unwrap();
+    assert_eq!(s.keys.len(), 1);
+    assert_eq!(s.keys[0].used_pct, 42.);
+    r.reset_account_quota(id, t0());
+    assert!(r.cycle_share_baselines()[id].external.is_none());
+    assert_eq!(
+        r.set_external_credits(id, external(1.), None, ms(t0())),
+        Err(ExternalCreditsError::NoLiveCycle)
+    );
+}
+
 #[test]
 fn long_window_requires_future_reset_and_more_than_a_day() {
     let mut q = cycle(100.);

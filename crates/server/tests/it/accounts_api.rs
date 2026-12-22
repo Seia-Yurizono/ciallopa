@@ -10,6 +10,124 @@ use tokio::sync::Notify;
 use super::support::{http_client, serve, start_server};
 
 #[tokio::test]
+async fn external_credits_retry_after_failed_checkpoint_persists_the_unchanged_overlay() {
+    use super::support::{proxy_state, FixedStore};
+    use ciallopa_core::{Config, Router as _};
+    use ciallopa_routing::CpaRouter;
+    use ciallopa_usage::{now_ms, QuotaObs, Recorder};
+
+    const ADMIN: &str = "sk-external-admin-0123456789";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::parse(&format!(
+        "api_keys = [{{label='admin', key='{ADMIN}', admin=true}}]\n[ui]\nallow_config_write=true"
+    ))
+    .unwrap();
+    cfg.usage.path = dir.path().join("usage.db");
+    let recorder = Recorder::open(&cfg.usage).unwrap();
+    let router = Arc::new(CpaRouter::new(cfg.routing.clone()));
+    let state = proxy_state(
+        cfg,
+        Arc::new(FixedStore::new(&["a"])),
+        router.clone(),
+        Some(recorder.clone()),
+    );
+    let addr = serve(ciallopa::build_app(state)).await;
+    let start = now_ms() - 1000;
+    let reset = start / 1000 + 3600;
+    let obs = QuotaObs {
+        p_pct: Some(10.),
+        p_reset: Some(reset),
+        p_window_min: Some(300),
+        s_pct: Some(20.),
+        s_reset: Some(reset),
+        s_window_min: Some(10080),
+        ..Default::default()
+    };
+    let id = "a".to_owned();
+    router.observe_quota(
+        &id,
+        &obs.routing_snapshot(),
+        std::time::UNIX_EPOCH + Duration::from_millis(start as u64),
+    );
+    assert!(recorder.observe_quota_with_id(recorder.ids.next_at(start), &id, "manual", obs));
+    recorder.flush().await.unwrap();
+    let saved = || -> Value {
+        serde_json::from_str(&recorder.kv_get("cycle_share_state_v2").unwrap().unwrap()).unwrap()
+    };
+    let before = saved();
+    let c = rusqlite::Connection::open(recorder.path()).unwrap();
+    c.execute_batch(
+        "CREATE TRIGGER reject_share BEFORE INSERT ON kv WHEN NEW.k='cycle_share_state_v2'
+         BEGIN SELECT RAISE(ABORT,'checkpoint rejected'); END;",
+    )
+    .unwrap();
+    let put = |account: &str| {
+        http_client()
+            .put(format!(
+                "http://{addr}/admin/v1/accounts/{account}/external-credits"
+            ))
+            .bearer_auth(ADMIN)
+            .json(
+                &json!({"baseline_started_ms":start, "resets_at_ms":reset*1000,
+            "other": 200., "by_key": {"admin": 100.}}),
+            )
+    };
+    assert_eq!(put(".invalid").send().await.unwrap().status(), 400);
+    assert_eq!(put("a").send().await.unwrap().status(), 503);
+    assert_eq!(saved(), before);
+    let live = router.cycle_share_snapshot(&id).unwrap().external.unwrap();
+    assert_eq!(live.total(), 300.);
+    let generation = router.cycle_share_generation();
+    let q = recorder.quota().await.unwrap();
+    assert_eq!(q[0].primary.estimate.external_credits, None);
+    assert_eq!(q[0].secondary.estimate.external_credits, Some(300.));
+    assert_eq!(put("a").send().await.unwrap().status(), 503);
+    c.execute_batch("DROP TRIGGER reject_share").unwrap();
+    assert_eq!(put("a").send().await.unwrap().status(), 200);
+    assert_eq!(router.cycle_share_generation(), generation);
+    assert_eq!(saved()["a"]["external"], json!(live));
+
+    // Close this window while the overlay is active. Neither the raw
+    // estimate nor the new window should inherit its 300-credit floor.
+    let next = QuotaObs {
+        s_pct: Some(0.),
+        s_reset: Some(reset + 604_800),
+        s_window_min: Some(10080),
+        ..Default::default()
+    };
+    router.observe_quota(&id, &next.routing_snapshot(), std::time::SystemTime::now());
+    assert!(recorder.observe_quota(&id, "manual", next));
+    recorder.flush().await.unwrap();
+    assert!(saved()["a"]["external"].is_null());
+    let history = recorder
+        .quota_history(Some(&id), 0, i64::MAX)
+        .await
+        .unwrap();
+    let closed = history[0]
+        .cycles
+        .iter()
+        .find(|c| !c.open && c.window == "secondary")
+        .unwrap();
+    assert_eq!(closed.credits_used, Some(0.));
+    assert_eq!(
+        (
+            closed.capacity_lo,
+            closed.external_credits,
+            closed.total_credits
+        ),
+        (None, None, None)
+    );
+    assert_eq!(
+        recorder.quota().await.unwrap()[0]
+            .secondary
+            .estimate
+            .external_credits,
+        None
+    );
+    recorder.shutdown();
+}
+
+#[tokio::test]
 async fn device_login_pending_then_persists_account_or_reports_failure() {
     const KEY: &str = "sk-device-admin-0123456789";
     const LOGIN: &str = "/admin/v1/accounts/login";

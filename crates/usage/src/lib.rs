@@ -291,7 +291,7 @@ pub(crate) enum Msg {
     Rec(Box<Record>),
     /// Quota snapshot read on request (not from a proxied response): `(id, account, by, obs)`.
     Quota(Box<QuotaSnapshot>),
-    Flush(SyncSender<()>),
+    Flush(SyncSender<Result<(), UsageError>>),
     Stop,
 }
 
@@ -464,13 +464,21 @@ impl Recorder {
         &self.path
     }
 
-    /// Block until everything queued before this call is committed (tests / shutdown).
+    /// Drain earlier messages and confirm the latest cycle-share checkpoint.
+    /// The counters report dropped usage batches separately.
     pub fn flush_blocking(&self) -> Result<(), UsageError> {
         let (tx, rx) = sync_channel(1);
         self.fast
             .send(Msg::Flush(tx))
             .map_err(|_| UsageError::Gone)?;
-        rx.recv().map_err(|_| UsageError::Gone)
+        let result = rx.recv().map_err(|_| UsageError::Gone)?;
+        self.invalidate_quota_read();
+        result
+    }
+
+    pub async fn flush(self: &Arc<Self>) -> Result<(), UsageError> {
+        let recorder = self.clone();
+        tokio::task::spawn_blocking(move || recorder.flush_blocking()).await?
     }
 
     /// Flush and stop the writer (drains the queue first).
@@ -614,7 +622,7 @@ impl Recorder {
             {
                 read
             } else {
-                let mut read = cycles::Read::new(self.cycles.clone(), self.prices());
+                let mut read = cycles::Read::for_recorder(self);
                 let pool = self.reads.clone();
                 let read = async move {
                     let (value, read) = pool
@@ -645,7 +653,7 @@ impl Recorder {
         from_ms: i64,
         to_ms: i64,
     ) -> Result<Vec<AccountHistory>, UsageError> {
-        let mut read = cycles::Read::new(self.cycles.clone(), self.prices());
+        let mut read = cycles::Read::for_recorder(self);
         let account = account.map(str::to_owned);
         let (value, read) = self
             .read(move |c| {

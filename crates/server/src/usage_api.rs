@@ -825,7 +825,7 @@ async fn quota(
         "accounts": out,
         // Last Cloudflare challenge / block page seen instead of the upstream (null if none).
         "egress_block": egress_block,
-        "note": "used_percent comes from upstream and includes usage by other clients and other instances of the same account; capacity_credits is a Theil–Sen estimate from this instance's included-usage credits between snapshots",
+        "note": "used_percent includes other clients and instances. credits_used is local. Live capacity uses Theil–Sen or a saved fit incorporating external_credits when available.",
     }))
     .into_response()
 }

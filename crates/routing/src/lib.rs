@@ -23,8 +23,9 @@ use cache::SessionCache;
 use ciallopa_core::config::{RebindOn, RoutingConfig, Strategy};
 use ciallopa_core::{
     Account, AccountId, CooldownReason as ErrKind, CycleShareBaseline, CycleShareEvent,
-    CycleShareHydration, CycleShareSnapshot, ModelCooldown, Outcome, QuotaSnapshot, RouteError,
-    RouteRequest, Router, Selection,
+    CycleShareHydration, CycleShareSnapshot, ExternalCreditsError, ExternalCreditsUpdate,
+    ExternalFit, ModelCooldown, Outcome, QuotaSnapshot, RouteError, RouteRequest, Router,
+    Selection,
 };
 use quota::{ms, CycleShareState};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1053,6 +1054,39 @@ impl Router for CpaRouter {
     fn cycle_share_snapshot(&self, id: &AccountId) -> Option<CycleShareSnapshot> {
         let now = (self.clock)();
         Some(self.lock().accounts.get(id)?.live_cycle(now)?.snapshot())
+    }
+
+    fn external_credits(
+        &self,
+        id: &AccountId,
+        resets_at_ms: i64,
+    ) -> Option<ciallopa_core::ExternalCredits> {
+        let st = self.lock();
+        let b = &st.accounts.get(id)?.live_cycle((self.clock)())?.baseline;
+        if !ciallopa_core::same_reset_ms(b.resets_at_ms, resets_at_ms) {
+            return None;
+        }
+        b.external.clone()
+    }
+
+    fn set_external_credits(
+        &self,
+        id: &AccountId,
+        update: ExternalCreditsUpdate,
+        fit: Option<ExternalFit>,
+        as_of_ms: i64,
+    ) -> Result<CycleShareSnapshot, ExternalCreditsError> {
+        let mut st = self.lock();
+        let now = (self.clock)();
+        let cycle = st
+            .accounts
+            .get_mut(id)
+            .filter(|a| a.live_cycle(now).is_some())
+            .and_then(|a| a.cycle.as_mut())
+            .filter(|c| !c.baseline.fresh_reset && c.baseline.resets_at_ms > ms(now))
+            .ok_or(ExternalCreditsError::NoLiveCycle)?;
+        self.mark_cycle_share_changed(cycle.set_external(update, fit, as_of_ms)?);
+        Ok(cycle.snapshot())
     }
 
     fn cycle_share_generation(&self) -> u64 {

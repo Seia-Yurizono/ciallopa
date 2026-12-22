@@ -1,5 +1,5 @@
 //! The single writer thread: batch inserts + periodic retention purge.
-use crate::{write, Counters, Msg, QuotaSnapshot, Record};
+use crate::{write, Counters, Msg, QuotaSnapshot, Record, UsageError};
 use rusqlite::{Connection, Transaction};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -39,7 +39,7 @@ impl PurgeState {
 struct Batch {
     rows: Vec<Record>,
     quotas: Vec<QuotaSnapshot>,
-    acks: Vec<SyncSender<()>>,
+    acks: Vec<SyncSender<Result<(), UsageError>>>,
     stop: bool,
 }
 impl Batch {
@@ -75,7 +75,7 @@ impl Writer {
         loop {
             if Instant::now() >= next_checkpoint {
                 if let Some(source) = cycle_share.get() {
-                    source.flush(&self.conn, &mut saved_checkpoints);
+                    let _ = source.flush(&self.conn, &mut saved_checkpoints);
                 }
                 next_checkpoint = Instant::now() + Duration::from_secs(60);
             }
@@ -114,17 +114,18 @@ impl Writer {
                     }
                 }
             }
-            if batch.stop || !batch.acks.is_empty() {
-                if let Some(source) = cycle_share.get() {
-                    source.flush(&self.conn, &mut saved_checkpoints);
-                }
-            }
             batch.rows.clear();
             batch.quotas.clear();
             for ack in batch.acks.drain(..) {
-                let _ = ack.send(());
+                let result = cycle_share.get().map_or(Ok(()), |source| {
+                    source.flush(&self.conn, &mut saved_checkpoints)
+                });
+                let _ = ack.send(result);
             }
             if batch.stop {
+                if let Some(source) = cycle_share.get() {
+                    let _ = source.flush(&self.conn, &mut saved_checkpoints);
+                }
                 let _ = self.conn.execute_batch("PRAGMA optimize");
                 return;
             }

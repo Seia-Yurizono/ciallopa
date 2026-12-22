@@ -21,6 +21,10 @@ pub struct Estimate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits_used: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity_lo: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity_hi: Option<f64>,
@@ -98,6 +102,8 @@ pub(crate) fn empty_estimate(status: &'static str) -> Estimate {
         capacity_credits: None,
         remaining_credits: None,
         credits_used: None,
+        external_credits: None,
+        total_credits: None,
         capacity_lo: None,
         capacity_hi: None,
         capacity_api_usd: None,
@@ -160,7 +166,10 @@ pub(crate) fn quota(
             let estimate = match (used, reset) {
                 (None, _) => empty_estimate("no_window"),
                 (Some(_), Some(r)) if r * 1000 <= now_ms => empty_estimate("window_reset"),
-                (Some(_), _) => estimate(&data[i]),
+                (Some(_), _) => {
+                    let external = cache.external(names.get(&account), minutes, reset);
+                    estimate(&data[i], external.as_ref())
+                }
             };
             WindowQuota {
                 used_pct: used,
@@ -192,7 +201,10 @@ pub(crate) fn price_capacity(e: &mut Estimate, usd_per_credit: f64) {
     }
 }
 
-fn estimate(data: &crate::cycles::CycleData) -> Estimate {
+pub(crate) fn estimate(
+    data: &crate::cycles::CycleData,
+    external: Option<&ciallopa_core::ExternalCredits>,
+) -> Estimate {
     let mut e = empty_estimate("insufficient_data");
     let (Some(&(first, first_pct)), Some(&(last, used))) = (data.obs.first(), data.obs.last())
     else {
@@ -203,9 +215,11 @@ fn estimate(data: &crate::cycles::CycleData) -> Estimate {
     e.sample_from_ms = Some(first >> SEQ_BITS);
     e.sample_to_ms = Some(last >> SEQ_BITS);
     e.requests = Some(data.sampled());
-    let cap = data.capacity();
+    let cap = data.open_capacity(external);
     e.capacity_credits = cap.capacity;
     e.credits_used = Some(cap.credits_used);
+    e.external_credits = external.map(ciallopa_core::ExternalCredits::total);
+    e.total_credits = e.external_credits.map(|extra| cap.credits_used + extra);
     e.capacity_lo = cap.lo;
     e.capacity_hi = cap.hi;
     if let Some(rate) = data.usd_per_credit() {

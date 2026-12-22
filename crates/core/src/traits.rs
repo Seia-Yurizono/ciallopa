@@ -3,7 +3,8 @@ use crate::{
     RouteRequest, Selection, SkippedAuthFile,
 };
 use crate::{
-    CycleShareBaseline, CycleShareHydration, CycleShareSnapshot, ModelCooldown, QuotaSnapshot,
+    CycleShareBaseline, CycleShareHydration, CycleShareSnapshot, ExternalCredits,
+    ExternalCreditsError, ExternalCreditsUpdate, ExternalFit, ModelCooldown, QuotaSnapshot,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -127,6 +128,22 @@ pub trait Router: Send + Sync + 'static {
     /// None until there is a live long window, including while a reset awaits refresh.
     fn cycle_share_snapshot(&self, _id: &AccountId) -> Option<CycleShareSnapshot> {
         None
+    }
+    /// Quota reads only need the overlay, without building the per-key report.
+    fn external_credits(&self, id: &AccountId, resets_at_ms: i64) -> Option<ExternalCredits> {
+        self.cycle_share_snapshot(id)
+            .filter(|c| crate::same_reset_ms(c.resets_at_ms, resets_at_ms))?
+            .external
+    }
+    /// Replace or clear the overlay only if the requested cycle is still live.
+    fn set_external_credits(
+        &self,
+        _id: &AccountId,
+        _update: ExternalCreditsUpdate,
+        _fit: Option<ExternalFit>,
+        _as_of_ms: i64,
+    ) -> Result<CycleShareSnapshot, ExternalCreditsError> {
+        Err(ExternalCreditsError::NoLiveCycle)
     }
     /// Revision of the persisted cycle-share state. Zero means no change tracking.
     fn cycle_share_generation(&self) -> u64 {
