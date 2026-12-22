@@ -17,9 +17,20 @@ const context = {
   },
 };
 const source = fs.readFileSync(path.join(__dirname, "../crates/server/src/ui/js/core.js"), "utf8");
-const api = vm.runInNewContext(source + "\nApi", context);
+const {Api: api, Fmt} = vm.runInNewContext(source + "\n({Api, Fmt})", context);
 
 async function check() {
+  assert.equal(Fmt.credits(6602.75), "6,602.75");
+  assert.equal(Fmt.credits(0), "0.00");
+  assert.equal(Fmt.credits(null), "—");
+  assert.equal(Fmt.creditAmount(" 6,602.75 "), 6602.75);
+  assert.equal(Fmt.creditAmount("0"), 0);
+  for (const amount of [1e-7, 1e21]) {
+    assert.equal(Fmt.creditAmount(String(amount)), amount, "reopened amounts must round-trip");
+  }
+  for (const value of ["", "-1", "1,2", "6.6K", "1e999", "NaN", "Infinity", "9".repeat(500)]) {
+    assert.equal(Fmt.creditAmount(value), null, value);
+  }
   const probe = api.probe();
   assert.equal(requests[0].url, "/admin/v1/session");
   requests[0].reply(200, {authenticated: false});

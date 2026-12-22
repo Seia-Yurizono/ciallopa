@@ -46,8 +46,14 @@
 .file-picker:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
 .action-menu { width: 208px; }
 .account-detail { --drawer-w: 640px; }
-.key-share { display: grid; grid-template-columns: minmax(0, 1fr) 6.5em 9em; align-items: baseline; gap: 12px; }
+.key-share { display: grid; grid-template-columns: minmax(0, 1fr) auto 8.5em; align-items: baseline; gap: 4px 12px; }
 .key-share .num { text-align: right; }
+.key-share .small { grid-column: 1 / -1; }
+.credit-totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.credit-totals b, .credit-input small { display: block; }
+.credit-input { display: grid; grid-template-columns: minmax(0, 1fr) minmax(8em, 42%); align-items: center; gap: 12px; }
+.credit-input .input { text-align: right; }
+.credit-input [aria-invalid=true] { border-color: var(--err); }
 .key-detail { --drawer-w: 540px; }
 /* Cycle history: rows and the scale share one column template; legend and bars share one fill. */
 .history {
@@ -135,6 +141,8 @@
   .acct .card-count { position: absolute; top: 18px; right: 48px; }
   .daily { grid-area: daily; flex-direction: row; gap: 12px; }
   .account-detail .split { grid-template-columns: 1fr; }
+  .key-share { grid-template-columns: minmax(0, 1fr) auto; }
+  .key-share .muted { grid-column: 1 / -1; }
   .cycle button { grid-template-columns: 1fr auto; gap: 8px; }
   .bullet { grid-column: 1/-1; grid-row: 2; }
   .axis { grid-template-columns: minmax(0, 1fr); padding-bottom: 4px; }
@@ -265,6 +273,7 @@
 @media (min-width: 768px) {
   .summary > .row:last-child { margin-left: auto; }
   .layer-popup.share-popup { width: 360px; }
+  .layer-popup.credit-popup { width: 420px; margin: auto; inset: 0; }
   .history { --cyc-cols: 128px minmax(0, 1fr) 134px; }
 }
 @media (max-width: 767px) {

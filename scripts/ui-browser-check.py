@@ -958,6 +958,10 @@ async def check_cycle_share(run, fault=None):
     for name, pct, keys, _ in cases:
         account = next(a for a in data["accounts"] if a["id"] == name)
         account["cycle_share"] = {"keys": keys, "unattributed_pct": pct}
+        if name == "frank":
+            # A short-only quota response must not hide the live router's saved amounts.
+            account["quota_slots"]["long"] = None
+            account["cycle_share"]["external"] = {"as_of_ms": 1700000000000, "other": 20, "by_key": {"dev": 5}}
     await page.route("**/admin/v1/accounts", answering(data))
     await login(run, "/ui/accounts")
     for name, pct, keys, expected in cases:
@@ -971,8 +975,99 @@ async def check_cycle_share(run, fault=None):
             run.check(await other.locator("..").get_by_text(expected, exact=True).is_visible(), "external share is wrong")
         if keys:
             run.check(await drawer.get_by_text("占订阅 2.0%", exact=True).is_visible(), "missing local share")
+            totals = drawer.get_by_role("region", name="各用户用量")
+            run.check(await totals.get_by_text("25.00", exact=True).is_visible(),
+                      "missing external total without a long slot")
         await page.keyboard.press("Escape")
         await drawer.wait_for(state="detached")
+    await run.assert_clean()
+
+
+async def check_external_credits(run, fault=None):
+    """Copy local amounts, edit mixed buckets, retry and clear through the real demo API."""
+    page = await run.open((390, 844))
+    path = "/admin/v1/accounts/alice/external-credits"
+    account = next(a for a in api(run.base, "/admin/v1/accounts")["accounts"] if a["id"] == "alice")
+    share = account["cycle_share"]
+    run.check(not share.get("external"), "expected a clean demo cycle")
+    identity = {k: share[k] for k in ("baseline_started_ms", "resets_at_ms")}
+    local = account["quota_slots"]["long"]["estimate"]["credits_used"]
+    dev = next(k["credits"] for k in share["keys"] if k["label"] == "dev")
+    await login(run, "/ui/accounts?account=alice")
+    drawer = page.get_by_role("dialog", name="alice@example.com", exact=True)
+    region = drawer.get_by_role("region", name="各用户用量")
+    history = drawer.get_by_role("group", name="周期历史")
+    editor = page.get_by_role("dialog", name="补录外部点数", exact=True)
+    launch = region.get_by_role("button", name="补录外部点数")
+    other = editor.get_by_label("其他 / 外部", exact=True)
+    user = editor.get_by_label("用户 dev", exact=True)
+    save = editor.get_by_role("button", name="保存", exact=True)
+
+    async def submit(status):
+        async with page.expect_response(lambda r: urlsplit(r.url).path == path and r.request.method == "PUT") as response:
+            await save.click()
+        result = await response.value
+        run.check(result.status == status, f"expected {status}, got {result.status}")
+        return result.request.post_data_json
+
+    run.step("copy exact local credits from the open cycle")
+    await history.get_by_role("button").first.click()
+    await history.get_by_text(f"本机 {local:,.2f}", exact=True).wait_for()
+    await region.get_by_text(f"本机 {dev:,.2f} 点", exact=True).wait_for()
+    await launch.click()
+    await editor.get_by_text(re.compile(r"周期起点 .+已用 \d+\.\d%")).wait_for()
+    run.check(await editor.get_by_label("用户 " + EVIL, exact=True).is_visible(), "missing a configured idle user")
+    run.check(not await editor.locator("img").count(), "a label ran as markup")
+    run.check(await editor.evaluate("e => e.scrollWidth <= e.clientWidth"), "credit editor overflows the phone")
+    await other.fill("-1")
+    run.check(await save.is_disabled(), "negative external amount can be saved")
+    await other.fill("6,000.75")
+    await user.fill("100")
+    await editor.get_by_text(f"{local + 6100.75:,.2f}", exact=True).wait_for()
+    run.step("failed checkpoint keeps the draft for retry")
+    run.expect_5xx = path
+    await page.route("**" + path, lambda r: r.fulfill(status=503, json={}), times=1)
+    request = await submit(503)
+    await editor.get_by_role("alert").filter(has_text="重试").wait_for()
+    run.check(request == {**identity, "other": 6000.75, "by_key": {"dev": 100}}, f"wrong replacement {request}")
+    run.expect_5xx = None
+    run.step("save mixed credits and keep local totals separate")
+    if fault == "lost-credit-bucket":
+        await page.route("**" + path, lambda r: r.continue_(post_data=json.dumps({**request, "by_key": {}})), times=1)
+    try:
+        await submit(200)
+        await editor.wait_for(state="hidden")
+        saved = next(a for a in api(run.base, "/admin/v1/accounts")["accounts"] if a["id"] == "alice")
+        run.check(saved["cycle_share"]["external"].get("by_key") == {"dev": 100}, "saved user bucket is missing")
+        await region.get_by_text(re.compile("补录于 ")).wait_for()
+        await region.get_by_text(f"补录 100.00 · 合计 {dev + 100:,.2f} 点", exact=True).wait_for()
+        await history.get_by_text("6,100.75", exact=True).wait_for()
+        await history.get_by_text(f"{local + 6100.75:,.2f}", exact=True).wait_for()
+        run.check(await history.get_by_text(f"本机 {local:,.2f}", exact=True).is_visible(), "local credits changed")
+        run.step("reopen on desktop and undo the overlay")
+        await page.set_viewport_size({"width": 1280, "height": 900})
+        await launch.click()
+        run.check(await other.input_value() == "6000.75" and await user.input_value() == "100", "draft reused the total")
+        await editor.get_by_role("button", name="全部归零").click()
+        run.check(await submit(200) == {**identity, "other": 0, "by_key": {}}, "clear left a bucket behind")
+        await editor.wait_for(state="hidden")
+        await region.get_by_text(re.compile("补录于 ")).wait_for(state="hidden")
+        await history.get_by_text("合计点数", exact=True).wait_for(state="hidden")
+        restored = next(a for a in api(run.base, "/admin/v1/accounts")["accounts"] if a["id"] == "alice")
+        run.check(restored["cycle_share"] == share, "clear did not restore the local ledger")
+    finally:
+        if fault:
+            api(run.base, path, "PUT", {**identity, "other": 0, "by_key": {}})
+    run.step("stale editor refuses to target a different cycle")
+    await launch.click()
+    await other.fill("45")
+    await page.route("**" + path, lambda r: r.fulfill(status=409, json={}), times=1)
+    await submit(409)
+    await editor.get_by_role("alert").filter(has_text="周期已变化").wait_for()
+    run.check(await save.is_disabled(), "a stale cycle draft can still be saved")
+    await page.keyboard.press("Escape")
+    await editor.wait_for(state="hidden")
+    run.check(await launch.evaluate("e => document.activeElement === e"), "editor did not return focus")
     await run.assert_clean()
 
 
@@ -1942,6 +2037,7 @@ CHECKS = {
     "failed-distribution": (check_failed_distribution, []),
     "accounts": (check_accounts, []),
     "cycle-share": (check_cycle_share, []),
+    "external-credits": (check_external_credits, ["lost-credit-bucket"]),
     "share-edit": (check_share_edit, []),
     "maintenance": (check_maintenance, []),
     "settings-sections": (check_settings_sections, []),
@@ -1959,6 +2055,7 @@ CHECKS = {
 }
 FAULT_FAILURES = {
     "api-401": "demo key: main navigation never appeared after login",
+    "lost-credit-bucket": "saved user bucket is missing",
     "inline-style": "CSP violations:",
     "names-as-html": "element(s) were built from a name's markup",
     "uncaught": "uncaught page errors:",
@@ -2078,7 +2175,7 @@ async def main_async(args, evidence, base):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     source = ap.add_mutually_exclusive_group()
-    source.add_argument("--demo", type=Path, default=Path("target/debug/examples/ui_demo"),
+    source.add_argument("--demo", type=Path, default=Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/examples/ui_demo",
                         help="built ui_demo executable (cargo build --locked -p ciallopa --example ui_demo)")
     source.add_argument("--url", help="base URL of an already running synthetic ui_demo (use fresh demo data)")
     ap.add_argument("--check", action="append", choices=list(CHECKS), help="run only this check (repeatable)")

@@ -605,10 +605,9 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
 ## Quota estimate
 **The used % comes from upstream and includes usage by other clients (Codex app, other
 proxies) and other ciallopa instances on the same account.** Capacity is estimated in
-**included-usage credits** using the official credit rate card. The estimate only sees
-requests this DB recorded, so it is accurate only when this instance is (nearly) the only
-user. When several instances share one DB path / account it under-counts their share unless
-they write to the same file.
+**included-usage credits** using the official credit rate card. The native estimate sees
+requests recorded in this database. If another client uses a separate database, you can
+[enter its credits](#external-credits) for the active long window.
 
 Each account has a separate estimate for each window (primary / secondary).
 
@@ -817,9 +816,9 @@ When both `X-Api-Key` and `Authorization: Bearer` are sent, `X-Api-Key` wins —
 
 ### Long-cycle attribution
 
-`GET /admin/v1/accounts` reports settled usage per key and
+`GET /admin/v1/accounts` reports effective usage per key and
 `cycle_share.unattributed_pct` in percentage points. The latter is the cycle high-water
-mark minus the baseline, all settled shares and any pending increase, floored at zero.
+mark minus the baseline, all effective shares and any pending increase, floored at zero.
 A small downward correction can raise the remaining percentage in `/admin/v1/keys/status`
 without undoing attribution. The remaining percentage uses the current reading directly.
 
@@ -891,6 +890,48 @@ multipliers) and `[aliases]` entries and reloads live on edit, `SIGHUP`, or conf
 `standard_included` (default 1, greater than 0 and at most 100) scales Standard, Flex and
 the preset Fast and Ultrafast multipliers for included usage. Explicit `fast_included`
 and `ultrafast_included` values take precedence. Purchased rates are independent.
+
+### External credits
+
+When two instances use the same subscription with separate logs, check that their
+cycle dates and starting percentages cover the same usage. In the source drawer, expand
+the live long window under **30 天额度周期** and copy **本机**. Use **各用户用量**
+for individual local amounts. Enter each amount once under **补录外部点数** on the
+destination. For example, to split 6,000 credits between a known user (1,500) and
+other clients, enter 1,500 for the user and 4,500 under **其他 / 外部**. Copying **合计**
+back would count previous entries twice. Skip traffic already in the destination log.
+
+Each [save](SETTINGS.md#external-credits) replaces the amounts for one active long
+cycle. The router reserves pending increases for their original attempts. For the
+remaining growth it estimates the external fraction from entered credits and local
+weights that have already contributed to a settlement. It uses unattributed growth
+first, then reduces local shares proportionally when local credit totals are complete.
+Amounts assigned to a key count toward that key's cap, even if the key has made no
+local requests. **其他 / 外部** uses no key budget. A change can release a blocked key
+or make its next request receive 429.
+
+The adjustment stays fixed as new requests settle. The admin snapshot keeps local
+`keys[].credits`, optional `keys[].external_credits` and effective `keys[].used_pct`
+separate. `cycle_share.external` holds the entered amounts and `as_of_ms`. The v2
+checkpoint restores these values, the adjustment and any saved fit across restart.
+Clearing the amounts reveals the original ledger including subsequent local traffic.
+Rollover, a successful reset card, a plan change or account removal clears the entry.
+
+For an edited live long window, both quota and open history return `external_credits`
+and `total_credits` (local `credits_used` plus the entry). Local request counts, credits,
+API cost and purchased-credit amounts stay unchanged. Closed history and summaries
+use local records only.
+
+At save time, an aligned observation span of at least 5 points ending below 99.5%
+can supply a fixed rate when less than 10% of local usage weight is unpriced. The first
+observation must be at or after the router baseline. Divide the aligned local credits
+plus the entry by the observed percentage-point increase. The resulting capacity is
+100 times that rate, floored at total usage. The estimate has `fallback` confidence,
+total usage as its lower bound and no upper bound. Remaining credits follow the
+latest percentage less local spending since the last fitted observation, capped by
+unused capacity and zero when full. Capacity in USD uses the local paired rate.
+Without a saved fit, or if the local unpriced share reaches 10%, the native estimate
+applies. When there is no point estimate, total usage supplies a lower bound.
 
 ## Config
 ```toml

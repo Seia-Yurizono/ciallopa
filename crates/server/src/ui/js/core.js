@@ -37,6 +37,14 @@ const Fmt = (() => {
   const fixed2 = new Intl.NumberFormat("zh-CN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const p2 = v => String(v).padStart(2, "0");
   const exact = v => (isNum(v) ? nf.format(Number(v)) : NONE);
+  const credits = v => isNum(v) ? fixed2.format(v) : NONE;
+  // Accept numbers copied from the drawer, including thousands separators.
+  function creditAmount(value) {
+    const s = value.trim();
+    if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) return null;
+    const n = Number(s.replaceAll(",", ""));
+    return Number.isFinite(n) ? n : null;
+  }
   // fixed: always two decimals below 1000 ("115.50"), so a column of points lines up
   function n(v, fixed) {
     if (!isNum(v)) return NONE;
@@ -114,7 +122,7 @@ const Fmt = (() => {
     if (Math.abs(s) < 45) return "刚刚";
     return s < 0 ? dur(-s) + "前" : dur(s) + "后";
   }
-  return {NONE, isNum, exact, n, tps, pct, pts, usd, ms, dur, bytes, day, hm, time, full, rel};
+  return {NONE, isNum, exact, credits, creditAmount, n, tps, pct, pts, usd, ms, dur, bytes, day, hm, time, full, rel};
 })();
 
 // ---------- tiny observable ----------

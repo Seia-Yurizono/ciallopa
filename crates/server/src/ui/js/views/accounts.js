@@ -32,7 +32,7 @@ async function clearCooldown(id) {
 // Account-wide, per-model or image-endpoint cooldowns; 清除冷却 clears all of them.
 const cooling = a => a.status === "cooling" || a.model_cooldowns?.length > 0 || !!a.image_cooling_until_ms;
 
-function Subscriptions({route, acc, accounts}) {
+function Subscriptions({route, acc, accounts, config}) {
   const [q, search] = useState("");
   // ?account=ID (from the overview) opens that subscription once.
   const [open, select] = useState(() => route.query.get("account"));
@@ -120,6 +120,7 @@ function Subscriptions({route, acc, accounts}) {
     </section>
     ${selected && html`<${AccountDetail} key=${selected.id} a=${selected} rc=${cards.get(selected.id)}
       q=${quota.data?.accounts.find(x => x.account === selected.id)?.quota} write=${d.write_enabled} meta=${rc.data}
+      labels=${config.data?.running?.api_keys?.map(k => k.label)} usageEnabled=${d.usage_enabled}
       onClose=${() => select(null)} reload=${reload} refreshCards=${refreshCards} busyCards=${busyCards} />`}
     ${adding && html`<${AddAccount} onClose=${() => setAdding(false)} reload=${reload} />`}
   </div>`;
@@ -204,7 +205,7 @@ function History({hist, q, history}) {
   if (!windows.length) return html`<${Empty} title="没有周期记录" />`;
   const w = windows.includes(selected) ? selected : windows[0];
   const list = cycles.filter(c => c.window === w).sort((a, b) => b.started_ms - a.started_ms);
-  const max = Math.max(1, ...list.flatMap(c => [c.capacity_hi, capacity(c), c.credits_used]));
+  const max = Math.max(1, ...list.flatMap(c => [c.capacity_hi, capacity(c), c.total_credits ?? c.credits_used]));
   const step = 10 ** Math.floor(Math.log10(max / 3));
   const top = Math.ceil(max / (step * 3)) * step * 3;
   const pct = v => Fmt.pct(v / top, 2);
@@ -219,23 +220,27 @@ function History({hist, q, history}) {
         const id = w + c.started_ms;
         const end = c.open ? c.cycle_reset_at && c.cycle_reset_at * 1000 : c.ended_ms;
         const lower = capacity(c);
+        const used = c.total_credits ?? c.credits_used;
         return html`<div class="cycle">
           <button aria-expanded=${String(id === expanded)} onClick=${() => expand(expanded === id ? null : id)}>
             <span>${Fmt.day(c.started_ms)} → ${Fmt.day(end)}
-              <span class="small muted">${c.open ? "进行中" : CLOSE_KIND[c.close_kind] || c.close_kind}</span></span>
+              <span class="small muted">${c.open ? (c.external_credits ? "进行中 · 含补录" : "进行中") : CLOSE_KIND[c.close_kind] || c.close_kind}</span></span>
             <span class="bullet">
               ${Fmt.isNum(lower) ? html`<i class=${cx("estimate-bar", c.capacity_credits == null && "lower")} style=${size(lower)} />` :
                 html`<i class="unknown" />`}
               ${Fmt.isNum(c.capacity_hi) && Fmt.isNum(c.capacity_lo) && html`<i class="interval" style=${{left: pct(c.capacity_lo),
                 width: pct(c.capacity_hi - c.capacity_lo)}} />`}
-              ${Fmt.isNum(c.credits_used) && html`<i class="used" style=${size(c.credits_used)} />`}
+              ${Fmt.isNum(used) && html`<i class="used" style=${size(used)} />`}
             </span>
-            <span class="num"><b>${Fmt.n(c.credits_used)}</b> / ${c.capacity_credits == null && lower != null ? "≥" : ""}${Fmt.n(lower)}
+            <span class="num"><b>${Fmt.n(used)}</b> / ${c.capacity_credits == null && lower != null ? "≥" : ""}${Fmt.n(lower)}
               <span class="small muted">${Fmt.usd(c.api_cost_usd)}</span></span>
           </button>
           ${id === expanded && html`<${KV} rows=${[
             ["周期", Fmt.time(c.started_ms) + " – " + Fmt.time(end)], ["请求", Fmt.exact(c.requests)],
-            ["已用点数", Fmt.n(c.credits_used)], ["容量", estimateText(c)], ["API 价值", Fmt.usd(c.api_cost_usd)],
+            ["已用点数", "本机 " + Fmt.credits(c.credits_used)],
+            c.external_credits > 0 && ["补录点数", Fmt.credits(c.external_credits)],
+            c.external_credits > 0 && ["合计点数", Fmt.credits(c.total_credits)],
+            ["容量", estimateText(c)], ["API 价值", Fmt.usd(c.api_cost_usd)],
             ["快照", Fmt.exact(c.snapshots) + (c.coverage_gap ? "（采样有缺口）" : "")],
             Fmt.isNum(c.over_credits) && ["加购点数", Fmt.n(c.over_credits)],
           ]} />`}</div>`;
@@ -249,8 +254,9 @@ function History({hist, q, history}) {
 }
 
 
-function AccountDetail({a, rc, q, write, meta, reload, onClose, refreshCards, busyCards}) {
+function AccountDetail({a, rc, q, write, labels, usageEnabled, meta, reload, onClose, refreshCards, busyCards}) {
   const history = useFetch(opts => Api.get("/usage/v1/quota/history", opts), []);
+  const [edit, setEdit] = useState(null);
   const [label, tone] = STATUS[a.status] || [a.status, ""];
   const u = a.usage_24h;
   const credits = rc && rc.reset_credits;
@@ -285,6 +291,8 @@ function AccountDetail({a, rc, q, write, meta, reload, onClose, refreshCards, bu
   const purchased = q?.credits;
   const cost = purchased?.unlimited ? "不限" : !purchased ? "—" : purchased.has_credits ? Fmt.n(purchased.balance) : "无";
   const slots = [a.quota_slots.short, a.quota_slots.long].filter(Boolean);
+  const cycle = a.cycle_share, extra = cycle?.external, estimate = a.quota_slots.long?.estimate;
+  const entered = extra && Object.values(extra.by_key || {}).reduce((sum, v) => sum + v, extra.other);
   return html`<${Layer} kind="drawer" cls="account-detail" title=${a.email || a.id} onClose=${onClose}>
     <div class="section row mono muted">${a.id} ${a.plan && html`<${Tag} tone="outline">${a.plan}</${Tag}>`}</div>
     <section class="section stack" id="acct-status">
@@ -310,13 +318,23 @@ function AccountDetail({a, rc, q, write, meta, reload, onClose, refreshCards, bu
       ${rc && meta?.auto_available && html`<${Switch} label="自动查额度" disabled=${!write} checked=${rc.quota_auto} busy=${busy}
         onChange=${on => toggle("quota-refresh/auto", on, "自动查额度")} />`}
     </section>
-    ${a.cycle_share && html`<section class="section stack"><div class="row"><h3 class="grow">各用户用量</h3>
+    ${cycle && html`<section class="section stack" aria-label="各用户用量"><div class="row wrap"><h3 class="grow">各用户用量</h3>
+        <${Btn} size="sm" disabled=${busy || !write || !usageEnabled || !labels} aria-haspopup="dialog"
+          title=${!write ? "当前为只读" : !usageEnabled ? "需启用用量记录" : null}
+          onClick=${e => setEdit({anchor: e.currentTarget, cycle, labels, local: estimate?.credits_used})}>补录外部点数</${Btn}>
         <a class="link small" href="/ui/accounts?tab=keys">全部用户 ›</a></div>
-      ${a.cycle_share.keys.map(k => html`<div class="key-share"><span class="trunc">${k.label}</span>
-        <span class="num">${Fmt.n(k.credits, 2)} 点</span><span class="num muted">占订阅 ${Fmt.pts(k.used_pct, 1)}</span></div>`)}
-      ${a.cycle_share.unattributed_pct >= 0.05 && html`<div class="row"><span class="grow">其他 / 外部</span>
-        <span class="num muted">占订阅 ${Fmt.pts(a.cycle_share.unattributed_pct, 1)}</span></div>`}
+      ${extra && html`<div class="stack-s"><${CreditTotals} local=${estimate?.credits_used} extra=${entered} />
+        <span class="muted small">补录于 ${Fmt.full(extra.as_of_ms)} · 跨实例只抄本机点数</span></div>`}
+      ${cycle.keys.map(k => html`<div class="key-share" key=${k.label}><b class="trunc" title=${k.label}>${k.label}</b>
+        <span class="num">本机 ${Fmt.credits(k.credits)} 点</span><span class="num muted">占订阅 ${Fmt.pts(k.used_pct, 1)}</span>
+        ${k.external_credits > 0 && html`<span class="num small muted">补录 ${Fmt.credits(k.external_credits)} · 合计 ${Fmt.credits(k.credits + k.external_credits)} 点</span>`}
+      </div>`)}
+      ${(cycle.unattributed_pct >= 0.05 || extra?.other > 0) && html`<div class="row wrap"><span class="grow">其他 / 外部</span>
+        ${extra?.other > 0 && html`<span class="num">补录 ${Fmt.credits(extra.other)} 点</span>`}
+        <span class="num muted">占订阅 ${Fmt.pts(cycle.unattributed_pct, 1)}</span></div>`}
     </section>`}
+    ${edit && html`<${ExternalCreditsEditor} ...${edit} account=${a.id} onClose=${() => setEdit(null)}
+      reload=${() => { reload(); history.reload(); }} />`}
     <section class="section" id="acct-cycles"><${History} hist=${history.data?.accounts.find(x => x.account === a.id)} q=${q} history=${history} /></section>
     <section class="section stack" id="acct-credits">
       <div class="row"><h3 class="grow">重置卡</h3>${meta?.is_admin &&
@@ -337,6 +355,70 @@ function AccountDetail({a, rc, q, write, meta, reload, onClose, refreshCards, bu
     <section class="section danger-zone">
       <${Btn} cls="t-err" icon="trash" disabled=${!write || busy} onClick=${remove}>删除订阅</${Btn}>
     </section>
+  </${Layer}>`;
+}
+
+function CreditTotals({local, extra}) {
+  const total = Fmt.isNum(local) && Fmt.isNum(extra) ? local + extra : null;
+  return html`<div class="credit-totals" aria-live="polite">
+    ${[["本机", local], ["补录", extra], ["合计", total]].map(([name, value]) => html`<div>
+      <span class="small muted">${name}</span><b class="num">${Fmt.credits(value)}</b></div>`)}
+  </div>`;
+}
+
+// Keep the cycle identity and the configured labels from when the drawer action
+// opened. A background refresh must never retarget a draft to a new cycle.
+function ExternalCreditsEditor({account, cycle, labels, local, anchor, onClose, reload}) {
+  const ext = cycle.external, saved = ext?.by_key || {};
+  const [draft, set] = useState(() => new Map([[null, String(ext?.other ?? 0)],
+    ...labels.map(label => [label, String(Object.hasOwn(saved, label) ? saved[label] : 0)])]));
+  const [error, setError] = useState(null);
+  const values = Array.from(draft, ([label, v]) => [label, Fmt.creditAmount(v)]);
+  const sum = values.reduce((s, [, v]) => s + v, 0);
+  const invalid = !Number.isFinite(sum) || values.some(([, v]) => v === null);
+  const stale = error === 409;
+  const [save, busy] = useAction(async () => {
+    if (invalid || stale) return;
+    setError(null);
+    try {
+      await Api.send("PUT", "/admin/v1/accounts/" + enc(account) + "/external-credits", {
+        baseline_started_ms: cycle.baseline_started_ms, resets_at_ms: cycle.resets_at_ms,
+        other: values[0][1], by_key: Object.fromEntries(values.slice(1).filter(([, v]) => v > 0)),
+      });
+    } catch (e) {
+      if (![409, 503].includes(e.status)) throw e;
+      setError(e.status);
+      reload();
+      return;
+    }
+    toast(sum ? "已保存外部点数" : "已清除外部点数");
+    onClose();
+    reload();
+  }, "补录外部点数");
+  const byKey = new Map(cycle.keys.map(k => [k.label, k.credits]));
+  return html`<${Layer} kind="popup" modal cls="credit-popup" anchor=${anchor} title="补录外部点数"
+    dismissible=${!busy} onClose=${onClose}
+    foot=${html`<${Btn} kind="ghost" disabled=${busy || stale} onClick=${() => set(new Map(values.map(([k]) => [k, "0"])))}>全部归零</${Btn}>
+      <span class="grow" /><${Btn} disabled=${busy} onClick=${onClose}>取消</${Btn}>
+      <${Btn} kind="primary" type="submit" form="external-credits" busy=${busy} disabled=${invalid || stale}>保存</${Btn}>`}>
+    <form id="external-credits" class="stack" onSubmit=${e => { e.preventDefault(); save(); }}>
+      <div class="stack-s">
+        <span class="num small">周期起点 ${Fmt.full(cycle.baseline_started_ms)} · 已用 ${Fmt.pts(cycle.baseline_used_pct, 1)}</span>
+        <${CreditTotals} local=${local} extra=${invalid ? null : sum} />
+        ${ext && html`<span class="small muted">上次补录 ${Fmt.full(ext.as_of_ms)}</span>`}
+      </div>
+      <p class="small muted">只抄另一实例本周期的本机点数。每笔只填一次，无法对应用户的填入「其他 / 外部」。保存将替换本周期补录，全部填 0 可撤销。</p>
+      ${Object.keys(saved).some(k => !labels.includes(k)) && html`<p class="small t-warn">保存将清除已删除用户的补录，请先核对。</p>`}
+      ${values.map(([key, amount]) => html`<label class="credit-input" key=${key}>
+        <span>${key ?? "其他 / 外部"}${key !== null && html`<small class="small muted num">本机 ${Fmt.credits(byKey.get(key) ?? 0)}</small>`}</span>
+        <input class="input num" inputmode="decimal" required disabled=${busy || stale} data-autofocus=${key === null ? "" : null}
+          aria-label=${key === null ? "其他 / 外部" : "用户 " + key} aria-invalid=${String(amount === null)}
+          value=${draft.get(key)} onFocus=${e => e.currentTarget.select()}
+          onInput=${e => set(new Map(draft).set(key, e.currentTarget.value))} />
+      </label>`)}
+      ${invalid && html`<span class="field-e" role="alert">请填写大于或等于 0 的有效点数</span>`}
+      ${error && html`<span class="field-e" role="alert">${stale ? "周期已变化，请关闭后核对新周期。" : "未能确认写入，请保留当前数值重试。"}</span>`}
+    </form>
   </${Layer}>`;
 }
 

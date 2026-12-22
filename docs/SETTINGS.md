@@ -183,6 +183,40 @@ or full windows, the gateway returns 429 `api_key_spend_limit_exceeded` (`key_ac
 in usage), with no `Retry-After` and no account cooldown. An existing WebSocket receives
 the same code in a 429 error frame and stays open for the next turn.
 
+### External credits
+
+In **订阅 → 各用户用量 → 补录外部点数**, an administrator can replace the current
+long cycle's external usage. This requires `[ui] allow_config_write = true`, an
+enabled usage recorder and the [JSON and same-origin checks](#write-rules).
+The entry lives in the usage checkpoint. It leaves configuration, key limits and
+local request records intact. See [usage and attribution](USAGE.md#external-credits)
+for which numbers to copy and how they affect limits and capacity.
+
+Send `PUT /admin/v1/accounts/{id}/external-credits` with the two timestamps from
+that account's `cycle_share` in `GET /admin/v1/accounts`. An example body follows.
+
+```json
+{
+  "baseline_started_ms": 1797379200000,
+  "resets_at_ms": 1797984000000,
+  "other": 4500,
+  "by_key": {"phone": 1500}
+}
+```
+
+Use finite non-negative amounts and configured key labels. Zero entries are
+discarded. To undo, send the same cycle identifiers with `"other": 0` and
+`"by_key": {}`, or choose **全部归零** and save. Repeating the same amounts
+preserves the original adjustment, fit and timestamp. A successful response
+returns `ok` and the updated `cycle_share` after checkpoint confirmation.
+
+Invalid IDs, labels or amounts return 400 and an unknown account returns 404.
+A missing live cycle, changed baseline or reset more than 120 seconds from the
+current one returns 409. Refresh and check the new cycle before editing again.
+A disabled recorder or failed checkpoint returns 503. The change may already be
+active in memory, so retry the same amounts after restoring storage. A cycle
+reset, plan change or account removal clears the entry automatically.
+
 ## Admin API
 
 With `ui.enabled`, the three session routes below handle browser sign-in directly. The other
@@ -214,6 +248,7 @@ The absolute limit always runs from login.
 | `POST /admin/v1/proxy/test` | `{"proxy_url"?: "…"}` (absent or the masked saved value = the saved address, `""` = direct; unsaved candidates allowed) → `GET <upstream origin>/cdn-cgi/trace` with a fresh client: no account, no credentials, no cookies, not the account pools. Returns `ok`, `direct`, `proxy` (masked), `target`, `latency_ms`, and `ip` / `loc` / `colo` / `status` on a response, or `stage` (`connect` / `timeout` / `transport`) and `error` on failure. Never writes; needs the admin key and the JSON/CSRF rule, not `allow_config_write`. |
 | `GET /admin/v1/accounts` | id, email, plan, status (`normal` / `cooling` / `disabled` / `token_invalid`), account-wide cooldown end and reason (including `usage_limit`, `auth`, `workspace_deactivated` and `payment_required`), `model_cooldowns` (including `overloaded`), live `cycle_share`, `quota_full` (any live window is at least 100% used), weight, priority, last-24h requests and token counts. An account with only model cooldowns keeps status `normal`. |
 | `PATCH /admin/v1/accounts/{id}` | `{"disabled"?, "weight"?, "priority"?}`; takes effect on the next selection. |
+| `PUT /admin/v1/accounts/{id}/external-credits` | [Replace or clear external credits](#external-credits) for the identified live long cycle. |
 | `DELETE /admin/v1/accounts/{id}` | `{"confirm": "<id>"}`; deletes the auth file and the runtime state above. |
 | `POST /admin/v1/accounts/import` | `{"auth_json": {…}}` — a Codex CLI `auth.json` or CPA codex file. When the account already has a file, its tokens are **replaced**. `"dry_run": true` writes nothing and returns `{account, exists}`; the page uses it to ask before replacing. |
 | `POST /admin/v1/accounts/login/device`, `GET /admin/v1/accounts/login/{id}` | Device-code login (URL + one-time code; the server polls and saves the account). |
@@ -255,6 +290,7 @@ Applied changes are logged under the `ciallopa::audit` target with
 the actor (client key label when available), action,
 source and the changed keys with masked old and new values. Account actions record the account
 id and the changed fields, never tokens. Editing or clearing a key share records `admin:key-limit`.
+The `external-credits` action records the operator label, masked account and bucket amounts.
 
 ## `Retry-After` and `retry-after-ms`
 
