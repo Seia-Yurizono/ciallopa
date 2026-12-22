@@ -106,7 +106,9 @@ function Settings({route, config}) {
   // The file changed under this page: load it, keep the draft, and let the user look before saving again.
   const conflict = async () => {
     try {
-      cfg.replace(await Api.get("/admin/v1/config"));
+      const fresh = await Api.get("/admin/v1/config");
+      cfg.replace(fresh);
+      config.replace(fresh);
     } catch (e) {
       throw new Error("配置文件已在外部更新，重新载入时出错（" + e.message + "），请刷新页面后再保存");
     }
@@ -132,7 +134,14 @@ function Settings({route, config}) {
         return next;
       });
       toast("已保存" + (r.pending_restart?.length ? "，部分修改需重启后生效" : ""));
-      cfg.reload();
+      // Refresh both copies with one read so leaving 设置 before it resolves still updates Shell / 系统.
+      Api.get("/admin/v1/config").then(d => {
+        config.replace(d);
+        cfg.replace(d);
+      }, () => {
+        config.reload();
+        cfg.reload();
+      });
     } catch (e) {
       if (e.status === 412 || e.status === 428) return await conflict();
       if (e.body?.errors?.length) setErrors(e.body.errors);

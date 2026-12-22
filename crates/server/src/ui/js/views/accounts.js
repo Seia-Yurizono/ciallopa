@@ -440,9 +440,9 @@ function KeyTags({k, current}) {
     html`<${Tag} tone="outline" title="当前登录使用的 Key">当前</${Tag}>`}`;
 }
 
-function Users({accounts}) {
+function Users({accounts, config}) {
   const st = useFetch(opts => Api.get("/admin/v1/keys/status", opts), []);
-  const cfg = useFetch(opts => Api.get("/admin/v1/config", opts), []);
+  const cfg = config;
   const sum = useFetch(opts => {
     const to = Date.now();
     return Api.get("/usage/v1/summary" + Api.qs({from: to - 864e5, to, group: "key", exclude_prewarm: 1}), opts);

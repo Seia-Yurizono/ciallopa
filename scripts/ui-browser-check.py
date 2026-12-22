@@ -1121,6 +1121,28 @@ async def check_share_edit(run, fault=None):
               f"the save button is not visible at 390 px: {rect}")
     await page.keyboard.press("Escape")
     run.check(not puts, f"the editor saved without 保存: {puts}")
+    run.step("saving a user share refreshes 系统 config status")
+    await page.set_viewport_size({"width": 1280, "height": 800})
+    orig_share = next(k["quota_share_percent"] for k in api(run.base, "/admin/v1/keys/status")["keys"] if k["label"] == "dev")
+    await page.get_by_role("button", name="自动刷新", exact=True).click()
+    for target in [30, orig_share]:
+        await table.get_by_role("button", name="编辑配额 dev", exact=True).click()
+        await share.wait_for()
+        await share.fill("" if target is None else str(target))
+        async with page.expect_response(lambda r: r.request.method == "PUT" and "/admin/v1/config/keys/" in r.url) as put_res:
+            await edit.get_by_role("button", name="保存", exact=True).click()
+        run.check((await put_res.value).ok, f"saving dev share={target} failed")
+        await edit.wait_for(state="hidden")
+        if target == 30:
+            await page.wait_for_load_state("networkidle")
+            await nav(page).get_by_role("link", name="系统", exact=True).click()
+            cfg_card = page.get_by_role("region", name="配置状态", exact=True)
+            new_ver = api(run.base, "/admin/v1/config")["version"]
+            await cfg_card.get_by_text(new_ver, exact=True).wait_for()
+            await cfg_card.get_by_text("管理页写入", exact=False).wait_for()
+            await nav(page).get_by_role("link", name="用户", exact=True).click()
+            await table.wait_for()
+    await page.get_by_role("button", name="已暂停", exact=True).click()
     await run.assert_clean()
 
 
@@ -1362,6 +1384,39 @@ async def check_settings(run, fault=None):
     await rbox.fill(str(before))
     await save()
     await pending.wait_for(state="detached")
+    run.step("leaving immediately after save still updates 系统")
+    await page.get_by_role("button", name="自动刷新", exact=True).click()
+    await rbox.fill(str(before + 1))
+    hit = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_next_get(route):
+        if route.request.method == "GET" and not hit.is_set():
+            hit.set()
+            await release.wait()
+        await route.continue_()
+
+    await page.route("**/admin/v1/config", hold_next_get)
+    try:
+        await save_config(run, 200)
+        await asyncio.wait_for(hit.wait(), timeout=5)
+        async with page.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/admin/v1/config")) as got:
+            await nav(page).get_by_role("link", name="系统", exact=True).click()
+            release.set()
+        run.check((await got.value).ok, "post-save config GET failed")
+    finally:
+        release.set()
+        await page.unroute("**/admin/v1/config", hold_next_get)
+    sys_link = nav(page).get_by_role("link", name="系统", exact=True)
+    await sys_link.locator(".badge").filter(has_text="1").wait_for()
+    status = page.get_by_role("region", name="配置状态", exact=True)
+    await status.get_by_text(restart, exact=True).wait_for()
+    await nav(page).get_by_role("link", name="设置", exact=True).click()
+    await search.fill(restart)
+    await rbox.fill(str(before))
+    await save()
+    await pending.wait_for(state="detached")
+    await page.get_by_role("button", name="已暂停", exact=True).click()
     run.step("discard confirms and focuses cancel")
     await rbox.fill(str(before + 1))
     discard = bar.get_by_role("button", name="放弃", exact=True)
