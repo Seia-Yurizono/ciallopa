@@ -394,6 +394,9 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         match verdict {
             PreludeVerdict::Replay(replay) => {
                 drop(prelude);
+                if let Some(id) = route.usage_request_id {
+                    st.router.abandon_quota_attempt(&account, id);
+                }
                 if let Some(t) = trk.as_mut() {
                     t.reset_attempt();
                 }

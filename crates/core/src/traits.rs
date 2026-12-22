@@ -89,6 +89,8 @@ pub trait Router: Send + Sync + 'static {
         _attempt_id: Option<i64>,
     ) {
     }
+    /// Retire the failed stream's reservation before replaying the same usage row.
+    fn abandon_quota_attempt(&self, _id: &AccountId, _attempt_id: i64) {}
     /// Successful reset only. Discard old quota and UsageLimit, retaining other cooldowns.
     /// Returns whether a live UsageLimit cooldown was cleared.
     fn reset_account_quota(&self, id: &AccountId, _at: SystemTime) -> bool {

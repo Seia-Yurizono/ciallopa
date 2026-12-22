@@ -535,6 +535,10 @@ impl Session {
         mut request: tungstenite::Utf8Bytes,
         why: Redial<'_>,
     ) -> Result<(), RedialFailed> {
+        // Redial replaces both the account and the attempt metadata.
+        if let Some(id) = self.route.usage_request_id {
+            self.st.router.abandon_quota_attempt(&self.up.account, id);
+        }
         self.redial(why).await?;
         Head::parse(&request)
             .ok_or(RedialFailed::WriteFailed)?

@@ -311,11 +311,12 @@ impl<T: Transport> Loop<'_, T> {
                 };
                 if let Dialed::Refused { headers, .. } = &dialed {
                     if let Some(quota) = refusal_quota(&seen, headers) {
-                        self.st.router.observe_quota_for_attempt(
+                        // A refusal cannot complete, even if a retry of the same
+                        // request succeeds on this account.
+                        self.st.router.observe_quota(
                             &id,
                             &quota,
                             self.route.attempt_at.expect("dial started"),
-                            self.route.usage_request_id,
                         );
                     }
                     ctx.no_more_retry = matches!(seen, Seen::Refused(Refusal::Server { .. }))

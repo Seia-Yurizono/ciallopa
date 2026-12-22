@@ -921,6 +921,16 @@ impl Router for CpaRouter {
         self.mark_cycle_share_changed(cycle_changed);
     }
 
+    fn abandon_quota_attempt(&self, id: &AccountId, attempt_id: i64) {
+        let mut st = self.lock();
+        self.mark_cycle_share_changed(
+            st.accounts
+                .get_mut(id)
+                .and_then(|a| a.cycle.as_mut())
+                .is_some_and(|cycle| cycle.abandon_attempt(attempt_id)),
+        );
+    }
+
     fn reset_account_quota(&self, id: &AccountId, at: SystemTime) -> bool {
         let now = (self.clock)();
         let mut st = self.lock();
@@ -1355,13 +1365,14 @@ impl Router for CpaRouter {
         {
             return;
         }
-        let quota = match outcome {
-            Outcome::Success { quota } | Outcome::RateLimited { quota, .. } => quota.as_ref(),
-            _ => None,
+        let (quota, attempt_id) = match outcome {
+            Outcome::Success { quota } => (quota.as_ref(), req.usage_request_id),
+            Outcome::RateLimited { quota, .. } => (quota.as_ref(), None),
+            _ => (None, None),
         };
         if let Some(quota) = quota {
             let mut cycle_changed = false;
-            if a.apply_quota(quota, at, now, req.usage_request_id, &mut cycle_changed) {
+            if a.apply_quota(quota, at, now, attempt_id, &mut cycle_changed) {
                 *plan_generation += 1;
             }
             self.mark_cycle_share_changed(cycle_changed);

@@ -152,6 +152,23 @@ impl CycleShareState {
         false
     }
 
+    fn unassign(ledger: &mut CycleShareBaseline) {
+        // Keep the high-water mark. This growth is no longer explained by a
+        // local completion, so a rounding credit cannot cross it.
+        ledger.pending_attempt_id = None;
+        ledger.pending_pct = 0.0;
+        ledger.carry_pct = 0.0;
+        ledger.recent_clean_steps.clear();
+    }
+
+    pub fn abandon_attempt(&mut self, attempt_id: i64) -> bool {
+        if self.baseline.pending_attempt_id != Some(attempt_id) {
+            return false;
+        }
+        Self::unassign(&mut self.baseline);
+        true
+    }
+
     pub fn observe(
         state: &mut Option<Self>,
         window: &QuotaWindow,
@@ -208,25 +225,23 @@ impl CycleShareState {
             return changed;
         }
         ledger.high_water_pct = pct;
-        // A new observation can supersede an unfinished attempt. The old
-        // increase then belongs to the unassigned part of the high-water mark.
-        if ledger.pending_attempt_id != attempt_id {
-            ledger.pending_attempt_id = None;
-            ledger.pending_pct = 0.0;
-        }
         let total: f64 = ledger.interval_weights.values().sum();
+        let superseded =
+            ledger.pending_attempt_id.is_some() && ledger.pending_attempt_id != attempt_id;
+        if superseded || (total == 0.0 && attempt_id.is_none()) {
+            Self::unassign(ledger);
+        }
         if total == 0.0 {
-            ledger.recent_clean_steps.clear();
-            ledger.carry_pct = 0.0;
             if attempt_id.is_some() {
-                // Response headers and rate limits can precede their own usage.
+                // A stream can report its quota before its usage. Keep the
+                // rounding credit until we know whether this attempt completes.
                 ledger.pending_attempt_id = attempt_id;
                 ledger.pending_pct += delta;
             }
             return true;
         }
-        Self::learn_slope(ledger, delta, total);
         let priced = std::mem::replace(&mut ledger.iw_all_priced, true);
+        Self::learn_slope(ledger, delta, total, priced);
         let local = Self::local_pct(ledger, delta, total, priced).unwrap_or(delta);
         for (label, weight) in std::mem::take(&mut ledger.interval_weights) {
             *ledger.settled_pct.entry(label).or_default() += local * (weight / total);
@@ -237,10 +252,10 @@ impl CycleShareState {
 
     /// Only a stable run of small, fully priced steps can raise this cycle's
     /// reference. A single expensive completion must not set the rate.
-    fn learn_slope(ledger: &mut CycleShareBaseline, delta: f64, total: f64) {
+    fn learn_slope(ledger: &mut CycleShareBaseline, delta: f64, total: f64, priced: bool) {
         const MIN_SPAN: f64 = 5.0;
         let steps = &mut ledger.recent_clean_steps;
-        if !ledger.iw_all_priced || delta >= MIN_SPAN {
+        if !priced || delta >= MIN_SPAN {
             steps.clear();
             return;
         }
@@ -248,19 +263,20 @@ impl CycleShareState {
         let mut start = steps.len();
         let (mut span, mut credits) = (0.0, 0.0);
         let (mut min, mut max) = (f64::INFINITY, 0.0_f64);
-        for &(d, w) in steps.iter().rev() {
+        for (index, &(d, w)) in steps.iter().rev().enumerate() {
             // Before dropping the previous endpoint, also use its lower bound
             // if the extended run is still stable. This tightens the one-point
             // rounding bound without retaining a longer history.
             let extending = span >= MIN_SPAN;
+            let count = index + 1;
             if !extending {
-                start -= 1;
+                start = steps.len() - count;
             }
             span += d;
             credits += w;
             min = min.min(w / d);
             max = max.max(w / d);
-            if span >= MIN_SPAN && steps.len() - start >= 3 && min >= 0.75 * max {
+            if span >= MIN_SPAN && count >= 3 && min >= 0.75 * max {
                 let candidate = credits / (span + 1.0);
                 ledger.ref_slope = Some(ledger.ref_slope.map_or(candidate, |s| s.max(candidate)));
             }
@@ -313,6 +329,13 @@ impl CycleShareState {
         {
             let pending = std::mem::take(&mut ledger.pending_pct);
             ledger.pending_attempt_id = None;
+            // Only a weight consumed here is an independent step. Otherwise
+            // it will be part of the next interval and must not teach twice.
+            if priced && ledger.ref_slope.is_some() {
+                Self::learn_slope(ledger, pending, weight, priced);
+            } else {
+                ledger.recent_clean_steps.clear();
+            }
             let local = Self::local_pct(ledger, pending, weight, priced);
             settled = local.unwrap_or(pending);
             consumed = local.is_some();

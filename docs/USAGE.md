@@ -826,8 +826,10 @@ without undoing attribution. The remaining percentage uses the current reading d
 When a new high arrives before any local usage weights, HTTP headers and SSE or
 WebSocket rate-limit events reserve the increase for that attempt alone. Further
 increases from the same attempt accumulate. An increase from a different attempt
-replaces the reservation and leaves the old amount unattributed. A manual or automatic
-refresh, WebSocket handshake or prewarm has no claim. At rollover the baseline returns
+replaces the reservation and leaves the old amount unattributed. Refused responses,
+manual or automatic refreshes, WebSocket handshakes and prewarms have no claim.
+Before an SSE or WebSocket replay the router releases the failed attempt's reservation,
+even when the retry uses the same account and usage row. At rollover the baseline returns
 to zero and the previous cycle's weights and rates expire. After a reset card, local
 usage since the reset still counts toward the first observation.
 
@@ -836,10 +838,11 @@ weights. To estimate how much local usage can explain, it keeps the shortest suf
 of priced steps under 5 points covering at least 5 points. It needs at least three
 steps with the lowest rate at least 75% of the highest. The reference is the highest
 stable lower rate seen this cycle, computed as `credits / (points + 1)` to allow for
-rounding. A preceding step about to leave the suffix also contributes
-a candidate if the extended run is stable. The router can carry up to one point of
-rounding credit across increases with local weights. An empty interval clears that
-credit. Without a reference or with any unpriced usage, the full increase is shared.
+rounding. A preceding step about to leave the suffix counts toward the three-step
+minimum if the extended run is stable. The router carries up to one point of rounding
+credit across local increases, including when a stream reports quota before usage.
+Unassigned growth or an abandoned reservation clears the credit. Without a reference
+or with any unpriced usage, the full increase is shared.
 For priced usage with a reference, the local share is at most
 `carry_pct + weight / ref_slope`. This also applies when a priced completion claims its
 own pending increase. In that case the weight counts once in the key's credits and
@@ -855,7 +858,7 @@ router merges quota observations per window through the checkpoint, so a newer s
 5h-only snapshot preserves a still-live long window. It restores the ledger and replays
 the remaining quota observations and eligible completions in attempt-time order. At the
 checkpoint millisecond, stored request IDs identify completions the ledger already includes.
-Replay binds a quota observation only to a matching non-prewarm request row. Old v2
+Replay binds a quota observation only to a matching completed, non-prewarm request row. Old v2
 checkpoints with no pending attempt ID leave pending points unattributed and preserve
 settled shares and the replay cursor. No SQLite schema change is required.
 If the v2 entry is absent, startup reads `cycle_share_baselines_v1` and reconstructs

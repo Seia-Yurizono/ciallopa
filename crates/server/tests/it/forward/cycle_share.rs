@@ -64,7 +64,17 @@ async fn env(ids: &[&str]) -> Env {
                 "usage": {"input_tokens": 100, "output_tokens": 25}
             }});
             match (account, mode) {
-                (_, Some("usage-only")) => sse(&[output, done]),
+                (_, Some("refresh-retry")) if log.lock().unwrap().len() == 1 => (
+                    StatusCode::UNAUTHORIZED,
+                    [
+                        ("x-codex-primary-used-percent", "60"),
+                        ("x-codex-primary-window-minutes", "10080"),
+                        ("x-codex-primary-reset-after-seconds", "3600"),
+                    ],
+                    Json(json!({"error":{"code":"unauthorized"}})),
+                )
+                    .into_response(),
+                (_, Some("usage-only" | "refresh-retry")) => sse(&[output, done]),
                 (_, Some("header")) => (
                     [
                         ("x-codex-primary-used-percent", "28"),
@@ -232,6 +242,20 @@ async fn assert_cap(r: reqwest::Response) {
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["error"]["code"], CAP);
     assert_eq!(body["error"]["type"], CAP);
+}
+
+#[tokio::test]
+async fn refresh_retry_usage_cannot_claim_the_rejected_attempts_quota() {
+    let e = env(&["a"]).await;
+    e.quota("a", 20.);
+    e.complete(LIMITED_KEY, "refresh-retry").await;
+    assert_eq!(*e.calls.lock().unwrap(), ["acct-a", "acct-a"]);
+    let share = e.router.cycle_share_snapshot(&"a".into()).unwrap();
+    assert_eq!(share.current_used_pct, 60.);
+    assert!(share.keys[0].credits > 0.);
+    assert_eq!(share.keys[0].used_pct, 0.);
+    assert_eq!(share.unattributed_pct, 40.);
+    e.complete(LIMITED_KEY, "usage-only").await;
 }
 
 async fn refresh_after_local_spend() -> Env {
@@ -1144,6 +1168,18 @@ mod edges {
 
     use super::limits;
 
+    fn replay_events(first: bool, done: Value) -> Vec<Value> {
+        if first {
+            vec![
+                limits(60),
+                json!({"type":"error","error":{"code":"server_is_overloaded",
+                    "type":"service_unavailable_error"},"headers":{"retry-after":"0.01"}}),
+            ]
+        } else {
+            vec![done]
+        }
+    }
+
     fn scenario(mode: &str) -> Option<Vec<Value>> {
         let created = json!({"type":"response.created","response":{"model":"gpt-6.2-astra","service_tier":"priority"}});
         let usage = json!({"input_tokens":100,"output_tokens":25});
@@ -1164,7 +1200,7 @@ mod edges {
         h: HeaderMap,
         axum::Extension(hits): axum::Extension<Arc<AtomicUsize>>,
     ) -> Response {
-        hits.fetch_add(1, Ordering::Relaxed);
+        let attempt = hits.fetch_add(1, Ordering::Relaxed);
         let id = h["chatgpt-account-id"]
             .to_str()
             .unwrap()
@@ -1175,6 +1211,22 @@ mod edges {
             .unwrap_or_default();
         let content = json!({"type":"response.output_text.delta","delta":"result"});
         let usage = json!({"input_tokens":100,"output_tokens":25});
+        if mode == "retry-quota" {
+            let done = json!({"type":"response.completed","response":{"usage":usage}});
+            return super::sse(&replay_events(attempt == 0, done));
+        }
+        if mode == "rounding" {
+            // At 200 credits per million these alternate between 26.82 and 9.18.
+            let input = if attempt.is_multiple_of(2) {
+                134_100
+            } else {
+                45_900
+            };
+            return super::sse(&[
+                limits(11 + attempt as u8),
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":input}}}),
+            ]);
+        }
         if id == "a" && matches!(mode, "refresh" | "overload") {
             let (status, code) = if mode == "refresh" {
                 (http::StatusCode::UNAUTHORIZED, "unauthorized")
@@ -1307,7 +1359,7 @@ mod edges {
         let full = id == "full";
         let mut response = upgrade.on_upgrade(move |mut socket| async move {
             while let Some(Ok(Message::Text(text))) = socket.recv().await {
-                hits.fetch_add(1, Ordering::Relaxed);
+                let first = hits.fetch_add(1, Ordering::Relaxed) == 0;
                 let request: Value = serde_json::from_str(&text).expect("turn");
                 if let Some(kind) = request["wire"].as_str() {
                     for frame in wire_events(kind) {
@@ -1317,7 +1369,11 @@ mod edges {
                 }
                 let mode = request["model"].as_str().unwrap_or_default();
                 let done = json!({"type":"response.completed","response":{"id":id,"usage":{"output_tokens":50}}});
-                for v in scenario(mode).unwrap_or_else(|| vec![limits(60),done]) {
+                let events = match mode {
+                    "retry-quota" => replay_events(first, done),
+                    _ => scenario(mode).unwrap_or_else(|| vec![limits(60),done]),
+                };
+                for v in events {
                     if socket.send(Message::Text(v.to_string().into())).await.is_err() { return; }
                 }
             }
@@ -1735,6 +1791,91 @@ mod edges {
                 return v;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn consecutive_sse_headers_keep_rounding_credit_with_and_without_recording() {
+        for record in [true, false] {
+            let env = Env::configured(&["a"], record).await;
+            let id = "a".to_owned();
+            let router = &env.state.router;
+            for pct in 1..=10 {
+                router.record_key_usage(&id, "rin", 18., SystemTime::now());
+                env.observe(&id, f64::from(pct));
+            }
+            assert!(router.cycle_share_baselines()[&id].ref_slope.is_some());
+            let client = http_client();
+            for _ in 0..40 {
+                let response = client
+                    .post(format!("http://{}/v1/responses", env.addr))
+                    .header("x-test-mode", "rounding")
+                    .json(&json!({"model":"gpt-6.2-astra","stream":true}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                assert!(response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("response.completed"));
+            }
+            let share = router.cycle_share_snapshot(&id).unwrap();
+            assert_eq!(share.current_used_pct, 50.);
+            assert!((share.keys[0].credits - 900.).abs() < 1e-9, "{share:?}");
+            assert_eq!(share.keys[0].used_pct, 50., "record={record}: {share:?}");
+            assert_eq!(share.unattributed_pct, 0.);
+            assert_eq!(env.post("/v1/responses", "m", "json").await.status(), 429);
+        }
+    }
+
+    async fn same_account_replay(ws: bool) {
+        let env = Env::configured(&["a"], true).await;
+        if ws {
+            let (mut socket, _) = connect_async(env.ws_url()).await.expect("handshake");
+            let req = json!({"type":"response.create","model":"retry-quota","input":[]});
+            assert_eq!(
+                send_turn(&mut socket, req).await["type"],
+                "response.completed"
+            );
+        } else {
+            let response = env.post("/v1/responses", "m", "retry-quota").await;
+            assert_eq!(response.status(), 200);
+            assert!(response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed"));
+        }
+        assert_eq!(env.hits.load(Ordering::Relaxed), 2);
+        let share = env.state.router.cycle_share_snapshot(&"a".into()).unwrap();
+        assert_eq!(share.current_used_pct, 60.);
+        assert!(share.keys[0].credits > 0.);
+        assert_eq!(share.keys[0].used_pct, 0.);
+        assert_eq!(share.unattributed_pct, 60.);
+        let events = env.replay("a").await;
+        let [CycleShareEvent::Usage {
+            request_id: Some(id),
+            ..
+        }] = events.as_slice()
+        else {
+            panic!("replay persisted the failed attempt's quota: {events:?}");
+        };
+        assert!(*id > 0);
+        assert_eq!(
+            env.state.router.cycle_share_baselines()["a"].checkpoint_usage_ids,
+            [*id]
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_replay_does_not_claim_failed_attempt_quota() {
+        same_account_replay(true).await;
+    }
+
+    #[tokio::test]
+    async fn sse_replay_does_not_claim_failed_attempt_quota() {
+        same_account_replay(false).await;
     }
 
     #[tokio::test]

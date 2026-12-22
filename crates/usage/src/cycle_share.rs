@@ -272,7 +272,7 @@ fn quota_rows(
          FROM quota_obs q
          LEFT JOIN labels plan ON plan.id=q.plan
          LEFT JOIN request_obs o ON o.id=q.id
-         LEFT JOIN requests r ON r.id=q.id
+         LEFT JOIN requests r ON r.id=q.id AND r.outcome=0
          LEFT JOIN labels ep ON ep.id=r.endpoint
          WHERE q.account=?1 AND sent_ms>?2 AND sent_ms<=?3
          ORDER BY sent_ms, q.id",
@@ -527,6 +527,11 @@ mod tests {
         let mut unknown = completion(r.ids.next_at(at + 4), "unknown", at + 4);
         unknown.model = Some("no-credits".into());
         assert!(r.record(unknown));
+        let mut refused = completion(r.ids.next_at(at + 5), "refused", at + 5);
+        refused.status = 401;
+        refused.input_tokens = None;
+        refused.quota = Some(week(7., at));
+        assert!(r.record(refused));
         r.shutdown();
         let r = Recorder::open(&config).unwrap();
         let data = load(&r).await;
@@ -537,6 +542,7 @@ mod tests {
                 CycleShareEvent::Quota { attempt_id: Some(q), .. },
                 CycleShareEvent::Usage { request_id: Some(u), priced: true, .. },
                 CycleShareEvent::Usage { priced: false, .. },
+                CycleShareEvent::Quota { attempt_id: None, .. },
             ] if *q == id && *u == id),
             "{:?}",
             data.events

@@ -3399,6 +3399,88 @@ fn unpriced_weights_neither_teach_nor_apply_a_cycle_slope() {
 }
 
 #[test]
+fn rate_limited_response_never_reserves_quota_for_a_completion() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(20.), t0());
+    r.report(
+        &RouteRequest {
+            attempt_at: Some(t0()),
+            usage_request_id: Some(7),
+            ..Default::default()
+        },
+        id,
+        &Outcome::RateLimited {
+            retry_after: None,
+            usage_limit: true,
+            quota: Some(cycle(60.)),
+        },
+    );
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!((b.pending_attempt_id, b.pending_pct), (None, 0.));
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 40.);
+}
+
+#[test]
+fn three_stable_three_point_steps_teach_the_cycle_rate() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(0.), t0());
+    for step in 1..=6 {
+        r.record_key_usage(id, "rin", 540., t0());
+        r.observe_quota(id, &cycle(f64::from(step * 3)), t0());
+        let b = &r.cycle_share_baselines()[id];
+        assert_eq!(b.ref_slope, (step >= 3).then_some(162.));
+        assert!(b.recent_clean_steps.len() <= 2);
+    }
+    r.record_key_usage(id, "rin", 1., t0());
+    r.observe_quota(id, &cycle(21.), t0());
+    let share = r.cycle_share_snapshot(id).unwrap();
+    assert!((share.keys[0].used_pct - (19. + 1. / 162.)).abs() < 1e-9);
+    assert!((share.unattributed_pct - (2. - 1. / 162.)).abs() < 1e-9);
+}
+
+#[test]
+fn unassigned_growth_and_superseded_pending_clear_rounding_credit() {
+    for old in [None, Some(1)] {
+        let r = dense_local_cycle([18.; 10]);
+        let id = &"a".to_owned();
+        let at = (r.clock)();
+        assert_eq!(r.cycle_share_baselines()[id].carry_pct, 1.);
+        r.observe_quota_for_attempt(id, &cycle(11.), at, old);
+        r.observe_quota_for_attempt(id, &cycle(12.), at, Some(2));
+        let b = &r.cycle_share_baselines()[id];
+        assert_eq!(b.carry_pct, 0.);
+        assert!(b.recent_clean_steps.is_empty());
+        assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 1.);
+    }
+}
+
+#[test]
+fn abandoning_a_replay_only_releases_its_own_reservation() {
+    let r = dense_local_cycle([18.; 10]);
+    let id = &"a".to_owned();
+    let at = (r.clock)();
+    r.observe_quota_for_attempt(id, &cycle(12.), at, Some(2));
+    let generation = r.cycle_share_generation();
+    r.abandon_quota_attempt(id, 1);
+    assert_eq!(r.cycle_share_generation(), generation);
+    let before = &r.cycle_share_baselines()[id];
+    assert_eq!((before.pending_pct, before.carry_pct), (2., 1.));
+    r.abandon_quota_attempt(id, 2);
+    assert!(r.cycle_share_generation() > generation);
+    let after = &r.cycle_share_baselines()[id];
+    assert_eq!((after.pending_pct, after.carry_pct), (0., 0.));
+    assert!(after.recent_clean_steps.is_empty());
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 2.);
+    // The retry can still claim its own quota under the same persisted row ID.
+    r.observe_quota_for_attempt(id, &cycle(13.), at, Some(2));
+    r.record_key_usage_with_id(id, "rin", 18., at, Some(2));
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!((snap.keys[0].used_pct, snap.unattributed_pct), (11., 2.));
+}
+
+#[test]
 fn priced_pending_uses_the_reference_once_and_keeps_all_credits() {
     let r = dense_local_cycle([12.; 5]);
     let id = &"a".to_owned();
@@ -3409,11 +3491,12 @@ fn priced_pending_uses_the_reference_once_and_keeps_all_credits() {
     r.observe_quota_for_attempt(id, &cycle(12.), at, Some(7));
     r.record_key_usage_with_id(id, "rin", 5., at, Some(7));
     let b = &r.cycle_share_baselines()[id];
-    assert_eq!(b.settled_pct["rin"], 10.5);
+    assert_eq!(b.settled_pct["rin"], 11.5);
     assert_eq!(b.key_credits["rin"], 125.);
-    assert!(b.interval_weights.is_empty() && b.recent_clean_steps.is_empty());
+    assert!(b.interval_weights.is_empty());
+    assert_eq!(b.recent_clean_steps, [(2., 5.)]);
     assert_eq!((b.pending_pct, b.carry_pct), (0., 0.));
-    assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 1.5);
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 0.5);
 }
 
 #[test]
