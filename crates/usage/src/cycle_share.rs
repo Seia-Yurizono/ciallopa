@@ -166,6 +166,7 @@ impl Recorder {
                     tracing::warn!(account = %ciallopa_core::a(&id), "invalid cycle share baseline; awaiting live quota");
                     continue;
                 }
+                baseline.discard_unbound_pending();
                 let cursor = baseline.checkpoint_at_ms.or(baseline.settled_at_ms);
                 let start = baseline.baseline_started_ms;
                 if !baseline.key_credits_complete {
@@ -180,7 +181,7 @@ impl Recorder {
                     events.extend(
                         quota_rows(c, account, cursor.unwrap_or(start - 1), i64::MAX)?
                             .into_iter()
-                            .map(|(quota, at)| CycleShareEvent::Quota { quota, at }),
+                            .map(|(quota, at, attempt_id)| CycleShareEvent::Quota { quota, at, attempt_id }),
                     );
                     events.extend(usage_events(c, &mut rates, account, cursor, &mut baseline)?);
                     // Stable ordering keeps quota before usage within the same millisecond,
@@ -257,23 +258,33 @@ pub(crate) fn request_sent_ms(row: &crate::Record) -> i64 {
     })
 }
 
+type QuotaRow = (QuotaSnapshot, SystemTime, Option<i64>);
+
 fn quota_rows(
     c: &Connection,
     account: i64,
     after_ms: i64,
     through_ms: i64,
-) -> rusqlite::Result<Vec<(QuotaSnapshot, SystemTime)>> {
+) -> rusqlite::Result<Vec<QuotaRow>> {
     let sql = format!(
-        "SELECT plan.name, q.p_pct, q.p_reset, q.p_win, q.s_pct, q.s_reset, q.s_win, {} AS sent_ms
+        "SELECT plan.name, q.p_pct, q.p_reset, q.p_win, q.s_pct, q.s_reset, q.s_win, {} AS sent_ms,
+                CASE WHEN ep.name=?4 THEN NULL ELSE r.id END
          FROM quota_obs q
          LEFT JOIN labels plan ON plan.id=q.plan
          LEFT JOIN request_obs o ON o.id=q.id
+         LEFT JOIN requests r ON r.id=q.id
+         LEFT JOIN labels ep ON ep.id=r.endpoint
          WHERE q.account=?1 AND sent_ms>?2 AND sent_ms<=?3
          ORDER BY sent_ms, q.id",
         sent_ms("q")
     );
     let mut stmt = c.prepare_cached(&sql)?;
-    let mut rows = stmt.query(params![account, after_ms, through_ms])?;
+    let mut rows = stmt.query(params![
+        account,
+        after_ms,
+        through_ms,
+        crate::PREWARM_ENDPOINT
+    ])?;
     let mut observations = Vec::new();
     while let Some(r) = rows.next()? {
         let Some(at) = unix_time(r.get(7)?, Duration::from_millis) else {
@@ -290,7 +301,7 @@ fn quota_rows(
             ..Default::default()
         }
         .routing_snapshot();
-        observations.push((quota, at));
+        observations.push((quota, at, r.get(8)?));
     }
     Ok(observations)
 }
@@ -304,7 +315,7 @@ fn latest_quota(
 ) -> rusqlite::Result<Option<(QuotaSnapshot, SystemTime)>> {
     let mut quota = QuotaSnapshot::default();
     let mut last = None;
-    for (mut newer, at) in quota_rows(c, account, since_ms - 1, through_ms)? {
+    for (mut newer, at, _) in quota_rows(c, account, since_ms - 1, through_ms)? {
         newer.plan = newer.plan.filter(|p| !p.trim().is_empty());
         if quota
             .plan
@@ -384,7 +395,7 @@ fn usage_events(
             cache_write: r.get(5)?,
             output: r.get(6)?,
         };
-        let weight = rates.weight(
+        let (weight, priced) = rates.attribution(
             model.as_deref(),
             Tier::from_service_tier(tier.as_deref()),
             usage,
@@ -411,6 +422,7 @@ fn usage_events(
                 request_id: Some(id),
                 label: r.get(0)?,
                 weight,
+                priced,
                 sent_at,
             });
         }
@@ -476,11 +488,64 @@ mod tests {
         assert!(
             matches!(
                 event,
-                CycleShareEvent::Quota { quota, at }
+                CycleShareEvent::Quota { quota, at, .. }
                     if quota.primary.as_ref().is_some_and(|w| w.used_percent == pct) && *at == time(ms)
             ),
             "{event:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn replay_binds_only_request_quota_and_preserves_credit_pricing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tests::cfg(dir.path());
+        let r = Recorder::open(&config).unwrap();
+        let at = crate::now_ms() - 5000;
+        let checkpoint = serde_json::json!({ ACCOUNT: {
+            "window_minutes": 10080, "resets_at_ms": at + 604_800_000,
+            "baseline_started_ms": at, "baseline_used_pct": 0., "fresh_reset": false,
+            "high_water_pct": 3., "pending_pct": 2., "settled_pct": {"old": 1.},
+            "checkpoint_at_ms": at, "key_credits_complete": true
+        }});
+        r.kv_set(CHECKPOINTS_KEY, &checkpoint.to_string()).unwrap();
+        assert!(r.observe_quota_with_id_at(
+            r.ids.next_at(at + 1),
+            ACCOUNT,
+            "manual",
+            week(4., at),
+            Some(at + 1)
+        ));
+        let mut warm = completion(r.ids.next_at(at + 2), "warm", at + 2);
+        warm.transport = Transport::Ws;
+        warm.endpoint = crate::PREWARM_ENDPOINT;
+        warm.quota = Some(week(5., at));
+        assert!(r.record(warm));
+        let id = r.ids.next_at(at + 3);
+        let mut billable = completion(id, "key", at + 3);
+        billable.quota = Some(week(6., at));
+        assert!(r.record(billable));
+        let mut unknown = completion(r.ids.next_at(at + 4), "unknown", at + 4);
+        unknown.model = Some("no-credits".into());
+        assert!(r.record(unknown));
+        r.shutdown();
+        let r = Recorder::open(&config).unwrap();
+        let data = load(&r).await;
+        assert!(
+            matches!(data.events.as_slice(), [
+                CycleShareEvent::Quota { attempt_id: None, .. },
+                CycleShareEvent::Quota { attempt_id: None, .. },
+                CycleShareEvent::Quota { attempt_id: Some(q), .. },
+                CycleShareEvent::Usage { request_id: Some(u), priced: true, .. },
+                CycleShareEvent::Usage { priced: false, .. },
+            ] if *q == id && *u == id),
+            "{:?}",
+            data.events
+        );
+        assert_eq!(data.baseline.pending_pct, 0.);
+        assert_eq!(data.baseline.settled_pct["old"], 1.);
+        assert_eq!(data.baseline.checkpoint_at_ms, Some(at));
+        assert!(data.baseline.iw_all_priced);
+        r.shutdown();
     }
 
     #[test]
@@ -1078,6 +1143,7 @@ mod tests {
             checkpoint_at_ms: Some(cursor),
             checkpoint_usage_count: 1,
             checkpoint_usage_ids: vec![],
+            ..Default::default()
         };
         recorder.track_cycle_share_baselines(Arc::new(CheckpointRouter::new(checkpoint.clone())));
         assert!(recorder.observe_quota_with_id_at(

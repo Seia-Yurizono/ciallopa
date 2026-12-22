@@ -815,8 +815,39 @@ including config reload, settings writes, account management and reset-credit co
 at least one admin key; if none is configured those routes answer 403 for every key.
 When both `X-Api-Key` and `Authorization: Bearer` are sent, `X-Api-Key` wins — send only one.
 
-The usage writer saves cycle baselines, reset markers, settled usage, pending increases
-and interval weights under `cycle_share_state_v2` in `usage.db` (`kv`). Changed checkpoints
+### Long-cycle attribution
+
+`GET /admin/v1/accounts` reports settled usage per key and
+`cycle_share.unattributed_pct` in percentage points. The latter is the cycle high-water
+mark minus the baseline, all settled shares and any pending increase, floored at zero.
+A small downward correction can raise the remaining percentage in `/admin/v1/keys/status`
+without undoing attribution. The remaining percentage uses the current reading directly.
+
+When a new high arrives before any local usage weights, HTTP headers and SSE or
+WebSocket rate-limit events reserve the increase for that attempt alone. Further
+increases from the same attempt accumulate. An increase from a different attempt
+replaces the reservation and leaves the old amount unattributed. A manual or automatic
+refresh, WebSocket handshake or prewarm has no claim. At rollover the baseline returns
+to zero and the previous cycle's weights and rates expire. After a reset card, local
+usage since the reset still counts toward the first observation.
+
+Once local weights exist, the router splits each increase in proportion to those
+weights. To estimate how much local usage can explain, it keeps the shortest suffix
+of priced steps under 5 points covering at least 5 points. It needs at least three
+steps with the lowest rate at least 75% of the highest. The reference is the highest
+stable lower rate seen this cycle, computed as `credits / (points + 1)` to allow for
+rounding. A preceding step about to leave the suffix also contributes
+a candidate if the extended run is stable. The router can carry up to one point of
+rounding credit across increases with local weights. An empty interval clears that
+credit. Without a reference or with any unpriced usage, the full increase is shared.
+For priced usage with a reference, the local share is at most
+`carry_pct + weight / ref_slope`. This also applies when a priced completion claims its
+own pending increase. In that case the weight counts once in the key's credits and
+the router carries only the rounding credit forward.
+
+The usage writer saves cycle baselines, reset markers, settled usage, pending attempt
+IDs and amounts, interval weights and their pricing status, recent steps, reference
+rate and rounding credit under `cycle_share_state_v2` in `usage.db` (`kv`). Changed checkpoints
 commit in the same transaction as each batch of requests or quota observations. Startup
 rebuilds missing or partial per-key credit totals (`key_credits`) of checkpoints written by
 older versions from retained requests, without changing settled shares. At startup, the
@@ -824,6 +855,9 @@ router merges quota observations per window through the checkpoint, so a newer s
 5h-only snapshot preserves a still-live long window. It restores the ledger and replays
 the remaining quota observations and eligible completions in attempt-time order. At the
 checkpoint millisecond, stored request IDs identify completions the ledger already includes.
+Replay binds a quota observation only to a matching non-prewarm request row. Old v2
+checkpoints with no pending attempt ID leave pending points unattributed and preserve
+settled shares and the replay cursor. No SQLite schema change is required.
 If the v2 entry is absent, startup reads `cycle_share_baselines_v1` and reconstructs
 attribution from the retained observations and completions since each baseline. For accounts
 without a checkpoint, startup still restores live windows from `quota_obs`, including
@@ -835,12 +869,13 @@ HTTP SSE and WS `response.incomplete` contribute only for `reason == "interrupte
 valid usage. Native Images attribution requires confirmed image output and downstream
 delivery. For Responses, model and tier use the terminal response, then `response.created`,
 then the request as a fallback. With `usage.enabled = false`, enforcement and the user share
-view still use the in-memory ledger.
-After restart, the first live long-window observation anchors a new baseline.
+view still use the in-memory ledger. Each attempt receives a process-local negative ID
+in place of the usage row ID. After restart, the first live long-window observation
+anchors a new baseline in this mode.
 
 Cycle attribution Credits include estimated weights for unknown models. Summary Credits
 count only models with known rates (built-in or configured), so the totals can differ.
-Live and replay attribution share `credits_or_weighted`. Unknown models use 50/5/200
+Live and replay attribution resolve the weight and included price together. Unknown models use 50/5/200
 credits per million uncached input, cached input and output tokens at Standard, ×2.0 at
 `PriorityFast` and ×6.0 at `Ultrafast`. `StandardFast` models such as `gpt-6.3-astra` use
 twice their included Standard rate for `PriorityFast` and the included Standard rate for

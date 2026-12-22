@@ -3320,9 +3320,9 @@ fn quota_before_completion_settles_once_to_next_valid_key() {
     let (r, _) = router(RoutingConfig::default());
     let id = &"a".to_owned();
     r.observe_quota(id, &cycle(0.), t0());
-    r.observe_quota(id, &cycle(60.), t0());
-    r.record_key_usage(id, "bad", 0., t0());
-    r.record_key_usage(id, "rin", 50., t0());
+    r.observe_quota_for_attempt(id, &cycle(60.), t0(), Some(1));
+    r.record_key_usage_with_id(id, "bad", 0., t0(), Some(1));
+    r.record_key_usage_with_id(id, "rin", 50., t0(), Some(1));
     assert_eq!(r.cycle_share_baselines()[id].settled_pct["rin"], 60.);
     assert!(r.key_share_exhausted(&limited("rin", 50), id));
     r.record_key_usage(id, "illya", 50., t0());
@@ -3331,6 +3331,159 @@ fn quota_before_completion_settles_once_to_next_valid_key() {
     let snap = r.cycle_share_snapshot(id).unwrap();
     assert_eq!(snap.keys[0].used_pct, 0.5);
     assert_eq!(snap.keys[1].used_pct, 60.5);
+}
+
+#[test]
+fn pending_quota_ignores_same_ms_and_earlier_inflight_completions() {
+    let id = &"a".to_owned();
+    for (other, owner, delay) in [(1, 2, 0), (-1, -2, 1)] {
+        let (r, _) = router(RoutingConfig::default());
+        let at = t0() + Duration::from_millis(delay);
+        r.observe_quota(id, &cycle(20.), t0());
+        r.observe_quota_for_attempt(id, &cycle(22.), at, Some(owner));
+        r.observe_quota_for_attempt(id, &cycle(28.), at, Some(owner));
+        r.record_key_usage_with_id(id, "other", 10., t0(), Some(other));
+        let pending = &r.cycle_share_baselines()[id];
+        assert_eq!(pending.settled_pct["other"], 0.);
+        assert_eq!(pending.pending_attempt_id, Some(owner));
+        assert_eq!(pending.pending_pct, 8.);
+        assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 0.);
+        r.record_key_usage_with_id(id, "owner", 20., at, Some(owner));
+        let settled = &r.cycle_share_baselines()[id];
+        assert_eq!(settled.settled_pct["owner"], 8.);
+        assert_eq!(settled.pending_attempt_id, None);
+        assert_eq!(settled.interval_weights.len(), 2);
+    }
+}
+
+#[test]
+fn pending_quota_is_replaced_by_another_attempt_or_a_refresh() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(10.), t0());
+    r.observe_quota_for_attempt(id, &cycle(12.), t0(), Some(1));
+    r.observe_quota_for_attempt(id, &cycle(15.), t0(), Some(2));
+    let pending = &r.cycle_share_baselines()[id];
+    assert_eq!(
+        (pending.pending_attempt_id, pending.pending_pct),
+        (Some(2), 3.)
+    );
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 2.);
+    r.observe_quota(id, &cycle(16.), t0());
+    r.record_key_usage_with_id(id, "owner", 5., t0(), Some(2));
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.unattributed_pct, 6.);
+    assert_eq!(snap.keys[0].used_pct, 0.);
+}
+
+#[test]
+fn unpriced_weights_neither_teach_nor_apply_a_cycle_slope() {
+    let r = dense_local_cycle([12.; 5]);
+    let id = &"a".to_owned();
+    let at = (r.clock)();
+    // Five points at 12 credits each establish a lower rate of 10.
+    assert_eq!(r.cycle_share_baselines()[id].ref_slope, Some(10.));
+    r.record_key_usage_priced(id, "rin", 6., at, Some(1), false);
+    assert!(!r.cycle_share_baselines()[id].iw_all_priced);
+    r.observe_quota(id, &cycle(6.), at);
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!(b.settled_pct["rin"], 6.);
+    assert!(b.iw_all_priced && b.recent_clean_steps.is_empty());
+    r.observe_quota_for_attempt(id, &cycle(8.), at, Some(2));
+    r.record_key_usage_priced(id, "rin", 6., at, Some(2), false);
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!(b.settled_pct["rin"], 8.);
+    assert_eq!(b.interval_weights["rin"], 6.);
+    assert!(!b.iw_all_priced);
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 0.);
+}
+
+#[test]
+fn priced_pending_uses_the_reference_once_and_keeps_all_credits() {
+    let r = dense_local_cycle([12.; 5]);
+    let id = &"a".to_owned();
+    let at = (r.clock)();
+    r.record_key_usage(id, "rin", 60., at);
+    r.observe_quota(id, &cycle(10.), at);
+    assert_eq!(r.cycle_share_baselines()[id].carry_pct, 1.);
+    r.observe_quota_for_attempt(id, &cycle(12.), at, Some(7));
+    r.record_key_usage_with_id(id, "rin", 5., at, Some(7));
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!(b.settled_pct["rin"], 10.5);
+    assert_eq!(b.key_credits["rin"], 125.);
+    assert!(b.interval_weights.is_empty() && b.recent_clean_steps.is_empty());
+    assert_eq!((b.pending_pct, b.carry_pct), (0., 0.));
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().unattributed_pct, 1.5);
+}
+
+#[test]
+fn legacy_v2_pending_without_an_attempt_is_unattributed_on_restore() {
+    let (r, _) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    let baseline: CycleShareBaseline = serde_json::from_value(json!({
+        "window_minutes": 10080, "resets_at_ms": ms(t0()) + 3_600_000,
+        "baseline_used_pct": 20., "baseline_started_ms": ms(t0()), "fresh_reset": false,
+        "high_water_pct": 40., "settled_pct": {"rin": 12.}, "pending_pct": 8.,
+        "checkpoint_at_ms": ms(t0()), "checkpoint_usage_count": 1,
+        "checkpoint_usage_ids": [1]
+    }))
+    .unwrap();
+    assert!(baseline.iw_all_priced);
+    r.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline,
+            quota: Some((cycle(40.), t0())),
+            ..Default::default()
+        },
+    );
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!((b.pending_pct, b.pending_attempt_id), (0., None));
+    assert_eq!(b.checkpoint_usage_ids, [1]);
+    r.record_key_usage(id, "rin", 1., t0());
+    let snap = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(snap.keys[0].used_pct, 12.);
+    assert_eq!(snap.unattributed_pct, 8.);
+}
+
+#[test]
+fn cycle_reference_survives_a_checkpoint_but_not_a_rollover() {
+    let r = dense_local_cycle([14.; 10]);
+    let id = &"a".to_owned();
+    let at = (r.clock)();
+    r.record_key_usage_priced(id, "rin", 6., at, Some(1), false);
+    let b = &r.cycle_share_baselines()[id];
+    assert_eq!(b.recent_clean_steps.len(), 5);
+    assert_eq!(b.carry_pct, 1.);
+    assert!(b.ref_slope.is_some() && !b.iw_all_priced);
+
+    let (restored, _) = router(RoutingConfig::default());
+    restored.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: serde_json::from_value(json!(b)).unwrap(),
+            quota: Some((cycle(10.), at)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(&restored.cycle_share_baselines()[id], b);
+    restored.observe_quota(id, &cycle(13.), at);
+    assert_eq!(
+        restored.cycle_share_snapshot(id).unwrap().keys[0].used_pct,
+        13.
+    );
+
+    let mut next = cycle(7.);
+    next.primary.as_mut().unwrap().resets_at = Some(at + Duration::from_secs(604800));
+    restored.observe_quota_for_attempt(id, &next, at, Some(2));
+    let b = &restored.cycle_share_baselines()[id];
+    assert_eq!((b.ref_slope, b.carry_pct), (None, 0.));
+    assert!(b.recent_clean_steps.is_empty() && b.iw_all_priced);
+    assert_eq!((b.pending_attempt_id, b.pending_pct), (Some(2), 7.));
+    restored.record_key_usage_with_id(id, "rin", 1., at, Some(2));
+    let snap = restored.cycle_share_snapshot(id).unwrap();
+    assert_eq!((snap.keys[0].used_pct, snap.keys[0].credits), (7., 1.));
+    assert_eq!(snap.unattributed_pct, 0.);
 }
 
 #[test]
@@ -3490,26 +3643,31 @@ fn hydrate_legacy_baseline_then_replay_each_interval_in_order() {
                 CycleShareEvent::Quota {
                     quota: cycle(20.),
                     at: t0(),
+                    attempt_id: None,
                 },
                 CycleShareEvent::Usage {
                     request_id: None,
                     label: "rin".into(),
                     weight: 3.,
+                    priced: true,
                     sent_at: t0(),
                 },
                 CycleShareEvent::Quota {
                     quota: cycle(60.),
                     at,
+                    attempt_id: None,
                 },
                 CycleShareEvent::Usage {
                     request_id: None,
                     label: "illya".into(),
                     weight: 1.,
+                    priced: true,
                     sent_at: at,
                 },
                 CycleShareEvent::Quota {
                     quota: cycle(61.),
                     at: at + Duration::from_millis(1),
+                    attempt_id: None,
                 },
             ],
             ..Default::default()
@@ -3527,11 +3685,12 @@ fn checkpoint_between_headers_and_completion_accepts_same_attempt_once() {
     let id = &"a".to_owned();
     let at = t0() + Duration::from_millis(1);
     r.observe_quota(id, &cycle(0.), t0());
-    r.observe_quota(id, &cycle(60.), at);
+    r.observe_quota_for_attempt(id, &cycle(60.), at, Some(1));
     let completion = || CycleShareEvent::Usage {
-        request_id: None,
+        request_id: Some(1),
         label: "rin".into(),
         weight: 50.,
+        priced: true,
         sent_at: at,
     };
     let restore = |source: &CpaRouter, events| {
@@ -3564,17 +3723,20 @@ fn checkpoint_between_headers_and_completion_accepts_same_attempt_once() {
                 request_id: None,
                 label: "illya".into(),
                 weight: 10.,
+                priced: true,
                 sent_at: at,
             },
             CycleShareEvent::Usage {
                 request_id: None,
                 label: "other".into(),
                 weight: 10.,
+                priced: true,
                 sent_at: at + Duration::from_millis(1),
             },
             CycleShareEvent::Quota {
                 quota: cycle(62.),
                 at: at + Duration::from_millis(2),
+                attempt_id: None,
             },
         ],
     );
@@ -3643,6 +3805,7 @@ fn checkpoint_with_known_ids_accepts_remaining_same_ms_completion_once() {
                 request_id: Some(1),
                 label: "a".into(),
                 weight: 100.,
+                priced: true,
                 sent_at: t0(),
             }],
             ..Default::default()

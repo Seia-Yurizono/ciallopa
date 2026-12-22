@@ -314,6 +314,8 @@ function AccountDetail({a, rc, q, write, meta, reload, onClose, refreshCards, bu
         <a class="link small" href="/ui/accounts?tab=keys">全部用户 ›</a></div>
       ${a.cycle_share.keys.map(k => html`<div class="key-share"><span class="trunc">${k.label}</span>
         <span class="num">${Fmt.n(k.credits, 2)} 点</span><span class="num muted">占订阅 ${Fmt.pts(k.used_pct, 1)}</span></div>`)}
+      ${a.cycle_share.unattributed_pct >= 0.05 && html`<div class="row"><span class="grow">其他 / 外部</span>
+        <span class="num muted">占订阅 ${Fmt.pts(a.cycle_share.unattributed_pct, 1)}</span></div>`}
     </section>`}
     <section class="section" id="acct-cycles"><${History} hist=${history.data?.accounts.find(x => x.account === a.id)} q=${q} history=${history} /></section>
     <section class="section stack" id="acct-credits">

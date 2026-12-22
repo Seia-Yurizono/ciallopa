@@ -57,6 +57,7 @@ fn refusal_quota(seen: &Seen, headers: &HeaderMap) -> Option<ciallopa_core::Quot
 
 pub(crate) trait Transport {
     type Conn;
+    const IS_HANDSHAKE: bool = false;
     fn dial(
         &mut self,
         id: &AccountId,
@@ -253,6 +254,7 @@ impl<T: Transport> Loop<'_, T> {
                     self.tracker.as_deref_mut().filter(|t| {
                         t.rec.transport != ciallopa_usage::Transport::Ws || t.rec.status == 0
                     }),
+                    !T::IS_HANDSHAKE,
                 );
                 self.info.phase = Phase::Dialing {
                     account: id.clone(),
@@ -309,10 +311,11 @@ impl<T: Transport> Loop<'_, T> {
                 };
                 if let Dialed::Refused { headers, .. } = &dialed {
                     if let Some(quota) = refusal_quota(&seen, headers) {
-                        self.st.router.observe_quota(
+                        self.st.router.observe_quota_for_attempt(
                             &id,
                             &quota,
                             self.route.attempt_at.expect("dial started"),
+                            self.route.usage_request_id,
                         );
                     }
                     ctx.no_more_retry = matches!(seen, Seen::Refused(Refusal::Server { .. }))

@@ -381,9 +381,24 @@ impl CreditSnapshot {
         u: Usage,
         image: Option<ImageUsage>,
     ) -> f64 {
-        Bill::new(u, image.unwrap_or_default())
-            .charge(self, model, tier, 0, ResolvedPrice::Unknown)
-            .weight
+        self.attribution(model, tier, u, image).0
+    }
+
+    pub fn attribution(
+        &mut self,
+        model: Option<&str>,
+        tier: Tier,
+        u: Usage,
+        image: Option<ImageUsage>,
+    ) -> (f64, bool) {
+        let charge = Bill::new(u, image.unwrap_or_default()).charge(
+            self,
+            model,
+            tier,
+            0,
+            ResolvedPrice::Unknown,
+        );
+        (charge.weight, charge.included.is_some())
     }
 }
 
@@ -449,6 +464,17 @@ pub fn credits_or_weighted(model: Option<&str>, tier: Tier, u: Usage) -> f64 {
 /// Live key attribution. Pass the served model, total tokens and native image subsets.
 pub fn usage_weight(model: Option<&str>, tier: Tier, u: Usage, image: Option<ImageUsage>) -> f64 {
     CreditSnapshot::new().weight(model, tier, u, image)
+}
+
+/// The attribution weight and whether it has an exact included-credit price.
+/// Resolve both from one snapshot, including during a credit table reload.
+pub fn attribution(
+    model: Option<&str>,
+    tier: Tier,
+    u: Usage,
+    image: Option<ImageUsage>,
+) -> (f64, bool) {
+    CreditSnapshot::new().attribution(model, tier, u, image)
 }
 
 pub(crate) fn fallback_weight(u: Usage) -> f64 {

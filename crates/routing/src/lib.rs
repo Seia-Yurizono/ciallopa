@@ -240,6 +240,7 @@ impl AccountState {
         q: &QuotaSnapshot,
         at: SystemTime,
         now: SystemTime,
+        attempt_id: Option<i64>,
         cycle_changed: &mut bool,
     ) -> bool {
         if self.stale(at) {
@@ -251,7 +252,8 @@ impl AccountState {
             .is_some_and(|plan| self.observe_plan(plan, cycle_changed));
         if q.primary.is_some() || q.secondary.is_some() {
             if let Some(window) = long_window(q, now) {
-                *cycle_changed |= CycleShareState::observe(&mut self.cycle, window, at, now);
+                *cycle_changed |=
+                    CycleShareState::observe(&mut self.cycle, window, at, now, attempt_id);
             }
             self.quota
                 .get_or_insert_default()
@@ -269,13 +271,14 @@ impl AccountState {
         weight: f64,
         sent_at: SystemTime,
         request_id: Option<i64>,
+        priced: bool,
     ) -> bool {
         if self.quota_reset_at.is_some_and(|reset| sent_at < reset) {
             return false;
         }
         self.cycle
             .as_mut()
-            .is_some_and(|cycle| cycle.record(label, weight, sent_at, request_id))
+            .is_some_and(|cycle| cycle.record(label, weight, sent_at, request_id, priced))
     }
 
     fn used_fraction(&self, now: SystemTime) -> f64 {
@@ -896,7 +899,13 @@ impl Router for CpaRouter {
         };
         a.clear_quota_cooldown(now)
     }
-    fn observe_quota(&self, id: &AccountId, quota: &QuotaSnapshot, at: SystemTime) {
+    fn observe_quota_for_attempt(
+        &self,
+        id: &AccountId,
+        quota: &QuotaSnapshot,
+        at: SystemTime,
+        attempt_id: Option<i64>,
+    ) {
         let now = (self.clock)();
         let mut st = self.lock();
         let mut cycle_changed = false;
@@ -904,6 +913,7 @@ impl Router for CpaRouter {
             quota,
             at,
             now,
+            attempt_id,
             &mut cycle_changed,
         ) {
             st.plan_generation += 1;
@@ -929,23 +939,20 @@ impl Router for CpaRouter {
         cleared
     }
 
-    fn record_key_usage(&self, id: &AccountId, key_label: &str, weight: f64, sent_at: SystemTime) {
-        self.record_key_usage_with_id(id, key_label, weight, sent_at, None);
-    }
-
-    fn record_key_usage_with_id(
+    fn record_key_usage_priced(
         &self,
         id: &AccountId,
         key_label: &str,
         weight: f64,
         sent_at: SystemTime,
         request_id: Option<i64>,
+        priced: bool,
     ) {
         let mut st = self.lock();
         self.mark_cycle_share_changed(
             st.accounts
                 .get_mut(id)
-                .is_some_and(|a| a.record_usage(key_label, weight, sent_at, request_id)),
+                .is_some_and(|a| a.record_usage(key_label, weight, sent_at, request_id, priced)),
         );
     }
 
@@ -969,41 +976,59 @@ impl Router for CpaRouter {
             a.quota_reset_at = Some(start);
         }
         let cursor = baseline.checkpoint_at_ms.or(baseline.settled_at_ms);
-        // The loader already excluded rows with known IDs. Only legacy rows need a count.
+        // Older checkpoints tracked some completions by count alone.
         let mut included = baseline
             .checkpoint_usage_count
             .saturating_sub(baseline.checkpoint_usage_ids.len());
         baseline.high_water_pct = baseline.high_water_pct.max(baseline.baseline_used_pct);
+        baseline.discard_unbound_pending();
         a.cycle = Some(CycleShareState {
             current_used_pct: baseline.baseline_used_pct,
             baseline,
         });
         if cursor.is_none() && data.events.is_empty() {
             for (label, weight) in data.key_weights {
-                a.record_usage(&label, weight, start, None);
+                a.record_usage(&label, weight, start, None, true);
             }
         }
         let mut cycle_changed = false;
         let mut changed = data
             .quota
-            .is_some_and(|(q, at)| a.apply_quota(&q, at, now, &mut cycle_changed));
+            .is_some_and(|(q, at)| a.apply_quota(&q, at, now, None, &mut cycle_changed));
         // Compare against the original cursor throughout, including when a
         // quota and completion in the tail share the same millisecond.
         for event in data.events {
             match event {
-                CycleShareEvent::Quota { quota, at } if cursor.is_none_or(|last| ms(at) > last) => {
-                    changed |= a.apply_quota(&quota, at, now, &mut cycle_changed);
+                CycleShareEvent::Quota {
+                    quota,
+                    at,
+                    attempt_id,
+                } if cursor.is_none_or(|last| ms(at) > last) => {
+                    changed |= a.apply_quota(&quota, at, now, attempt_id, &mut cycle_changed);
                 }
                 CycleShareEvent::Usage {
                     request_id,
                     label,
                     weight,
+                    priced,
                     sent_at,
                 } if weight > 0.0 && weight.is_finite() => {
-                    if cursor == Some(ms(sent_at)) && included > 0 {
-                        included -= 1;
-                    } else if cursor.is_none_or(|last| ms(sent_at) >= last) {
-                        a.record_usage(&label, weight, sent_at, request_id);
+                    if cursor == Some(ms(sent_at)) {
+                        // A known ID must not consume a count-only completion.
+                        if request_id.is_some_and(|id| {
+                            a.cycle
+                                .as_ref()
+                                .is_some_and(|c| c.baseline.checkpoint_usage_ids.contains(&id))
+                        }) {
+                            continue;
+                        }
+                        if included > 0 {
+                            included -= 1;
+                            continue;
+                        }
+                    }
+                    if cursor.is_none_or(|last| ms(sent_at) >= last) {
+                        a.record_usage(&label, weight, sent_at, request_id, priced);
                     }
                 }
                 _ => {}
@@ -1336,7 +1361,7 @@ impl Router for CpaRouter {
         };
         if let Some(quota) = quota {
             let mut cycle_changed = false;
-            if a.apply_quota(quota, at, now, &mut cycle_changed) {
+            if a.apply_quota(quota, at, now, req.usage_request_id, &mut cycle_changed) {
                 *plan_generation += 1;
             }
             self.mark_cycle_share_changed(cycle_changed);

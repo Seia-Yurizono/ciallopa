@@ -4,7 +4,7 @@ use self::event::{Response, Tokens};
 use crate::AppState;
 use ciallopa_core::catalog::{lookup, ErrorCode};
 use ciallopa_core::{AccountId, RouteRequest, Router};
-use ciallopa_usage::{credits::credits_or_weighted, prices::Usage, Tier};
+use ciallopa_usage::{credits, prices::Usage, ImageUsage, Tier};
 use ciallopa_usage::{
     detail::keep_header, observation::clean_id, ErrorDetail, Observation, QuotaObs, Record,
     Recorder, Transport,
@@ -12,6 +12,7 @@ use ciallopa_usage::{
 use http::HeaderMap;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,10 +26,22 @@ pub(crate) fn unix_ms(at: SystemTime) -> i64 {
         .as_millis() as i64
 }
 
-pub(crate) fn start_attempt(route: &mut RouteRequest, tracker: Option<&mut Tracker>) {
+pub(crate) fn start_attempt(
+    route: &mut RouteRequest,
+    tracker: Option<&mut Tracker>,
+    billable: bool,
+) {
+    // Recorder IDs are positive. Unrecorded attempts still need distinct
+    // identities when they are sent in the same millisecond.
+    static NEXT_LOCAL_ID: AtomicI64 = AtomicI64::new(-1);
     let at = SystemTime::now();
     route.attempt_at = Some(at);
-    route.usage_request_id = tracker.as_ref().map(|t| t.rec.id);
+    route.usage_request_id = billable.then(|| {
+        tracker.as_ref().map_or_else(
+            || NEXT_LOCAL_ID.fetch_sub(1, Ordering::Relaxed),
+            |t| t.rec.id,
+        )
+    });
     if let Some(t) = tracker {
         t.rec.attempt_at_ms = Some(unix_ms(at));
     }
@@ -54,14 +67,31 @@ impl Attribution<'_> {
             self.route.attempt_at,
             ciallopa_routing::parse_quota(headers),
         ) {
-            self.router.observe_quota(self.account, &quota, at);
+            self.router.observe_quota_for_attempt(
+                self.account,
+                &quota,
+                at,
+                self.route.usage_request_id,
+            );
         }
     }
 
-    fn record(&self, tokens: &Tokens, model: Option<&str>, tier: Option<&str>) {
+    fn attribute(&self, model: &str, tier: Tier, usage: Usage, image: Option<ImageUsage>) {
         let (Some(label), Some(at)) = (&self.route.client_key_label, self.route.attempt_at) else {
             return;
         };
+        let (weight, priced) = credits::attribution(Some(model), tier, usage, image);
+        self.router.record_key_usage_priced(
+            self.account,
+            label,
+            weight,
+            at,
+            self.route.usage_request_id,
+            priced,
+        );
+    }
+
+    fn record(&self, tokens: &Tokens, model: Option<&str>, tier: Option<&str>) {
         if tokens.input.is_none() && tokens.output.is_none() {
             return;
         }
@@ -75,13 +105,7 @@ impl Attribution<'_> {
         let tier = tier
             .filter(|s| !s.eq_ignore_ascii_case("auto"))
             .map_or(self.tier, |s| Tier::from_service_tier(Some(s)));
-        self.router.record_key_usage_with_id(
-            self.account,
-            label,
-            credits_or_weighted(Some(model), tier, usage),
-            at,
-            self.route.usage_request_id,
-        );
+        self.attribute(model, tier, usage, None);
     }
 
     /// Called only after EOF and downstream consumption, with or without a recorder.
@@ -92,20 +116,12 @@ impl Attribution<'_> {
     ) {
         let u = pending.usage;
         let image = Some(pending.image);
-        if let (Some(label), Some(at)) = (&self.route.client_key_label, self.route.attempt_at) {
-            let model = pending.model.as_deref().unwrap_or(&self.route.model);
-            let tier = pending
-                .tier
-                .as_deref()
-                .map_or(self.tier, |s| Tier::from_service_tier(Some(s)));
-            self.router.record_key_usage_with_id(
-                self.account,
-                label,
-                ciallopa_usage::credits::usage_weight(Some(model), tier, u, image),
-                at,
-                self.route.usage_request_id,
-            );
-        }
+        let model = pending.model.as_deref().unwrap_or(&self.route.model);
+        let tier = pending
+            .tier
+            .as_deref()
+            .map_or(self.tier, |s| Tier::from_service_tier(Some(s)));
+        self.attribute(model, tier, u, image);
         if let Some(t) = tracker {
             t.rec.input_tokens = Some(u.input);
             t.rec.output_tokens = Some(u.output);
@@ -1163,6 +1179,60 @@ fn describe(kind: &str, status: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrecorded_attempts_keep_distinct_owners_and_pricing() {
+        let router = ciallopa_routing::CpaRouter::new(Default::default());
+        let id = "a".to_owned();
+        router.reset_account_quota(&id, SystemTime::now());
+        let mut route = RouteRequest {
+            client_key_label: Some("first".into()),
+            model: "gpt-6.2-sol".into(),
+            ..Default::default()
+        };
+        start_attempt(&mut route, None, true);
+        let first = route.clone();
+        start_attempt(&mut route, None, false);
+        assert!(route.usage_request_id.is_none());
+        route.client_key_label = Some("second".into());
+        route.model = "no-credits".into();
+        start_attempt(&mut route, None, true);
+        let first_id = first.usage_request_id.expect("first attempt");
+        assert!(first_id < 0 && route.usage_request_id.expect("second attempt") < first_id);
+
+        let second = Attribution {
+            router: &router,
+            account: &id,
+            route: &route,
+            tier: Tier::Standard,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "8".parse().expect("pct"));
+        headers.insert(
+            "x-codex-primary-window-minutes",
+            "10080".parse().expect("week"),
+        );
+        headers.insert(
+            "x-codex-primary-reset-after-seconds",
+            "3600".parse().expect("reset"),
+        );
+        second.quota(&headers);
+        let usage = br#"{"usage":{"input_tokens":1000000}}"#;
+        Attribution {
+            route: &first,
+            ..second
+        }
+        .json(usage, None);
+        let b = &router.cycle_share_baselines()[&id];
+        assert!(b.iw_all_priced);
+        assert_eq!(b.pending_attempt_id, route.usage_request_id);
+        assert_eq!(b.settled_pct["first"], 0.);
+        second.json(usage, None);
+        let b = &router.cycle_share_baselines()[&id];
+        assert!(!b.iw_all_priced);
+        assert_eq!(b.settled_pct["second"], 8.);
+        assert_eq!(b.key_credits["second"], 50.);
+    }
 
     #[test]
     fn descriptions_include_catalog_codes_and_keep_unknown_upstream_codes() {

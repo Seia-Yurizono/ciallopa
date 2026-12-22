@@ -548,7 +548,7 @@ impl Session {
         let turn = self.state.turn_mut().expect("replay needs a running turn");
         turn.overload_reported = false;
         turn.held();
-        start_attempt(&mut self.route, turn.tracker.as_mut());
+        start_attempt(&mut self.route, turn.tracker.as_mut(), !turn.is_prewarm);
         let result = write_replay(
             send_message(&mut self.up.tx, WsMessage::Text(request)),
             &mut self.down.rx,
@@ -882,6 +882,7 @@ impl Session {
                 start_attempt(
                     &mut self.route,
                     self.state.turn_mut().and_then(|t| t.tracker.as_mut()),
+                    !is_prewarm,
                 );
             }
         }
@@ -1043,7 +1044,12 @@ impl Session {
         }
         if let Class::RateLimits(Some((quota, headers))) = class {
             if let Some(at) = self.route.attempt_at {
-                self.st.router.observe_quota(&self.up.account, quota, at);
+                self.st.router.observe_quota_for_attempt(
+                    &self.up.account,
+                    quota,
+                    at,
+                    self.state.turn().and(self.route.usage_request_id),
+                );
             }
             if let Some(tracker) = self.tracker_mut() {
                 tracker.quota(headers);

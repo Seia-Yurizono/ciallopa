@@ -156,12 +156,24 @@ budget is per account for a live quota window longer than 24 hours. It is the co
 share of the included quota remaining at the cycle baseline. For example, a 50% share
 with 20% already used at the baseline allows 40 percentage points for that cycle.
 
-Each increase above the cycle's previous high-water mark is apportioned using the available
-usage weights for that interval. If the observation arrives before any usage is available,
-the increase is held for the next qualifying completion. Settled
-usage only increases within a cycle, so later traffic from other keys cannot dilute it.
-The usage DB saves the ledger as `cycle_share_state_v2` and can restore an older baseline
-from `cycle_share_baselines_v1`. See [USAGE.md](USAGE.md#client-keys--instance).
+Each increase above the cycle's high-water mark is shared in proportion to local usage
+weights. A stable run of priced usage can limit the portion attributed to local keys.
+When there are no weights yet, only the HTTP request or WebSocket turn that reported
+the increase can claim it on completion. Standalone quota refreshes, WebSocket
+handshakes and prewarms leave such increases unattributed. Later traffic from other
+keys cannot dilute a settled share.
+
+`GET /admin/v1/accounts` reports unassigned percentage points as
+`cycle_share.unattributed_pct`. At 0.05 points or more, the subscription drawer shows
+**其他 / 外部** even with no local keys. This can include usage by other clients or
+usage the gateway could not match. It creates no key and spends no key's budget.
+`GET /admin/v1/keys/status` already accounts for it in the live window's
+`remaining_pct = 100 − current_used_pct`.
+
+The [cycle ledger](USAGE.md#long-cycle-attribution) is saved as `cycle_share_state_v2`
+and can restore an older baseline from `cycle_share_baselines_v1`. The separate
+[capacity estimate](USAGE.md#quota-estimate) can flag gaps across consecutive small
+increases when all included usage has a known price.
 
 To keep capped keys on included quota, every share from 1 to 100 skips an account when
 any observed live window reaches 100% used or more, including the 5h window. This applies

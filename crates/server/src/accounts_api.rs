@@ -1119,6 +1119,7 @@ mod share_tests {
                 baseline_used_pct: baseline,
                 current_used_pct: current,
                 distributable_pct: (100.0 - baseline).max(0.0),
+                unattributed_pct: 0.0,
                 baseline_started_ms: 0,
                 keys: used
                     .iter()

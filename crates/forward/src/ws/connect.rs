@@ -83,6 +83,7 @@ struct WsTransport<'a> {
 
 impl Transport for WsTransport<'_> {
     type Conn = (UpstreamWs, HeaderMap, u64);
+    const IS_HANDSHAKE: bool = true;
 
     async fn dial(
         &mut self,

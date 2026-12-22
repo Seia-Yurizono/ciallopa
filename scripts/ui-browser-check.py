@@ -946,6 +946,36 @@ async def subscription_action(page, label):
         await page.keyboard.press("Escape")
 
 
+async def check_cycle_share(run, fault=None):
+    """The account drawer shows unattributed points even with no local keys."""
+    page = await run.open((390, 844))
+    data = api(run.base, "/admin/v1/accounts")
+    cases = [
+        ("alice", 8., [], "占订阅 8.0%"),
+        ("frank", 0.05, [{"label": "dev", "used_pct": 2., "credits": 10.}], "占订阅 0.1%"),
+        ("dave", 0.049, [], None),
+    ]
+    for name, pct, keys, _ in cases:
+        account = next(a for a in data["accounts"] if a["id"] == name)
+        account["cycle_share"] = {"keys": keys, "unattributed_pct": pct}
+    await page.route("**/admin/v1/accounts", answering(data))
+    await login(run, "/ui/accounts")
+    for name, pct, keys, expected in cases:
+        run.step(f"{name} with {pct} unattributed points")
+        await page.get_by_role("article", name="订阅 " + name, exact=True).click()
+        drawer = page.get_by_role("dialog", name=re.compile("^" + name))
+        await drawer.get_by_text("各用户用量", exact=True).wait_for()
+        other = drawer.get_by_text("其他 / 外部", exact=True)
+        run.check(await other.count() == int(expected is not None), "unexpected external usage row count")
+        if expected:
+            run.check(await other.locator("..").get_by_text(expected, exact=True).is_visible(), "external share is wrong")
+        if keys:
+            run.check(await drawer.get_by_text("占订阅 2.0%", exact=True).is_visible(), "missing local share")
+        await page.keyboard.press("Escape")
+        await drawer.wait_for(state="detached")
+    await run.assert_clean()
+
+
 async def check_accounts(run, fault=None):
     """Subscriptions show cards and a cycle history; users list shares and caps; a key is added and deleted."""
     page = await run.open()
@@ -1911,6 +1941,7 @@ CHECKS = {
     "images": (check_images, []),
     "failed-distribution": (check_failed_distribution, []),
     "accounts": (check_accounts, []),
+    "cycle-share": (check_cycle_share, []),
     "share-edit": (check_share_edit, []),
     "maintenance": (check_maintenance, []),
     "settings-sections": (check_settings_sections, []),

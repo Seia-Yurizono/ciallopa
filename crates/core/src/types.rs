@@ -127,7 +127,8 @@ pub struct RouteRequest {
     /// When the current upstream attempt was sent. A later `Success` only clears cooldowns
     /// recorded before this instant (an in-flight success must not undo a newer cooldown).
     pub attempt_at: Option<std::time::SystemTime>,
-    /// Usage row for this request or WS turn, if recording is enabled.
+    /// Usage row ID or a process-local negative ID without a recorder.
+    /// Handshakes and prewarm turns cannot claim quota and have no ID here.
     pub usage_request_id: Option<i64>,
 }
 
@@ -214,7 +215,7 @@ impl QuotaSnapshot {
 
 /// One account's complete cycle_share_state_v2 entry. An old v1 baseline
 /// deserializes with an empty ledger and no replay cursor.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CycleShareCheckpoint {
     pub window_minutes: u32,
     pub resets_at_ms: i64,
@@ -228,7 +229,19 @@ pub struct CycleShareCheckpoint {
     #[serde(default)]
     pub pending_pct: f64,
     #[serde(default)]
+    pub pending_attempt_id: Option<i64>,
+    /// Conservative credits per percentage point in this cycle.
+    #[serde(default)]
+    pub ref_slope: Option<f64>,
+    #[serde(default)]
+    pub carry_pct: f64,
+    /// Shortest recent suffix covering five points, as (points, credits).
+    #[serde(default)]
+    pub recent_clean_steps: Vec<(f64, f64)>,
+    #[serde(default)]
     pub interval_weights: BTreeMap<String, f64>,
+    #[serde(default = "default_priced")]
+    pub iw_all_priced: bool,
     /// Cumulative attribution weights per key for the current cycle.
     #[serde(default)]
     pub key_credits: BTreeMap<String, f64>,
@@ -250,19 +263,64 @@ pub struct CycleShareCheckpoint {
     pub checkpoint_usage_ids: Vec<i64>,
 }
 
+fn default_priced() -> bool {
+    true
+}
+
+impl Default for CycleShareCheckpoint {
+    fn default() -> Self {
+        Self {
+            window_minutes: 0,
+            resets_at_ms: 0,
+            baseline_used_pct: 0.0,
+            baseline_started_ms: 0,
+            fresh_reset: false,
+            high_water_pct: 0.0,
+            settled_pct: BTreeMap::new(),
+            pending_pct: 0.0,
+            pending_attempt_id: None,
+            ref_slope: None,
+            carry_pct: 0.0,
+            recent_clean_steps: Vec::new(),
+            interval_weights: BTreeMap::new(),
+            iw_all_priced: true,
+            key_credits: BTreeMap::new(),
+            key_credits_complete: false,
+            settled_at_ms: None,
+            checkpoint_at_ms: None,
+            checkpoint_usage_count: 0,
+            checkpoint_usage_ids: Vec::new(),
+        }
+    }
+}
+
 pub type CycleShareBaseline = CycleShareCheckpoint;
+
+impl CycleShareCheckpoint {
+    /// A legacy v2 pending increase has no owner. Leave it in the high-water
+    /// mark so it becomes unattributed without moving the replay cursor.
+    pub fn discard_unbound_pending(&mut self) {
+        if self.pending_attempt_id.is_none() {
+            self.pending_pct = 0.0;
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum CycleShareEvent {
     Quota {
         quota: QuotaSnapshot,
         at: SystemTime,
+        #[serde(default)]
+        attempt_id: Option<i64>,
     },
     Usage {
         #[serde(default)]
         request_id: Option<i64>,
         label: String,
         weight: f64,
+        #[serde(default = "default_priced")]
+        priced: bool,
         sent_at: SystemTime,
     },
 }
@@ -291,6 +349,8 @@ pub struct CycleShareSnapshot {
     pub baseline_used_pct: f64,
     pub current_used_pct: f64,
     pub distributable_pct: f64,
+    /// Growth above the baseline left over after settled and pending usage.
+    pub unattributed_pct: f64,
     pub baseline_started_ms: i64,
     pub keys: Vec<CycleShareKeyUsage>,
 }

@@ -77,20 +77,26 @@ pub trait Router: Send + Sync + 'static {
     /// Feed back the result of an attempt (cooldown, quota, rebind-on).
     fn report(&self, req: &RouteRequest, account: &AccountId, outcome: &Outcome);
     /// Observe quota without implying success or changing session bindings.
-    fn observe_quota(&self, _id: &AccountId, _quota: &QuotaSnapshot, _at: SystemTime) {}
+    fn observe_quota(&self, id: &AccountId, quota: &QuotaSnapshot, at: SystemTime) {
+        self.observe_quota_for_attempt(id, quota, at, None);
+    }
+    /// Only a billable attempt can claim a quota increase before its completion.
+    fn observe_quota_for_attempt(
+        &self,
+        _id: &AccountId,
+        _quota: &QuotaSnapshot,
+        _at: SystemTime,
+        _attempt_id: Option<i64>,
+    ) {
+    }
     /// Successful reset only. Discard old quota and UsageLimit, retaining other cooldowns.
     /// Returns whether a live UsageLimit cooldown was cleared.
     fn reset_account_quota(&self, id: &AccountId, _at: SystemTime) -> bool {
         self.clear_quota_cooldown(id)
     }
     /// All keys contribute to interval attribution. Pass the actual attempt or turn send time.
-    fn record_key_usage(
-        &self,
-        _id: &AccountId,
-        _key_label: &str,
-        _weight: f64,
-        _sent_at: SystemTime,
-    ) {
+    fn record_key_usage(&self, id: &AccountId, key_label: &str, weight: f64, sent_at: SystemTime) {
+        self.record_key_usage_with_id(id, key_label, weight, sent_at, None);
     }
     /// Identify persisted completions that share a checkpoint millisecond.
     fn record_key_usage_with_id(
@@ -99,9 +105,20 @@ pub trait Router: Send + Sync + 'static {
         key_label: &str,
         weight: f64,
         sent_at: SystemTime,
-        _request_id: Option<i64>,
+        request_id: Option<i64>,
     ) {
-        self.record_key_usage(id, key_label, weight, sent_at);
+        self.record_key_usage_priced(id, key_label, weight, sent_at, request_id, true);
+    }
+    /// A fallback weight can apportion usage but cannot bound its local cost.
+    fn record_key_usage_priced(
+        &self,
+        _id: &AccountId,
+        _key_label: &str,
+        _weight: f64,
+        _sent_at: SystemTime,
+        _request_id: Option<i64>,
+        _priced: bool,
+    ) {
     }
     /// Restore once per account before accepting requests.
     fn hydrate_cycle_share(&self, _id: &AccountId, _data: CycleShareHydration) {}

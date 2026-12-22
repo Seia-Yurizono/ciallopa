@@ -277,7 +277,8 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         let (route, account) = (c.route, c.account);
         let (prelude, end) = Prelude::read(Up::Live(c.resp.bytes_stream().boxed()), idle, |q| {
             if let Some(at) = route.attempt_at {
-                st.router.observe_quota(&account, q, at);
+                st.router
+                    .observe_quota_for_attempt(&account, q, at, route.usage_request_id);
             }
         })
         .await;

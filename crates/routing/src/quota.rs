@@ -157,6 +157,7 @@ impl CycleShareState {
         window: &QuotaWindow,
         at: SystemTime,
         now: SystemTime,
+        attempt_id: Option<i64>,
     ) -> bool {
         let resets_at_ms = ms(window.resets_at.expect("live window"));
         let window_minutes = window.window_minutes.expect("long window") as u32;
@@ -207,17 +208,81 @@ impl CycleShareState {
             return changed;
         }
         ledger.high_water_pct = pct;
-        let total: f64 = ledger.interval_weights.values().sum();
-        if total > 0.0 {
-            for (label, weight) in std::mem::take(&mut ledger.interval_weights) {
-                *ledger.settled_pct.entry(label).or_default() += delta * (weight / total);
-            }
-            ledger.settled_at_ms = ledger.checkpoint_at_ms;
-        } else {
-            // Headers and WS rate limits can arrive before the completion's usage.
-            ledger.pending_pct += delta;
+        // A new observation can supersede an unfinished attempt. The old
+        // increase then belongs to the unassigned part of the high-water mark.
+        if ledger.pending_attempt_id != attempt_id {
+            ledger.pending_attempt_id = None;
+            ledger.pending_pct = 0.0;
         }
+        let total: f64 = ledger.interval_weights.values().sum();
+        if total == 0.0 {
+            ledger.recent_clean_steps.clear();
+            ledger.carry_pct = 0.0;
+            if attempt_id.is_some() {
+                // Response headers and rate limits can precede their own usage.
+                ledger.pending_attempt_id = attempt_id;
+                ledger.pending_pct += delta;
+            }
+            return true;
+        }
+        Self::learn_slope(ledger, delta, total);
+        let priced = std::mem::replace(&mut ledger.iw_all_priced, true);
+        let local = Self::local_pct(ledger, delta, total, priced).unwrap_or(delta);
+        for (label, weight) in std::mem::take(&mut ledger.interval_weights) {
+            *ledger.settled_pct.entry(label).or_default() += local * (weight / total);
+        }
+        ledger.settled_at_ms = ledger.checkpoint_at_ms;
         true
+    }
+
+    /// Only a stable run of small, fully priced steps can raise this cycle's
+    /// reference. A single expensive completion must not set the rate.
+    fn learn_slope(ledger: &mut CycleShareBaseline, delta: f64, total: f64) {
+        const MIN_SPAN: f64 = 5.0;
+        let steps = &mut ledger.recent_clean_steps;
+        if !ledger.iw_all_priced || delta >= MIN_SPAN {
+            steps.clear();
+            return;
+        }
+        steps.push((delta, total));
+        let mut start = steps.len();
+        let (mut span, mut credits) = (0.0, 0.0);
+        let (mut min, mut max) = (f64::INFINITY, 0.0_f64);
+        for &(d, w) in steps.iter().rev() {
+            // Before dropping the previous endpoint, also use its lower bound
+            // if the extended run is still stable. This tightens the one-point
+            // rounding bound without retaining a longer history.
+            let extending = span >= MIN_SPAN;
+            if !extending {
+                start -= 1;
+            }
+            span += d;
+            credits += w;
+            min = min.min(w / d);
+            max = max.max(w / d);
+            if span >= MIN_SPAN && steps.len() - start >= 3 && min >= 0.75 * max {
+                let candidate = credits / (span + 1.0);
+                ledger.ref_slope = Some(ledger.ref_slope.map_or(candidate, |s| s.max(candidate)));
+            }
+            if extending {
+                break;
+            }
+        }
+        steps.drain(..start);
+    }
+
+    /// Preserve at most one point of rounding credit for the next increase.
+    fn local_pct(
+        ledger: &mut CycleShareBaseline,
+        delta: f64,
+        weight: f64,
+        priced: bool,
+    ) -> Option<f64> {
+        let slope = ledger.ref_slope.filter(|_| priced)?;
+        let available = ledger.carry_pct + weight / slope;
+        let local = delta.min(available);
+        ledger.carry_pct = (available - local).clamp(0.0, 1.0);
+        Some(local)
     }
 
     pub fn record(
@@ -226,6 +291,7 @@ impl CycleShareState {
         weight: f64,
         sent_at: SystemTime,
         request_id: Option<i64>,
+        priced: bool,
     ) -> bool {
         if weight <= 0.0 || !weight.is_finite() || ms(sent_at) < self.baseline.baseline_started_ms {
             return false;
@@ -238,14 +304,26 @@ impl CycleShareState {
                 ledger.checkpoint_usage_ids.push(id);
             }
         }
-        let settled = ledger.settled_pct.entry(label.to_owned()).or_default();
-        if ledger.pending_pct > 0.0 {
-            *settled += std::mem::take(&mut ledger.pending_pct);
+        *ledger.key_credits.entry(label.to_owned()).or_default() += weight;
+        let mut settled = 0.0;
+        let mut consumed = false;
+        if ledger.pending_pct > 0.0
+            && request_id.is_some()
+            && ledger.pending_attempt_id == request_id
+        {
+            let pending = std::mem::take(&mut ledger.pending_pct);
+            ledger.pending_attempt_id = None;
+            let local = Self::local_pct(ledger, pending, weight, priced);
+            settled = local.unwrap_or(pending);
+            consumed = local.is_some();
             ledger.settled_at_ms = ledger.checkpoint_at_ms;
         }
-        // The next observation can still include this completion's own work.
-        *ledger.interval_weights.entry(label.to_owned()).or_default() += weight;
-        *ledger.key_credits.entry(label.to_owned()).or_default() += weight;
+        *ledger.settled_pct.entry(label.to_owned()).or_default() += settled;
+        // With a reference, any unspent part is already in carry_pct.
+        if !consumed {
+            *ledger.interval_weights.entry(label.to_owned()).or_default() += weight;
+            ledger.iw_all_priced &= priced;
+        }
         true
     }
 
@@ -272,6 +350,11 @@ impl CycleShareState {
             baseline_used_pct: ledger.baseline_used_pct,
             current_used_pct: self.current_used_pct,
             distributable_pct: self.distributable(),
+            unattributed_pct: (ledger.high_water_pct
+                - ledger.baseline_used_pct
+                - total
+                - ledger.pending_pct)
+                .max(0.0),
             keys: ledger
                 .settled_pct
                 .iter()
