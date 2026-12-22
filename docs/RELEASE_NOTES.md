@@ -1,8 +1,11 @@
-## v1.2.0
+## v1.2.1
 
 ### Improvements
 
-- Add a dedicated 系统 (`/ui/system`) page collecting live process metrics, configuration status and reload controls, egress and client identity, usage recorder and refusal counters, and the local price table with subscription directory details; rewrite legacy `/ui/settings#runtime` and `/ui/settings#prices` links to `/ui/system` while keeping unsaved settings draft guards, and move the global egress chip and overview live-load section into 系统.
-- Redesign the management UI for clearer visual hierarchy and less clutter across light and dark themes: increase page/card surface contrast to remove redundant card, KPI, and key-value borders, unify spacing and typography, align `ⓘ` buttons and grouped-table footers, filter subscriptions from the clickable status legend instead of stacked banners, load 30-day cycle history on demand inside the subscription drawer, and move the compact 72 px request distribution chart above problem tabs.
-- Focus the Requests table on six fixed columns (`时间`, `状态`, `模型`, `用户`, `订阅`, `耗时`) so subscription and model names stay readable across 768–1920 px viewports, and flatten request details into four borderless sections with next-step links first and empty fields hidden.
-- Reload the latest configuration while preserving unsaved drafts on `412`/`428` settings save conflicts, and synchronize shared navigation/system configuration state immediately across Settings, System, and Users writes.
+- Expose `unattributed_pct` on `GET /admin/v1/accounts` (`cycle_share`) and display a separate `其他 / 外部` row in the subscription drawer's per-user usage section when external or unattributed consumption occurs within a cycle.
+
+### Bug fixes
+
+- API key quota shares now bind pre-completion quota observations to their specific forwarding attempt and isolate external consumption into unattributed usage, so independent quota refreshes, WebSocket handshakes and prewarms, failed or retried attempts, and post-reset non-zero observations no longer charge the next unrelated key.
+- API key quota shares now cap per-step local attribution using a conservative current-cycle reference rate with rounding carry once a steady fully priced segment is established, preventing concurrent external usage from inflating local keys' settled shares while preserving zero under-counting on pure local traffic.
+- Quota capacity estimation now detects sustained low-credit and zero-credit external bursts across consecutive 1%–4% steps (while skipping unpriced cycles), surfacing `coverage_gap` and preventing external consumption from halving estimated cycle capacity and remaining credits.
