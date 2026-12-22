@@ -638,13 +638,20 @@ Each account has a separate estimate for each window (primary / secondary).
    For aligned cost `Δc`, report the range from `max(U, 100 × Δc / (Δp + 1))` to
    `100 × Δc / (Δp − 1)` only if it contains the estimate. Otherwise keep the estimate
    with `fallback` confidence and only the positive usage floor.
-5. A consecutive step of at least 5 points whose rounding-adjusted upper bound falls
-   below the span's raw lower bound suggests missing usage (`coverage_gap`). Exclude
-   such steps from the slope and use the remaining cost divided by the remaining
-   span. Report capacity as the larger of `100 × slope` and `U`, with no upper bound.
-   If fewer than 5 points or no positive cost remain, show only a positive usage floor
-   when available.
-6. A past reset gives `window_reset` and an absent window gives `no_window`.
+5. A step of at least 5 points suggests missing usage (`coverage_gap`) when its
+   rounding-adjusted upper rate is below the whole span's lower rate
+   `L = Δc / (Δp + 1)`. When all included usage is priced, also group consecutive
+   smaller steps with `0 < d < 5` points and cost `c < 0.8 × L × d`. Each maximal
+   run spanning at least 5 points with `Σc / (Σd − 1) < L` is a candidate. Exclude
+   these runs only if at least one contains 5 consecutive points of zero spend or
+   has a stretch of normal spend on each side. Each such stretch must cover at
+   least 5 points in consecutive small steps with `c ≥ L × d`.
+6. Exclude each gap once. Use the remaining cost divided by the remaining span
+   as the slope for `fallback` capacity and remaining credits. The tail and full
+   window rules still apply. Capacity is the larger of `100 × slope` and `U`,
+   with `U` as its lower bound and no upper bound. If fewer than 5 points or no
+   positive cost remain, show only a positive usage floor when available.
+7. A past reset gives `window_reset` and an absent window gives `no_window`.
 
 When a window resets, the event and the just-closed cycle's estimate are written in the
 same SQLite transaction as the triggering `quota_obs` row (no extra writes on the hot

@@ -271,7 +271,12 @@ impl CycleData {
             };
         }
         let full = self.obs.last().is_some_and(|x| x.1 >= estimate::FULL_PCT);
-        estimate::estimate(&l.points, l.credits, full)
+        if l.unpriced == 0.0 {
+            estimate::estimate(&l.points, l.credits, full)
+        } else {
+            // Unpriced requests can look like runs of cheap or zero-cost steps.
+            estimate::estimate_with_dense_gap(&l.points, l.credits, full, false)
+        }
     }
     pub fn capacity(&self) -> &Capacity {
         self.cap.as_ref().expect("fit after scan")

@@ -66,6 +66,15 @@ impl Capacity {
 /// Fit credits per percentage point. Repeated snapshots on a plateau
 /// contribute to the ledger, but only the first arrival votes.
 pub fn estimate(points: &[Point], credits_used: f64, full: bool) -> Capacity {
+    estimate_with_dense_gap(points, credits_used, full, true)
+}
+
+pub(crate) fn estimate_with_dense_gap(
+    points: &[Point],
+    credits_used: f64,
+    full: bool,
+    detect_dense: bool,
+) -> Capacity {
     let mut points = points.to_vec();
     points.dedup_by(|a, b| a.pct == b.pct);
     let [first, .., last] = points.as_slice() else {
@@ -97,6 +106,13 @@ pub fn estimate(points: &[Point], credits_used: f64, full: bool) -> Capacity {
             gap = true;
             covered_pct -= step;
             covered_credits -= cost;
+        }
+    }
+    if detect_dense {
+        if let Some((pct, credits)) = dense_gaps(&points, span_lo) {
+            gap = true;
+            covered_pct -= pct;
+            covered_credits -= credits;
         }
     }
     if gap {
@@ -153,6 +169,55 @@ pub fn estimate(points: &[Point], credits_used: f64, full: bool) -> Capacity {
             Confidence::Fallback
         },
     }
+}
+
+/// Group cheap small steps before applying the same rounding test as a large
+/// step. Require a flat stretch or evidence of normal spend on both sides,
+/// so a change of rates at one end alone cannot trigger exclusion.
+fn dense_gaps(points: &[Point], span_lo: f64) -> Option<(f64, f64)> {
+    let lower = span_lo / 100.0; // credits per percentage point
+    let dense = |d: f64| d > 0.0 && d < MIN_PAIR_DELTA_PCT;
+    let cheap = |&(d, c): &(f64, f64)| dense(d) && c < 0.8 * lower * d;
+    let mut steps = points
+        .windows(2)
+        .map(|p| (p[1].pct - p[0].pct, p[1].credits - p[0].credits))
+        .peekable();
+    let (mut gap_pct, mut gap_credits) = (0.0, 0.0);
+    let mut clean = 0.0;
+    let mut saw_clean = false;
+    let mut gap_after_clean = false;
+    let mut confirmed = false;
+    while let Some(&(d, c)) = steps.peek() {
+        if !cheap(&(d, c)) {
+            steps.next();
+            clean = if dense(d) && c >= lower * d {
+                clean + d
+            } else {
+                0.0
+            };
+            if clean >= MIN_PAIR_DELTA_PCT {
+                saw_clean = true;
+                confirmed |= gap_after_clean;
+            }
+            continue;
+        }
+        clean = 0.0;
+        let (mut pct, mut credits, mut flat) = (0.0, 0.0, 0.0);
+        let mut has_flat_run = false;
+        while let Some((d, c)) = steps.next_if(cheap) {
+            pct += d;
+            credits += c;
+            flat = if c == 0.0 { flat + d } else { 0.0 };
+            has_flat_run |= flat >= MIN_PAIR_DELTA_PCT;
+        }
+        if pct >= MIN_PAIR_DELTA_PCT && quant_bound(credits, pct).1 < span_lo {
+            gap_pct += pct;
+            gap_credits += credits;
+            gap_after_clean |= saw_clean;
+            confirmed |= has_flat_run;
+        }
+    }
+    confirmed.then_some((gap_pct, gap_credits))
 }
 
 /// Capacity bounds implied by one pair, assuming each percent was rounded to nearest integer.
@@ -459,6 +524,29 @@ mod tests {
         assert!(e.capacity.is_none());
         assert_eq!(e.confidence, Confidence::Insufficient);
         assert!(e.remaining.is_none());
+    }
+
+    #[test]
+    fn dense_low_cost_run_requires_clean_steps_on_both_sides() {
+        let p = pts(&[
+            (0., 0.),
+            (3., 30.),
+            (5., 50.),
+            (8., 53.),
+            (10., 55.),
+            (13., 85.),
+            (15., 105.),
+        ]);
+        // A one-sided change in rates is not enough evidence of missing usage.
+        assert!(!estimate(&p[1..], 105., false).coverage_gap);
+        assert!(!estimate(&p[..6], 85., false).coverage_gap);
+        for (full, remaining) in [(false, 845.), (true, 0.)] {
+            let e = estimate(&p, 110., full);
+            assert!(e.coverage_gap, "{e:?}");
+            assert_eq!(e.capacity, Some(1000.));
+            assert_eq!(e.remaining, Some(remaining));
+            assert_eq!(e.lo, Some(110.));
+        }
     }
 
     #[test]
