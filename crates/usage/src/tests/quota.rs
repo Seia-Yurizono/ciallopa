@@ -193,6 +193,39 @@ async fn free_cycle_dominated_by_auto_review_only_reports_known_credits() {
     assert_eq!(e.capacity_lo, e.credits_used);
 }
 
+async fn dense_week_with_flat_tail(endpoint: &'static str) -> Estimate {
+    let rows = (0..=38).map(|pct| {
+        if (30..38).contains(&pct) {
+            ("no-credits", endpoint, 1000, 0, pct)
+        } else {
+            ("gpt-6.1-sol", "responses", 0, OUT_TOKENS, pct)
+        }
+    });
+    cycle_estimate(None, "pro", rows).await
+}
+
+#[tokio::test]
+async fn dense_unpriced_steps_do_not_imply_external_usage() {
+    // Keep the unpriced weight below the 10% cutoff so the dense estimator
+    // actually runs. The eight flat steps still have local request records.
+    let e = dense_week_with_flat_tail("responses").await;
+    assert_eq!(e.delta_pct, Some(38.), "{e:?}");
+    assert_eq!(e.credits_used, Some(310.), "{e:?}");
+    assert!(e.capacity_credits.is_some(), "{e:?}");
+    assert!(!e.coverage_gap, "{e:?}");
+}
+
+#[tokio::test]
+async fn dense_zero_spend_steps_expose_external_usage() {
+    // The same observations during prewarm have no billable local requests.
+    let e = dense_week_with_flat_tail(PREWARM_ENDPOINT).await;
+    assert_eq!(e.delta_pct, Some(38.), "{e:?}");
+    assert_eq!(e.credits_used, Some(310.), "{e:?}");
+    assert!(e.coverage_gap, "{e:?}");
+    assert_eq!(e.confidence, Some("fallback"));
+    assert_eq!(e.capacity_lo, e.credits_used);
+}
+
 #[tokio::test]
 async fn short_cycle_with_unpriced_usage_keeps_known_credits_as_lower_bound() {
     // A 2-point span is too short to fit a slope; unpriced usage still dominates.

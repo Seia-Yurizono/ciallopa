@@ -3209,15 +3209,110 @@ fn pending_sync_keeps_completion_weight_for_the_next_prelude() {
     r.observe_quota(id, &cycle(0.), at(0));
     r.observe_quota(id, &cycle(1.), at(1)); // External usage sync.
     r.record_key_usage(id, "rin", 100., at(2));
-    assert_eq!(r.cycle_share_baselines()[id].settled_pct["rin"], 1.);
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().keys[0].used_pct, 0.);
+    assert_eq!(r.cycle_share_baselines()[id].pending_pct, 0.);
     r.observe_quota(id, &cycle(4.), at(3)); // R2 sees R1's work.
-    assert_eq!(r.cycle_share_baselines()[id].settled_pct["rin"], 4.);
+    assert_eq!(r.cycle_share_snapshot(id).unwrap().keys[0].used_pct, 3.);
     r.record_key_usage(id, "illya", 1., at(3));
     r.observe_quota(id, &cycle(5.), at(4));
     assert_eq!(
         r.cycle_share_baselines()[id].settled_pct,
-        [("rin".into(), 4.), ("illya".into(), 1.)].into()
+        [("rin".into(), 3.), ("illya".into(), 1.)].into()
     );
+    assert_eq!(
+        json!(r.cycle_share_snapshot(id).unwrap())["unattributed_pct"],
+        1.
+    );
+}
+
+#[test]
+fn cycle_share_rollover_does_not_charge_the_first_request() {
+    let (r, clock) = router(RoutingConfig::default());
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    burn(&r, id, 68.);
+    clock.advance(Duration::from_secs(3600));
+    let mut next = cycle(7.);
+    next.primary.as_mut().unwrap().resets_at = Some((r.clock)() + Duration::from_secs(604800));
+    r.observe_quota(id, &next, (r.clock)());
+    clock.advance(Duration::from_millis(1));
+    r.record_key_usage(id, "rin", 1., (r.clock)());
+    let share = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(share.baseline_used_pct, 0.);
+    assert_eq!(share.current_used_pct, 7.);
+    assert_eq!(share.keys[0].credits, 1.);
+    assert_eq!(share.keys[0].used_pct, 0.);
+    assert_eq!(json!(share)["unattributed_pct"], 7.);
+    assert_eq!(pick(&r, &limited("rin", 7), &accounts), "a");
+}
+
+#[test]
+fn cycle_share_eight_idle_ticks_do_not_exhaust_the_next_key() {
+    let (r, _) = router(RoutingConfig::default());
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    burn(&r, id, 42.);
+    for n in 1..=8 {
+        r.observe_quota(id, &cycle(42. + n as f64), t0() + Duration::from_millis(n));
+    }
+    r.record_key_usage(id, "rin", 1., t0() + Duration::from_millis(9));
+    let share = r.cycle_share_snapshot(id).unwrap();
+    assert_eq!(share.current_used_pct, 50.);
+    assert_eq!(share.keys[0].used_pct, 42.);
+    assert_eq!(json!(share)["unattributed_pct"], 8.);
+    assert_eq!(pick(&r, &limited("rin", 50), &accounts), "a");
+}
+
+fn dense_local_cycle(weights: impl IntoIterator<Item = f64>) -> CpaRouter {
+    let (r, clock) = router(RoutingConfig::default());
+    let id = &"a".to_owned();
+    r.observe_quota(id, &cycle(0.), t0());
+    for (i, weight) in weights.into_iter().enumerate() {
+        clock.advance(Duration::from_millis(1));
+        r.record_key_usage(id, "rin", weight, (r.clock)());
+        clock.advance(Duration::from_millis(1));
+        r.observe_quota(id, &cycle((i + 1) as f64), (r.clock)());
+    }
+    r
+}
+
+#[test]
+fn cycle_share_mixed_burst_preserves_local_weight_without_charging_the_whole_delta() {
+    // The last 20 steps contain only 600 local credits (about 3.3 points).
+    // Charging all 20 would take rin exactly to the 50% wall.
+    let burst = [10., 20., 30., 40., 50.].into_iter().cycle().take(20);
+    let r = dense_local_cycle([180.; 30].into_iter().chain(burst));
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    let share = r.cycle_share_snapshot(id).unwrap();
+    let used = share.keys[0].used_pct;
+    assert_eq!(share.keys[0].credits, 6000.);
+    assert_eq!(share.current_used_pct, 50.);
+    assert!(used > 30. && used < 35., "{share:?}");
+    let external = json!(share)["unattributed_pct"].as_f64().unwrap();
+    assert!(
+        external > 15. && (used + external - 50.).abs() < 1e-9,
+        "{share:?}"
+    );
+    assert_eq!(pick(&r, &limited("rin", 50), &accounts), "a");
+}
+
+#[test]
+fn cycle_share_local_rounding_drift_and_isolated_cost_never_relax_the_cap() {
+    let check = |weights: Vec<f64>, pct: u8| {
+        let r = dense_local_cycle(weights);
+        let id = &"a".to_owned();
+        let share = r.cycle_share_snapshot(id).unwrap();
+        assert_eq!(share.current_used_pct, f64::from(pct));
+        assert_eq!(share.keys[0].used_pct, f64::from(pct), "{share:?}");
+        assert!(r.key_share_exhausted(&limited("rin", pct), id), "{share:?}");
+    };
+    check([268.2, 91.8].repeat(33), 66);
+    check([vec![180.; 10], [91.8, 268.2].repeat(33)].concat(), 76);
+    check([vec![10.; 65], vec![14.; 15]].concat(), 80);
+    let mut isolated = vec![1.; 100];
+    isolated[49] = 51.;
+    check(isolated, 100);
 }
 
 #[test]

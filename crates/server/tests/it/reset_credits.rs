@@ -1593,11 +1593,13 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
     assert_eq!(live.current_used_pct, 2.0);
     assert_eq!(live.keys.len(), 1);
     assert_eq!(live.keys[0].label, "admin");
-    assert_eq!(live.keys[0].used_pct, 2.0);
+    assert_eq!(live.keys[0].used_pct, 0.0);
+    assert_eq!(json!(live)["unattributed_pct"], 2.0);
     let restored = restore().await.unwrap();
     assert_eq!(restored.current_used_pct, live.current_used_pct);
     assert_eq!(restored.baseline_used_pct, 0.0);
     assert_eq!(restored.keys, live.keys);
+    assert_eq!(json!(restored)["unattributed_pct"], 2.0);
 }
 
 #[tokio::test]

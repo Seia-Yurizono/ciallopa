@@ -25,6 +25,7 @@ struct Env {
     base: String,
     router: Arc<CpaRouter>,
     calls: Arc<Mutex<Vec<String>>>,
+    release_completion: Arc<tokio::sync::Notify>,
     usage: Arc<ciallopa_usage::Recorder>,
     _dir: tempfile::TempDir,
 }
@@ -46,8 +47,11 @@ fn limits(pct: u8) -> Value {
 async fn env(ids: &[&str]) -> Env {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let log = calls.clone();
+    let release_completion = Arc::new(tokio::sync::Notify::new());
+    let gate = release_completion.clone();
     let responses = post(move |h: HeaderMap| {
         let log = log.clone();
+        let gate = gate.clone();
         async move {
             let account = h["chatgpt-account-id"].to_str().unwrap();
             log.lock().unwrap().push(account.to_owned());
@@ -56,7 +60,36 @@ async fn env(ids: &[&str]) -> Env {
                 "type": "usage_limit_reached", "message": "upstream quota limit"
             }});
             let output = json!({"type": "response.output_text.delta", "delta": "hello"});
+            let done = json!({"type": "response.completed", "response": {
+                "usage": {"input_tokens": 100, "output_tokens": 25}
+            }});
             match (account, mode) {
+                (_, Some("usage-only")) => sse(&[output, done]),
+                (_, Some("header")) => (
+                    [
+                        ("x-codex-primary-used-percent", "28"),
+                        ("x-codex-primary-window-minutes", "10080"),
+                        ("x-codex-primary-reset-after-seconds", "3600"),
+                    ],
+                    sse(&[output, done]),
+                )
+                    .into_response(),
+                (_, Some("held")) => {
+                    let first = format!("data: {}\n\ndata: {output}\n\n", limits(28));
+                    let stream =
+                        futures::stream::once(
+                            async move { Ok::<_, std::convert::Infallible>(first) },
+                        )
+                        .chain(futures::stream::once(async move {
+                            gate.notified().await;
+                            Ok(format!("data: {done}\n\n"))
+                        }));
+                    (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(stream),
+                    )
+                        .into_response()
+                }
                 (_, Some("sharing-limit")) => (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(json!({"error": {
@@ -78,13 +111,7 @@ async fn env(ids: &[&str]) -> Env {
                 (_, Some("probe")) => {
                     sse(&[json!({"type": "response.completed", "response": {"id": "probe"}})])
                 }
-                _ => sse(&[
-                    output,
-                    limits(70),
-                    json!({"type": "response.completed", "response": {
-                        "usage": {"input_tokens": 100, "output_tokens": 25}
-                    }}),
-                ]),
+                _ => sse(&[output, limits(70), done]),
             }
         }
     });
@@ -97,7 +124,12 @@ async fn env(ids: &[&str]) -> Env {
                 "/backend-api/codex/models",
                 get(|| async { Json(json!({"models": []})) }),
             )
-            .route("/backend-api/wham/usage", get(|| async { Json(json!({})) })),
+            .route("/backend-api/wham/usage", get(|| async {
+                Json(json!({"plan_type": "pro", "rate_limit": {
+                    "allowed": true, "limit_reached": false,
+                    "primary_window": {"used_percent": 60, "limit_window_seconds": 604800, "reset_after_seconds": 3600}
+                }}))
+            })),
     )
     .await;
     let cfg = Config::parse(&format!(
@@ -131,6 +163,7 @@ reset_credits_refresh_mins = 0
         base,
         router,
         calls,
+        release_completion,
         usage,
         _dir: dir,
     }
@@ -184,6 +217,12 @@ impl Env {
             .await
             .unwrap()
     }
+
+    async fn complete(&self, key: &str, mode: &str) {
+        let r = self.post("/v1/responses", key, MODEL, mode).await;
+        assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+        assert!(r.text().await.unwrap().contains("response.completed"));
+    }
 }
 
 async fn assert_cap(r: reqwest::Response) {
@@ -193,6 +232,112 @@ async fn assert_cap(r: reqwest::Response) {
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["error"]["code"], CAP);
     assert_eq!(body["error"]["type"], CAP);
+}
+
+async fn refresh_after_local_spend() -> Env {
+    let e = env(&["a"]).await;
+    // With a 20% baseline rin has 40 points to spend. It has spent 32.
+    e.quota("a", 20.);
+    e.router
+        .record_key_usage(&"a".into(), "rin", 100., SystemTime::now());
+    e.quota("a", 52.);
+    let reply: Value = http_client()
+        .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
+        .bearer_auth(KEY)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["quota"]["primary"]["used_pct"], 60.);
+    e
+}
+
+#[tokio::test]
+async fn manual_refresh_does_not_spend_the_next_keys_headroom() {
+    let e = refresh_after_local_spend().await;
+    // The first completion used to inherit all eight points and block the second.
+    e.complete(LIMITED_KEY, "usage-only").await;
+    e.complete(LIMITED_KEY, "usage-only").await;
+    let data = e.get_json("/admin/v1/accounts").await;
+    let share = &data["accounts"][0]["cycle_share"];
+    assert_eq!(share["baseline_used_pct"], 20.);
+    assert_eq!(share["current_used_pct"], 60.);
+    assert_eq!(share["keys"][0]["used_pct"], 32.);
+    assert_eq!(share["unattributed_pct"], 8., "{share}");
+    let status = e.get_json("/admin/v1/keys/status").await;
+    assert_eq!(status["pool"]["accounts"][0]["remaining_pct"], 40.);
+    assert_eq!(status["pool"]["remaining_pct"], json!([40., 40.]));
+}
+
+#[tokio::test]
+async fn admin_unattributed_uses_high_water_but_remaining_tracks_current() {
+    let e = refresh_after_local_spend().await;
+    // A small same-cycle correction restores headroom without undoing the
+    // previous observation or changing who spent those points.
+    e.quota("a", 59.);
+    let data = e.get_json("/admin/v1/accounts").await;
+    let share = &data["accounts"][0]["cycle_share"];
+    assert_eq!(share["current_used_pct"], 59.);
+    assert_eq!(share["keys"][0]["used_pct"], 32.);
+    let status = e.get_json("/admin/v1/keys/status").await;
+    assert_eq!(status["pool"]["accounts"][0]["remaining_pct"], 41.);
+    let rin = status["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["label"] == "rin")
+        .unwrap();
+    assert_eq!(rin["accounts"][0]["remaining_pct"], 41.);
+    assert_eq!(share["unattributed_pct"], 8., "{share}");
+}
+
+#[tokio::test]
+async fn same_attempt_quota_before_completion_settles_to_its_key() {
+    for (mode, expected) in [("header", 8.), ("", 50.)] {
+        let e = env(&["a"]).await;
+        e.quota("a", 20.);
+        e.complete(LIMITED_KEY, mode).await;
+        let ledger = &e.router.cycle_share_baselines()["a"];
+        assert_eq!(ledger.settled_pct["rin"], expected, "{mode}");
+        assert_eq!(ledger.pending_pct, 0.);
+    }
+}
+
+#[tokio::test]
+async fn later_completion_cannot_claim_another_inflight_requests_quota() {
+    let e = env(&["a"]).await;
+    e.quota("a", 20.);
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        e.post("/v1/responses", LIMITED_KEY, MODEL, "held"),
+    )
+    .await
+    .expect("first SSE output");
+    assert_eq!(first.status(), 200);
+    let ledger = &e.router.cycle_share_baselines()["a"];
+    assert_eq!(ledger.high_water_pct, 28.);
+    assert_eq!(ledger.pending_pct, 8.);
+    let pending = e.get_json("/admin/v1/accounts").await;
+    e.complete(KEY, "usage-only").await;
+    let before_release = e.router.cycle_share_baselines().remove("a").unwrap();
+    e.release_completion.notify_one();
+    assert!(first.text().await.unwrap().contains("response.completed"));
+    assert_eq!(before_release.settled_pct["admin"], 0.);
+    assert_eq!(before_release.pending_pct, 8.);
+    let ledger = &e.router.cycle_share_baselines()["a"];
+    assert_eq!(ledger.settled_pct["admin"], 0.);
+    assert_eq!(ledger.settled_pct["rin"], 8.);
+    assert_eq!(ledger.pending_pct, 0.);
+    assert_eq!(
+        pending["accounts"][0]["cycle_share"]["unattributed_pct"],
+        0.
+    );
 }
 
 #[tokio::test]
@@ -1795,7 +1940,8 @@ mod edges {
             assert_eq!(response["type"], "response.completed");
             let ledger = &env.state.router.cycle_share_baselines()["a"];
             assert!(ledger.settled_pct.is_empty(), "record={record}");
-            assert_eq!(ledger.pending_pct, 60.);
+            assert_eq!(ledger.pending_pct, 0., "record={record}");
+            assert_eq!(ledger.high_water_pct, 60.);
             if record {
                 assert!(matches!(
                     env.replay("a").await.as_slice(),
@@ -1815,7 +1961,10 @@ mod edges {
                 assert_eq!(rows[0].outcome, ciallopa_usage::Outcome::Prewarm);
             }
             assert_eq!(turn(&mut ws, false).await["type"], "response.completed");
-            assert_cap(&turn(&mut ws, false).await);
+            assert_eq!(turn(&mut ws, false).await["type"], "response.completed");
+            let share = env.state.router.cycle_share_snapshot(&"a".into()).unwrap();
+            assert_eq!(share.keys[0].used_pct, 0., "{share:?}");
+            assert_eq!(json!(share)["unattributed_pct"], 60.);
         }
     }
 

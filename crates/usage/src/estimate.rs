@@ -362,6 +362,48 @@ mod tests {
     }
 
     #[test]
+    fn dense_external_bursts_restore_capacity_and_remaining() {
+        // 68 one-point steps, 6,314 local credits. Even the eight-point
+        // stretch with no local spend is invisible to a single-step check.
+        let mut p = pts(&[(0., 0.)]);
+        let mut credits = 0.;
+        for (count, cost) in [(30, 181.1), (10, 10.), (10, 28.1), (8, 0.), (10, 50.)] {
+            for _ in 0..count {
+                credits += cost;
+                p.push(Point {
+                    pct: p.len() as f64,
+                    credits,
+                });
+            }
+        }
+        let e = estimate(&p, credits, false);
+        assert!(e.coverage_gap, "{e:?}");
+        assert_eq!(e.confidence, Confidence::Fallback);
+        assert_eq!(e.lo, Some(credits));
+        let capacity = e.capacity.unwrap();
+        assert!(capacity > 14_000., "{e:?}");
+        assert!(
+            (e.remaining.unwrap() - 0.32 * capacity).abs() < 1e-6,
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn dense_alternating_rounding_is_not_a_coverage_gap() {
+        for jitter in [-0.49, 0.49] {
+            let p: Vec<_> = (0..=66)
+                .map(|i| Point {
+                    pct: f64::from(i),
+                    credits: 180. * (f64::from(i) + if i % 2 == 1 { jitter } else { 0. }),
+                })
+                .collect();
+            let e = estimate(&p, 11_880., false);
+            assert!(!e.coverage_gap, "{e:?}");
+            assert!((e.capacity.unwrap() - 18_000.).abs() < 1e-6, "{e:?}");
+        }
+    }
+
+    #[test]
     fn isolated_expensive_step_does_not_define_the_window_lower_bound() {
         let p: Vec<Point> = (0..=100)
             .map(|i| Point {
