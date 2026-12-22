@@ -1,8 +1,10 @@
 # Management UI (`crates/server/src/ui`)
 
-One static page served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts` and `/ui/settings` (old
-`/ui/keys` → `/ui/accounts?tab=keys`, `/ui/system` → `/ui/settings#runtime`). Chinese only. Preact + HTM
-are vendored; there is no bundler, npm or external resource, and the page is assembled at compile time.
+One static page served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts`, `/ui/settings` and
+`/ui/system`. Old addresses are rewritten in place by `canonical` in `core.js`, which the leave guard also
+uses: `/ui/keys` → `/ui/accounts?tab=keys`, `/ui/settings#runtime` → `/ui/system`, `/ui/settings#prices` →
+`/ui/system#prices`. Chinese only. Preact + HTM are vendored; there is no bundler, npm or external
+resource, and the page is assembled at compile time.
 
 ## Files and load order
 
@@ -14,15 +16,16 @@ css/tokens.css             colour / type / space / radius tokens, light + dark
 css/base.css               reset, layout utilities, controls, cards, tables, layers, toasts
 css/app.css                shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below) and login
 css/usage.css              overview, chart controls, request filters, list and responsive detail
-css/manage.css             subscriptions, cycle graphs, users, settings and runtime
+css/manage.css             subscriptions, cycle graphs, users, settings and system
 js/vendor/preact-htm.js    Preact 10.26.9 + preact/hooks + HTM 3.1.1 (official UMD builds, MIT; globals preact, preactHooks, htm)
 js/core.js                 Store, Fmt, observables, Api, Meta, toasts / ask(), Router, Scope, refresh, hooks
 js/charts.js               Charts.timeSeries (SVG; hover, click, brush, keyboard)
 js/ui.js                   shared components (Btn, Seg, Tabs, Chip, Meter, Table, Layer, KV, TrendChart …)
-js/views/overview.js       概览 (KPIs, trend, pressed subscriptions, group table) + filter chips shared with 请求
-js/views/requests.js       请求 (search, 筛选 / 请求条件, problem tabs, chips reducer, record list, detail drawer)
-js/views/accounts.js       订阅与用户 (quota slots, cycle history, pool shares)
-js/views/settings.js       设置 (schema-driven fields) + 运行状态 (#runtime)
+js/views/overview.js       概览 (KPIs, trend, 订阅额度, group table) + filter chips shared with 请求
+js/views/requests.js       请求 (distribution, problem tabs, search, 请求条件, chips reducer, record list, detail drawer)
+js/views/accounts.js       订阅与用户 (status filter, quota slots, cycle history in the drawer, pool shares)
+js/views/settings.js       设置 (schema-driven fields, save and conflict handling)
+js/views/system.js         系统 (live metrics, config state and reload, egress, recorder, refusals, prices)
 js/main.js                 login, shell, URL fixups, render
 ```
 
@@ -48,14 +51,18 @@ the same document from disk. A new file must be added there. All scripts share o
   cookie. Login, logout and expiry signal other tabs through a timestamp in local storage.
   Each tab checks the server again. Never put the key or cookie in JS state or web storage.
 - **Polling** passes `{signal, background}` from `useFetch` to `Api.get`. Only silent GETs
-  (30-second refresh and 5-second runtime poll) send `X-Ciallopa-Background: 1`. Manual
-  refresh, navigation, filter changes and writes count as activity.
+  (30-second refresh and the 5-second runtime poll of 系统) send `X-Ciallopa-Background: 1`. Manual
+  refresh, navigation, filter changes and writes count as activity. `Shell` owns the one shared
+  `/admin/v1/config` read (nav badge, 系统); 设置 reads its own copy without auto refresh, so a draft is
+  never replaced under the user, and hands the result back to `Shell`.
 - **Writes** send JSON (the server's CSRF check needs `Content-Type: application/json`, DELETE included) and
-  config and key edits send `If-Match` with the config version. Settings review uses the server diff from
+  config and key edits send `If-Match` with the config version. After 412 / 428 设置 reloads the config once,
+  keeps the draft and asks for another review; it never retries the write. Settings review uses the server diff from
   `POST /admin/v1/config/validate`. Subscriptions read the current window from `GET /usage/v1/quota`.
 - The six views share one shell. Request details open in a right-hand drawer that overlays the list
   and never narrows it; from 768 px it is not modal, so another row switches the record, and Esc returns
-  focus to that row. Below 768 px it is a full-screen dialog. Container queries adapt list columns.
+  focus to that row. Below 768 px it is a full-screen dialog. Container queries adapt list columns;
+  the request table has six fixed columns (`table-layout: fixed`) and drops 用户 first.
   Phone layouts reuse the same rows. Settings use a directory on phones and a section rail on larger screens.
 - **Little text on screen**: show the value people scan for. Definitions, thresholds, defaults, raw
   config keys and file paths go in an `Info` (ⓘ) popover, which never moves the layout. Numbers use
@@ -63,6 +70,9 @@ the same document from disk. A new file must be added there. All scripts share o
   `Fmt.tps`. Neighbouring controls get distinct names (筛选 for entities, 请求条件 for request flags).
 - **Failure colours** ignore small samples: a failure rate is red at ≥ 20 requests and ≥ 10 %; a change
   is red / green when both periods have ≥ 20 requests and it moves ≥ 2 percentage points.
+- **Few lines, few colours**: cards separate from the page by colour, not borders, and never nest outlined
+  cards. Lines stay on table rows, inputs, overlays and the scrolled top bar. Use the type and space tokens
+  (12 / 13 / 15 / 18 / 24 px; 4 / 8 / 12 / 16 / 24 / 32 / 48 px). A zero counter is never coloured (`alarm`).
 - **No jumps**: another 概览 grouping refreshes only the table and keeps the scroll position.
 
 ## Develop and test
@@ -78,7 +88,7 @@ uv run --no-project --with playwright==1.65.2 python scripts/ui-browser-check.py
 
 The dev server re-reads the files on every request. `ui-browser-check.py` drives every page in headless
 Chromium against a fresh demo (login, console / CSP errors, markup in names, drill-downs, search, chips,
-detail, accounts, settings, runtime, 390 px and 1280 px widths). Subscription writes that would contact
+detail, accounts, settings, system, layout from 390 px to 1920 px). Subscription writes that would contact
 a provider or change subscription files are intercepted in the browser. The document check compares
 `node scripts/ui-dev.cjs --print` byte for byte with the built demo, so rebuild after UI edits.
 `--self-test` also verifies that each injected fault fails for the expected reason.

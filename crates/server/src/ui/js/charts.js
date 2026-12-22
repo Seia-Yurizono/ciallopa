@@ -21,9 +21,8 @@ const Charts = (() => {
   const HINT = {mouse: "拖动框选时间段，点击柱体查看请求", touch: "再点一次查看该时段请求"};
   const colorOf = (s, i) => s.color || SLOTS[i % SLOTS.length];
 
-  // Round axis maximum and step: ~4 gridlines.
-  function niceScale(max, ticks) {
-    ticks = ticks || 4;
+  // Round axis maximum and step: about `ticks` gridlines.
+  function niceScale(max, ticks = 4) {
     if (!(max > 0)) return {max: 1, step: 0.25};
     const raw = max / ticks;
     const mag = Math.pow(10, Math.floor(Math.log10(raw)));
@@ -51,7 +50,8 @@ const Charts = (() => {
   // timeSeries(container, opts) → {update(opts), destroy(), el}
   // opts.x: bucket start times (ms); opts.series: [{id, label, values: (number|null)[], color?}];
   // opts.kind: "bar" (series stacked bottom → top, e.g. failed then ok) | "line" | "area";
-  // opts.height (px, includes the x-axis band; default 200); opts.yFormat(v); opts.xFormat(ms, i);
+  // opts.height (px, includes the x-axis band; default 200); opts.ticks (y gridlines, default 4; use 2 for
+  // a chart under 100 px); opts.yFormat(v); opts.xFormat(ms, i);
   // opts.tipTitle(i); opts.tipValue(series, v, i); opts.tipExtra(i) → string[]; opts.lines (bar charts: line series
   // on the same axis, drawn over the bars, e.g. the previous period with `dashed: true`; colour slots continue
   // after the bars); opts.hint (last tooltip line of a clickable chart: default HINT, a string, or false);
@@ -64,7 +64,7 @@ const Charts = (() => {
     const tip = h("div", {class: "chart-tip hide", "aria-hidden": "true"});
     const live = h("span", {class: "sr-only", "aria-live": "polite"});
     const legendBox = h("div");
-    const wrap = h("div", "stack", root, legendBox, live);
+    const wrap = h("div", "stack", root, live);
     root.appendChild(tip);
     container.appendChild(wrap);
     let geo = null, hover = -1, brush = null, lastTap = {i: -1, at: 0}, width = 0, lastPointer = "mouse", readout = "";
@@ -83,7 +83,7 @@ const Charts = (() => {
       const lineVals = lines.flatMap(s => s.values.filter(v => v !== null && v !== undefined).map(Number));
       const dataMax = kind === "bar" ? Math.max(0, ...stackTotals, ...lineVals) :
         Math.max(0, ...series.flatMap(s => s.values.filter(v => v !== null && v !== undefined).map(Number)));
-      const scale = niceScale(dataMax);
+      const scale = niceScale(dataMax, o.ticks);
       const yFmt = o.yFormat || tickFormat(scale.max);
       const tickLabels = [];
       for (let v = 0; v <= scale.max + 1e-9; v += scale.step) tickLabels.push(yFmt(v));
@@ -168,9 +168,12 @@ const Charts = (() => {
       root.insertBefore(s, tip);
       clear(legendBox);
       const showLegend = o.legend !== undefined ? o.legend : series.length + lines.length > 1;
-      if (showLegend) legendBox.appendChild(legend(series.map((sr, si) => ({label: sr.label, color: colorOf(sr, si),
-        line: kind !== "bar", dashed: sr.dashed})).concat(lines.map((sr, si) => ({label: sr.label, color: colorOf(sr, series.length + si),
-        line: true, dashed: sr.dashed})))));
+      if (showLegend) {
+        legendBox.appendChild(legend(series.map((sr, si) => ({label: sr.label, color: colorOf(sr, si),
+          line: kind !== "bar", dashed: sr.dashed})).concat(lines.map((sr, si) => ({label: sr.label,
+          color: colorOf(sr, series.length + si), line: true, dashed: sr.dashed})))));
+        root.after(legendBox);
+      } else legendBox.remove(); // an empty box would still take the stack's gap
       if (hover >= 0 && hover < n) showHover(hover, false);
     }
 
@@ -196,7 +199,7 @@ const Charts = (() => {
         o.series.forEach((sr, si) => {
           const v = sr.values[i];
           if (v === null || v === undefined) return;
-          const sc = niceScale(currentMax());
+          const sc = niceScale(currentMax(), o.ticks);
           const yy = geo.top + geo.plotH - (Number(v) / sc.max) * geo.plotH;
           g.appendChild(svg("circle", {class: "mark-dot c-" + colorOf(sr, si), cx, cy: yy, r: 4}));
         });

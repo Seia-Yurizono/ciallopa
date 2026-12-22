@@ -289,12 +289,24 @@ const Router = (() => {
   let fix = () => {}; // URL fixups (replaceState) before views see a new location
   const cur = () => ({path: location.pathname.replace(/\/+$/, "") || "/ui", query: new URLSearchParams(location.search),
     hash: decodeURIComponent(location.hash.slice(1))});
+  // Old addresses keep working: a URL or location → the address it stands for. Pure, so the rewrite
+  // (normalize) and the unsaved-changes guard (leaves) always agree on which page a link opens.
+  function canonical({pathname, search, hash}) {
+    const path = pathname.replace(/\/+$/, "") || "/ui";
+    if (path === "/ui/keys") return {pathname: "/ui/accounts", search: "?tab=keys", hash: ""};
+    if (path === "/ui/settings" && hash === "#runtime") return {pathname: "/ui/system", search: "", hash: ""};
+    if (path === "/ui/settings" && hash === "#prices") return {pathname: "/ui/system", search: "", hash};
+    return {pathname: path, search, hash};
+  }
+  // Whether going from one location to the other changes the page (or a tab that is its own page).
+  function leaves(from, to) {
+    const a = canonical(from), b = canonical(to);
+    const tab = x => new URLSearchParams(x.search).get("tab");
+    return a.pathname !== b.pathname || (a.pathname === "/ui/accounts" && tab(a) !== tab(b)) ||
+      (a.pathname === "/ui" && a.hash !== b.hash);
+  }
   // The location on screen: Back / Forward to another page asks the guard first and, when it says
   // stay, puts that location back.
-  const leaves = (a, b) => a.pathname !== b.pathname ||
-    (a.pathname === "/ui/settings" && (a.hash === "#runtime") !== (b.hash === "#runtime")) ||
-    (a.pathname === "/ui/accounts" && a.searchParams.get("tab") !== b.searchParams.get("tab")) ||
-    (a.pathname === "/ui" && a.hash !== b.hash);
   let shown = location.href;
   addEventListener("popstate", async () => {
     if (guard && leaves(new URL(shown), new URL(location.href))) {
@@ -305,11 +317,10 @@ const Router = (() => {
     shown = location.href;
     loc.set(x => x + 1);
   });
-  // Old paths keep working: they are rewritten before the first render.
+  // Rewrites an old address in place, before views see it.
   function normalize() {
-    const p = cur().path;
-    if (p === "/ui/keys") history.replaceState(null, "", "/ui/accounts?tab=keys");
-    else if (p === "/ui/system") history.replaceState(null, "", "/ui/settings#runtime");
+    const to = canonical(location);
+    if (to.pathname !== cur().path) history.replaceState(null, "", to.pathname + to.search + to.hash);
     shown = location.href;
   }
   async function go(url, opts) {

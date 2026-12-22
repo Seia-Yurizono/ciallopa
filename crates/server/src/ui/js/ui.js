@@ -92,11 +92,11 @@ function Failed({error, onRetry}) {
 }
 
 // Placeholder shaped like what loads in its place: variant "kpis" (the KPI strip card), "chart" (a
-// 220 px plot, size "sm" for 110 px; goes inside the chart's card), "table" (`rows` row bars), or
+// 220 px plot, size "sm" for 72 px; goes inside the chart's card), "table" (`rows` row bars), or
 // `rows` text lines by default.
 function Skeleton({rows, variant, size}) {
   const blocks = k => Array.from({length: k}, (_, i) => html`<span key=${i} class="skel-block" />`);
-  const cls = variant === "kpis" ? "card tint skel skel-kpis" : variant === "chart" ? cx("skel skel-chart", size) :
+  const cls = variant === "kpis" ? "card skel skel-kpis" : variant === "chart" ? cx("skel skel-chart", size) :
     variant === "table" ? "skel skel-table" : "skel";
   return html`<div class=${cls} role="status" aria-busy="true" aria-label="加载中">${
     variant === "kpis" ? blocks(6) : variant === "chart" ? [html`<span key="t" class="skel-line w40" />`, ...blocks(1)] :
@@ -419,10 +419,15 @@ function ToastHost() {
 }
 
 // Key/value grid (detail panes). cls: "kv-end" (values flush right) or "kv-grid" ("kv-grid kv-2") counter tiles.
-function KV({rows, cls}) {
-  return html`<dl class=${cx("kv", cls)}>${rows.filter(Boolean).map(([k, v]) => html`<div class="kv-row" key=${k}><dt>${k}</dt><dd>${v === null ||
-    v === undefined || v === "" ? Fmt.NONE : v}</dd></div>`)}</dl>`;
+// A row without a value reads "—", or is left out with `sparse`.
+const hasValue = v => v !== null && v !== undefined && v !== "" && v !== Fmt.NONE;
+function KV({rows, cls, sparse}) {
+  return html`<dl class=${cx("kv", cls)}>${rows.filter(r => r && (!sparse || hasValue(r[1]))).map(([k, v]) =>
+    html`<div class="kv-row" key=${k}><dt>${k}</dt><dd>${hasValue(v) ? v : Fmt.NONE}</dd></div>`)}</dl>`;
 }
+
+// Zero is the normal state of a loss counter; only a count above it is marked.
+const alarm = (v, tone) => html`<span class=${v > 0 ? tone : null}>${Fmt.exact(v)}</span>`;
 
 // A labelled form field.
 function Field({label, help, children, error}) {

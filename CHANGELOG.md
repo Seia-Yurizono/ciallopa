@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Improvements
+
+- Rework the management UI. A new 系统 page (`/ui/system`) collects live metrics, config state and reload, egress and client identity, recorder and refusal counters and the local price table; `/ui/settings#runtime` and `#prices` lead there. The request list has six fixed columns with the distribution above it, request details are four flat sections with the next step first, subscriptions filter by status from the legend, and cards, spacing and colours are simpler in light and dark.
+- Saving settings after the config file changed elsewhere now loads the latest file and keeps the draft for another review.
+
 ## v1.1.4
 
 ### Notable changes

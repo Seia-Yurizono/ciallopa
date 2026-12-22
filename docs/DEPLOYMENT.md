@@ -115,7 +115,7 @@ its body is read; a WS turn gets the same error as a frame and the connection st
 health, admin and usage queries remain outside this limit. `0` disables rejection while
 continuing to count active work. This is a conservative guard, not a measured capacity or memory
 guarantee: body sizes, stream buffers and idle connections still matter. Observe current
-usage under 设置 → 运行状态, then measure representative traffic before increasing it or
+usage on the 系统 page (`/ui/system`), then measure representative traffic before increasing it or
 choosing a container memory limit. See [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Self-check: `ciallopa doctor`

@@ -1,8 +1,9 @@
 "use strict";
-// Settings and runtime (/ui/settings; /ui/system redirects to #runtime). Every field is rendered
-// from meta.settings_schema (label, help, unit, bounds, "0 = off", effect, choices, advanced); the
-// page only knows how to draw each kind. Saving sends the changed keys with PUT /admin/v1/config
-// and If-Match. Unsaved changes are guarded on in-page navigation and on unload.
+// Settings (/ui/settings#section). Every field is rendered from meta.settings_schema (label, help,
+// unit, bounds, "0 = off", effect, choices, advanced); the page only knows how to draw each kind.
+// Saving sends the changed keys with PUT /admin/v1/config and If-Match; a version conflict loads the
+// new file and keeps the draft. Unsaved changes are guarded on in-page navigation and on unload.
+// What the file and the process are doing (reload, pending restarts) is on 系统.
 
 const SECTIONS = [
   ["routing", "订阅调度", "新会话如何选择订阅，以及同一会话如何固定使用同一订阅。"],
@@ -10,7 +11,6 @@ const SECTIONS = [
   ["forward", "限流与容错", "限制资源占用，控制重试次数和冷却时间。"],
   ["images", "图片接口", "控制原生图片请求转发开关与默认请求头。"],
   ["usage", "用量", "管理本地用量明细与写入队列。"],
-  ["prices", "模型价格", "本地价格表与近 30 天的未定价模型。"],
   ["ui", "管理页与重置卡", "管理页权限、额度刷新和重置卡。"],
   ["general", "常规", "监听地址、实例名、订阅目录与日志。"],
 ];
@@ -19,7 +19,6 @@ const EFFECT = {hot: ["立即生效", "ok"], restart: ["重启后生效", "warn"
 const UNIT = {s: "秒", ms: "毫秒", min: "分钟", days: "天", count: "个", times: "次"};
 const NUMERIC = ["int", "float"];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const STALE = "配置文件已在外部更新，请重新加载后再修改";
 
 // Draft text → typed value, or {error}.
 function parseField(f, raw) {
@@ -34,19 +33,19 @@ function parseField(f, raw) {
   return {value: n};
 }
 
-function Settings({route}) {
+function Settings({route, config}) {
   const meta = useObservable(Meta.state);
   const cfg = useFetch(opts => Api.get("/admin/v1/config", opts), [], {noAuto: true});
+  // The shell's copy (navigation badge, 系统) follows every version this page shows.
+  useEffect(() => { if (cfg.data) config.replace(cfg.data); }, [cfg.data]);
   const [draft, setDraft] = useState({});
   const [query, setQuery] = useState("");
   // Pill filters are their own state; typing @modified / @unsaved in the search box still works.
   const [pill, setPill] = useState({modified: false, unsaved: false});
   const phone = useMedia("(max-width: 767px)");
-  const prices = useFetch(opts => Api.get("/admin/v1/prices", opts), []);
   const [review, setReview] = useState(null);
   const section = SECTIONS.find(([k]) => k === route.hash) || SECTIONS[0];
   const [sec, label] = section;
-  const category = f => f.key === "usage.prices" ? "prices" : f.section;
   const clearFilters = () => {
     setQuery("");
     setPill({modified: false, unsaved: false});
@@ -97,20 +96,29 @@ function Settings({route}) {
   const words = tokens.filter(t => t !== "@modified" && t !== "@unsaved");
   const searching = tokens.length > 0 || pill.modified || pill.unsaved;
   const visible = f => {
-    if (!searching && category(f) !== sec) return false;
+    if (!searching && f.section !== sec) return false;
     if (onlyUnsaved && !(f.key in draft)) return false;
     if (onlyModified && (cur(f).error || same(cur(f).value, c.defaults[f.key]))) return false;
     const hay = [f.key, f.desc, f.help, ...(f.choices || []).map(x => x.label)].join(" ").toLowerCase();
     return words.every(w => hay.includes(w));
   };
   const invalid = meta.schema.filter(f => f.key in draft && parseField(f, draft[f.key]).error);
+  // The file changed under this page: load it, keep the draft, and let the user look before saving again.
+  const conflict = async () => {
+    try {
+      cfg.replace(await Api.get("/admin/v1/config"));
+    } catch (e) {
+      throw new Error("配置文件已在外部更新，重新载入时出错（" + e.message + "），请刷新页面后再保存");
+    }
+    toast("配置文件已在外部更新，已载入最新内容，请核对后再保存", "err");
+  };
   const [check, checking] = useAction(async () => {
     const changes = {};
     const sent = {...draft};
     for (const f of meta.schema) if (f.key in sent) changes[f.key] = parseField(f, sent[f.key]).value;
     setErrors(null);
     const r = await Api.send("POST", "/admin/v1/config/validate", {changes});
-    if (r.version !== c.version) throw new Error(STALE);
+    if (r.version !== c.version) return conflict();
     if (!r.ok) return setErrors(r.errors);
     setReview({sent, changes, diff: r.diff, version: r.version});
   }, "检查配置");
@@ -126,7 +134,7 @@ function Settings({route}) {
       toast("已保存" + (r.pending_restart?.length ? "，部分修改需重启后生效" : ""));
       cfg.reload();
     } catch (e) {
-      if (e.status === 412 || e.status === 428) throw new Error(STALE);
+      if (e.status === 412 || e.status === 428) return await conflict();
       if (e.body?.errors?.length) setErrors(e.body.errors);
       throw e;
     } finally {
@@ -139,7 +147,6 @@ function Settings({route}) {
   const shown = meta.schema.filter(visible);
   const advanced = shown.filter(f => f.advanced);
   const index = phone && !route.hash && !searching;
-  const count = prices.data?.unpriced?.length;
   const discard = async () => {
     if (!(await ask({title: "放弃未保存的修改？", body: `将丢弃 ${dirty} 项未保存的修改。`, ok: "放弃修改", danger: true}))) return;
     setDraft({});
@@ -149,18 +156,16 @@ function Settings({route}) {
   const row = f => html`<${SettingRow} key=${f.key} f=${f} c=${c} write=${write} raw=${f.key in draft ? draft[f.key] : null}
     state=${cur(f)} onChange=${raw => setField(f, raw)} />`;
   return html`<div class="page settings">
-    ${(!phone || !route.hash) && html`<div class="toolbar">
-      <${Tag} tone=${write ? "ok" : "warn"}>${write ? "可编辑" : "只读"}</${Tag}>
-      <${Info} title=${write ? "配置文件" : "开启写入"} label=${write ? "配置文件路径与版本" : "只读说明与开启写入方法"}>
-        ${!write && html`<p>管理页不能写入配置。在配置文件中加入下面的设置，然后重新加载配置：</p>
-          <pre class="code">${"[ui]\nallow_config_write = true"}</pre>`}
-        <${KV} rows=${[["文件", c.path ? html`<code>${c.path}</code>` : "没有配置文件"], ["版本", html`<code>${c.version}</code>`]]} />
-      </${Info}>
-      <span class="grow" />
-      <${Reload} disabled=${!!dirty} onReloaded=${cfg.reload} /></div>`}
-    ${c.file_error && html`<div class="banner err">配置文件有错误，显示运行中的值。${c.file_error.message}</div>`}
-    ${c.pending_restart?.length > 0 && html`<div class="banner warn">以下修改需重启后生效：
-      ${c.pending_restart.map(ch => html`<code>${ch.key}</code> `)}</div>`}
+    ${!write && (!phone || !route.hash) && html`<div class="row">
+      <${Tag} tone="warn">只读</${Tag}>
+      <${Info} title="开启写入" label="只读说明与开启写入方法">
+        <p>管理页不能写入配置。在配置文件中加入下面的设置，然后在「系统」重新加载配置：</p>
+        <pre class="code">${"[ui]\nallow_config_write = true"}</pre>
+        <${KV} rows=${[["文件", c.path ? html`<code>${c.path}</code>` : "没有配置文件"]]} />
+      </${Info}></div>`}
+    ${c.file_error && html`<${FileError} e=${c.file_error} />`}
+    ${c.pending_restart?.length > 0 && html`<a class="t-warn" href="/ui/system">${c.pending_restart.length} 项修改待重启 ·
+      ${" "}<span class="link">在「系统」查看</span></a>`}
     ${errors && html`<div class="banner err" role="alert"><ul>${errors.map(e => html`<li>${e.key} ${e.message || String(e)}</li>`)}</ul></div>`}
     <div class="settings-body">
       ${(!phone || !route.hash || searching) && html`<nav class="sec-nav stack" aria-label="设置分区">
@@ -169,12 +174,11 @@ function Settings({route}) {
           title="只看与默认值不同的设置" onClick=${() => setPill(p => ({...p, modified: !p.modified}))}>非默认值</button>
           ${dirty > 0 && html`<button type="button" class=${cx("pill", pill.unsaved && "on")} aria-pressed=${String(pill.unsaved)}
             title="只看未保存的设置" onClick=${() => setPill(p => ({...p, unsaved: !p.unsaved}))}>未保存 <span class="num">${dirty}</span></button>`}</div>
-        ${(!phone || index) && [[0, 4, "转发"], [4, 7, "数据与订阅"], [7, 8, "实例"]].map(([start, end, title]) =>
+        ${(!phone || index) && [[0, 4, "转发"], [4, 6, "数据与订阅"], [6, 7, "实例"]].map(([start, end, title]) =>
           html`<div><div class="small muted group-label">${title}</div><div class="sec-list">
             ${SECTIONS.slice(start, end).map(([k, l, desc]) => html`<button class="row" aria-current=${!searching && !index && k === sec ? "page" : null}
               onClick=${() => jump(k)}><span class="stack-s grow">${l}<span class="phone-only small muted">${desc}</span></span>
-              ${meta.schema.some(f => category(f) === k && f.key in draft) && html`<i class="dot dirty" title="未保存" />`}
-              ${k === "prices" && count > 0 && html`<${Tag} tone="warn">${count}</${Tag}>`}
+              ${meta.schema.some(f => f.section === k && f.key in draft) && html`<i class="dot dirty" title="未保存" />`}
               <${Icon} cls="phone-only" name="chevron-right" /></button>`)}
           </div></div>`)}
       </nav>`}
@@ -183,15 +187,14 @@ function Settings({route}) {
           <${Btn} cls="phone-only" kind="ghost" icon="back" onClick=${() => jump("")}>设置</${Btn}>
           <h2>${label}</h2></div>`}
         ${!shown.length ? html`<${Empty} title="没有匹配的设置" action=${searching ? {label: "清除筛选", onClick: clearFilters} : null} />` : html`
-          ${searching ? SECTIONS.filter(([k]) => shown.some(f => category(f) === k)).map(([k, title]) => html`<div class="stack" key=${k}>
-            <h3>${title}</h3><section class="card flush fields">${shown.filter(f => category(f) === k).map(row)}</section></div>`) :
+          ${searching ? SECTIONS.filter(([k]) => shown.some(f => f.section === k)).map(([k, title]) => html`<div class="stack" key=${k}>
+            <h3>${title}</h3><section class="card flush fields">${shown.filter(f => f.section === k).map(row)}</section></div>`) :
             sec === "routing" ? ["订阅选择", "会话亲和"].map((title, i) => html`<div class="stack">
             <h3>${title}</h3><section class="card flush fields">
               ${shown.filter(f => !f.advanced && f.key.startsWith("routing.session_affinity") === Boolean(i)).map(row)}
             </section></div>`) : html`<section class="card flush fields">${shown.filter(f => !f.advanced).map(row)}</section>`}
           ${!searching && advanced.length > 0 && html`<details class="advanced" open=${advanced.some(f => f.key in draft)}>
-            <summary>高级设置（<span class="num">${advanced.length}</span>）</summary><section class="card flush fields">${advanced.map(row)}</section></details>`}
-          ${!searching && sec === "prices" && html`<${Prices} prices=${prices} />`}`}
+            <summary>高级设置（<span class="num">${advanced.length}</span>）</summary><section class="card flush fields">${advanced.map(row)}</section></details>`}`}
       </div>`}
     </div>
     ${dirty > 0 && html`<div class="savebar row" role="region" aria-label="未保存的修改">
@@ -249,7 +252,6 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   const bound = lo !== null && hi !== null ? lo + "–" + hi : lo !== null ? "≥ " + lo : hi !== null ? "≤ " + hi : "";
   const range = bound && bound + (unit ? " " + unit : "");
   const meta = [
-    range && editable && f.kind !== "bool" && html`<span class="num">范围 ${range}</span>`,
     f.kind !== "keys" && !same(running, state.value) && raw === null && html`<span class="t-warn">运行中：${displayValue(running)}</span>`,
     editable && f.kind !== "keys" && !isDefault && html`<span>默认：${displayValue(def)} <button type="button" class="link"
       onClick=${() => onChange(def)}>恢复默认</button></span>`,
@@ -269,82 +271,4 @@ function SettingRow({f, c, write, raw, state, onChange}) {
       ${meta.length > 0 && html`<div class="field-h setting-meta">${meta}</div>`}
     </div>
   </div>`;
-}
-
-function Prices({prices}) {
-  const p = prices.data;
-  return html`<${Card} title="本地价格表">
-    ${prices.error ? html`<${Failed} error=${prices.error} />` : p ? html`<${KV} rows=${[
-      ["文件", p.path && html`<code class="wrap-any">${p.path}</code>`], ["已定价模型", Fmt.exact(p.models)],
-      ["更新于", p.updated_ms ? Fmt.full(p.updated_ms) : null],
-      ["未定价模型", p.unpriced && p.unpriced.length ? html`<span class="wrap-any">${p.unpriced.join("、")}</span>` : "无"],
-      p.ignored && p.ignored.length ? ["已忽略", p.ignored.join("、")] : null,
-      p.builtin_image && ["内置图片价", html`<${BuiltinImage} b=${p.builtin_image} />`],
-    ]} />` : html`<${Skeleton} />`}
-  </${Card}>`;
-}
-
-// Read-only: native image models are priced without a table entry once the table has any model.
-function BuiltinImage({b}) {
-  const usd = v => "$" + v;
-  return html`<span class="stack-s"><span class="wrap-any">${b.models.join("、")}</span>
-    <span class="small muted">图片 入 / 缓存 / 出 ${[b.image.in, b.image.cache, b.image.out].map(usd).join(" / ")}，文本 入 / 缓存
-      ${usd(b.text.in)} / ${usd(b.text.cache)}，每百万 Token 估算；${b.active ? "已启用" : "价格表为空，未启用"}</span></span>`;
-}
-
-function Reload({disabled, onReloaded}) {
-  const [reload, busy] = useAction(async () => {
-    const r = await Api.send("POST", "/admin/v1/config/reload");
-    toast("配置已重新加载" + (r.pending_restart && r.pending_restart.length ? "，部分修改需重启后生效" : ""));
-    if (onReloaded) onReloaded();
-  }, "重新加载配置");
-  return html`<${Btn} size="sm" icon="refresh" disabled=${disabled} busy=${busy} onClick=${reload}>重新加载配置</${Btn}>`;
-}
-
-function Capacity({r}) {
-  return [["并发", r.inflight, r.limit], ["WS", r.ws_connections, r.ws_limit], ["缓冲", r.buffered_bytes, r.buffered_limit, Fmt.bytes]]
-    .map(([label, v, max, fmt = Fmt.exact]) => html`<${Meter} label=${label} value=${max ? v / max : null}
-      text=${fmt(v) + " / " + (max === 0 ? "不限" : fmt(max))} />`);
-}
-
-function Runtime() {
-  const rt = useFetch(opts => Api.get("/admin/v1/runtime", opts), []);
-  const usage = useFetch(opts => Api.get("/usage/v1/summary?group=&from=" + (Date.now() - 864e5), opts), []);
-  useEffect(() => {
-    const t = setInterval(() => document.visibilityState === "visible" && rt.poll(), 5000);
-    return () => clearInterval(t);
-  }, []);
-  const r = rt.data;
-  const recorder = usage.data?.recorder;
-  const tile = (label, value, max, fmt = Fmt.exact) => {
-    const ratio = max > 0 && Fmt.isNum(value) ? value / max : null;
-    return html`<div class="card stack">
-      <span class="muted">${label}</span>
-      ${Fmt.isNum(value) ? html`<div class="num"><b class="kpi-v">${fmt(value)}</b>
-        ${max != null && html`<span class="muted"> / ${max === 0 ? "不限" : fmt(max)}</span>`}</div>` : html`<span class="muted small">不可用</span>`}
-      ${ratio !== null && html`<${Meter} value=${ratio} tone=${ratio >= .9 ? "err" : ratio >= .7 ? "warn" : ""} title=${label} />`}
-    </div>`;
-  };
-  // The topbar already reads 运行状态: one status bar, no repeated heading.
-  return html`<section class="page" id="runtime" aria-label="运行状态">
-    ${rt.error && html`<${Failed} error=${rt.error} onRetry=${rt.reload} />`}
-    ${r && html`<section class="stack-s" aria-label="实时指标">
-      <div class="row rt-head"><${Tag} tone=${r.draining ? "warn" : "ok"}><i class=${cx("dot", r.draining ? "warn" : "ok")} />${
-        r.draining ? "排空中" : "运行中"}</${Tag}><span class="grow" /><span class="small muted">每 5 秒更新</span></div>
-      <div class="rt-grid">
-        ${tile("内存占用", r.rss_bytes, null, Fmt.bytes)}
-        ${tile("请求体缓冲", r.buffered_bytes, r.buffered_limit, Fmt.bytes)}
-        ${tile("WebSocket 连接", r.ws_connections, r.ws_limit)}
-        ${tile("并发请求", r.inflight, r.limit)}
-      </div></section>`}
-    <${Card} title="用量记录">
-      ${usage.error ? html`<${Failed} error=${usage.error} onRetry=${usage.reload} />` : recorder ?
-        html`<div class="counters">${[["已接收", "accepted"], ["已写入", "written"], ["丢弃", "dropped"], ["写入失败", "write_errors"], ["已清理", "purged"]]
-          .map(([label, key]) => html`<div class="stack-s"><span class="muted">${label}</span><b class="num">${Fmt.exact(recorder[key])}</b></div>`)}</div>` :
-        html`<span class="small muted">${usage.loading ? "读取中…" : "不可用"}</span>`}
-    </${Card}>
-    ${r && html`<${Card} title="拒绝次数" extra=${html`<span class="card-hint">启动以来</span>`}><${KV} cls="kv-grid" rows=${[
-      ["并发上限", Fmt.exact(r.refused_by_reason.inflight)], ["WebSocket 连接上限", Fmt.exact(r.refused_by_reason.ws)],
-      ["请求体缓冲", Fmt.exact(r.refused_by_reason.body)], ["WebSocket 消息缓冲", Fmt.exact(r.refused_by_reason.ws_msg)]]} /></${Card}>`}
-  </section>`;
 }

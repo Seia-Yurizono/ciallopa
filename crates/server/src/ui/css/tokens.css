@@ -1,18 +1,20 @@
 /* Design tokens. Values follow Radix Colors v3 (slate neutrals, blue accent, green/amber/red
-   status). Dark mode maps step by step to the dark scales instead of inverting. The four chart
-   series colours were checked with the dataviz validate_palette.js script (light on #ffffff,
-   dark on #111113 and #18191b): all checks pass; light aqua is below 3:1 so series always carry a
-   legend or direct label. */
+   status); light text colours are a step darker so they also read on the grey page and on tints.
+   Dark mode maps step by step to the dark scales instead of inverting; its values are written twice
+   (system preference, forced theme) and must change together. The four chart series colours were
+   checked with the dataviz validate_palette.js script on the card surfaces (#ffffff, #18191b): all
+   checks pass; light aqua is below 3:1 so series always carry a legend or direct label. */
 :root {
   color-scheme: light;
 
-  /* surfaces: page < surface; -2..-4 are subtle / control / pressed steps */
-  --page: #f9f9fb;
+  /* surfaces: cards stand out from the page by colour, not by a border; -2..-4 are subtle /
+     control / pressed steps */
+  --page: #f0f0f3;
   --surface: #ffffff;
   --surface-2: #f9f9fb;
-  --surface-3: #f0f0f3;
-  --surface-4: #e8e8ec;
-  --side-bg: #f9f9fb;
+  --surface-3: #e8e8ec;
+  --surface-4: #e0e1e6;
+  --side-bg: #f0f0f3;
 
   --line: #e8e8ec;
   --line-2: #d9d9e0;
@@ -22,19 +24,19 @@
   --fg-2: #60646c;
   --fg-3: #8b8d98; /* icons and placeholders only — not body text; chart ticks use --chart-tick */
 
-  --accent: #0d74ce;
+  --accent: #0b68ba;
   --accent-solid: #0090ff;
   --accent-bg: #e6f4fe;
   --accent-tint: #f4faff;
   --accent-line: #acd8fc;
 
-  --ok: #218358;
+  --ok: #1a7a4c;
   --ok-bg: #e6f6eb;
   --ok-solid: #30a46c;
-  --warn: #ab6400;
+  --warn: #955600;
   --warn-bg: #fff7c2;
   --warn-solid: #ffc53d;
-  --err: #ce2c31;
+  --err: #c62a2f;
   --err-bg: #feebec;
   --err-solid: #e5484d;
 
@@ -42,7 +44,7 @@
   --primary-hover: #33373d;
   --primary-fg: #ffffff;
 
-  --focus: #0d74ce;
+  --focus: #0b68ba;
   --danger-bg: #ce2c31; /* solid danger button: white text 5.2:1 */
   --scrim: rgba(17, 19, 24, 0.36);
   --shadow-pop: 0 12px 32px -12px rgba(16, 24, 40, 0.22), 0 2px 6px -2px rgba(16, 24, 40, 0.08);
@@ -69,13 +71,11 @@
   --font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
     "Noto Sans SC", "Noto Sans CJK SC", sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
-  /* six text steps; 12px is the floor for any CJK text. --fs-tick is for ASCII axis ticks only */
+  /* five text steps; 12px is the floor for any CJK text. --fs-tick is for ASCII axis ticks only */
   --fs-tick: 11px;
   --fs-xs: 12px;
   --fs-body: 13px;
-  --fs-title: 14px;
-  --fs-layer: 15px;
-  --fs-section: 16px;
+  --fs-title: 15px;
   --fs-page: 18px;
   --fs-kpi: 24px;
   --fs-input: 13px;
@@ -86,10 +86,10 @@
   --s2: 8px;
   --s3: 12px;
   --s4: 16px;
-  --s5: 20px;
-  --s6: 24px;
-  --s7: 32px;
-  --s8: 48px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+  --gap: var(--s5); /* between the blocks of a page */
   --r1: 6px;
   --r2: 8px;
   --r3: 12px;
@@ -120,14 +120,14 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --page: #111113;
+    --page: #0c0d0f;
     --surface: #18191b;
-    --surface-2: #1d1e21;
-    --surface-3: #212225;
-    --surface-4: #272a2d;
-    --side-bg: #111113;
+    --surface-2: #1e2023;
+    --surface-3: #272a2d;
+    --surface-4: #2e3135;
+    --side-bg: #0c0d0f;
     --line: #272a2d;
-    --line-2: #363a3f;
+    --line-2: #43484e;
     --line-3: #5a6169;
     --fg: #edeef0;
     --fg-2: #b0b4ba;
@@ -172,14 +172,14 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --page: #111113;
+  --page: #0c0d0f;
   --surface: #18191b;
-  --surface-2: #1d1e21;
-  --surface-3: #212225;
-  --surface-4: #272a2d;
-  --side-bg: #111113;
+  --surface-2: #1e2023;
+  --surface-3: #272a2d;
+  --surface-4: #2e3135;
+  --side-bg: #0c0d0f;
   --line: #272a2d;
-  --line-2: #363a3f;
+  --line-2: #43484e;
   --line-3: #5a6169;
   --fg: #edeef0;
   --fg-2: #b0b4ba;
@@ -225,11 +225,13 @@
 @media (max-width: 767px), (pointer: coarse) and (max-height: 500px) {
   :root {
     --fs-body: 14px;
+    --fs-title: 16px;
     --fs-input: 16px;
     --fs-kpi: 22px;
     --h-ctl: 44px;
     --h-ctl-sm: 36px;
     --hit: 44px;
     --topbar-h: 52px;
+    --gap: var(--s4);
   }
 }

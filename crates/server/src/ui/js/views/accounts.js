@@ -1,7 +1,7 @@
 "use strict";
 // Subscriptions and users (/ui/accounts; /ui/keys redirects to ?tab=keys).
 // Subscriptions read GET /admin/v1/accounts (quota slots, 24 h usage, status, cooldowns computed by
-// the server) and GET /usage/v1/reset-credits; users read GET /admin/v1/keys/status (pool share
+// the server) and GET /usage/v1/reset-credits, and the cycle history only while a drawer is open; users read GET /admin/v1/keys/status (pool share
 // computed by the server — the page never re-derives WRR weights or reset tolerances) plus one
 // summary for the per-user cap counts.
 
@@ -39,18 +39,15 @@ function Subscriptions({route, acc, accounts}) {
   useEffect(() => {
     if (route.query.has("account")) Router.setQuery({account: null}, {replace: true});
   }, []);
-  const [loadedAt, setLoadedAt] = useState(null);
-  useEffect(() => { if (acc.data) setLoadedAt(Date.now()); }, [acc.data]);
+  const [status, setStatus] = useState(""); // legend entry the list is narrowed to
   const [menu, showMenu] = useState(null);
   const [adding, setAdding] = useState(false);
-  const history = useFetch(opts => Api.get("/usage/v1/quota/history", opts), []);
   const quota = useFetch(opts => Api.get("/usage/v1/quota", opts), []);
   useTick(30000);
   const rc = useFetch(opts => Api.get("/usage/v1/reset-credits", opts).catch(e => ({error: e.message, accounts: []})), []);
   const reload = () => {
     acc.reload();
     rc.reload();
-    history.reload();
     quota.reload();
   };
   const [refreshAll, busyAll] = useAction(async () => {
@@ -74,38 +71,34 @@ function Subscriptions({route, acc, accounts}) {
   const skipped = (d.auth_files && d.auth_files.skipped) || [];
   const counts = Object.keys(STATUS).map(k => ({k, n: accounts.filter(a => a.status === k).length}));
   const shown = counts.filter(c => c.n > 0);
-  const info = a => ({
-    a, rc: cards.get(a.id), q: quota.data?.accounts.find(x => x.account === a.id)?.quota,
-    hist: history.data?.accounts.find(x => x.account === a.id),
-  });
   const selected = accounts.find(a => a.id === open);
-  const rows = accounts.filter(a => [a.id, a.email, a.plan, STATUS[a.status]?.[0]].some(v => v && score(v, q.trim())) || !q.trim());
-  // Status banners toggle the directory search between that status and everything.
-  const only = label => html`<button type="button" class="link small" onClick=${() => search(q.trim() === label ? "" : label)}>
-    ${q.trim() === label ? "显示全部" : "筛选" + label}</button>`;
-  const relogin = counts.find(c => c.k === "token_invalid").n, cool = counts.find(c => c.k === "cooling").n;
+  // A status nobody has any more (its legend entry is gone) no longer filters.
+  const only = shown.some(c => c.k === status) ? status : "";
+  const rows = accounts.filter(a => (!only || a.status === only) &&
+    ([a.id, a.email, a.plan, STATUS[a.status]?.[0]].some(v => v && score(v, q.trim())) || !q.trim()));
+  const clear = () => {
+    search("");
+    setStatus("");
+  };
   const menuActions = html`
     <${Btn} size="sm" kind="ghost" busy=${busyScan} onClick=${rescan}>重新扫描目录</${Btn}>
     ${rc.data?.is_admin && html`<${Btn} size="sm" kind="ghost" busy=${busyCards} onClick=${() => refreshCards()}>刷新重置卡</${Btn}>`}`;
   return html`<div class="page">
     ${skipped.length > 0 && html`<div class="banner err"><${Icon} name="alert" /><div>${skipped.length} 个文件未加载：
       ${skipped.map(s => html`<code>${s.name || s.file}</code> `)}（目录 <code>${d.auth_files.dir}</code>）</div></div>`}
-    ${relogin > 0 && html`<div class="banner err status-banner"><${Icon} name="alert" /><b class="grow">${relogin} 个订阅需重新登录</b>
-      ${only(STATUS.token_invalid[0])}</div>`}
     ${rc.data?.error && html`<div class="banner err"><${Icon} name="alert" /><span>重置卡状态不可用：${rc.data.error}</span></div>`}
-    ${cool > 0 && html`<div class="banner warn status-banner"><${Icon} name="alert" /><b class="grow">${cool} 个订阅冷却中</b>
-      ${only(STATUS.cooling[0])}</div>`}
     ${acc.error && html`<${Failed} error=${acc.error} onRetry=${reload} />`}
-    <section class="card tint summary" aria-label="订阅概况">
+    <section class="card summary" aria-label="订阅概况">
       <div class="row nowrap"><span class="muted"><b class="kpi-v num">${counts[0].n}</b> / ${accounts.length} 可用</span>
-        <${Info} title="订阅" label="调度策略">
-          <${KV} rows=${[["选择策略", html`<code>${d.strategy}</code>`], ["配置", d.write_enabled ? "可编辑" : "只读"],
-            ["更新于", loadedAt && Fmt.time(loadedAt, true)]]} />
-        </${Info}>
         ${!d.write_enabled && html`<${Tag} tone="outline">只读</${Tag}>`}</div>
       <div class="stack-s grow">
         <div class="segments">${shown.map(({k, n}) => html`<span class=${cx("dot", STATUS[k][1])} style=${{flex: n}} />`)}</div>
-        <div class="toolbar small muted">${shown.map(({k, n}) => html`<span class="row"><i class=${cx("dot", STATUS[k][1])} />${STATUS[k][0]} ${n}</span>`)}</div>
+        <div class="legend-filter" role="group" aria-label="按状态筛选">${shown.map(({k, n}) => {
+          const [label, tone] = STATUS[k];
+          return html`<button type="button" key=${k} aria-pressed=${String(only === k)} class=${tone && tone !== "ok" ? "t-" + tone : null}
+            title=${only === k ? "显示全部" : "只看" + label} onClick=${() => setStatus(only === k ? "" : k)}>
+            <i class=${cx("dot", tone)} />${label} <span class="num">${n}</span></button>`;
+        })}</div>
       </div>
       <div class="row acct-actions">
         <${Btn} size="sm" icon="refresh" busy=${busyAll} onClick=${refreshAll}>刷新全部额度</${Btn}>
@@ -118,14 +111,15 @@ function Subscriptions({route, acc, accounts}) {
       <div class="stack">${menuActions}</div></${Layer}>`}
     <section class="card flush directory">
       <div class="table-tools"><${FilterInput} label="搜索订阅" value=${q} onChange=${search} /></div>
-      <div class="acct headings muted small"><span>订阅</span><span>5h 剩余</span><span>长窗口剩余</span><span>30 天容量</span>
+      <div class="acct headings muted small"><span>订阅</span><span>5h 剩余</span><span>长窗口剩余</span>
         <span>近 24 小时</span><span>重置卡</span></div>
-      ${rows.map(a => html`<${AccountRow} key=${a.id} ...${info(a)} active=${a === selected} onOpen=${() => select(a.id)}
-        historyError=${history.error} reload=${reload} />`)}
-      ${!rows.length && (accounts.length ? html`<${Empty} title="没有匹配的订阅" action=${{label: "清除筛选", onClick: () => search("")}} />` :
+      ${rows.map(a => html`<${AccountRow} key=${a.id} a=${a} rc=${cards.get(a.id)} active=${a === selected}
+        onOpen=${() => select(a.id)} reload=${reload} />`)}
+      ${!rows.length && (accounts.length ? html`<${Empty} title="没有匹配的订阅" action=${{label: "清除筛选", onClick: clear}} />` :
         html`<${Empty} title="还没有订阅" action=${d.write_enabled ? {label: "添加订阅", primary: true, onClick: () => setAdding(true)} : null} />`)}
     </section>
-    ${selected && html`<${AccountDetail} ...${info(selected)} write=${d.write_enabled} meta=${rc.data} history=${history}
+    ${selected && html`<${AccountDetail} key=${selected.id} a=${selected} rc=${cards.get(selected.id)}
+      q=${quota.data?.accounts.find(x => x.account === selected.id)?.quota} write=${d.write_enabled} meta=${rc.data}
       onClose=${() => select(null)} reload=${reload} refreshCards=${refreshCards} busyCards=${busyCards} />`}
     ${adding && html`<${AddAccount} onClose=${() => setAdding(false)} reload=${reload} />`}
   </div>`;
@@ -148,7 +142,7 @@ function estimateText(c) {
   return Fmt.isNum(c.capacity_lo) ? "容量至少 " + Fmt.n(c.capacity_lo) + " 点" : "容量估算中";
 }
 
-function AccountRow({a, hist, rc, onOpen, active, historyError, reload}) {
+function AccountRow({a, rc, onOpen, active, reload}) {
   const [menu, show] = useState(null);
   const [act, busy] = useAction(async fn => {
     show(null);
@@ -158,6 +152,10 @@ function AccountRow({a, hist, rc, onOpen, active, historyError, reload}) {
   const [label, tone] = STATUS[a.status];
   const u = a.usage_24h;
   const credits = rc?.reset_credits;
+  // One line under the name: what narrows this subscription right now, then its id and plan.
+  const notes = [a.status !== "normal" && [label + (a.cooling_until_ms ? " " + Fmt.rel(a.cooling_until_ms) : ""), tone],
+    a.model_cooldowns?.length > 0 && ["部分模型冷却中", "warn"],
+    a.image_cooling_until_ms && a.status !== "cooling" && ["图片冷却中", "warn"]].filter(Boolean);
   const click = e => {
     if (e.target.closest("button,dialog")) return;
     e.currentTarget.focus({preventScroll: true});
@@ -166,21 +164,18 @@ function AccountRow({a, hist, rc, onOpen, active, historyError, reload}) {
   return html`<article class=${cx("acct", active && "active")} aria-label=${"订阅 " + a.id} data-account=${a.id} tabindex="0"
     onClick=${click} onKeyDown=${e => e.target === e.currentTarget && e.key === "Enter" && click(e)}>
     <div class="row identity"><i class=${cx("dot", tone)} title=${label} />
-      <div class="stack-s grow"><b class="trunc" title=${a.email || a.id}>${a.email || a.id}</b>
-        <span class="muted small trunc">${a.id}${a.plan && " · " + a.plan}
-          ${a.status !== "normal" && html` · <span class=${"t-" + tone}>${label} ${a.cooling_until_ms && Fmt.rel(a.cooling_until_ms)}</span>`}</span>
-        ${a.model_cooldowns?.length > 0 && html`<span class="t-warn small trunc">部分模型冷却中</span>`}
-        ${a.image_cooling_until_ms && a.status !== "cooling" && html`<span class="t-warn small trunc">图片冷却中</span>`}</div>
+      <div class="grow"><b class="trunc" title=${a.email || a.id}>${a.email || a.id}</b>
+        <span class="row small">${notes.map(([text, t]) => html`<span key=${text} class=${cx("nowrap", t && "t-" + t)}>${text}</span>`)}
+          <span class="muted trunc">${a.id}${a.plan && " · " + a.plan}</span></span></div>
     </div>
     ${[["short", "5h"], ["long", "长窗口"]].map(([k, fallback]) => {
       const slot = a.quota_slots[k], name = slot ? winLabel(slot.window_minutes) : fallback;
       return html`<div class="slot-cell"><span class="phone-only muted small">${name} 剩余</span>
         <${QuotaMeter} slot=${slot} label=${name} compact /></div>`;
     })}
-    <div class="history-cell muted small"><span class="phone-only">30 天容量</span>
-      ${historyError ? "历史不可用" : html`<${Steps} hist=${hist} />`}</div>
-    <div class="small num daily">${u ? html`<span>${Fmt.exact(u.requests)} 次</span>
-      <span class="muted">${Fmt.n(tokens(u))} Token</span>${u.errors > 0 && html`<span class="t-err">${Fmt.exact(u.errors)} 失败</span>`}` : "无请求"}</div>
+    <div class="small num daily">${u ? html`<span>${Fmt.exact(u.requests)} 次${u.errors > 0 &&
+      html` · <span class="t-err">${Fmt.exact(u.errors)} 失败</span>`}</span>
+      <span class="muted">${Fmt.n(tokens(u))} Token</span>` : "无请求"}</div>
     <div class=${cx("row card-count", soon(credits?.nearest_expires_at) && "t-warn")} title="可用重置卡">
       ${credits?.nearest_expires_at && html`<${Icon} name="clock" />`}<b class="num">${Fmt.exact(credits?.available_count)}</b></div>
     <${Btn} kind="ghost" cls="actions" icon="dots" aria-label=${"操作 " + a.id} busy=${busy} onClick=${e => show(e.currentTarget)} />
@@ -197,31 +192,6 @@ function AccountRow({a, hist, rc, onOpen, active, historyError, reload}) {
 
 const soon = time => time && Date.parse(time) - Date.now() < 864e5;
 const capacity = c => c.capacity_credits ?? c.capacity_lo;
-
-// One physical window per sparkline. Prefer the series with the most observed cycles.
-function Steps({hist}) {
-  const groups = ["primary", "secondary"].map(w => (hist?.cycles || []).filter(c => c.window === w && Fmt.isNum(capacity(c))));
-  const list = groups.sort((a, b) => b.length - a.length)[0].sort((a, b) => a.started_ms - b.started_ms);
-  if (!list.length) return "暂无记录";
-  const time = t => Math.min(1, Math.max(0, (t - hist.from_ms) / (hist.to_ms - hist.from_ms))) * 180;
-  const max = Math.max(1, ...list.map(capacity));
-  let d = "", bridge = "", dots = [], end, lastY;
-  for (const c of list) {
-    const x = time(c.started_ms), y = 26 - capacity(c) / max * 21;
-    if (end != null && x - end >= 1) bridge += "M" + end + " " + lastY + "H" + x + "V" + y;
-    lastY = y;
-    d += (end != null && Math.abs(end - x) < 1 ? "L" : "M") + x + " " + y;
-    end = time(c.open ? hist.to_ms : c.ended_ms);
-    d += "H" + end;
-    if (!c.open) dots.push(html`<circle cx=${end} cy=${y} r="2.5" />`);
-  }
-  const last = list.at(-1);
-  return html`<svg class="steps" role="img" aria-label="30 天周期容量" viewBox="-4 0 188 30">
-    <path d=${bridge} stroke="var(--accent)" stroke-dasharray="3 2" fill="none" />
-    <path d="M0 26H180" stroke="var(--line)" /><path d=${d} stroke="var(--accent-solid)" stroke-width="1.5" fill="none" />
-    <g stroke="var(--fg-2)" fill="var(--surface)" stroke-width="1.5">${dots}</g>
-    ${last.open && html`<circle cx=${end} cy=${lastY} r="2.5" fill="var(--accent-solid)" />`}</svg>`;
-}
 
 function History({hist, q, history}) {
   const [selected, select] = useState("");
@@ -279,7 +249,8 @@ function History({hist, q, history}) {
 }
 
 
-function AccountDetail({a, rc, q, hist, write, meta, history, reload, onClose, refreshCards, busyCards}) {
+function AccountDetail({a, rc, q, write, meta, reload, onClose, refreshCards, busyCards}) {
+  const history = useFetch(opts => Api.get("/usage/v1/quota/history", opts), []);
   const [label, tone] = STATUS[a.status] || [a.status, ""];
   const u = a.usage_24h;
   const credits = rc && rc.reset_credits;
@@ -289,6 +260,7 @@ function AccountDetail({a, rc, q, hist, write, meta, history, reload, onClose, r
   const [act, busy] = useAction(async fn => {
     await fn();
     reload();
+    history.reload();
   });
   const consume = () => act(async () => {
     if (!(await ask({title: "使用重置卡？", body: `将为 ${a.email || a.id} 使用最早到期的一张重置卡，立即重置额度窗口。`, ok: "使用", danger: true}))) return;
@@ -343,7 +315,7 @@ function AccountDetail({a, rc, q, hist, write, meta, history, reload, onClose, r
       ${a.cycle_share.keys.map(k => html`<div class="key-share"><span class="trunc">${k.label}</span>
         <span class="num">${Fmt.n(k.credits, 2)} 点</span><span class="num muted">占订阅 ${Fmt.pts(k.used_pct, 1)}</span></div>`)}
     </section>`}
-    <section class="section" id="acct-cycles"><${History} hist=${hist} q=${q} history=${history} /></section>
+    <section class="section" id="acct-cycles"><${History} hist=${history.data?.accounts.find(x => x.account === a.id)} q=${q} history=${history} /></section>
     <section class="section stack" id="acct-credits">
       <div class="row"><h3 class="grow">重置卡</h3>${meta?.is_admin &&
         html`<${Btn} size="sm" busy=${busyCards} onClick=${() => refreshCards(a.id)}>刷新重置卡</${Btn}>`}</div>
@@ -519,8 +491,8 @@ function Users({accounts}) {
     {label: "用户", cls: "key-name", render: k => html`<div class="row"><b class="trunc" title=${k.label}>${k.label}</b>
       <${KeyTags} k=${k} current=${current} /></div>`},
     {label: "配额", cls: "key-budget", render: edit},
-    {label: "配额已用", cls: "key-pool", render: k => html`<${ShareMeter} p=${k.pool_share} />`},
-    {label: "点数", num: true, cls: "key-points day-first", render: k => Fmt.n(usage.get(k.label)?.credits, 2)},
+    {label: html`<span class="row"><span>配额已用</span><${PoolLegend} /></span>`, cls: "key-pool", render: k => html`<${ShareMeter} p=${k.pool_share} />`},
+    {label: "点数", num: true, cls: "key-points", render: k => Fmt.n(usage.get(k.label)?.credits, 2)},
     {label: "请求", num: true, cls: "key-total", render: k => html`<span class="phone-only muted">近 24 小时请求</span>${count(k)}`},
     {label: "失败", num: true, cls: "key-fail", render: k => Fmt.exact(value(k, "failures"))},
     {label: "超额拦截", num: true, cls: "key-cap", render: k => html`<span class="phone-only muted">超额拦截</span>${count(k, true)}`},
@@ -529,7 +501,7 @@ function Users({accounts}) {
       disabled=${!write || current === k.label} onClick=${() => remove(k)} />`},
   ];
   return html`<div class="page users">
-    <section class="card tint summary" aria-label="用户概况">
+    <section class="card summary" aria-label="用户概况">
       <span class="row nowrap"><span><b class="kpi-v num">${keys.length}</b> 个用户</span>
         <${Info} title="用户" label="用户配额与拦截口径">
           <${KV} rows=${[["设有配额", capped + " 个"], ["不限配额", keys.length - capped + " 个"],
@@ -546,8 +518,7 @@ function Users({accounts}) {
     ${[cfg, st, sum].map(f => f.error && html`<${Failed} error=${f.error} onRetry=${f.reload} />`)}
     <section class="card flush">
       <div class="table-tools row"><${FilterInput} label="搜索用户" value=${filter} onChange=${search} />
-        <span class="toolbar small muted pool-legend">
-          <i class="legend-key solid-key" />已用 <i class="limit" />可达 <i class="legend-key hatched" />不可达</span>
+        <span class="row small muted phone-only"><span>配额已用</span><${PoolLegend} /></span>
         <span class="card-hint day-cap">近 24 小时（不含预热）</span></div>
       <${Table} label="用户配额" cols=${cols} rows=${filtered} rowKey=${k => k.label} active=${open} onRow=${k => setOpen(k.label)}
         empty=${keys.length ? html`<${Empty} title="没有匹配的用户" action=${{label: "清除筛选", onClick: () => search("")}} />` :
@@ -573,6 +544,14 @@ function Users({accounts}) {
     }} />`}
     ${made && html`<${KeyReveal} made=${made} onDone=${() => setMade(null)} />`}
   </div>`;
+}
+
+// How to read the 配额已用 bars. It sits in the column header, and above the list on phones, which have none.
+function PoolLegend() {
+  return html`<${Info} title="配额已用" label="配额已用图例"><div class="stack-s">
+    <span class="row"><i class="legend-key solid-key" />已用</span>
+    <span class="row"><i class="limit" />本周期最多可达</span>
+    <span class="row"><i class="legend-key hatched" />本周期不可达</span></div></${Info}>`;
 }
 
 // Long-window headroom of the routable subscriptions (server values; the page only formats them).
@@ -630,7 +609,7 @@ function ShareBar({ratio, reachable, label, text, title, children}) {
 function ShareMeter({p}) {
   const icon = POOL_ICON[p.icon];
   const info = poolText(p);
-  const mark = icon && html`<span class=${"t-" + icon[1]} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`;
+  const mark = icon && html`<span class=${cx("row", icon[1] && "t-" + icon[1])} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`;
   // The 配额 column already reads 不限.
   if (p.kind === "unlimited") return html`<div class="row" title=${info}><span class="num small">${Fmt.NONE}</span>${mark}</div>`;
   return html`<${ShareBar} ratio=${p.ratio} reachable=${p.reachable} label=${info} title=${info}

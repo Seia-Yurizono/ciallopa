@@ -12,19 +12,19 @@ Triggers:
 |---|---|
 | File change | The config file, the price table (`[usage] prices`) and `auth_dir` are watched. Events are debounced (500 ms); a change whose content equals what is already applied (own write-back, `touch`) is skipped. |
 | `SIGHUP` | `kill -HUP <pid>` / `systemctl reload ciallopa` with the packaged unit — reload config and re-scan accounts. |
-| `POST /admin/v1/config/reload` | Same as SIGHUP; also the "重新加载配置" button. |
+| `POST /admin/v1/config/reload` | Same as SIGHUP; also the "重新加载配置" button on the 系统 page (`/ui/system`). |
 | `PUT /admin/v1/config`, key add / delete | Write-back (below), then the same reload. |
 
 `systemctl reload` returns after delivering the signal. Configuration validation and apply
-run asynchronously; check `last_reload` on the settings page or admin API, or the service log,
+run asynchronously; check `last_reload` on the 系统 page or admin API, or the service log,
 for the result. A successful command does not mean an invalid configuration was accepted.
 
 Steps: read → parse + validate (types, ranges, durations, key rules, log filter) → semantic
 checks (an HTTP client can be built with `proxy_url`; the price table parses) → diff against the
 running config → build new components → publish component updates and the configuration
 snapshot. Validation/build failure leaves the running process
-untouched; the error is returned, logged and shown on the settings page (`last_reload`,
-`file_error`).
+untouched; the error is returned, logged and shown on the 系统 page (`last_reload`,
+`file_error`; the settings page repeats `file_error`).
 
 Each `SharedConfig::load()` returns a complete configuration snapshot (`ArcSwap`). This is
 not one transaction spanning every component or every stage of a request: routing, client

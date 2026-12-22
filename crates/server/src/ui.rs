@@ -1,6 +1,6 @@
 //! Built-in management UI: one static single-page document served at `/ui`, `/ui/requests`,
-//! `/ui/accounts` and `/ui/settings` (client-side routing; the old `/ui/keys` and `/ui/system`
-//! still serve it and the page redirects them). It is assembled from `ui/index.html` plus the
+//! `/ui/accounts`, `/ui/settings` and `/ui/system` (client-side routing; the old `/ui/keys` still
+//! serves it and the page rewrites that address). It is assembled from `ui/index.html` plus the
 //! stylesheets and scripts under `ui/` (see `ui/README.md`), all inline, no external resources.
 //! The page exchanges an admin key for an HttpOnly session cookie used by the
 //! `/usage/v1/*` and `/admin/v1/*` APIs.
@@ -35,6 +35,7 @@ const JS: &str = concat!(
     include_str!("ui/js/views/requests.js"),
     include_str!("ui/js/views/accounts.js"),
     include_str!("ui/js/views/settings.js"),
+    include_str!("ui/js/views/system.js"),
     include_str!("ui/js/main.js"),
 );
 

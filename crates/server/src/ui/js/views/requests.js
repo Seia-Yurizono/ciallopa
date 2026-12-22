@@ -1,9 +1,10 @@
 "use strict";
 // Requests (/ui/requests). Two clearly separated parts: the distribution of *all* requests in the
-// scope (chart, brush to fix a time span) and the *filtered* result (problem tabs, cause chips,
-// table, paging by before_id, new rows held behind a notice). Filters live in the URL and change
-// through one reducer (rqPatch). Entity filters are multi-valued (the 筛选 panel, one chip per
-// value). The search box has three interactions:
+// scope (chart, brush to fix a time span) and below it the *filtered* result (problem tabs, search,
+// request conditions, cause chips, a six-column table, paging by before_id, new rows held behind a
+// notice). The top bar's time range and 筛选 apply to both. Filters live in the URL and change through
+// one reducer (rqPatch). Entity filters are multi-valued (the 筛选 panel, one chip per value). The
+// search box has three interactions:
 //   - entity selection: model / user / subscription / instance candidates match loosely, the
 //     chosen one is added to that dimension and filters exactly (exact_* = 1);
 //   - text conditions: a session id fragment or an error code;
@@ -244,14 +245,15 @@ function Requests({route, accounts}) {
   };
   const rows = local ? list.rows.filter(r => [r.request_id, r.model, r.key, r.account, r.instance, r.error, Meta.err(r.error).label, r.thread_id]
     .some(v => v && String(v).toLowerCase().includes(local.toLowerCase()))) : list.rows;
-  return html`<section class="page rq" aria-label="筛选结果">
+  return html`<div class="page rq">
+    <section class="card dist" aria-label="请求分布"><${Distribution} f=${dist} includePrewarm=${includePrewarm} /></section>
+    <section class="page results" aria-label="筛选结果">
     <div class="stack">
       <div class="toolbar">
         <${Tabs} label="问题分组" value=${problem} onChange=${v => dispatch({type: "problem", value: v})}
           options=${PROBLEMS.map(([v, l]) => ({value: v, label: l, count: c ? c[v] : null, tone: v === "error" && c?.error > 0 ? "danger" : null}))} />
         <div class="row rq-tools">
           <${SearchBox} s=${s} accounts=${accounts} onLocal=${setLocal} />
-          <${MultiFilter} s=${s} accounts=${accounts} />
           <${MoreFilters} q=${q} />
         </div>
       </div>
@@ -268,7 +270,6 @@ function Requests({route, accounts}) {
         ${local && html`<${Chip} label="仅已加载" value=${local} onRemove=${() => setLocal("")} />`}
         <button type="button" class="link small" onClick=${clearAll}>清除筛选</button></div>`}
     </div>
-    <section class="card dist" aria-label="请求分布"><${Distribution} f=${dist} includePrewarm=${includePrewarm} /></section>
     <section class="card flush rq-list">
       <header class="card-h"><h2 class="card-t">${list.total !== null ? "共 " + Fmt.exact(list.total) + " 条" : "请求列表"}</h2></header>
       ${list.pending > 0 && html`<button type="button" class="banner info newrows" onClick=${list.showNew}>
@@ -282,8 +283,9 @@ function Requests({route, accounts}) {
       ${list.next && html`<div class="more"><${Btn} busy=${list.loading} onClick=${list.more}>加载更多</${Btn}>
         <span class="muted small">已显示 ${Fmt.exact(list.rows.length)} 条</span></div>`}
     </section>
+    </section>
     ${id && html`<${Detail} id=${id} rows=${rows} onClose=${() => Router.setQuery({id: null})} />`}
-  </section>`;
+  </div>`;
 }
 
 // The filtered list: first page, before_id paging, and new rows held back until asked for.
@@ -338,6 +340,8 @@ function useRecordList(s, f, listKey) {
 
 // D6: the chart remembers which query its data belongs to; while a new range loads it is dimmed
 // and cannot be brushed, and when that load fails the old chart is not shown.
+const DIST_SERIES = [{id: "fail", label: "失败", color: "err", read: x => x.failures},
+  {id: "ok", label: "其他请求", color: "neutral", read: x => x.count + x.prewarm_count - x.failures}];
 function Distribution({f, includePrewarm}) {
   if (f.error && !f.data) return html`<${Failed} error=${f.error} onRetry=${f.reload} />`;
   if (!f.data) return html`<${Skeleton} variant="chart" size="sm" />`;
@@ -350,18 +354,26 @@ function Distribution({f, includePrewarm}) {
       <${Info} title="请求分布" text=${includePrewarm
         ? "柱状图展示时间与实体筛选内的全部流量（含预热），不随下方问题分组变化。"
         : "柱状图展示时间与实体筛选内的业务流量（不含预热），不随下方问题分组变化。"} />
+      <span class="chart-legend">${DIST_SERIES.map(x => html`<span class="legend-item" key=${x.id}>
+        <i class=${"legend-key sw-" + x.color} />${x.label}</span>`)}</span>
       <span class="grow" />
       <span class="small muted num">${Fmt.exact(t.count)} 条请求${t.prewarm_count > 0 ? " · 另含 " + Fmt.exact(t.prewarm_count) + " 条预热" : ""}</span></div>
-    <${TrendChart} x=${b.map(x => x.start_ms)} kind="bar" height=${110} loading=${stale || f.loading} disabled=${stale}
+    <${TrendChart} x=${b.map(x => x.start_ms)} kind="bar" height=${72} ticks=${2} legend=${false} loading=${stale || f.loading} disabled=${stale}
       label="请求分布图"
-      series=${[{id: "fail", label: "失败", color: "err", values: b.map(x => x.failures)},
-        {id: "ok", label: "其他请求", color: "neutral", values: b.map(x => x.count + x.prewarm_count - x.failures)}]}
+      series=${DIST_SERIES.map(({read, ...x}) => ({...x, values: b.map(read)}))}
       onBrush=${fix} onClick=${fix} />
   </div>`;
 }
 
-const NEXT = {egress: "检查出口", attempts: "排查详情", detail: "查看详情", "/ui/keys": "查看用户", account: "检查订阅",
-  accounts: "检查订阅", cooldown: "查看冷却", new_session: "新建会话", refresh_quota: "检查额度"};
+// The server's suggested next steps (record.next, most useful first) → [label, link]. `attempts` and
+// `detail` name what the drawer already shows, so they have no entry.
+function nextSteps(r) {
+  const account = "/ui/accounts" + (r.account ? "?account=" + encodeURIComponent(r.account) : "");
+  const steps = {egress: ["检查网络与出口", "/ui/settings#network"], "/ui/keys": ["查看用户配额", "/ui/accounts?tab=keys"],
+    account: ["检查订阅", account], cooldown: ["查看冷却", account], refresh_quota: ["检查额度", account],
+    accounts: ["查看全部订阅", "/ui/accounts"], new_session: ["新建会话后重试"]};
+  return (r.next || []).map(k => steps[k]).filter(Boolean);
+}
 
 function Status({r}) {
   const [label, tone] = OUTCOME[r.outcome] || [r.outcome || "—", ""];
@@ -371,13 +383,9 @@ function Status({r}) {
     <span class="trunc">${r.rescued ? "已救回" : e?.label || label}</span></span>`;
 }
 
-// 重试 cell: "—", "↻ 2" (switched only), "1" (retried only) or "1 ↻2".
-function RetryCell({r}) {
-  const ret = r.retries || 0, sw = r.switches || 0;
-  if (!ret && !sw) return html`<span class="muted">—</span>`;
-  const title = [ret > 0 && "重试 " + ret + " 次", sw > 0 && "换订阅 " + sw + " 次"].filter(Boolean).join("，");
-  return html`<span class="t-warn" title=${title}>${!ret ? "↻ " + sw : sw ? ret + " ↻" + sw : ret}</span>`;
-}
+// "重试 1 次，换订阅 2 次", or "" for a request that needed neither.
+const retryText = r => [r.retries > 0 && "重试 " + r.retries + " 次", r.switches > 0 && "换订阅 " + r.switches + " 次"]
+  .filter(Boolean).join("，");
 
 // 耗时 bar: length is the duration against the longest on the page (linear, at least 4 % so it
 // stays visible); a known TTFT is the lighter lead-in, generation the solid rest. Failures are grey.
@@ -396,22 +404,18 @@ function RecordTable({rows, onRow, active, empty}) {
   const cols = [
     {label: "时间", cls: cx("stamp", multiDay && "wide"), render: r => html`<span class="num muted" title=${Fmt.full(r.ts_ms)}>${
       multiDay ? Fmt.time(r.ts_ms, true) : Fmt.full(r.ts_ms).slice(-8)}</span>`},
-    {label: "状态", cls: "result", render: r => html`<${Status} r=${r} />`},
+    {label: "状态", cls: "result", render: r => html`<div class="row"><${Status} r=${r} />
+      ${retryText(r) && html`<span class="t-warn small num" title=${retryText(r)}>↻${(r.retries || 0) + (r.switches || 0)}</span>`}</div>`},
     {label: "模型", cls: "model", render: r => {
       const effort = r.response_effort || r.reasoning_effort;
       return html`<div class="row"><span class="trunc" title=${r.model}>${r.model || Fmt.NONE}</span>
         ${effort && html`<span class="muted small">${effort}</span>`}${["priority", "fast", "flex"].includes(r.service_tier) &&
           html`<${Tag} tone="outline">${TIER_LABEL[r.service_tier]}</${Tag}>`}</div>`;
     }},
-    {label: "耗时", num: true, cls: "elapsed", render: r => html`${Fmt.ms(r.duration_ms)} <${Elapsed} r=${r} peak=${peak} />`},
-    {label: "订阅", cls: "subscription", render: r => html`<span class="trunc" title=${r.account}>${r.account || Fmt.NONE}</span>`},
-    {label: "Token 入 / 出", cls: "volume", num: true, render: r => Fmt.isNum(r.input_tokens) || Fmt.isNum(r.output_tokens) ?
-      Fmt.n(r.input_tokens) + " / " + Fmt.n(r.output_tokens) : "—"},
-    {label: "重试", cls: "retry", num: true, render: r => html`<${RetryCell} r=${r} />`},
     {label: "用户", cls: "user", render: r => html`<span class="trunc" title=${r.key}>${r.key || Fmt.NONE}</span>`},
-    {label: "TTFT", cls: "latency", num: true, render: r => Fmt.ms(r.ttft_ms)},
-    {label: "参考费用", cls: "cost", num: true, render: r => Fmt.usd(r.cost_usd)},
-    {label: "下一步", cls: "next", render: r => r.next?.length ? html`<span class="muted">${NEXT[r.next[0]] || "查看详情"}</span>` : ""},
+    {label: "订阅", cls: "subscription", render: r => html`<span class="trunc" title=${r.account}>${r.account || Fmt.NONE}</span>`},
+    {label: "耗时", num: true, cls: "elapsed", render: r => html`<span title=${"TTFT " + Fmt.ms(r.ttft_ms) + " · 总耗时 " + Fmt.ms(r.duration_ms)}>${
+      Fmt.ms(r.duration_ms)} <${Elapsed} r=${r} peak=${peak} /></span>`},
   ];
   return html`<${Table} label="请求列表" cols=${cols} rows=${rows} rowKey=${r => r.request_id} onRow=${onRow} active=${active} empty=${empty} />`;
 }
@@ -466,40 +470,50 @@ function DetailBody({d}) {
     TIER_LABEL[r.service_tier] || r.service_tier;
   const ttft = Fmt.isNum(r.ttft_ms);
   const part = ttft && r.duration_ms ? Math.min(1, r.ttft_ms / r.duration_ms) : 0;
-  const result = OUTCOME[r.outcome] || ["未知", ""];
-  return html`<div class="stack">
-    <div class=${cx("banner conclusion", result[1] || "info")}>
-      <div class="grow stack-s"><div class="row"><${Status} r=${r} />
-        <span class="mono muted">${r.transport?.toUpperCase()}</span></div>
-        ${e?.tip && html`<span>${e.tip}</span>`}
-        ${e && r.failure_class && html`<span>计入失败率（${FAILURE_LABEL[r.failure_class] || r.failure_class}）</span>`}
-        ${r.incomplete && html`<span>未完成（${r.incomplete}）</span>`}
-        ${r.rescued && html`<span>${r.switches > 0 ? "上游曾出错，已换订阅救回" : "上游曾出错，已重试救回"}</span>`}
-        ${r.next?.includes("/ui/keys") && html`<a class="link" href="/ui/accounts?tab=keys">查看用户配额 ›</a>`}
-        ${r.next?.includes("egress") && html`<a class="link" href="/ui/settings#network">检查网络与出口 ›</a>`}
-      </div>
-    </div>
+  const next = nextSteps(r);
+  const failed = r.outcome === "failed";
+  const observed = o && [
+    ["准备", Fmt.ms(o.prep_ms)], ["获取凭据", Fmt.ms(o.cred_ms)], ["等待占用", Fmt.ms(o.hold_ms)],
+    ["响应头到达", Fmt.ms(o.headers_at_ms)], ["首包等待", Fmt.ms(o.send_to_headers_ms)],
+    ["响应 ID", o.response_id && html`<code>${o.response_id}</code>`],
+    ["上游请求 ID", o.upstream_request_id && html`<code>${o.upstream_request_id}</code>`],
+    ["客户端未收全", o.down_incomplete == null ? null : o.down_incomplete ? "是" : "否"],
+  ].filter(([, v]) => hasValue(v));
+  // Four flat sections: conclusion, time and usage, error and attempts (only with content), details.
+  return html`
+    <section class="section conclusion stack-s" aria-label="结论">
+      <div class="row"><${Status} r=${r} /><span class="mono muted">${r.transport?.toUpperCase()}</span></div>
+      ${e?.tip && html`<p>${e.tip}</p>`}
+      ${r.incomplete && html`<p>未完成（${r.incomplete}）</p>`}
+      ${r.rescued && html`<p>${r.switches > 0 ? "上游曾出错，已换订阅救回" : "上游曾出错，已重试救回"}</p>`}
+      ${(failed || ["cancelled", "incomplete", "unknown"].includes(r.outcome)) && html`<p class="muted">${r.failure_class ?
+        "计入失败率（" + (FAILURE_LABEL[r.failure_class] || r.failure_class) + "）" : "不计入失败率"}</p>`}
+      ${next.length > 0 && html`<p class="next-steps">下一步：${next.map(([label, href]) => href ?
+        html`<a class="link" key=${label} href=${href}>${label} ›</a>` : html`<span key=${label}>${label}</span>`)}</p>`}
+    </section>
+    <section class="section stack" aria-label="耗时与用量">
     <div class="split timings">${[["TTFT", Fmt.ms(r.ttft_ms)], ["总耗时", Fmt.ms(r.duration_ms)],
       ["Token 输入 → 输出", Fmt.isNum(r.input_tokens) || Fmt.isNum(r.output_tokens) ?
         Fmt.n(r.input_tokens) + " → " + Fmt.n(r.output_tokens) : Fmt.NONE],
       ["参考费用", r.price_status === "unknown_price" ? html`<span title=${UNPRICED}>${Fmt.usd(r.cost_usd)}</span>` : Fmt.usd(r.cost_usd)]]
       .map(([label, v]) => html`<div><div class="small muted">${label}</div><b class="num">${v}</b></div>`)}</div>
     <div class="stack-s small num">
-      <span class=${cx("timeline", r.outcome === "failed" && "failed")} role="img" aria-label=${ttft ? "TTFT 占比 " + Fmt.pct(part, 0) : "无 TTFT 记录"}>
+      <span class=${cx("timeline", failed && "failed")} role="img" aria-label=${ttft ? "TTFT 占比 " + Fmt.pct(part, 0) : "无 TTFT 记录"}>
         <i style=${{width: Fmt.pct(part, 1)}} /></span>
       <span class="muted">${ttft ? "TTFT 占比 " + Fmt.pct(part, 0) : "无 TTFT 记录"}</span>
-    </div>
-    ${(d.detail || e) && html`<${ErrorDetail} d=${d.detail || {}} e=${e} r=${r} o=${o} />`}
+    </div></section>
+    <${ErrorDetail} d=${d.detail || {}} e=${e} r=${r} o=${o} />
+    <section class="section stack">
     <h3>请求详情</h3>
-    <${KV} rows=${[
-      ["时间", Fmt.full(r.ts_ms)], ["记录 ID", html`<code>${r.request_id}</code> <${CopyBtn} text=${r.request_id} />`],
+    <${KV} sparse rows=${[
+      ["时间", Fmt.full(r.ts_ms)], ["记录 ID", html`<span class="row"><code>${r.request_id}</code><${CopyBtn} text=${r.request_id} /></span>`],
       ["模型", (r.model || Fmt.NONE) + (r.response_model && r.response_model !== r.model ? " → " + r.response_model : "")],
       ["推理强度", (r.reasoning_effort || "—") + (r.response_effort && r.response_effort !== r.reasoning_effort ? " → " + r.response_effort : "")],
       ["服务档位", tier],
       ["用户", r.key], ["订阅", r.first_account && r.first_account !== r.account ? r.first_account + " → " + r.account : r.account],
-      ["实例", r.instance], ["传输 / 接口", r.transport + " · " + r.endpoint],
-      ["HTTP 状态", r.status + (r.upstream_status ? "（上游 " + r.upstream_status + "）" : "")],
-      ["重试 / 换订阅", [r.retries > 0 && "重试 " + r.retries + " 次", r.switches > 0 && "换订阅 " + r.switches + " 次"].filter(Boolean).join(" · ")],
+      ["实例", r.instance], ["传输 / 接口", [r.transport, r.endpoint].filter(Boolean).join(" · ")],
+      ["HTTP 状态", (r.status || Fmt.NONE) + (r.upstream_status ? "（上游 " + r.upstream_status + "）" : "")],
+      ["重试 / 换订阅", retryText(r)],
       (r.cached_tokens > 0 || r.reasoning_tokens > 0) && ["缓存 / 推理", [r.cached_tokens > 0 && "缓存 " + Fmt.exact(r.cached_tokens),
         r.reasoning_tokens > 0 && "推理 " + Fmt.exact(r.reasoning_tokens)].filter(Boolean).join(" · ")],
       r.image_usage && ["图片 Token", html`<${ImageTokens} u=${r.image_usage} />`],
@@ -509,14 +523,9 @@ function DetailBody({d}) {
         value: r.thread_id})}>${r.thread_id}</button>`],
       ["轮次", r.turn_id],
     ]} />
-    ${o && html`<${Card} title="诊断耗时" cls="flat"><${KV} rows=${[
-      ["准备", Fmt.ms(o.prep_ms)], ["获取凭据", Fmt.ms(o.cred_ms)], ["等待占用", Fmt.ms(o.hold_ms)],
-      ["响应头到达", Fmt.ms(o.headers_at_ms)], ["首包等待", Fmt.ms(o.send_to_headers_ms)],
-      ["响应 ID", o.response_id && html`<code>${o.response_id}</code>`],
-      ["上游请求 ID", o.upstream_request_id && html`<code>${o.upstream_request_id}</code>`],
-      ["客户端未收全", o.down_incomplete === null || o.down_incomplete === undefined ? null : o.down_incomplete ? "是" : "否"],
-    ]} /></${Card}>`}
-  </div>`;
+    ${observed?.length > 0 && html`<section class="stack-s" aria-label="诊断耗时"><h4 class="sub-t">诊断耗时</h4>
+      <${KV} rows=${observed} /></section>`}
+    </section>`;
 }
 
 const UNPRICED = "无价格或无法拆分图片 Token";
@@ -528,26 +537,29 @@ function ImageTokens({u}) {
     html` <span class="muted small">${IMAGE_STATE[u.state]}</span>`}`;
 }
 
-// What the banner above does not say: source and code, the upstream's own message (not the English
+// What the conclusion above does not say: source and code, the upstream's own message (not the English
 // restatement of the label), the attempt chain, and an upstream id only when 诊断耗时 has another one.
+// Nothing at all for a request without any of them.
 function ErrorDetail({d, e, r, o}) {
   const attempts = Array.isArray(d.attempts) ? d.attempts : [];
   const headers = Object.entries(d.headers || {});
-  return html`<div class="stack">
-    <div class="card stack-s">
-    ${e && html`<div class="row wrap small"><span class="t-err">${SOURCE_LABEL[r.err_source] || r.err_source}</span>
+  const message = d.message !== e?.desc && d.message;
+  const upstreamId = d.upstream_request_id !== o?.upstream_request_id && d.upstream_request_id;
+  const hasBody = d.body != null || d.body_len != null;
+  if (!e && !message && !attempts.length && !upstreamId && !headers.length && !hasBody) return null;
+  return html`<section class="section stack"><h3>错误与尝试</h3>
+    ${e && html`<div class="row wrap small"><span class=${r.outcome === "failed" ? "t-err" : "muted"}>${SOURCE_LABEL[r.err_source] || r.err_source}</span>
       <code>${e.code}</code></div>`}
-    ${d.message && d.message !== e?.desc && html`<p class="mono wrap-any">${d.message}</p>`}
+    ${message && html`<p class="mono wrap-any">${message}</p>`}
     ${attempts.length > 0 && html`<ol class="attempts" aria-label="尝试链">${attempts.map((a, i) => html`<li key=${i}>
       <span class="num muted">+${Fmt.ms(a.t_ms)}</span><span class="strong">${a.account || Fmt.NONE}</span>
       <span>${a.kind}${a.status ? " " + a.status : ""}</span>${a.code && html`<span class="tag err" title=${a.code}>${Meta.err(a.code).label}</span>`}
       <span class="muted">${a.action === "switch" ? "换订阅" : a.action === "retry" ? "重试" : a.action === "ok" ? "成功" : a.action === "stop" ? "停止" : a.action}</span>
       ${a.body && html`<pre class="code">${a.body}</pre>`}</li>`)}</ol>`}
-    ${d.upstream_request_id && d.upstream_request_id !== o?.upstream_request_id && html`<p class="small">上游请求 ID <code>${d.upstream_request_id}</code></p>`}
-    </div>
-    ${d.headers && html`<details><summary>响应头（${headers.length}）</summary>
+    ${upstreamId && html`<p class="small">上游请求 ID <code>${upstreamId}</code></p>`}
+    ${headers.length > 0 && html`<details><summary>响应头（${headers.length}）</summary>
       <pre class="code">${headers.map(([k, v]) => k + ": " + v).join("\n")}</pre></details>`}
-    ${(d.body != null || d.body_len != null) && html`<details><summary>响应体${d.truncated ? "（已截断，共 " + Fmt.bytes(d.body_len) + "）" : ""}</summary>
+    ${hasBody && html`<details><summary>响应体${d.truncated ? "（已截断，共 " + Fmt.bytes(d.body_len) + "）" : ""}</summary>
       <pre class="code">${d.body || "无响应内容"}</pre></details>`}
-  </div>`;
+  </section>`;
 }

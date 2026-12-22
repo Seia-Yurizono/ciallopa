@@ -510,11 +510,12 @@ again after 12 hours of inactivity, 7 days from login, or a server restart. Auto
 do not extend the session. See [session settings](docs/SETTINGS.md#admin-api).
 
 A shared scope bar (1h/24h/7d/30d or a fixed window; account, model, key, instance) drives the overview (KPIs,
-trend, problems, capacity, breakdown) and the request list (problem groups, more filters, record /
+trend, subscription quota, breakdown) and the request list (problem groups, more filters, record /
 session ID search, request detail). Per-account quota lives on the accounts view: 5-hour and
-weekly remaining %, purchased credits, a 30-day capacity sparkline, last-24h usage and the card
+weekly remaining %, purchased credits, last-24h usage and the card
 count; a row opens the details (quota cycle history with a 周 | 5h toggle, scheduling, reset cards
-and actions). The system view shows memory, buffers, connections, concurrency and recorder counters.
+and actions). The system view shows memory, buffers, connections, concurrency, config state and reload, recorder counters
+and the price table.
 See [docs/UI.md](docs/UI.md). Quota data comes from
 upstream response headers whenever an account serves a request; 刷新额度 (per account, in the
 account's details) and 刷新全部额度 ask upstream
@@ -578,8 +579,8 @@ and the running config stays as it was. Keys that only work at startup (`listen`
 `instance_id`, `upstream`, usage writer sizing, `ui.enabled`) are reported as
 pending until the next restart.
 
-`/ui/settings` shows every setting with its running value and a 需重启 badge where it applies, the
-pending-restart list, the client keys (label + last 4 characters) and the audit log.
+`/ui/settings` shows every setting with its running value and a 需重启 badge where it applies;
+`/ui/system` lists the changes waiting for a restart and any config file error.
 `/ui/accounts` lists accounts with status, quota and last-24h usage; weight, priority and switches
 are in each account's details. Both pages are
 read-only unless the file says:

@@ -41,30 +41,28 @@
 
 
 /* Overview */
-.kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); row-gap: 20px; padding-inline: 0; }
-.kpis .kpi { background: none; justify-content: flex-start; border: 0; border-radius: 0; padding-block: 0; }
-.kpis .kpi + .kpi { border-left: 1px solid var(--line-2); }
-.kpi-l { font-size: var(--fs-body); }
+/* The value leads: label and comparison are small and grey around it. */
+.kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 24px; }
 /* the same box for a clickable value (button) and a plain one (span); the row keeps the sparkline's height */
 .kpi > .row { min-height: 20px; }
 .kpi .kpi-v { display: block; padding: 0; border: 0; background: none; color: inherit; text-align: left; white-space: nowrap; }
 .kpi button.kpi-v { cursor: pointer; }
 .kpi button.kpi-v:hover { text-decoration: underline; text-decoration-thickness: 1px; }
-.kpi-v small { margin-left: 2px; font-size: var(--fs-title); font-weight: 400; color: var(--fg-2); }
+.kpi-v small { margin-left: 2px; font-size: var(--fs-body); font-weight: 400; color: var(--fg-2); }
 .kpi-s { display: flex; flex-wrap: wrap; gap: 0 8px; }
 .spark { color: var(--accent-solid); width: 56px; max-width: 36%; margin-left: auto; }
 .bad .spark { color: var(--err-solid); }
 .overview .seg { align-self: flex-start; }
 .card-hint { margin-left: 8px; color: var(--fg-2); font-size: var(--fs-xs); font-weight: 400; }
-.trend .card-h { flex-wrap: nowrap; }
-.trend .card-h .switch { flex: none; }
+.trend .card-t { flex: none; }
+.trend .card-h .switch { flex: none; margin-left: auto; }
 /* Narrow screens scroll the metric switch sideways instead of wrapping it. */
-.trend-metrics { display: flex; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; scroll-behavior: smooth; }
+.trend-metrics { display: flex; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; scroll-behavior: smooth; }
 .trend-metrics::-webkit-scrollbar { display: none; }
 .trend-metrics .seg { flex: none; }
 .fail-classes { display: flex; flex-direction: column; gap: 2px; margin: 8px -6px; }
 .failure {
-  display: grid; grid-template-columns: 64px minmax(0,1fr) 40px; gap: 10px; align-items: center;
+  display: grid; grid-template-columns: 64px minmax(0,1fr) 40px; gap: 8px; align-items: center;
   width: 100%; text-align: left; border: 0; padding: 0 6px; min-height: 28px; border-radius: var(--r1);
   background: none; color: var(--fg);
 }
@@ -72,35 +70,36 @@
 .failure .num { text-align: right; }
 .failure:hover { background: var(--surface-3); }
 .quota-list { display: grid; gap: 8px; }
+/* flat rows: the hover fill reaches into the card's padding, so the text stays on its edge */
 .quota-acct {
-  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
-  border: 1px solid var(--line); border-radius: var(--r2); color: inherit; text-decoration: none;
-  transition: border-color .15s, background-color .15s;
+  display: flex; flex-direction: column; gap: 4px; margin-inline: -8px; padding: 8px;
+  border-radius: var(--r2); transition: background-color .15s;
 }
-.quota-acct:hover { border-color: var(--accent-line); background: var(--surface-2); }
+.quota-acct:hover { background: var(--surface-2); }
 .quota-acct b.trunc { font-weight: 600; }
-/* 负载与额度 and 性能明细 share a row height; 性能明细's rows spread over it (KV kv-end) */
-.overview .split { align-items: stretch; }
+/* 订阅额度 and 性能明细 share a row height; 性能明细's rows spread over it (KV kv-end) */
+.overview .split { align-items: stretch; gap: var(--gap); }
 .overview .perf { display: flex; flex-direction: column; }
 .grp-name { flex-wrap: wrap; gap: 2px 6px; }
 .grp-name .trunc { max-width: 100%; }
-.live-load { padding-top: 12px; border-top: 1px solid var(--line); }
 .group-box { transition: opacity .15s; }
 .group-box.is-stale { opacity: .5; pointer-events: none; }
-.overview .share-bar { width: 18%; }
-.overview .share-bar .mini { display: block; width: 100%; }
+.overview .share { width: 24%; }
+.share .row { justify-content: flex-end; }
+.share .mini { flex: 1; min-width: 0; }
+.share-v { min-width: 3.5em; }
 .mini { display: inline-block; width: 44px; height: 6px; border-radius: 4px; background: var(--surface-4); }
 .mini i { display: block; height: 100%; border-radius: inherit; background: var(--accent-solid); }
 .hatched { background: repeating-linear-gradient(135deg, var(--hatch-neutral) 0 2px, transparent 2px 5px); }
 @media (max-width: 1379px) {
   .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .kpis .kpi:nth-child(4) { border: 0; }
 }
 
 /* Requests */
+.results { gap: 12px; }
 .rq-tools { margin-left: auto; min-width: 0; flex-wrap: nowrap; }
 .rq-tools .search { flex: 1; width: 260px; }
-.causes { display: flex; flex-wrap: wrap; gap: 6px; }
+.causes { display: flex; flex-wrap: wrap; gap: 8px; }
 .filters { width: min(400px, 100%); }
 .filters .seg button { flex: 1; }
 .check { border: none; padding: 0; background: none; }
@@ -112,16 +111,20 @@
   color: transparent;
 }
 .check[aria-checked=true] .icon { background: var(--primary); color: var(--primary-fg); }
-.sugg-hint { padding: 8px 10px; line-height: 1.5; }
+.sugg-hint { padding: 8px 12px; line-height: 1.5; }
 .sugg-hint.hide { display: none; }
+.dist { padding-block: 12px; }
+.dist .stack { gap: 8px; }
+.dist-h { gap: 4px 8px; }
 .dist-h .card-t { flex: none; }
+.dist-h .chart-legend { margin-left: 8px; }
 /* The detail drawer overlays the list from the right and never narrows it. */
 .detail { --drawer-w: 540px; border-left: 1px solid var(--line); }
-.detail .layer-h { gap: 4px; padding-block: 10px; }
+.detail .layer-h { gap: 4px; padding-block: 8px; }
 .detail-tools { gap: 4px; }
 .detail-tools .num { margin-inline: 4px; white-space: nowrap; }
-.conclusion { padding: 16px; }
-.conclusion.err { border-left: 3px solid var(--err-solid); }
+.conclusion .status { font-size: var(--fs-title); font-weight: 600; }
+.next-steps { display: flex; flex-wrap: wrap; gap: 0 12px; }
 .timings > :nth-child(-n+2) b { font-size: var(--fs-page); }
 /* TTFT share of the total: one restrained blue on success; a failure is neutral grey ending in a red cap */
 .timeline {
@@ -134,57 +137,49 @@
 .timeline i { background: var(--accent-solid); }
 .timeline.failed { background: var(--surface-4); box-shadow: inset -3px 0 var(--err-solid); }
 .timeline.failed i { background: var(--line-3); }
-.detail details { padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r1); }
-.detail .kv-row { grid-template-columns: 100px 1fr; padding: 3px 0; }
-.more { padding: 12px 16px; display: flex; align-items: center; gap: 10px; }
+.detail .kv-row { grid-template-columns: 100px 1fr; }
+.more { padding: 12px 16px; display: flex; align-items: center; gap: 12px; }
 .rq .tbl { table-layout: fixed; }
 .rq .tbl td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rq .row { gap: 6px; }
+.rq .tbl .row { gap: 8px; }
+.rq .tbl .row > :not(.trunc, .status) { flex: none; }
 .rq-tools .scope-btn { flex: none; }
 .status { min-width: 0; }
-.rq .stamp { width: 82px; white-space: nowrap; }
-.rq .stamp.wide { width: 124px; }
-.rq .model { width: 17%; }
-.rq .result { width: 15%; }
-.rq .elapsed { width: 118px; }
+/* Fixed columns; 模型 has no width and takes what is left. */
+.rq .stamp { width: 96px; }
+.rq .stamp.wide { width: 140px; }
+.rq .result { width: 22%; }
+.rq .user { width: 13%; }
+.rq .subscription { width: 17%; }
+.rq .elapsed { width: 136px; }
 .elapsed .mini { vertical-align: middle; }
 .rq-bar i {
   background: linear-gradient(to right, color-mix(in srgb, var(--accent-solid) 35%, var(--surface-4)) var(--ttft, 0%),
     var(--accent-solid) 0);
 }
 .rq-bar.failed i { background: color-mix(in srgb, var(--err-solid) 45%, var(--surface-4)); }
-.rq .volume { width: 124px; }
-.rq .retry { width: 56px; }
-.rq .user { width: 112px; }
-.rq .latency, .rq .cost { width: 74px; }
-.rq .next { width: 96px; text-align: right; }
-@container (max-width: 1090px) {
-  .rq :is(.cost, .latency) { display: none; }
-  .rq .result { width: 20%; }
+@container (max-width: 860px) {
+  .rq .user { display: none; }
+  .rq .result { width: 24%; }
+  .rq .subscription { width: 20%; }
 }
-@container (max-width: 920px) {
-  .rq .volume { display: none; }
-  .rq .elapsed { width: 80px; }
+@container (max-width: 700px) {
+  .rq .elapsed { width: 84px; }
   .elapsed .mini { display: none; }
-  .rq .model { width: 24%; }
-}
-@container (max-width: 760px) {
-  .rq :is(.next, .retry, .user) { display: none; }
-  .rq .result { width: 28%; }
-  .rq .model { width: 29%; }
+  .rq .tbl .model .row { gap: 4px; }
 }
 @media (max-width: 767px) {
-  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-inline: 0; }
-  .kpis .kpi:nth-child(odd) { border: 0; }
-  .kpis .kpi:nth-child(even) { border-left: 1px solid var(--line-2); }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .kpi-s { min-height: 20px; }
   .spark { width: 44px; }
   .overview .split { grid-template-columns: minmax(0, 1fr); }
   .overview .seg { max-width: 100%; }
   .overview .seg button { padding-inline: 7px; }
+  .trend-metrics { order: 1; width: 100%; }
   .overview .trend-metrics .seg { max-width: none; }
   .overview .tbl { table-layout: fixed; }
   .overview .tbl tr > :first-child { width: 36%; }
+  .share .mini { display: none; } /* under 10px wide here; the percentage says it */
   .failure { min-height: 40px; }
   .rq-tools, .rq .tabs { width: 100%; }
   .rq .sugg { right: auto; width: calc(100vw - 32px); }
@@ -198,9 +193,9 @@
   .rq .tbl thead { display: none; }
   .rq .tbl, .rq tbody { display: block; }
   .rq .tbl tr {
-    display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 8px;
+    display: grid; grid-template-columns: minmax(0, 1fr) fit-content(45%); gap: 4px 12px;
     padding: 12px 16px; border-bottom: 1px solid var(--line);
-    grid-template-areas: "model model duration" "result stamp next" "account account account";
+    grid-template-areas: "model duration" "result stamp" "account user";
   }
   .rq .tbl tr.active { background: var(--accent-bg); }
   .rq .tbl tr td {
@@ -212,10 +207,11 @@
     box-shadow: none;
     font-size: var(--fs-xs);
   }
-  .rq .tbl .model { grid-area: model; font-size: var(--fs-title); font-weight: 600; }
+  .rq .tbl tr:last-child { border-bottom: 0; }
+  .rq .tbl .model { grid-area: model; font-size: var(--fs-body); font-weight: 600; }
   .rq .stamp { grid-area: stamp; text-align: right; }
   .rq .elapsed { grid-area: duration; }
   .rq .result { grid-area: result; }
   .rq .subscription { grid-area: account; color: var(--fg-2); }
-  .rq .next { grid-area: next; display: block; }
+  .rq .tbl .user { grid-area: user; display: block; color: var(--fg-2); text-align: right; }
 }

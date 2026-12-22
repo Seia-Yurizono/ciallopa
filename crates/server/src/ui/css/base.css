@@ -439,7 +439,6 @@ select.input { padding-right: 4px; }
 /* ⓘ: a 14px glyph with a 24px hit target (44px on phones, below) */
 .info-tip {
   position: relative;
-  top: -3px;
   flex: none;
   padding: 0;
   border: 0;
@@ -477,28 +476,19 @@ select.input { padding-right: 4px; }
 .card {
   min-width: 0;
   padding: var(--s4);
-  border: 1px solid var(--line);
+  border: 0; /* the page's grey sets a card off; no outlines, no rules between its parts */
   border-radius: var(--r3);
   background: var(--surface);
 }
-.card.flat {
-  padding: var(--s3);
-  background: var(--surface-2);
-}
-.card.tint { background: var(--accent-tint); }
-.card.flush { padding: 0; }
+/* clip, unlike hidden, rounds the corners without trapping sticky table headers */
+.card.flush { padding: 0; overflow: clip; }
 .flush > .card-h,
 .table-tools {
   margin: 0;
   padding: var(--s3) var(--s4);
-  border-bottom: 1px solid var(--line);
 }
-.flush > .tbl-wrap:last-child { border-radius: 0 0 var(--r3) var(--r3); }
-.section {
-  padding: var(--s5) 0;
-  border-top: 1px solid var(--line);
-}
-.section:first-child { padding-top: 0; border: 0; }
+/* A part of a drawer, set apart by space alone */
+.section + .section { margin-top: var(--s5); }
 .card-h {
   display: flex;
   flex-wrap: wrap;
@@ -519,7 +509,7 @@ select.input { padding-right: 4px; }
   min-width: 0;
 }
 .sub-t {
-  margin: var(--s4) 0 var(--s2);
+  margin-top: var(--s1);
   color: var(--fg-2);
   font-size: var(--fs-body);
   font-weight: 600;
@@ -527,12 +517,8 @@ select.input { padding-right: 4px; }
 .kpi {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--s1);
   min-width: 0;
-  padding: var(--s3) var(--s4);
-  border: 1px solid var(--line);
-  border-radius: var(--r3);
-  background: var(--surface);
   text-align: left;
 }
 .kpi-l {
@@ -552,23 +538,23 @@ select.input { padding-right: 4px; }
 .delta { font-weight: 600; }
 .delta.bad { color: var(--err); }
 .delta.good { color: var(--ok); }
-.kv { display: grid; gap: 2px 0; }
+.kv { display: grid; }
 .kv-row {
   display: grid;
   grid-template-columns: minmax(96px, 34%) 1fr;
   gap: var(--s3);
-  padding: 5px 0;
-  border-bottom: 1px solid var(--line);
+  padding: var(--s1) 0;
 }
-.kv-row:last-child { border-bottom: 0; }
 .kv dt { color: var(--fg-2); }
+/* a copy button beside a value does not make its row taller than the others */
+.kv dd .row > .btn { margin-block: -12px; }
 .kv dd {
   min-width: 0;
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
 /* KV({cls}) layouts, opt-in per card. kv-end: label left, value flush right; rows share any extra
-   height of a stretched card. kv-grid: counter tiles (4 columns, 2 on phones; kv-2 always 2). */
+   height of a stretched card. kv-grid: counter tiles (as many as fit, 2 on phones; kv-2 always 2). */
 .kv-end {
   display: flex;
   flex: 1 1 auto;
@@ -583,16 +569,16 @@ select.input { padding-right: 4px; }
 .kv-end dd { text-align: right; }
 .kv-end dd > .row { justify-content: flex-end; }
 .kv-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
   gap: var(--s4);
 }
 .kv-grid.kv-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .kv-grid .kv-row {
   grid-template-columns: minmax(0, 1fr);
-  gap: 2px;
+  gap: 0;
   padding: 0;
-  border: 0;
 }
+.kv-grid dt { font-size: var(--fs-xs); }
 .kv-grid dd {
   font-size: var(--fs-page);
   font-weight: 600;
@@ -653,7 +639,7 @@ select.input { padding-right: 4px; }
   display: grid;
   grid-template-columns: minmax(140px, 1fr) minmax(0, 10em);
   align-items: center;
-  gap: 10px;
+  gap: var(--s2);
   min-width: 0;
 }
 .qm-when {
@@ -815,7 +801,8 @@ select.input { padding-right: 4px; }
 }
 .tbl tr > :first-child { padding-left: var(--s4); }
 .tbl tr > :last-child { padding-right: var(--s4); }
-.tbl tbody:last-child tr:last-child td { border: 0; }
+/* the last row, a total included, ends at the card's edge; a second line there would double it */
+.tbl > :last-child tr:last-child td { border-bottom: 0; }
 .tbl tfoot td { background: var(--surface-2); font-weight: 600; }
 .tbl .num { text-align: right; white-space: nowrap; }
 .tbl tr.clickable { cursor: pointer; }
@@ -860,7 +847,7 @@ select.input { padding-right: 4px; }
   flex-direction: column;
   align-items: center;
   gap: var(--s1);
-  padding: var(--s7) var(--s4);
+  padding: var(--s6) var(--s4);
   color: var(--fg-2);
   text-align: center;
 }
@@ -868,7 +855,7 @@ select.input { padding-right: 4px; }
 .empty-t { color: var(--fg); font-weight: 600; }
 .empty .btn { margin-top: var(--s2); }
 /* Skeleton: line rows by default; variants match the block heights of what loads in their place */
-.skel { display: flex; flex-direction: column; gap: 10px; padding: var(--s2) 0; }
+.skel { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s2) 0; }
 .skel-line,
 .skel-block {
   display: block;
@@ -887,7 +874,7 @@ select.input { padding-right: 4px; }
 }
 .skel-kpis .skel-block { height: 76px; }
 .skel-chart .skel-block { height: 220px; }
-.skel-chart.sm .skel-block { height: 110px; }
+.skel-chart.sm .skel-block { height: 72px; }
 .skel-table .skel-block { height: var(--h-row); }
 @media (max-width: 1379px) {
   .skel-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -977,7 +964,7 @@ body.has-layer { overflow: hidden; }
 .layer-t {
   flex: 1;
   overflow: hidden;
-  font-size: var(--fs-layer);
+  font-size: var(--fs-title);
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -996,7 +983,7 @@ body.has-layer { overflow: hidden; }
   border-top: 1px solid var(--line);
 }
 .layer-h, .layer-f { flex: none; }
-.layer-drawer .layer-b { padding: var(--s4) var(--s5); }
+.layer-drawer .layer-b { padding: var(--s4) var(--s5) var(--s5); }
 .layer-drawer .layer-h { padding-inline: var(--s5); }
 /* Draft popovers (筛选, 请求条件): clear actions left, 应用 right, on an opaque bar */
 .pop-foot {
@@ -1078,10 +1065,9 @@ body:has(.savebar) .toasts:popover-open { bottom: calc(76px + var(--bottom, 0px)
   .input { min-width: 0; }
   .info-tip::after { inset: -13px; }
   .chip-k { flex: none; }
-  .card { padding: 12px 16px; }
   .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .skel-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .skel-chart .skel-block { height: 176px; }
+  .skel-chart:not(.sm) .skel-block { height: 176px; }
   .layer-add, .layer-drawer, .layer-popup {
     --enter: translateY(100%);
     inset: 0; width: 100%; max-width: 100%; max-height: 100dvh; margin: 0; border: 0; border-radius: 0;

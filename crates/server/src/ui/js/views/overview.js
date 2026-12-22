@@ -1,8 +1,8 @@
 "use strict";
 // Overview (/ui) and the filter chips shared with Requests. Six headline KPIs (failure classes sit
 // in the 失败率 ⓘ), the trend chart with a metric switch, the most pressed subscriptions with their
-// 5h / long windows and live load, performance signals that the KPIs do not show, and a grouped
-// table whose rows drill into Requests with exact filters. Every number comes from the backend.
+// 5h / long windows, performance signals that the KPIs do not show, and a grouped table whose rows
+// drill into Requests with exact filters. Every number comes from the backend; live load is on 系统.
 
 // ---------- vocabulary shared by Overview and Requests (backend enums, not error codes) ----------
 const FAILURE_CLASSES = [
@@ -103,7 +103,7 @@ function Summary({d, go}) {
     {label: "参考费用", read: x => x.cost_usd, fmt: Fmt.usd, sub: t.unknown_price ? Fmt.exact(t.unknown_price) + " 条未定价" : "",
       help: "按本地价格表估算，未定价的请求不计入。gpt-image-2 等原生图片模型使用内置图片价（需价格表非空），无法拆分图片 Token 的请求不计入。"},
   ];
-  return html`<section class="card tint kpis" aria-label="请求汇总">${metrics.map(m => {
+  return html`<section class="card kpis" aria-label="请求汇总">${metrics.map(m => {
     const v = m.read(t), old = prev && m.read(prev);
     const isRate = m.read === rate;
     const diff = Fmt.isNum(old) && Fmt.isNum(v) && (old || isRate) ? v - old : null;
@@ -173,7 +173,6 @@ function Overview({route, acc, accounts}) {
       tz: tzOffset(), compare: 1, exclude_prewarm: 1}, f)), opts);
     return Object.assign(j, {w, group, scope});
   }, [s, group], {clearOnError: true});
-  const rt = useFetch(opts => Api.get("/admin/v1/runtime", opts), []);
   // Another grouping of the same scope keeps the page; only the table waits for its rows.
   const d = sum.data?.scope === scope ? sum.data : null;
   const [box, hold] = useSteadyHeight(d?.group === group);
@@ -192,7 +191,7 @@ function Overview({route, acc, accounts}) {
     <${Summary} d=${d} go=${go} />
     <${Trend} data=${d} metric=${metric} setMetric=${setMetric} s=${s} />
     <div class="split">
-      <${Load} acc=${acc} accounts=${accounts} rt=${rt} />
+      <${Quotas} acc=${acc} accounts=${accounts} />
       <${Card} title="性能明细" cls="perf"><${Perf} t=${d.summary.total} /></${Card}>
     </div>
     <${Card} title="分组明细" cls="flush" extra=${html`<${Seg} label="分组" value=${group} onChange=${pickGroup}
@@ -215,17 +214,16 @@ function Trend({data, metric, setMetric, s}) {
   const tip = fmt === Fmt.n || !fmt ? Fmt.exact : fmt;
   return html`<section class="card trend" aria-label="趋势">
     <header class="card-h"><h2 class="card-t">趋势<span class="card-hint">${Scope.bucket(data.w) === "day" ? "按天" : "按小时"}</span></h2>
-      ${metric === "requests" && html`<${Switch} label="对比上一时段" checked=${compare && comparable} disabled=${!comparable}
-        onChange=${setCompare} />`}</header>
-    <div class="stack">
       <div class="trend-metrics"><${Seg} label="趋势指标" value=${metric} onChange=${setMetric}
         options=${METRICS.map(([value, label]) => ({value, label}))} /></div>
-      <${TrendChart} x=${b.map(x => x.start_ms)} series=${series(b)} kind=${fmt === Fmt.ms ? "line" : "bar"}
-        lines=${previous ? [{label: "上一时段", color: "other", dashed: true, values: p.map(x => x.count)}] : []}
-        height=${useMedia("(max-width: 767px)") ? 176 : 220} yFormat=${fmt} label=${"趋势：" + label}
-        tipValue=${(_, v) => tip(v)} onBrush=${fixRange}
-        onClick=${i => Router.go(rqHref(Scope.bounds(data, i), Scope.filters(s)))} />
-    </div></section>`;
+      ${metric === "requests" && html`<${Switch} label="对比上一时段" checked=${compare && comparable} disabled=${!comparable}
+        onChange=${setCompare} />`}</header>
+    <${TrendChart} x=${b.map(x => x.start_ms)} series=${series(b)} kind=${fmt === Fmt.ms ? "line" : "bar"}
+      lines=${previous ? [{label: "上一时段", color: "other", dashed: true, values: p.map(x => x.count)}] : []}
+      height=${useMedia("(max-width: 767px)") ? 176 : 220} yFormat=${fmt} label=${"趋势：" + label}
+      tipValue=${(_, v) => tip(v)} onBrush=${fixRange}
+      onClick=${i => Router.go(rqHref(Scope.bounds(data, i), Scope.filters(s)))} />
+  </section>`;
 }
 
 // ---------- subscriptions under pressure ----------
@@ -234,14 +232,14 @@ const slotLeft = a => Math.min(...["short", "long"].map(k => a.quota_slots[k]?.r
 // Not-normal accounts first, then the least remaining quota; accounts without observations last.
 const pressure = a => (a.status === "normal" ? 0 : -1e3) + (Number.isFinite(slotLeft(a)) ? slotLeft(a) : 1e3);
 
-function Load({acc, accounts, rt}) {
+function Quotas({acc, accounts}) {
   const top = accounts.filter(a => !a.disabled).sort((a, b) => pressure(a) - pressure(b)).slice(0, 3);
   const ok = accounts.filter(a => a.status === "normal").length;
-  return html`<${Card} title="负载与额度" extra=${html`<a class="link small" href="/ui/accounts">全部订阅 ›</a>`}>
+  return html`<${Card} title="订阅额度" extra=${html`<a class="link small" href="/ui/accounts">全部订阅 ›</a>`}>
     ${acc.error && html`<${Failed} error=${acc.error} onRetry=${acc.reload} />`}
     <div class="stack">
       <div class="row"><span class="muted">可用订阅</span><b class="num">${acc.data ? ok + " / " + accounts.length : Fmt.NONE}</b>
-        <${Info} title="负载与额度" text="全局实时快照，不受上方时间范围与筛选影响。" /><span class="grow" />
+        <${Info} title="订阅额度" text="全局实时快照，不受上方时间范围与筛选影响。" /><span class="grow" />
         ${top.length > 0 && html`<span class="card-hint">剩余额度</span>`}</div>
       <div class="quota-list">${top.map(a => {
         const [label, tone] = STATUS[a.status] || [a.status, ""];
@@ -252,8 +250,6 @@ function Load({acc, accounts, rt}) {
           ${["short", "long"].map(k => html`<${QuotaMeter} key=${k} slot=${a.quota_slots[k]} label=${winShort(a.quota_slots[k]?.window_minutes, k)} />`)}
         </a>`;
       })}</div>
-      ${rt.error ? html`<${Failed} error=${rt.error} />` : rt.data && html`<div class="stack-s live-load">
-        <span class="muted small">实时负载</span><${Capacity} r=${rt.data} /></div>`}
     </div>
   </${Card}>`;
 }
@@ -269,9 +265,9 @@ function GroupTable({d, s, group, onPick}) {
     {key: "name", label: GROUPS.find(g => g[0] === group)[1], render: r => html`<div class="row grp-name"><span class="trunc strong">${name(r) || "（无）"}</span>
       ${unpriced(r) && html`<${Tag} tone="warn" title=${Fmt.exact(r.unknown_price) + " 条请求无法计价"}>${unpriced(r)}</${Tag}>`}</div>`},
     {key: "count", label: "请求", num: true, render: r => Fmt.exact(r.count)},
-    {key: "bar", label: "", cls: "share-bar", pri: 2, render: r => r !== all && html`<span class="mini" aria-hidden="true">
-      <i style=${{width: Fmt.pct(r.count / all.count, 2)}} /></span>`},
-    {key: "share", label: "占比", num: true, render: r => html`<span data-exact=${r.count / all.count}>${Fmt.pct(r.count / all.count, 1)}</span>`},
+    {key: "share", label: "占比", num: true, cls: "share", render: r => html`<span class="row">
+      ${r !== all && html`<span class="mini" aria-hidden="true"><i style=${{width: Fmt.pct(r.count / all.count, 2)}} /></span>`}
+      <span class="share-v" data-exact=${r.count / all.count}>${Fmt.pct(r.count / all.count, 1)}</span></span>`},
     {key: "fr", label: "失败率", num: true, render: r => html`<span class=${failBad(r) ? "t-err" : ""}
       title=${Fmt.exact(r.failures) + " / " + Fmt.exact(r.count)}>${Fmt.pct(r.failure_rate, 1)}</span>`},
     {key: "tok", label: "Token 入 / 出", num: true, pri: 3, render: r => html`<span data-exact=${r.input_tokens + "/" + r.output_tokens}
@@ -286,7 +282,8 @@ function GroupTable({d, s, group, onPick}) {
     onRow=${r => name(r) && onPick(name(r))} empty=${html`<${Empty} title="该范围内没有请求" action=${reset} />`} />`;
 }
 
-// Only what the KPIs do not already show: tails, speed, cache and retries.
+// Only what the KPIs do not already show: tails, speed, cache and retries. Counts that mean a request
+// got less than it asked for are marked once they are above zero.
 function Perf({t}) {
   return html`<${KV} cls="kv-end" rows=${[
     ["TTFT p99", Fmt.ms(t.stream_ttft_p99_ms)],
@@ -295,7 +292,7 @@ function Perf({t}) {
       <${Info} title="输出速度" text="仅统计完整成功的流式请求生成阶段。" /></span>`],
     ["缓存命中", Fmt.pct(t.cache_ratio, 0)],
     ["重试 / 换订阅", Fmt.exact(t.retried) + " / " + Fmt.exact(t.switched)],
-    ["档位降级", Fmt.exact(t.downgraded)],
-    ["超额拦截", Fmt.exact(t.key_cap_count)],
+    ["档位降级", alarm(t.downgraded, "t-warn")],
+    ["超额拦截", alarm(t.key_cap_count, "t-warn")],
   ]} />`;
 }

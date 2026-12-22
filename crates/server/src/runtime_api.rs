@@ -1,4 +1,5 @@
-//! Small live snapshot for the management pages' shared header.
+//! Small live snapshot for the 系统 page (`/admin/v1/runtime`) and the page metadata every view reads
+//! (`/admin/v1/meta`).
 use axum::{extract::State, routing::get, Json, Router};
 use ciallopa_forward::AppState;
 use serde_json::{json, Value};

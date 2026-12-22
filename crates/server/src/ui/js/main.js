@@ -5,13 +5,12 @@ const NAV = [
   {url: "/ui/accounts", icon: "layers", label: "订阅", view: Subscriptions},
   {url: "/ui/accounts?tab=keys", icon: "users", label: "用户", view: Users},
   {url: "/ui/settings", icon: "settings", label: "设置", view: Settings},
-  {url: "/ui/settings#runtime", icon: "activity", label: "运行状态", view: Runtime},
+  {url: "/ui/system", icon: "activity", label: "系统", view: System},
   {url: "/ui#more", icon: "more", label: "更多", view: More},
 ];
 function currentScreen({path, query, hash}) {
   if (path === "/ui" && hash === "more") return NAV[6];
   if (path === "/ui/accounts" && query.get("tab") === "keys") return NAV[3];
-  if (path === "/ui/settings" && hash === "runtime") return NAV[5];
   return NAV.find(n => n.url === path) || NAV[0];
 }
 const SCOPED = ["/ui", "/ui/requests"];
@@ -61,8 +60,7 @@ function Login() {
   };
   return html`<div class="login"><form class="login-card" onSubmit=${submit} novalidate>
     <div class="brand"><img class="logo" src="/ui/logo.png" alt="" aria-hidden="true" />ciallopa</div>
-    <h1 class="login-t">登录管理面板</h1>
-    <p class="muted">请输入管理员 API Key</p>
+    <h1 class="login-t">管理员登录</h1>
     ${notice && html`<div class="banner warn">${notice}</div>`}
     <input class="input" name="key" type="password" aria-label="API Key" placeholder="sk-…" autocomplete="current-password"
       spellcheck="false" autocapitalize="off" autofocus aria-invalid=${err ? "true" : null} aria-describedby="login-err" />
@@ -72,17 +70,18 @@ function Login() {
   </form></div>`;
 }
 
-function NavItem({item, nav, count, tab, scopeQuery}) {
+// badge: {n, title, tone?}; the count stays out of the link's name and is read as its description.
+function NavItem({item, nav, badge, tab, scopeQuery}) {
   const href = SCOPED.includes(item.url) ? item.url + scopeQuery : item.url;
   const active = nav === item || (tab && item.view === More && NAV.indexOf(nav) > 2);
   return html`<a class=${tab ? "tab-link" : "side-link"} href=${href} aria-current=${active ? "page" : null}
-    aria-label=${item.label} title=${item.label}><${Icon} name=${item.icon} /><span class="nav-t">${item.label}</span>
-    ${item.view === Subscriptions && count > 0 && html`<span class="badge num">${count}</span>`}</a>`;
+    aria-label=${item.label} title=${badge ? item.label + "：" + badge.title : item.label}><${Icon} name=${item.icon} />
+    <span class="nav-t">${item.label}</span>${badge && html`<${Badge} ...${badge} />`}</a>`;
 }
 
+const Badge = ({n, tone}) => html`<span class=${cx("badge num", tone)}>${n}</span>`;
+
 function TopBar({nav, scope, accounts}) {
-  const egress = useFetch(async opts => (await Api.get("/admin/v1/config", opts)).egress, []);
-  const direct = egress.data?.direct;
   const auto = useObservable(AutoRefresh);
   const refresh = useObservable(Refresh);
   const [scrolled, setScrolled] = useState(false);
@@ -99,10 +98,9 @@ function TopBar({nav, scope, accounts}) {
   return html`<header class=${cx("topbar", scrolled && "scrolled")}>
     ${refresh.n > 0 && html`<div class="progress" key=${refresh.n} />`}
     <h1 class="page-t">${nav.label}</h1>
-    <span class="egress" title="当前出口">出口：${direct == null ? "—" : direct ? "直连" : "代理"}</span>
     ${scope && html`<${Seg} cls="time-range" label="时间范围" value=${scope.from === null ? scope.range : ""}
       onChange=${Scope.setRange} options=${TIME_OPTIONS} />`}
-    ${nav.view === Overview && html`<${MultiFilter} s=${scope} accounts=${accounts} />`}
+    ${scope && html`<${MultiFilter} key=${nav.url} s=${scope} accounts=${accounts} />`}
     <div class="row refresh-group">
       <button class="desktop" aria-pressed=${String(auto)} title=${auto ? "每 30 秒自动刷新，点击暂停" : "自动刷新已暂停，点击恢复"} onClick=${toggle}>
         ${auto ? "自动刷新" : "已暂停"}</button>
@@ -122,12 +120,14 @@ async function logout() {
   }
 }
 
-function More() {
+function More({system}) {
   const theme = useObservable(Theme);
   const auto = useObservable(AutoRefresh);
   return html`<div class="page more-page">
     <div class="card flush">${[3, 4, 5].map(i => html`<a class="row" href=${NAV[i].url}>
-      <${Icon} name=${NAV[i].icon} /><span class="grow">${NAV[i].label}</span><${Icon} name="chevron-right" /></a>`)}</div>
+      <${Icon} name=${NAV[i].icon} /><span class="grow">${NAV[i].label}</span>
+      ${NAV[i].view === System && system && html`<span class="small muted">${system.title}</span>`}
+      <${Icon} name="chevron-right" /></a>`)}</div>
     <div class="card stack"><span class="muted small">主题</span>
       <${Seg} label="主题" value=${theme} onChange=${Theme.set} options=${THEMES.map(value => ({value, label: THEME_LABEL[value]}))} />
       <${Switch} checked=${auto} label="每 30 秒自动刷新" onChange=${v => {
@@ -152,8 +152,16 @@ function Shell() {
   const [rail, setRail] = useState(Store.get("ciallopa_rail") === "1");
   const acc = useFetch(opts => Api.get("/admin/v1/accounts", opts), []);
   const accounts = acc.data?.accounts || [];
-  const count = accounts.filter(a => a.status === "token_invalid").length;
-  const item = (i, tab) => html`<${NavItem} item=${NAV[i]} nav=${nav} tab=${tab} count=${count} scopeQuery=${lastQuery.current} />`;
+  // Shared by 系统 and the badge; 设置 reads its own copy when it opens and hands every reply back here.
+  const config = useFetch(opts => Api.get("/admin/v1/config", opts), []);
+  const relogin = accounts.filter(a => a.status === "token_invalid").length;
+  const pending = config.data?.pending_restart?.length || 0, broken = config.data?.file_error ? 1 : 0;
+  const system = pending + broken > 0 ? {n: pending + broken, tone: broken ? "" : "warn",
+    title: [broken && "配置文件有错误", pending && pending + " 项待重启"].filter(Boolean).join("，")} : null;
+  const badges = new Map([[Subscriptions, relogin > 0 ? {n: relogin, title: relogin + " 个需重新登录"} : null],
+    [System, system], [More, system]]);
+  const item = (i, tab) => html`<${NavItem} item=${NAV[i]} nav=${nav} tab=${tab} badge=${badges.get(NAV[i].view)}
+    scopeQuery=${lastQuery.current} />`;
   const collapse = () => {
     Store.set("ciallopa_rail", rail ? null : "1");
     setRail(!rail);
@@ -178,7 +186,7 @@ function Shell() {
     <div class="main">
       <${TopBar} nav=${nav} scope=${scope} accounts=${accounts} />
       <main id="view" class="view" tabindex="-1">
-        <${nav.view} key=${nav.url} route=${route} acc=${acc} accounts=${accounts} />
+        <${nav.view} key=${nav.url} route=${route} acc=${acc} accounts=${accounts} config=${config} system=${system} />
       </main>
     </div>
     <nav class="tabbar" aria-label="主导航">${[0, 1, 2, 6].map(i => item(i, true))}</nav>
