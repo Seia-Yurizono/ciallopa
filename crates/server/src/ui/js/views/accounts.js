@@ -478,6 +478,10 @@ function AddAccount({target, onClose, reload}) {
   const [text, setText] = useState("");
   const [jsonErr, setJsonErr] = useState("");
   const [result, setResult] = useState(null);
+  const alive = useRef(true);
+  useEffect(() => () => {
+    alive.current = false;
+  }, []);
   const [paste, busy] = useAction(async () => {
     let doc;
     try {
@@ -487,15 +491,17 @@ function AddAccount({target, onClose, reload}) {
       return;
     }
     const dry = await Api.send("POST", "/admin/v1/accounts/import", {auth_json: doc, dry_run: true});
+    if (!alive.current) return;
     if (target && dry.account !== target.id) {
       setJsonErr(`这份凭据属于订阅 ${dry.account}，不是 ${target.id}`);
       return;
     }
     if (!target && dry.exists && !(await ask({title: "替换已有订阅的令牌？", body: `订阅 ${dry.account} 已存在，导入会替换它的令牌。`, ok: "替换", danger: true}))) return;
+    if (!alive.current) return;
     const r = await Api.send("POST", "/admin/v1/accounts/import", {auth_json: doc});
     toast(target ? "已更新 " + r.account + " 的凭据" : "已导入 " + r.account);
     reload();
-    onClose();
+    if (alive.current) onClose();
   }, "导入");
   const [upload, busyUp] = useAction(async files => {
     const list = await Promise.all(Array.from(files).map(async f => ({name: f.name, content: await f.text()})));
@@ -509,8 +515,9 @@ function AddAccount({target, onClose, reload}) {
       ["upload", "file", "批量导入文件", "支持 Codex 与 CPA 文件，跳过已有订阅"]].map(([k, icon, title, sub]) =>
       html`<${LinkRow} key=${k} cls="method" icon=${icon} title=${html`<b>${title}</b>`} sub=${sub} onClick=${() => choose(k)} />`)}</div>
   </${Layer}>`;
-  const back = target ? html`<${Btn} disabled=${busy} onClick=${onClose}>取消</${Btn}>` : html`<${Btn} onClick=${() => choose("")}>上一步</${Btn}>`;
-  return html`<${Layer} kind="add" title=${target ? "更新凭据" : "添加订阅"} dirty=${!!text.trim()} onClose=${onClose} foot=${html`${back}
+  const working = busy || busyUp;
+  const back = target ? html`<${Btn} disabled=${working} onClick=${onClose}>取消</${Btn}>` : html`<${Btn} disabled=${working} onClick=${() => choose("")}>上一步</${Btn}>`;
+  return html`<${Layer} kind="add" title=${target ? "更新凭据" : "添加订阅"} dismissible=${!working} dirty=${!!text.trim()} onClose=${onClose} foot=${html`${back}
       ${mode === "paste" && html`<${Btn} kind="primary" busy=${busy} disabled=${!text.trim()} onClick=${paste}>${target ? "更新凭据" : "导入粘贴内容"}</${Btn}>`}`}>
     <div class="stack">
       ${target && html`<p class="muted">为 <b>${target.email || target.id}</b> 粘贴重新登录后的 auth.json，用量与调度设置保持不变。</p>`}

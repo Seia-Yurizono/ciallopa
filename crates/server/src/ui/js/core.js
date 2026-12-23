@@ -294,6 +294,8 @@ function ask(o) {
 const Router = (() => {
   const loc = observable(0);
   let guard = null; // () => Promise<boolean>: false keeps the page (unsaved changes)
+  let dirtyLayers = 0; // open Layer(s) with unsaved draft: block Back / link navigation until confirmed
+  const confirmDraft = () => ask({title: "放弃未保存的内容？", body: "已填写的内容不会保留。", ok: "放弃", cancel: "继续编辑", danger: true});
   let fix = () => {}; // URL fixups (replaceState) before views see a new location
   const cur = () => ({path: location.pathname.replace(/\/+$/, "") || "/ui", query: new URLSearchParams(location.search),
     hash: decodeURIComponent(location.hash.slice(1))});
@@ -317,9 +319,13 @@ const Router = (() => {
   // stay, puts that location back.
   let shown = location.href;
   addEventListener("popstate", async () => {
-    if (guard && leaves(new URL(shown), new URL(location.href))) {
+    const from = new URL(shown), to = new URL(location.href);
+    if (guard && leaves(from, to)) {
       const back = shown;
       if (!(await guard())) return history.pushState(null, "", back);
+    } else if (dirtyLayers > 0 && from.href !== to.href) {
+      const back = shown;
+      if (!(await confirmDraft())) return history.pushState(null, "", back);
     }
     fix();
     shown = location.href;
@@ -336,6 +342,7 @@ const Router = (() => {
     const target = new URL(url, location.href);
     const moved = leaves(target, new URL(location.href));
     if (!opts.force && guard && moved && !(await guard())) return false;
+    if (!opts.force && dirtyLayers > 0 && target.href !== location.href && !(await confirmDraft())) return false;
     history[opts.replace ? "replaceState" : "pushState"](null, "", target.pathname + target.search + target.hash);
     fix();
     shown = location.href;
@@ -360,7 +367,16 @@ const Router = (() => {
     useObservable(loc);
     return cur();
   }
-  return {guard: () => guard, cur, normalize, go, queryAll, setQuery, useRoute, setGuard: g => (guard = g), onChange: f => (fix = f)};
+  function holdDirty() {
+    dirtyLayers += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      dirtyLayers = Math.max(0, dirtyLayers - 1);
+    };
+  }
+  return {guard: () => guard, cur, normalize, go, queryAll, setQuery, useRoute, setGuard: g => (guard = g), holdDirty, onChange: f => (fix = f)};
 })();
 
 // Internal links: <a href="/ui/..."> navigate without a reload.

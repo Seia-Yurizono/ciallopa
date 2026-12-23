@@ -260,6 +260,7 @@ addEventListener("keydown", e => {
 // was edited: ✕ and Escape ask first, outside clicks do nothing.
 function Layer({title, label, onClose: leave, onOutside, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown,
   modal: wanted, dismissible = true, dirty = false}) {
+  useEffect(() => (dirty ? Router.holdDirty() : undefined), [dirty]);
   const onClose = !dirty ? leave : async () => {
     if (await ask({title: "放弃未保存的内容？", body: "已填写的内容不会保留。", ok: "放弃", cancel: "继续编辑", danger: true})) leave();
   };

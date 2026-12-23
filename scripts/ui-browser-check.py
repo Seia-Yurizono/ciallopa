@@ -798,7 +798,7 @@ async def check_flat_detail(run, fault=None):
     parts = [dialog.locator('a[href="/ui/settings#network"]'), dialog.get_by_text("总耗时", exact=True),
              dialog.get_by_role("list", name="尝试链"), dialog.get_by_text("请求详情", exact=True)]
     positions = [(await part.bounding_box())["y"] if await part.is_visible() else None for part in parts]
-    details = dialog.locator("dl").filter(has=page.get_by_text("HTTP 状态", exact=True))
+    details = dialog.locator("section[aria-label='请求详情']")
     run.check(await details.locator("dd:visible").count(), "request details have no key/value rows")
     empty = await details.locator("dd").evaluate_all("""values => values.filter(dd => {
         const label = dd.previousElementSibling.textContent.trim();
