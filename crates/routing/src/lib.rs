@@ -236,6 +236,31 @@ impl AccountState {
             || self.quota_at.is_some_and(|last| at < last)
     }
 
+    fn restore_quota_snapshot(
+        &mut self,
+        q: &QuotaSnapshot,
+        at: SystemTime,
+        now: SystemTime,
+        cycle_changed: &mut bool,
+    ) -> bool {
+        if self.stale(at) {
+            return false;
+        }
+        let changed = q
+            .plan
+            .as_deref()
+            .is_some_and(|plan| self.observe_plan(plan, cycle_changed));
+        if q.primary.is_some() || q.secondary.is_some() {
+            self.quota
+                .get_or_insert_default()
+                .merge_same_plan(q.clone(), now);
+            self.quota_at = Some(at);
+        } else if changed {
+            self.quota_at = Some(at);
+        }
+        changed
+    }
+
     fn apply_quota(
         &mut self,
         q: &QuotaSnapshot,
@@ -1027,9 +1052,20 @@ impl Router for CpaRouter {
             }
         }
         let mut cycle_changed = false;
-        let mut changed = data
-            .quota
-            .is_some_and(|(q, at)| a.apply_quota(&q, at, now, None, &mut cycle_changed));
+        let has_saved_pct = a
+            .cycle
+            .as_ref()
+            .is_some_and(|c| c.baseline.last_used_pct.is_some());
+        let mut changed = data.quota.is_some_and(|(q, at)| {
+            if has_saved_pct {
+                // Pre-cursor SQL snapshots can lag behind an observed retry/overload
+                // header that was never written to quota_obs. Restore live windows and
+                // plan for routing without re-running reset detection against stale pct.
+                a.restore_quota_snapshot(&q, at, now, &mut cycle_changed)
+            } else {
+                a.apply_quota(&q, at, now, None, &mut cycle_changed)
+            }
+        });
         // Compare against the original cursor throughout, including when a
         // quota and completion in the tail share the same millisecond.
         for event in data.events {

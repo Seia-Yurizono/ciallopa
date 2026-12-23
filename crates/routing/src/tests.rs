@@ -3003,6 +3003,48 @@ fn legacy_external_credits_infer_same_tick_clean_step_and_cross_key_intervals() 
 }
 
 #[test]
+fn hydrate_with_saved_last_used_pct_ignores_stale_pre_cursor_sql_snapshot() {
+    let accounts = [acct("a")];
+    let id = &accounts[0].id;
+    let t1 = t0() + Duration::from_secs(1);
+    let t2 = t0() + Duration::from_secs(2);
+
+    let (live, _) = router(RoutingConfig::default());
+    live.observe_quota(id, &cycle(0.), t0());
+    live.record_key_usage(id, "rin", 100., t0());
+    live.observe_quota(id, &cycle(5.), t1);
+    // Simulate a retried/overloaded attempt that observed 15% in memory while
+    // SQLite quota_obs retained only the earlier 5% row at t1.
+    live.observe_quota(id, &cycle(15.), t2);
+    live.set_external_credits(id, external(100.), None, ms(t2))
+        .unwrap();
+    let before = live.cycle_share_snapshot(id).unwrap();
+    assert_eq!(before.current_used_pct, 15.);
+    assert_eq!(
+        live.select(&limited("rin", 4), &accounts),
+        Err(RouteError::KeyQuotaShareExhausted)
+    );
+
+    let (restored, _) = router(RoutingConfig::default());
+    restored.hydrate_cycle_share(
+        id,
+        CycleShareHydration {
+            baseline: live.cycle_share_baselines()[id].clone(),
+            quota: Some((cycle(5.), t1)),
+            ..Default::default()
+        },
+    );
+    let after = restored.cycle_share_snapshot(id).unwrap();
+    assert_eq!(after.current_used_pct, 15.);
+    assert_eq!(after.keys, before.keys);
+    assert_eq!(after.external, before.external);
+    assert_eq!(
+        restored.select(&limited("rin", 4), &accounts),
+        Err(RouteError::KeyQuotaShareExhausted)
+    );
+}
+
+#[test]
 fn external_does_not_reduce_incomplete_v2_or_survive_a_reset() {
     let (r, _) = router(RoutingConfig::default());
     let id = &"a".to_owned();
