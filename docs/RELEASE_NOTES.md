@@ -1,8 +1,11 @@
-## v1.2.3
+## v1.2.4
+
+### Improvements
+
+- Rebuild the web management UI (`/ui`) on a unified design system across desktop, tablet, and mobile viewports in light and dark themes, introducing semantic verdict headers, latency and token breakdown bars, grouped detail sections, aligned mobile metric grids, and fixed-chevron navigation rows.
+- Add an `更新凭据` action in subscription rows and drawers to replace credentials for a specific subscription while rejecting mismatched accounts, persist subscription and user drawers in URL state for browser back navigation, and prompt before discarding unsaved form drafts.
+- Center the desktop manual external-credit dialog, refine tablet column sizing, and avoid duplicating partial-model cooldown badges when an entire subscription is cooling down.
 
 ### Bug fixes
 
-- Live cycle capacity estimation now switches to a lower-bound-only (`lower_only`) floor at combined local plus external credits when manual external credits have no usable fit and native capacity falls below the combined total, preventing contradictory capacity displays below recorded usage.
-- Re-saving the same manual external-credit totals now backfills a newly available observation fit once the cycle reaches a valid span, while preserving existing share adjustments and timestamps.
-- Interrupted or cancelled HTTP, SSE, Images, and WebSocket attempts now immediately release any unconsumed pre-completion quota reservation into unattributed usage, preventing subsequent external-credit recordings from under-counting settled local keys.
-- Startup cycle-share restoration now preserves the last observed usage percentage and avoids re-running reset detection against older pre-checkpoint database snapshots, preventing false cycle resets across cumulative small downward adjustments or retried overload headers.
+- Overview quota summary now excludes manually disabled subscriptions while surfacing accounts that require re-login or are cooling down first, instead of hiding re-login-required accounts behind the `disabled` flag.
