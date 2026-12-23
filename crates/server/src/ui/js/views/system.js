@@ -4,7 +4,7 @@
 // refusals since start, the local price table and the subscription directory. The configuration comes
 // from the shell's shared request, subscriptions' files from its accounts.
 
-const RELOAD_SOURCE = {api: "手动重新加载", sighup: "SIGHUP 信号", file: "文件变化"}; // else admin[:key-…]
+const RELOAD_SOURCE = {api: "手动重新加载", sighup: "SIGHUP 信号", file: "文件变化"}; // else a write from this page
 // A block of one request: its error, its content once loaded, or a placeholder.
 function Loaded({f, rows, pad, children}) {
   const wait = f.error ? html`<${Failed} error=${f.error} onRetry=${f.reload} />` : !f.data && html`<${Skeleton} rows=${rows} />`;
@@ -12,6 +12,7 @@ function Loaded({f, rows, pad, children}) {
 }
 
 function System({route, acc, config}) {
+  const can = useSession().can;
   const rt = useFetch(opts => Api.get("/admin/v1/runtime", opts), []);
   const usage = useFetch(opts => Api.get("/usage/v1/summary?group=&from=" + (Date.now() - 864e5), opts), []);
   const client = useFetch(opts => Api.get("/usage/v1/client-fingerprint", opts), []);
@@ -45,7 +46,8 @@ function System({route, acc, config}) {
         <${Gauge} label="并发请求" value=${r.inflight} max=${r.limit} />
       </div>`}</${Loaded}>
     </${Card}>
-    <${Card} title="配置状态" extra=${html`<${Btn} size="sm" icon="refresh" busy=${busy} onClick=${reload}>重新加载配置</${Btn}>`}>
+    <${Card} title="配置状态" extra=${html`<${Btn} size="sm" icon="refresh" busy=${busy} onClick=${reload}
+      disabled=${!can.config} title=${!can.config ? "当前角色无权修改配置" : null}>重新加载配置</${Btn}>`}>
       <${Loaded} f=${config} rows=${6}>${config.data && html`<${ConfigState} c=${config.data} />`}</${Loaded}>
     </${Card}>
     <${Card} title="出口与客户端标识" extra=${html`<${MoreLink} href="/ui/settings#network">网络与出口设置</${MoreLink}>`}>

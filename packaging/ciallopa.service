@@ -24,7 +24,8 @@ TimeoutStopSec=20
 UMask=0077
 StateDirectory=ciallopa
 StateDirectoryMode=0750
-# Settings / account writes from the management pages (allow_config_write) need this.
+# Settings, API key and account writes from the management pages (admin / root users) need this.
+# The management users database defaults to the StateDirectory (.ciallopa/users.db).
 ReadWritePaths=/etc/ciallopa
 
 NoNewPrivileges=true

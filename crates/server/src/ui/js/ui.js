@@ -423,7 +423,7 @@ function FilterPanel({s, accounts, refreshTick, anchor, close}) {
       <${Btn} kind="primary" size="sm" onClick=${apply}>应用</${Btn}>`}>
     <div class="row">
       <div class="search grow"><${Icon} name="search" />
-        <input type="search" class="input" aria-label="搜索筛选项" placeholder="搜索订阅、模型、用户或实例"
+        <input type="search" class="input" aria-label="搜索筛选项" placeholder="搜索订阅、模型、API Key 或实例"
           value=${query} onInput=${e => search(e.currentTarget.value)} spellcheck="false" autocomplete="off"
           data-autofocus=${!phone || null} />
       </div>
@@ -444,6 +444,29 @@ function FilterPanel({s, accounts, refreshTick, anchor, close}) {
             ${row.secondary && html`<span class="trunc small muted">${row.secondary}</span>`}</span>
           <span class="muted num small">${row.missing ? "当前范围无记录" : row.configured ? "已配置" : Fmt.n(row.count) + " 次"}</span>
         </label>`)}
+    </div>
+  </${Layer}>`;
+}
+
+// A secret shown once (a new API Key, a generated password): no ✕, and Escape or the backdrop do
+// nothing; only 我已保存 closes it. It is plain <code> text, never a password field, so a password
+// manager never offers to save it over the signed-in user's own login.
+function SecretReveal({title, warning, secret, copyLabel = "复制", onDone}) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(secret);
+      setCopied(true);
+    } catch (_) {
+      toast("无法写入剪贴板", "err");
+    }
+  };
+  return html`<${Layer} title=${title} dismissible=${false} onClose=${onDone}
+    foot=${html`<${Btn} onClick=${onDone}>我已保存</${Btn}>
+      <${Btn} kind="primary" icon=${copied ? "check" : "copy"} data-autofocus onClick=${copy}>${copied ? "已复制" : copyLabel}</${Btn}>`}>
+    <div class="stack">
+      <div class="banner warn"><${Icon} name="alert" /><span>${warning}</span></div>
+      <code class="key-reveal">${secret}</code>
     </div>
   </${Layer}>`;
 }

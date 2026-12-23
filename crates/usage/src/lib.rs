@@ -507,9 +507,8 @@ impl Recorder {
         &self,
         from_ms: Option<i64>,
         to_ms: Option<i64>,
-        key: Option<String>,
     ) -> Result<[Vec<ScopeValue>; 4], UsageError> {
-        self.read(move |c| records::scope_values_in_range(c, from_ms, to_ms, key.as_deref()))
+        self.read(move |c| records::scope_values_in_range(c, from_ms, to_ms))
             .await
     }
 

@@ -582,7 +582,7 @@ async fn scope_values(State(st): State<St>, Query(q): Query<ScopeQ>) -> Response
         // Full lists scan the window. Never use the shared recent-suggestions cache.
         let [accounts, models, labels, instances] = match &st.rec {
             None => Default::default(),
-            Some(rec) => match rec.scope_values_in_range(q.from, q.to, None).await {
+            Some(rec) => match rec.scope_values_in_range(q.from, q.to).await {
                 Ok(v) => v,
                 Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             },

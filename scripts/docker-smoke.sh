@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Smoke test of a built ciallopa image (used as-is by .github/workflows/release.yml): the
 # first-run flow (missing config, `init`, refusing to overwrite, the example key), then the
-# running server: user, healthcheck, settings write through the config directory mount, and a
-# stop within the grace period.
+# running server: user, healthcheck, the root user from `root-password` in the container, a
+# settings write from its management session through the config directory mount, and a stop
+# within the grace period.
 #   scripts/docker-smoke.sh <image>      (needs docker, sudo, curl, jq)
 #   SMOKE_UID / SMOKE_GID: container user (default: the calling user, as in compose.yaml)
 set -euo pipefail
@@ -47,16 +48,17 @@ CID=
 out=$(docker run --rm --user "$U:$G" --read-only -v "$WORK/config:/etc/ciallopa" "$IMAGE" init)
 KEY=$(grep -oE 'sk-cpa-[0-9a-f]{48}' <<<"$out" | sed -n '1p')
 test -n "$KEY"
-grep -q "Admin key: $KEY" <<<"$out"
+grep -qF "API key (/v1): $KEY" <<<"$out"
+grep -qF 'root-password`) to create the root user' <<<"$out"
+if grep -q 'Admin key' <<<"$out"; then exit 1; fi
 grep -qF 'Created /etc/ciallopa/config.toml (listen 0.0.0.0:8317)' <<<"$out"
 cfg="$WORK/config/config.toml"
 test "$(sudo stat -c '%u %a' "$cfg")" = "$U 600"
 sudo grep -q '^listen = "0.0.0.0:8317"' "$cfg"
-sudo grep -q "key = \"$KEY\", admin = true" "$cfg"
+sudo grep -qF "key = \"$KEY\" }" "$cfg"
+if sudo grep -q 'admin = true' "$cfg"; then exit 1; fi
 if docker run --rm --user "$U:$G" -v "$WORK/config:/etc/ciallopa" "$IMAGE" init 2>"$WORK/err"; then exit 1; fi
 grep -q 'already exists; not overwritten' "$WORK/err"
-# Enable settings writes in place (owner and mode kept).
-sudo sh -c "sed 's/^allow_config_write = false/allow_config_write = true/' '$cfg' > '$WORK/c.tmp' && cat '$WORK/c.tmp' > '$cfg' && rm '$WORK/c.tmp'"
 
 # The example key is refused.
 sed 's/^listen = "127.0.0.1:8317"/listen = "0.0.0.0:8317"/' config.example.toml |
@@ -77,9 +79,22 @@ test "$(ps -o uid= -p "$(docker inspect -f '{{.State.Pid}}' "$CID")" | tr -d ' '
 sudo test -d "$WORK/data/auths"
 docker logs "$CID" 2>&1 | grep 'no accounts yet' >/dev/null
 
+# The root user: root-password in the running container writes users.db to the data volume.
+docker exec "$CID" ciallopa root-password > "$WORK/root.out"
+user=$(sed -n 's/^Root user: //p' "$WORK/root.out")
+password=$(sed -n 's/^Password: *//p' "$WORK/root.out")
+test -n "$user" && test -n "$password"
+rm "$WORK/root.out"
+test "$(sudo stat -c '%u %a' "$WORK/data/users.db")" = "$U 600"
+# API keys do not reach the management API; a root session does.
+test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Api-Key: $KEY" "http://127.0.0.1:$PORT/admin/v1/config")" = 401
+jq -n --arg u "$user" --arg p "$password" '{username: $u, password: $p}' |
+    curl -fsS -c "$WORK/cookies" -H 'Content-Type: application/json' --data-binary @- \
+        "http://127.0.0.1:$PORT/admin/v1/session/login" | jq -e '.state == "ready" and .user.role == "root"' >/dev/null
+
 # Settings write: temp file + rename inside the mounted directory.
-version=$(curl -fsS -H "X-Api-Key: $KEY" "http://127.0.0.1:$PORT/admin/v1/config" | jq -r .version)
-curl -fsS -X PUT -H "X-Api-Key: $KEY" -H "If-Match: \"$version\"" -H 'Content-Type: application/json' \
+version=$(curl -fsS -b "$WORK/cookies" "http://127.0.0.1:$PORT/admin/v1/config" | jq -r .version)
+curl -fsS -X PUT -b "$WORK/cookies" -H "If-Match: \"$version\"" -H 'Content-Type: application/json' \
     -d '{"changes":{"routing.strategy":"fill-first"}}' "http://127.0.0.1:$PORT/admin/v1/config"; echo
 sudo grep -q '^strategy = "fill-first"' "$cfg"
 sudo test -f "$cfg.bak"

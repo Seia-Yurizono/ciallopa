@@ -1,9 +1,10 @@
 //! Built-in management UI: one static single-page document served at `/ui`, `/ui/requests`,
-//! `/ui/accounts`, `/ui/settings` and `/ui/system` (client-side routing; the old `/ui/keys` still
-//! serves it and the page rewrites that address). It is assembled from `ui/index.html` plus the
-//! stylesheets and scripts under `ui/` (see `ui/README.md`), all inline, no external resources.
-//! The page exchanges an admin key for an HttpOnly session cookie used by the
-//! `/usage/v1/*` and `/admin/v1/*` APIs.
+//! `/ui/accounts`, `/ui/keys`, `/ui/users`, `/ui/settings` and `/ui/system` (client-side
+//! routing; the page rewrites the old `/ui/accounts?tab=keys` address to `/ui/keys`). It is
+//! assembled from `ui/index.html` plus the stylesheets and scripts under `ui/` (see
+//! `ui/README.md`), all inline, no external resources. A management user signs in with a
+//! username and password (or creates the root user on first run) and gets an HttpOnly session
+//! cookie used by the `/usage/v1/*` and `/admin/v1/*` APIs; API keys never sign in here.
 //!
 //! CSP allows exactly the page's inline `<script>` / `<style>` by SHA-256 hash; everything
 //! else is `'none'` except `connect-src 'self'` and `img-src 'self' data:`.
@@ -35,17 +36,20 @@ const JS: &str = concat!(
     include_str!("ui/js/views/overview.js"),
     include_str!("ui/js/views/requests.js"),
     include_str!("ui/js/views/accounts.js"),
+    include_str!("ui/js/views/keys.js"),
+    include_str!("ui/js/views/users.js"),
     include_str!("ui/js/views/settings.js"),
     include_str!("ui/js/views/system.js"),
     include_str!("ui/js/main.js"),
 );
 
 /// Client-side routes: every path serves the same document; the page routes with the History API.
-pub const PATHS: [&str; 6] = [
+pub const PATHS: [&str; 7] = [
     "/ui",
     "/ui/requests",
     "/ui/accounts",
     "/ui/keys",
+    "/ui/users",
     "/ui/settings",
     "/ui/system",
 ];
@@ -212,6 +216,47 @@ mod tests {
         assert!(!CSP.contains("unsafe"));
     }
 
+    /// UI-02: the views load between `ui.js` and `main.js`, keys and users after subscriptions.
+    #[test]
+    fn script_order_follows_the_manifest() {
+        let at = |file: &str| {
+            let body = match file {
+                "core" => include_str!("ui/js/core.js"),
+                "ui" => include_str!("ui/js/ui.js"),
+                "accounts" => include_str!("ui/js/views/accounts.js"),
+                "keys" => include_str!("ui/js/views/keys.js"),
+                "users" => include_str!("ui/js/views/users.js"),
+                "settings" => include_str!("ui/js/views/settings.js"),
+                _ => include_str!("ui/js/main.js"),
+            };
+            JS.find(body)
+                .unwrap_or_else(|| panic!("{file} missing from the bundle"))
+        };
+        let order = [
+            "core", "ui", "accounts", "keys", "users", "settings", "main",
+        ]
+        .map(at);
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    /// UI-04: the page holds no field of the retired API-key login and write switches.
+    #[test]
+    fn retired_fields_are_gone_from_the_bundle() {
+        for dead in [
+            "write_enabled",
+            "is_admin",
+            "can_consume",
+            "consume_enabled",
+            "current_key_label",
+            "allow_config_write",
+            "allow_reset_consume",
+            "ciallopa_key",
+            "admin_required",
+        ] {
+            assert!(!JS.contains(dead), "{dead}");
+        }
+    }
+
     #[tokio::test]
     async fn ui_paths_serve_the_same_embedded_html() {
         use axum::body::{to_bytes, Body};
@@ -219,7 +264,9 @@ mod tests {
         use tower::ServiceExt;
 
         let app = routes();
-        assert!(PATHS.contains(&"/ui/system"));
+        assert!(["/ui/keys", "/ui/users", "/ui/system"]
+            .iter()
+            .all(|p| PATHS.contains(p)));
         for path in PATHS {
             let req = Request::get(path).body(Body::empty()).unwrap();
             let response = app.clone().oneshot(req).await.unwrap();

@@ -18,7 +18,11 @@
 .login-h .logo { width: 44px; height: 44px; margin-bottom: 14px; border-radius: 11px; }
 .login-t { font-size: 19px; letter-spacing: -0.01em; line-height: 1.4; }
 .login-card :is(.input, .btn) { height: 40px; }
-.login-card .input { font-family: var(--mono); }
+/* the username and password fields read as ordinary text; the rules list sits close under them */
+.pw-rules { display: flex; flex-direction: column; gap: 3px; margin: -6px 0 0; padding: 0; list-style: none; }
+.pw-rules li { display: flex; align-items: center; gap: 6px; }
+.pw-rules li > ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 10px; width: 100%; margin: 0; padding-left: 20px; list-style: none; }
+.pw-rules .icon { flex: none; width: 14px; height: 14px; }
 /* the error slot keeps its line, so the 登录 button never moves */
 .login-err { min-height: calc(var(--fs-xs) * var(--lh)); margin-block: -10px -8px; color: var(--err); font-size: var(--fs-xs); }
 .login-card > .small { text-align: center; }
@@ -54,6 +58,10 @@
 .nav-g { margin-top: 18px; padding: 0 10px 5px; color: var(--fg-2); font-size: var(--fs-xs); }
 .nav-g:first-child { margin-top: 12px; }
 .side-foot { display: flex; flex-direction: column; gap: 1px; margin-top: auto; padding-top: 12px; }
+.side-user { display: flex; align-items: center; gap: 10px; min-width: 0; height: 32px; margin-bottom: 2px; padding: 0 10px; color: var(--fg-2); }
+.side-user .icon { flex: none; width: 17px; height: 17px; }
+.side-user .nav-t { min-width: 0; gap: 6px; }
+.side-user b { color: var(--fg); font-weight: 600; }
 .side-link {
   position: relative;
   display: flex;
@@ -94,7 +102,7 @@
 .rail .side { padding: 12px 10px; }
 .rail .side:hover .logo, .rail .side .nav-t { display: none; }
 .rail .collapse { position: absolute; }
-.rail .side :is(.brand, .side-link) { justify-content: center; padding: 0; }
+.rail .side :is(.brand, .side-link, .side-user) { justify-content: center; padding: 0; }
 .rail .side .nav-g { height: 1px; margin: 10px 8px; padding: 0; background: var(--line); }
 .rail .side .nav-g:first-child { margin-top: 8px; background: none; }
 .rail .side .nav-g span { display: none; }
@@ -240,7 +248,7 @@
 @media (min-width: 768px) and (max-width: 1023px) {
   .app { --side: var(--rail-w); }
   .side { padding: 12px 10px; }
-  .side :is(.brand, .side-link) { justify-content: center; padding: 0; }
+  .side :is(.brand, .side-link, .side-user) { justify-content: center; padding: 0; }
   .side .nav-t, .collapse { display: none; }
   .side .nav-g { height: 1px; margin: 10px 8px; padding: 0; background: var(--line); }
   .side .nav-g:first-child { margin-top: 8px; background: none; }

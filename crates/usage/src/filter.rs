@@ -111,8 +111,6 @@ pub struct Filters {
     pub account: Vec<String>,
     pub model: Vec<String>,
     pub key: Vec<String>,
-    /// Exact caller restriction, independent of any requested key fragments.
-    pub key_scope: Option<String>,
     pub instance: Vec<String>,
 }
 impl Filters {
@@ -122,7 +120,6 @@ impl Filters {
         let mut partial = Vec::new();
         for (col, value, exact) in [
             ("account", self.account.as_slice(), true),
-            ("key", self.key_scope.as_slice(), true),
             ("model", &self.model, self.exact_model),
             ("key", &self.key, self.exact_key),
             ("instance", &self.instance, self.exact_instance),

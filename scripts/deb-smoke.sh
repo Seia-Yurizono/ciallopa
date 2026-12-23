@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Smoke test of the .deb on a systemd host (used as-is by .github/workflows/release.yml): the
-# first-run flow (postinst hints, the unit waiting for a config, `init`, the root login guard),
-# then the service: health, a settings write, systemd reload, remove and purge.
+# first-run flow (postinst hints, the unit waiting for a config, `init`, the root login and
+# root-password guards, the management root user), then the service: health, a settings write
+# from a management session, systemd reload, remove and purge.
 #   scripts/deb-smoke.sh dist/ciallopa_<version>-1_amd64.deb     (needs sudo, curl, jq)
 set -euxo pipefail
 
@@ -41,17 +42,36 @@ if sudo -u ciallopa HOME=/var/lib/ciallopa CIALLOPA_OAUTH_ISSUER=http://127.0.0.
     ciallopa -c "$CFG" login 2>&1 < /dev/null | tee login.out; then exit 1; fi
 grep -q 'Accounts are saved to /var/lib/ciallopa/.ciallopa/auths' login.out
 
-# Test port and settings writes, edited in place (owner and mode kept).
-sudo sh -c "sed -e 's/^listen = \"127.0.0.1:8317\"/listen = \"127.0.0.1:18317\"/' \
-    -e 's/^allow_config_write = false/allow_config_write = true/' $CFG > $CFG.new &&
+# root-password as OS root is refused: users.db would be owned by root, unreadable for the service.
+if sudo ciallopa -c "$CFG" root-password 2>err; then exit 1; fi
+grep -q 'sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c /etc/ciallopa/config.toml root-password' err
+sudo test ! -e /var/lib/ciallopa/.ciallopa/users.db
+# As the service user it creates the root user in the service's private users.db. The generated
+# password stays out of the trace.
+set +x
+sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c "$CFG" root-password > root.out
+ROOT_USER=$(sed -n 's/^Root user: //p' root.out)
+ROOT_PW=$(sed -n 's/^Password: *//p' root.out)
+test -n "$ROOT_USER" && test -n "$ROOT_PW"
+jq -n --arg u "$ROOT_USER" --arg p "$ROOT_PW" '{username: $u, password: $p}' > login.json
+rm root.out
+set -x
+test "$(sudo stat -c '%U:%G %a' /var/lib/ciallopa/.ciallopa/users.db)" = "ciallopa:ciallopa 600"
+
+# Test port, edited in place (owner and mode kept).
+sudo sh -c "sed -e 's/^listen = \"127.0.0.1:8317\"/listen = \"127.0.0.1:18317\"/' $CFG > $CFG.new &&
     cat $CFG.new > $CFG && rm $CFG.new"
 sudo systemctl start ciallopa
 for _ in $(seq 20); do curl -fsS http://127.0.0.1:18317/healthz && break; sleep 0.5; done
 curl -fsS http://127.0.0.1:18317/healthz
 systemctl is-active ciallopa
+# API keys do not reach the management API; a root session does.
+test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Api-Key: $KEY" http://127.0.0.1:18317/admin/v1/config)" = 401
+curl -fsS -c cookies -H 'Content-Type: application/json' --data-binary @login.json \
+    http://127.0.0.1:18317/admin/v1/session/login | jq -e '.state == "ready" and .user.role == "root"'
 # Settings write from the management API (temp file + rename in /etc/ciallopa).
-version=$(curl -fsS -H "X-Api-Key: $KEY" http://127.0.0.1:18317/admin/v1/config | jq -r .version)
-curl -fsS -X PUT -H "X-Api-Key: $KEY" -H "If-Match: \"$version\"" -H 'Content-Type: application/json' \
+version=$(curl -fsS -b cookies http://127.0.0.1:18317/admin/v1/config | jq -r .version)
+curl -fsS -X PUT -b cookies -H "If-Match: \"$version\"" -H 'Content-Type: application/json' \
     -d '{"changes":{"routing.strategy":"fill-first"}}' http://127.0.0.1:18317/admin/v1/config
 sudo grep -q '^strategy = "fill-first"' "$CFG"
 test "$(sudo stat -c '%U %a' "$CFG")" = "ciallopa 600"
@@ -59,7 +79,7 @@ test "$(sudo stat -c '%U %a' "$CFG")" = "ciallopa 600"
 service_pid=$(systemctl show ciallopa --property MainPID --value)
 sudo systemctl reload ciallopa
 for _ in $(seq 20); do
-    curl -fsS -H "X-Api-Key: $KEY" http://127.0.0.1:18317/admin/v1/config > config.json
+    curl -fsS -b cookies http://127.0.0.1:18317/admin/v1/config > config.json
     if jq -e '.last_reload.source == "sighup" and .last_reload.ok' config.json; then break; fi
     sleep 0.5
 done

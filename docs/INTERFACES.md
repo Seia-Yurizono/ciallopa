@@ -61,7 +61,9 @@ The source is authoritative; avoid maintaining a second copy of Rust signatures 
 
 ## Request lifecycle
 
-1. Server key middleware authenticates, enforces admin access and attaches the key label.
+1. Server key middleware authenticates the API key and attaches its label, quota share and
+   subscription allowlist (management sessions never reach forwarding; API keys never reach
+   `/admin/v1/*` or `/usage/v1/*`, which the session middleware guards by role).
 2. Forwarding admission acquires a process lease before reading the request body. At capacity
    it returns 503 without queuing. It then maps the route, extracts session/model information
    and prepares the body once for reuse across permitted attempts.

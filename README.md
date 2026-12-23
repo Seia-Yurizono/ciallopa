@@ -29,8 +29,9 @@ use the documentation at its tag; pushing `main` does not update existing contai
 ## Quick start (Linux x86_64 / arm64)
 <!-- Pinned install versions are synchronized from Cargo.toml by scripts/release-version.py. -->
 Each path ends with the server on `127.0.0.1:8317`, one account and a client key.
-`ciallopa init` writes `config.toml` with a new random admin key and prints that key, the Codex
-client config and the next commands; then [set up the client](#codex-cli-client).
+`ciallopa init` writes `config.toml` with a new random client key (`/v1` only) and prints that
+key and the next commands; then [set up the client](#codex-cli-client). The management pages use
+their own users: the first visit to `/ui` creates the root user (or run `ciallopa root-password`).
 The commands below use the x86_64 (`amd64`) files; on arm64 Linux use
 `ciallopa_1.2.4-1_arm64.deb` or `ciallopa-1.2.4-aarch64-unknown-linux-musl.tar.gz`. The Docker
 image is multi-arch, so Compose works unchanged on both, including Docker Desktop on Apple
@@ -64,9 +65,14 @@ cd ciallopa-1.2.4-x86_64-unknown-linux-musl
 ```
 
 `login` uses a device code by default: open the printed URL in any browser, sign in to the
-ChatGPT account and enter the code. The management pages are at `http://127.0.0.1:8317/ui` and
-ask for the admin key. On a remote server, reach them through an SSH tunnel from your own
-machine and open the same URL there:
+ChatGPT account and enter the code. The management pages are at `http://127.0.0.1:8317/ui`.
+The first visit asks you to create the root user (username and password); later visits sign in
+with it. To create root or reset its password from the shell instead, run `ciallopa -c <config>
+root-password` (on the `.deb`: `sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c
+/etc/ciallopa/config.toml root-password`; with Compose: `docker compose exec ciallopa ciallopa
+root-password`); it prints a generated password once. Until root exists anyone who can reach
+`/ui` can claim it, so keep the page on loopback or behind an access gateway. On a remote server,
+reach it through an SSH tunnel from your own machine and open the same URL there:
 ```
 ssh -L 8317:127.0.0.1:8317 <server>
 ```
@@ -83,7 +89,8 @@ from the same release and run `sha256sum -c --ignore-missing SHA256SUMS`.
 ### First run
 - `ciallopa init` creates the config file that `-c` / `CIALLOPA_CONFIG` names (default
   `./config.toml`) from the bundled example, with its comments, and replaces only `api_keys` with
-  one new random key labelled `admin` (`admin = true`, so it also opens the management pages).
+  one new random key labelled `default`. API keys only authenticate forwarding; the management
+  pages use the users in `[ui] users_path` (default `~/.ciallopa/users.db`).
   The file gets mode 0600; a missing parent directory is created with 0700. An existing file is
   never overwritten. Everything is printed to standard output once and the key is never logged.
   `CIALLOPA_INIT_LISTEN` sets `listen` in the new file (the container image sets
@@ -128,13 +135,15 @@ Run as root, `init` hands the new file to the `ciallopa` user (0600). Run `login
 commands as the `ciallopa` user with `HOME=/var/lib/ciallopa`, as above, so the files land where
 the service reads them. `sudo ciallopa login` refuses when the `ciallopa` user exists, because it
 would save the account under `/root`, where the service cannot read it, and prints the command
-above instead. `/etc/ciallopa` belongs to the `ciallopa` user (0750), so settings and account
-writes from the management pages (`allow_config_write = true`) work as installed: they replace
+above instead; `root-password` refuses as OS root the same way (the users database belongs to the
+service user, in `/var/lib/ciallopa/.ciallopa/users.db`). `/etc/ciallopa` belongs to the
+`ciallopa` user (0750), so settings and account writes from the management pages work as
+installed: they replace
 `config.toml` through a temporary file and a rename in that directory, keep its mode and leave
 the previous content in `config.toml.bak`.
 `apt remove` stops the service and keeps the configuration and data. `apt purge` deletes
 `/etc/ciallopa` (config, `.bak`, audit log) and `/var/lib/ciallopa` (accounts, usage log, price
-table under the default paths). Data outside those two directories is left in place.
+table and management users under the default paths). Data outside those two directories is left in place.
 The `ciallopa` system user and group are always kept, so custom data paths and backups retain
 their owner and their UID/GID cannot be reassigned to another account. Back up `/var/lib/ciallopa`
 and any custom data paths first if they should be kept.
@@ -320,9 +329,10 @@ the server on the configured `listen` address answers `GET /healthz` (an unspeci
 probed on loopback) and 1 otherwise, within 3 s.
 ```toml
 listen = "127.0.0.1:8317"              # keep loopback; Caddy terminates TLS
-# Plain string keys can only forward. Management needs a table with admin = true.
+# API keys only forward (/v1/*, /backend-api/*, /api/codex/*); the management pages use users.
+# Optional per key: quota_share_percent = 1..100, allowed_accounts = ["<account id>", …].
 # The placeholder below is rejected; `ciallopa init` writes a random key instead.
-api_keys = [{ label = "laptop", key = "sk-cpa-change-me-0123456789", admin = true }]
+api_keys = [{ label = "laptop", key = "sk-cpa-change-me-0123456789" }]
 instance_id = ""                        # default: hostname; stored per usage record
 upstream = "https://chatgpt.com/backend-api"
 auth_dir = "~/.ciallopa/auths"
@@ -501,13 +511,14 @@ hot-reloads the file and uses the current prices when querying historical usage.
 keep `service_tier`, cache-write tokens and the Codex `thread_id` / `turn_id`.
 See [native image pricing](docs/USAGE.md#native-image-pricing).
 
-Web pages: one single-document app at `GET /ui` (`/` redirects) with five views: overview `/ui`,
-requests `/ui/requests`, accounts `/ui/accounts`, settings `/ui/settings` and system `/ui/system`
-(`[ui] enabled = true` by default). The document is embedded in the binary (served gzip-compressed
-when accepted, no external resources). The page sends your admin key once at login and uses an
+Web pages: one single-document app at `GET /ui` (`/` redirects) with seven views: overview `/ui`,
+requests `/ui/requests`, accounts `/ui/accounts`, API keys `/ui/keys`, users `/ui/users`, settings
+`/ui/settings` and system `/ui/system` (`[ui] enabled = true` by default). The document is embedded
+in the binary (served gzip-compressed when accepted, no external resources). You sign in with a
+management user (username and password; roles root / admin / viewer) and the page uses an
 HttpOnly cookie shared across tabs. The server keeps sessions in memory. By default you sign in
 again after 12 hours of inactivity, 7 days from login, or a server restart. Automatic refreshes
-do not extend the session. See [session settings](docs/SETTINGS.md#admin-api).
+do not extend the session. See [users, roles and sessions](docs/SETTINGS.md#admin-api).
 
 A shared scope bar (1h/24h/7d/30d or a fixed window; account, model, key, instance) drives the overview (KPIs,
 trend, subscription quota, breakdown) and the request list (problem groups, more filters, record /
@@ -525,8 +536,8 @@ usage), at most once per account every 30 s and four accounts at a time. Optiona
 「自动刷新额度」 switch is on, each account at its own random time in the range. Strict CSP (`default-src 'none'`, script/style
 allowed by SHA-256 hash only, `connect-src 'self'`); all data rendered via `textContent`.
 Local demo with fake data: `cargo run --example ui_demo` → http://127.0.0.1:8399/ui
-(key `sk-demo-0123456789abcdef`; the demo writes its own `config.toml` with
-`allow_config_write = true`, so the settings and accounts pages are editable).
+(users `demo-root`, `demo-admin` and `demo-viewer` with the synthetic passwords it prints at
+startup; `UI_DEMO_UNCLAIMED=1` starts without users to show the setup form).
 
 Reset credits (重置卡) — **manual, or automatic only where you turn it on per account**. Each account's cards are listed
 from upstream `GET /wham/rate-limit-reset-credits` (same headers as Codex CLI) every
@@ -534,23 +545,16 @@ from upstream `GET /wham/rate-limit-reset-credits` (same headers as Codex CLI) e
 (they only leave routing), and shown in the quota table (count; amber when one expires within
 24 h; the popover lists every card). Read: `GET /usage/v1/reset-credits`; re-fetch:
 `POST /usage/v1/reset-credits/refresh` (`{"account": "..."}` optional). Spending a card is
-irreversible and is **off by default**; to enable the button / API:
-
-```toml
-[ui]
-allow_reset_consume = true   # default false → POST below answers 403
-```
-
-`POST /admin/v1/accounts/{id}/reset-credits/consume` with an **admin** client key
-(`Authorization: Bearer …`), `Content-Type: application/json` and `{"confirm": "<id>"}`
+irreversible and only admin and root users can do it:
+`POST /admin/v1/accounts/{id}/reset-credits/consume` with their session cookie,
+`Content-Type: application/json` and `{"confirm": "<id>"}`
 (optional `credit_id`, `redeem_request_id`). The page asks for confirmation in a dialog naming
 the account, the card, and the current 5-hour / weekly remaining with their natural reset time. Each attempt is logged in the usage DB (`reset_consume`); a timeout / 5xx stays
 `pending` and any further click on that account must retry the same attempt (HTTP 409 otherwise),
 so a retry cannot spend twice. Needs `[usage] enabled`. A `reset` answer drops the account's
 usage-limit cooldown at once, so it takes traffic again on the next request.
 
-Per account, the 账号 page switch 「快到期时自动使用」 (default off, needs `allow_config_write`, not
-`allow_reset_consume`) uses the earliest-expiring card `[ui] reset_credits_auto_lead_mins`
+Per account, the 订阅 page switch 「快到期时自动使用」 (default off; admin or root) uses the earliest-expiring card `[ui] reset_credits_auto_lead_mins`
 (default 10, 5–1440) minutes before it expires, through the same lock and consume path as the
 button after re-listing the cards upstream; disabled / re-login accounts are skipped,
 `nothing_to_reset` gives up on that card, other failures retry at most 5 times until expiry.
@@ -582,29 +586,23 @@ pending until the next restart.
 `/ui/settings` shows every setting with its running value and a 需重启 badge where it applies;
 `/ui/system` lists the changes waiting for a restart and any config file error.
 `/ui/accounts` lists accounts with status, quota and last-24h usage; weight, priority and switches
-are in each account's details. Both pages are
-read-only unless the file says:
+are in each account's details.
 
-```toml
-[ui]
-allow_config_write = true   # default false; file only, the page cannot turn it on
-```
+What a user may change depends on the role. **viewer** (普通用户) reads everything and changes only
+its own password. **admin** also edits settings (preview diff → `PUT` with `If-Match`, comments
+kept, `<file>.bak` written), reloads the config and manages accounts: enables / disables, sets
+weight and priority, deletes (with confirmation), imports and logs in accounts, refreshes tokens,
+quota and reset cards. **root** (exactly one) also generates or deletes API keys on `/ui/keys`
+(a new key is shown once), sets their quota share and allowed subscriptions, and manages users on
+`/ui/users` (generated passwords are shown once). Settings writes also need a config file. Every
+change is audited in `<config file>.audit.jsonl`. Details: docs/SETTINGS.md.
 
-Then the settings page edits the file (preview diff → `PUT` with `If-Match`, comments kept,
-`<file>.bak` written), generates or deletes client keys (a new key is shown once and is never
-admin — set `admin = true` in the file for management), and the accounts page enables / disables,
-sets weight and priority, deletes (with confirmation), imports and logs in accounts and refreshes
-tokens. Every change is audited in `<config file>.audit.jsonl`. Details: docs/SETTINGS.md.
-
-Management (`/admin/v1/*`: settings, accounts, keys, reset-credit consume and on-demand
-reset-credit refresh) requires a client key with `admin = true`. Plain / labeled keys without
-that flag may only forward and call `/usage/v1/*` reads. If no admin key is configured,
-management login and protected admin operations are unavailable. Reload does **not** need
-`allow_config_write`, but it does need an admin key.
-
-Authentication headers: when both `X-Api-Key` and `Authorization: Bearer` are present, ciallopa
-uses `X-Api-Key`. Both take precedence over the management cookie. Forwarding always requires
-a client key in a header.
+API keys authenticate only forwarding (`/v1/*`, `/backend-api/*`, `/api/codex/*`), never
+`/admin/v1/*` or `/usage/v1/*`; the management cookie never authenticates forwarding. When both
+`X-Api-Key` and `Authorization: Bearer` are present, ciallopa uses `X-Api-Key`. A config from
+v1.2.4 or older still loads: `admin = true` on a key and `[ui] allow_config_write` /
+`allow_reset_consume` are ignored with a startup advisory, `/v1` keeps working, and `/ui` asks you
+to create the root user.
 
 ## Caddy
 ```

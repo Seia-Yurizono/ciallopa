@@ -17,7 +17,7 @@ const CAUSE_LABEL = {
   "upstream.unrescued": "未救回", "upstream.rescued": "已救回",
   "unfinished.client_closed": "客户端断开", "unfinished.reconnect": "需重连", "unfinished.truncated": "上游截断",
   "unfinished.content_filter": "内容过滤", "unfinished.unconfirmed": "未确认结束"};
-const GROUPS = [["model", "模型"], ["key", "用户"], ["account", "订阅"], ["instance", "实例"]];
+const GROUPS = [["model", "模型"], ["key", "API Key"], ["account", "订阅"], ["instance", "实例"]];
 
 // Every active filter of a URL as a removable chip; every removal goes through the request-filter
 // reducer (rqPatch, requests.js), which clears every field the chip stands for.

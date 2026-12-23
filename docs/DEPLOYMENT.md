@@ -135,12 +135,12 @@ cannot, and says so when the `.deb` user exists.
 | | `paths.data_dir` | The usage database directory (and file) are writable, checked with `access(2)` | `fail` |
 | | `db.open`, `db.schema` | Opens the database read-only; `journal_mode`; `PRAGMA user_version` against the binary's schema | schema behind `warn`, ahead `fail` (a newer binary wrote it) |
 | | `db.quick_check` | `PRAGMA quick_check`, only with `--full` (reads the whole file) | otherwise `skip` |
+| | `users.db` | `ui.users_path`: mode 0600, schema version, whether root exists (never its name); opened without creating files | `skip` with the UI off; `warn` no root yet (open `/ui` or run `root-password`); `fail` other modes or schemas |
 | | `db.wal_size`, `db.disk_free` | `-wal` against the database (≥ 64 MiB, or ≥ 16 MiB and half the database: a long reader blocks the checkpoint); free space | `warn`; `fail` under 64 MiB free |
 | network | `egress.proxy` | The proxy in effect. Only `proxy_url`/`proxy_enabled` count; `HTTPS_PROXY` and friends are ignored by ciallopa, and doctor says so | `warn` when a proxy variable is set and the gateway goes direct |
 | | `egress.connect`, `upstream.tls`, `upstream.clock` | One credential-free `GET <upstream origin>/cdn-cgi/trace` through the gateway's own client and egress: reachability, TLS with ALPN (handshake failures are classified, e.g. an intercepting proxy), clock against the response `Date` | unreachable `fail`; h2 not negotiated `warn`; clock off by > 60 s `warn` |
 | | `upstream.ws` | A credential-free WebSocket Upgrade to the Responses path. 101, 401 and 403 pass: it proves the path and egress allow an Upgrade, not authorization | other statuses and connect errors `fail` |
 | accounts | `accounts.expiry` | Decodes each access token's `exp` locally (no signature check) | < 24 h or expired with a refresh token `warn`; expired without one, or `needs_relogin`, `fail` |
-| | `accounts.state` | Status and cooldowns from the running service: `GET /admin/v1/accounts` with the first admin key of the config | `skip` when no admin key or no service; `warn` cooling; `fail` token invalid or no account serving |
 
 Each check is `pass`, `warn`, `fail`, `skip` (precondition missing) or `error` (the check
 itself broke). Non-pass lines print a `problem` and a `next` line; `-v` adds the evidence.
@@ -164,8 +164,11 @@ fails to open; a lone `-wal` is reported, not opened.
 ## Behind Cloudflare Tunnel and Access
 
 ciallopa serves plain HTTP. Clients send `Authorization: Bearer` or `X-Api-Key`. The management
-page exchanges an admin key for a short-lived `ciallopa_session` cookie accepted only on
-`/admin/v1/*` and `/usage/v1/*`. Sessions live in one server process. Route management traffic
+page signs in a management user (username and password) and gets a short-lived
+`ciallopa_session` cookie accepted only on `/admin/v1/*` and `/usage/v1/*`; API keys never
+reach those paths. Until the root user exists, anyone who reaches `/ui` can create it, so put
+the Access gate in place before the first visit (or create root with `ciallopa root-password`).
+Sessions live in one server process. Route management traffic
 to the same instance across requests. Cloudflare Access adds a separate gate. ciallopa does
 not use the Access JWT or cookie for authentication.
 

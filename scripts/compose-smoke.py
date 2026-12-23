@@ -5,6 +5,13 @@ Requires Python 3.12+, Docker Compose v2 and a local Linux Docker daemon. No ima
 real credentials or remote upstreams. Retains a private evidence directory; removes only
 its own Compose project. Optionally starts from another local image to check replacement
 with persisted state. Also checks concurrent SSE/WS drain, Force and final usage flush.
+
+The fixture config keeps the retired management flags (`admin = true` on the key,
+`[ui] allow_config_write`): the candidate must boot on it with advisories, forward `/v1` at
+once and offer the first-run setup. The root user comes from `root-password` inside the
+container; the management API is used with its session cookie, which a restart ends (the user
+database persists, so the smoke signs in again). The generated password never reaches the
+evidence.
 """
 import argparse
 import base64
@@ -70,14 +77,19 @@ def set_section_value(text, section, key, value):
 
 
 def fixture_config(config, gateway, port):
-    """Keep all fixture traffic local, without duplicating explicit template defaults."""
+    """Keep all fixture traffic local, without duplicating explicit template defaults. The
+    retired management flags stay in, as in a config written by v1.2.4 and older."""
     tomllib.loads(config)
     config = replace_once(config, r'^upstream = .*$', f'upstream = "http://{UPSTREAM}/backend-api"')
     config = replace_once(config, r'^proxy_url = .*$', f'proxy_url = "http://{gateway}:{port}"')
     config = replace_once(config, r'^proxy_enabled = .*$', 'proxy_enabled = true')
-    config = replace_once(config, r'^allow_config_write = .*$', 'allow_config_write = true')
     config = replace_once(config, r'^reset_credits_refresh_mins = .*$', 'reset_credits_refresh_mins = 0')
+    if 'admin = true' not in config:
+        line = re.search(r'^api_keys = \[\{ label = "[^"]+", key = "[^"]+" \}\]$', config, re.MULTILINE)
+        require(line is not None, 'missing init api_keys line')
+        config = replace_once(config, re.escape(line[0]), line[0][:-3] + ', admin = true }]')
     for section, key, value in [('usage', 'flush_ms', '20'),
+                                ('ui', 'allow_config_write', 'true'),
                                 ('upstream_opts', 'compress_requests', 'false')]:
         config = set_section_value(config, section, key, value)
     tomllib.loads(config)
@@ -325,12 +337,16 @@ class Smoke:
         self.mock = None
         self.thread = None
         self.key = ''
+        self.legacy = False  # the old image (--upgrade-from) authenticates management with the API key
+        self.login = None  # {"username", "password"} of the root user, once created
+        self.cookie = None
         self.evidence = {'project': self.project, 'image': image, 'checks': [], 'commands': []}
 
-    def command(self, *args, check=True, timeout=90):
+    def command(self, *args, check=True, timeout=90, secret=False):
         result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
         self.evidence['commands'].append({'args': args, 'exit': result.returncode,
-                                          'stdout': result.stdout, 'stderr': result.stderr})
+                                          'stdout': '<redacted>' if secret else result.stdout,
+                                          'stderr': result.stderr})
         if check and result.returncode:
             raise RuntimeError(f'{args}: exit {result.returncode}\n{result.stderr[-4000:]}')
         return result
@@ -350,20 +366,57 @@ class Smoke:
         self.evidence['checks'].append(name)
         print('PASS ' + name, flush=True)
 
-    def request(self, path, method='GET', body=None, headers=None, raw=False):
+    def send(self, path, method='GET', body=None, headers=None):
+        """One request: `/v1` with the API key; management with the session cookie (the old
+        image: with the API key). Returns (status, headers, body)."""
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
         try:
-            hdr = {'X-Api-Key': self.key, **(headers or {})}
+            hdr = dict(headers or {})
+            if path.startswith('/v1/') or self.legacy:
+                hdr['X-Api-Key'] = self.key
+            elif self.cookie:
+                hdr['Cookie'] = self.cookie
             if body is not None:
                 body = json.dumps(body)
                 hdr['Content-Type'] = 'application/json'
             conn.request(method, path, body=body, headers=hdr)
             response = conn.getresponse()
-            data = response.read()
-            require(response.status == 200, f'{method} {path}: {response.status}: {data[:300]!r}')
-            return data if raw else json.loads(data)
+            return response.status, response.headers, response.read()
         finally:
             conn.close()
+
+    def sign_in(self):
+        status, headers, data = self.send('/admin/v1/session/login', 'POST', self.login)
+        require(status == 200 and json.loads(data)['state'] == 'ready', f'root login failed: {status}')
+        cookie = headers.get('Set-Cookie', '').split(';', 1)[0]
+        require(cookie.startswith('ciallopa_session='), 'login set no session cookie')
+        self.cookie = cookie
+
+    def request(self, path, method='GET', body=None, headers=None, raw=False):
+        status, _, data = self.send(path, method, body, headers)
+        if status == 401 and self.login and not self.legacy and not path.startswith('/v1/'):
+            self.sign_in()  # sessions end with the process; the user database persists
+            status, _, data = self.send(path, method, body, headers)
+        require(status == 200, f'{method} {path}: {status}: {data[:300]!r}')
+        return data if raw else json.loads(data)
+
+    def claim(self):
+        """The candidate on a legacy config: advisories, `/v1` already open, the setup offered;
+        then `root-password` in the container creates root (the password stays out of the evidence)."""
+        logs = self.compose('logs', '--no-color', 'ciallopa')
+        text = logs.stdout + logs.stderr
+        for advisory in ['ui.allow_config_write is retired', '`admin` is deprecated and ignored']:
+            require(advisory in text, f'missing advisory {advisory!r} in the logs')
+        status, _, data = self.send('/admin/v1/session')
+        require(status == 200 and json.loads(data)['state'] == 'setup', f'session probe: {status} {data[:200]!r}')
+        status, _, _ = self.send('/admin/v1/config', headers={'X-Api-Key': self.key})
+        require(status == 401, f'an API key reached the management API: {status}')
+        out = self.compose('exec', '-T', 'ciallopa', 'ciallopa', 'root-password', secret=True).stdout
+        fields = dict(re.findall(r'^(Root user|Password):\s+(\S+)$', out, re.MULTILINE))
+        require(set(fields) == {'Root user', 'Password'}, 'root-password printed no credentials')
+        self.login = {'username': fields['Root user'], 'password': fields['Password']}
+        self.sign_in()
+        self.checked('legacy config boots with advisories and setup; root-password signs in')
 
     def inspect(self):
         cid = self.compose('ps', '-aq', 'ciallopa').stdout.strip()
@@ -442,6 +495,8 @@ class Smoke:
         parsed = tomllib.loads(config)
         self.key = parsed['api_keys'][0]['key']
         require(parsed['listen'] == '0.0.0.0:8317' and self.key.startswith('sk-cpa-'), 'init configuration mismatch')
+        if not self.upgrade_from:
+            require('admin' not in parsed['api_keys'][0], 'init wrote the retired admin flag')
         self.private_files()
         self.checked('Compose init with host UID and private config')
 
@@ -463,8 +518,11 @@ class Smoke:
             'account_id': 'compose-fixture', 'access_token': TOKEN, 'expired': '2099-01-01T00:00:00Z'}))
         account_path.chmod(0o600)
         account_hash = digest(account_path)
+        self.legacy = bool(self.upgrade_from)
         self.compose('up', '-d', '--pull', 'never', '--no-build')
         self.ready()
+        if not self.legacy:
+            self.claim()
         cfg = self.request('/admin/v1/config')
         self.request('/admin/v1/config', 'PUT', {'changes': {'routing.strategy': 'fill-first'}},
                      {'If-Match': '"' + cfg['version'] + '"'})
@@ -493,6 +551,14 @@ class Smoke:
         after = self.inspect()
         require(after['Id'] != before['Id'], 'force-recreate did not replace the container')
         require(after['Image'] == image['Id'], 'recreated container did not use the candidate image')
+        if self.legacy:
+            self.legacy = False
+            self.claim()
+        else:
+            status, _, _ = self.send('/admin/v1/config')
+            require(status == 401, f'a session survived the container restart: {status}')
+            self.sign_in()
+            self.checked('restart ends sessions; the root user persists')
         self.persisted(row_id)
         self.checked(('image upgrade' if self.upgrade_from else 'force-recreate')
                      + ' preserves config, account, usage and permissions')

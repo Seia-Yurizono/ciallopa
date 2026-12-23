@@ -129,8 +129,8 @@ exhaustion is counted as a failure yet charted apart from real faults:
 `all_quota_exhausted` is `quota` with source `local`).
 
 Key share or full-window rejections are recorded as `local / key_account_cap`. The client
-sees 429 `api_key_spend_limit_exceeded` without retry advice. Admins can inspect or change
-the share at `/ui/accounts?tab=keys`. Query
+sees 429 `api_key_spend_limit_exceeded` without retry advice. Root can inspect or change
+the share at `/ui/keys`. Query
 `/usage/v1/summary?group=key&error=key_account_cap&exclude_prewarm=false` for per-key block
 counts including WS prewarm.
 
@@ -479,10 +479,8 @@ conversion. All supplied filters must match. Set `exact_model=1`, `exact_key=1` 
 The usage database and session affinity file store account IDs as supplied, which can include
 email addresses. Protect these files and their backups. `log.redact_emails` controls log output.
 
-Admin keys see stored account IDs. Other keys see `acct_` followed by the first eight lowercase
-hex digits of HMAC-SHA256 over the ID. The server generates a random 32-byte key in memory
-at startup and never persists it. Fetch fresh IDs after a restart. Filters accept only a
-configured account's current masked ID for non-admin callers. Raw or unknown IDs return HTTP 400.
+Every signed-in management user (any role) sees the stored account IDs and emails; API keys
+cannot call `/usage/v1/*`.
 
 `%`, `_` and backslash are ordinary characters, not SQL wildcards (URL-encode parameter values,
 e.g. `key=%25` searches for a literal `%`). Unicode lowercase is locale-independent, using
@@ -577,7 +575,7 @@ See [METRICS.md](METRICS.md) for the current outcome, sampling, cursor and bucke
   api_cost_usd, over_credits, over_api_usd, coverage_gap, confidence, trend, open}]}]}`.
 - 404 when `[usage] enabled = false`.
 - `POST /admin/v1/accounts/{id}/quota-refresh` and `POST /admin/v1/accounts/quota-refresh` (all
-  accounts, four at a time; admin key, JSON body, same-origin) ask upstream `GET /wham/usage`
+  accounts, four at a time; admin role, JSON body, same-origin) ask upstream `GET /wham/usage`
   (5 s, Codex client headers, egress proxy) for the current windows. Read-only; one call per
   account per 30 s (`QUOTA_REFRESH_MIN`), a repeat inside that answers `rate_limited` without an
   upstream call. An optional background poll (`[ui] quota_refresh_mins`–`quota_refresh_max_mins`,
@@ -803,16 +801,23 @@ instance_id = "vps-1"               # default: hostname
 [[api_keys]]
 label = "laptop"                    # 1–64 chars, unique
 key = "sk-..."                      # ≥ 16 chars, unique
-admin = true                        # optional; required for /admin/v1/* and reset-credit consume
 # quota_share_percent = 50           # optional share of the included long-cycle quota
+# allowed_accounts = ["alice"]       # optional: only these subscriptions (never empty)
 ```
-Key matching is constant time across all keys. The forwarder receives the label, admin flag
-and quota share. Usage records identify the key by label.
-Plain string keys and labeled keys without `admin = true` may only call the proxy and
-`/usage/v1/*` reads. Management (`/admin/v1/*` and `POST /usage/v1/reset-credits/refresh`,
-including config reload, settings writes, account management and reset-credit consume) needs
-at least one admin key; if none is configured those routes answer 403 for every key.
+Key matching is constant time across all keys. The forwarder receives the label, quota share
+and allowlist. Usage records identify the key by label. API keys authenticate only the
+forwarding routes (`/v1/*`, `/backend-api/*`, `/api/codex/*`); `/admin/v1/*` and `/usage/v1/*`
+need a management user session ([SETTINGS.md](SETTINGS.md#admin-api)). Unknown fields in a key
+table are a configuration error, so a typo never leaves a key unrestricted. A legacy
+`admin = true` still loads, is ignored and logs an advisory.
 When both `X-Api-Key` and `Authorization: Bearer` are sent, `X-Api-Key` wins — send only one.
+
+With `allowed_accounts`, every route of that key (selection, session affinity, failover, model
+lists and WebSocket turns) uses only the listed subscriptions; a hot change applies from the next
+attempt or turn. When none of them can serve, the request fails with
+`key_subscriptions_unavailable` instead of falling back to other subscriptions. Write APIs only
+accept current subscription IDs; IDs left in the file after a subscription is deleted match
+nothing.
 
 ### Long-cycle attribution
 
@@ -895,7 +900,7 @@ and `ultrafast_included` values take precedence. Purchased rates are independent
 
 When two instances use the same subscription with separate logs, check that their
 cycle dates and starting percentages cover the same usage. In the source drawer, expand
-the live long window under **30 天额度周期** and copy **本机**. Use **各用户用量**
+the live long window under **30 天额度周期** and copy **本机**. Use **各 API Key 用量**
 for individual local amounts. Enter each amount once under **补录外部点数** on the
 destination. For example, to split 6,000 credits between a known user (1,500) and
 other clients, enter 1,500 for the user and 4,500 under **其他 / 外部**. Copying **合计**
@@ -956,10 +961,9 @@ tests verify that card-list and quota refreshes never spend a card, including wh
 consumption is enabled. The shared consume path is reached from the admin handler and the
 opt-in automatic use.
 
-**快到期时自动使用** (订阅 page, per account, default off; needs `allow_config_write`): when on,
+**快到期时自动使用** (订阅 page, per account, default off; switching it needs the admin role): when on,
 the account's earliest-expiring available card is used once it is within
-`[ui] reset_credits_auto_lead_mins` (default 10, 5–1440) of its expiry, so a card is not wasted.
-`allow_reset_consume` does not gate it. One background sweep (sleeps ≤ 60 s, first run 20 s after
+`[ui] reset_credits_auto_lead_mins` (default 10, 5–1440) of its expiry, so a card is not wasted. One background sweep (sleeps ≤ 60 s, first run 20 s after
 start) does this: under the same per-account lock as the button it re-lists the account's cards
 upstream, re-checks the switch, the account (gone / disabled / needs re-login are skipped) and the
 lead time, then calls the same consume path with key label `(auto)`. `nothing_to_reset` gives up on
@@ -998,7 +1002,6 @@ Config (`[ui]`):
 
 | key | default | |
 |---|---|---|
-| `allow_reset_consume` | `false` | enable the manual consume API + page button (not the automatic use) |
 | `reset_credits_refresh_mins` | `0` | background listing refresh (read-only), shortest gap between rounds; `0` = on demand only; 1–60 when on |
 | `reset_credits_refresh_max_mins` | `0` | longest gap; each round is drawn at random in [min, max]; `0` = same as min (fixed); else min–60 |
 | `quota_refresh_mins` | `0` | background 刷新额度 for accounts with 「自动刷新额度」 on, shortest gap per account; `0` = off; 1–60 when on |
@@ -1009,8 +1012,8 @@ A config with only `*_mins` (v0.2.1 and earlier) loads as a fixed interval. `*_m
 `*_mins`, or either outside 1–60, is a configuration error. The settings page shows each range
 as a switch plus 最短–最长 and fills 5–10 when switched on.
 
-API (client key):
-- `GET /usage/v1/reset-credits` → `{consume_enabled, can_consume, is_admin, refresh_mins, refresh_max_mins, quota_refresh_mins, quota_refresh_max_mins, accounts: [{account, email,
+API (management session):
+- `GET /usage/v1/reset-credits` → `{refresh_mins, refresh_max_mins, quota_refresh_mins, quota_refresh_max_mins, accounts: [{account, email,
   disabled, reset_credits: {fetched_ms, available_count, credits, nearest_expires_at, error,
   error_ms, usage_available_count, allowed, limit_reached, usage_observed_ms, usage_error,
   usage_error_ms, usage_consecutive_failures} | null, auto, auto_next_ms, quota_auto}], attempts: [last 20
@@ -1021,12 +1024,10 @@ API (client key):
   authoritative for consumption. The 账号 page shows
   the newer of the two counts and 「已达额度上限」 until a newer quota observation replaces it. Cache is in memory (re-fetched
   after restart); `nearest_expires_at` = earliest expiry among `status == "available"`.
-  `can_consume` = consume switch on **and** the calling key is admin (the page shows the button
-  only then).
-- `POST /usage/v1/reset-credits/refresh` — admin-only, JSON + same-origin (optional `{"account": "<id>"}`) → same body.
-- `POST /admin/v1/accounts/{id}/quota-refresh/auto` — `{"enabled": true|false}` (needs `allow_config_write` and `[usage]`); per-account 「自动刷新额度」.
+- `POST /usage/v1/reset-credits/refresh` — admin role, JSON + same-origin (optional `{"account": "<id>"}`) → same body.
+- `POST /admin/v1/accounts/{id}/quota-refresh/auto` — `{"enabled": true|false}` (admin role, needs `[usage]`); per-account 「自动刷新额度」.
 - `POST /admin/v1/accounts/{id}/reset-credits/consume` — `{"confirm": "<id>", "credit_id"?,
-  "redeem_request_id"?}`. Guards: switch off → 403; key only via header (middleware), JSON
+  "redeem_request_id"?}`. Guards: admin role (viewer → 403 `insufficient_role`), JSON
   content type (browser cross-origin forms cannot send it without a CORS preflight, which is
   never granted), a cross-site `Origin` / `Sec-Fetch-Site` → 403 (cookies such as Cloudflare
   Access's `CF_Authorization` are ignored, see [SETTINGS.md](SETTINGS.md)), `confirm` must equal the path id → 400, unknown
@@ -1041,7 +1042,7 @@ API (client key):
   without consuming a card.
   Also per account `auto` (switch) and `auto_next_ms` (next planned automatic use or `null`), and
   top level `auto_lead_mins`, `auto_available` (usage DB present).
-- `POST /admin/v1/accounts/{id}/reset-credits/auto` (admin key, `allow_config_write`, same-origin
+- `POST /admin/v1/accounts/{id}/reset-credits/auto` (admin role, same-origin
   JSON) `{"enabled": bool}` → `{account, auto, changed}`.
 
 Idempotency: every attempt is a row in `reset_consume` (schema v6) with status `pending` →

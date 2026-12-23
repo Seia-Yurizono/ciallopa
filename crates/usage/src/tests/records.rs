@@ -705,7 +705,7 @@ fn full_scope_includes_values_older_than_two_hundred_thousand_rows() {
     batch.flush(&db).unwrap();
     let recent = crate::records::scope_values(&db, 200_000).unwrap();
     assert_eq!(recent[0].len(), 1);
-    for field in crate::records::scope_values_in_range(&db, None, None, None).unwrap() {
+    for field in crate::records::scope_values_in_range(&db, None, None).unwrap() {
         assert_eq!(field.len(), 2);
         assert_eq!(field[0].count, 200_000);
         assert_eq!(field[1].value, "retired");
@@ -779,10 +779,10 @@ async fn scope_values_in_range_match_raw_rows_at_any_bounds() {
     }
     r.flush_blocking().unwrap();
     let values = |v: &[crate::ScopeValue]| v.iter().map(|x| x.value.clone()).collect::<Vec<_>>();
-    let expect = |from: i64, to: i64, key: Option<&str>| {
+    let expect = |from: i64, to: i64| {
         let mut want: [std::collections::HashMap<&str, (u64, i64)>; 2] = Default::default();
-        for (ms, acct, model, k, ..) in rows {
-            if ms >= from && ms <= to && key.is_none_or(|key| key == k) {
+        for (ms, acct, model, ..) in rows {
+            if ms >= from && ms <= to {
                 for (m, v) in want.iter_mut().zip([acct, model]) {
                     let e = m.entry(v).or_default();
                     e.0 += 1;
@@ -805,62 +805,48 @@ async fn scope_values_in_range_match_raw_rows_at_any_bounds() {
         (base + HOUR * 4, base + HOUR * 5),
     ];
     for (from, to) in windows {
-        for key in [None, Some("k1"), Some("k2")] {
-            let got = r
-                .scope_values_in_range(Some(from), Some(to), key.map(Into::into))
-                .await
-                .unwrap();
-            let want = expect(from, to, key);
-            for (g, w) in [&got[0], &got[1]].into_iter().zip(&want) {
-                assert_eq!(g.len(), w.len(), "{from}..{to} {key:?}: {g:?}");
-                for v in g {
-                    assert_eq!(w[v.value.as_str()], (v.count, v.last_ms), "{v:?}");
-                }
+        let got = r.scope_values_in_range(Some(from), Some(to)).await.unwrap();
+        let want = expect(from, to);
+        for (g, w) in [&got[0], &got[1]].into_iter().zip(&want) {
+            assert_eq!(g.len(), w.len(), "{from}..{to}: {g:?}");
+            for v in g {
+                assert_eq!(w[v.value.as_str()], (v.count, v.last_ms), "{v:?}");
             }
-            let keys = values(&got[2]);
-            assert!(
-                keys.iter().all(|k| key.is_none_or(|key| key == k)),
-                "{keys:?}"
-            );
-            let any = want[0].values().map(|v| v.0).sum::<u64>();
-            assert_eq!(
-                values(&got[3]),
-                if any > 0 {
-                    vec!["inst".to_owned()]
-                } else {
-                    vec![]
-                }
-            );
         }
+        let any = want[0].values().map(|v| v.0).sum::<u64>();
+        assert_eq!(
+            values(&got[3]),
+            if any > 0 {
+                vec!["inst".to_owned()]
+            } else {
+                vec![]
+            }
+        );
     }
     // Interior hour by the rollup: the cancelled row and the row 1 ms before the hour end.
     let full = r
-        .scope_values_in_range(Some(base + HOUR), Some(base + HOUR * 2 - 1), None)
+        .scope_values_in_range(Some(base + HOUR), Some(base + HOUR * 2 - 1))
         .await
         .unwrap();
     assert_eq!(values(&full[1]), ["m-b"]);
     assert_eq!(full[1][0].count, 2);
     // Open ends cover all retained rows; reversed bounds are empty.
-    let all = r.scope_values_in_range(None, None, None).await.unwrap();
+    let all = r.scope_values_in_range(None, None).await.unwrap();
     assert_eq!(all[1].len(), 5);
     assert_eq!(
         values(
-            &r.scope_values_in_range(Some(base + HOUR * 3), None, None)
+            &r.scope_values_in_range(Some(base + HOUR * 3), None)
                 .await
                 .unwrap()[1]
         ),
         ["m-late"]
     );
     assert_eq!(
-        values(
-            &r.scope_values_in_range(None, Some(base - 1), None)
-                .await
-                .unwrap()[1]
-        ),
+        values(&r.scope_values_in_range(None, Some(base - 1)).await.unwrap()[1]),
         ["m-old"]
     );
     let none = r
-        .scope_values_in_range(Some(base + 1), Some(base), None)
+        .scope_values_in_range(Some(base + 1), Some(base))
         .await
         .unwrap();
     assert!(none.iter().all(Vec::is_empty));
@@ -905,7 +891,6 @@ fn full_hour_counts_read_only_rollups_for_supported_filters() {
             account: vec!["a".into()],
             model: vec!["M".into()],
             key: vec!["ev".into()],
-            key_scope: Some("dev".into()),
             instance: vec!["WEST".into()],
             ..Default::default()
         },
@@ -1014,8 +999,8 @@ async fn records_page_counts_complete_and_partial_hours_without_cursor() {
     q.filters = Filters {
         account: vec!["a".into(), "a".into(), "absent".into()],
         model: vec!["M".into(), "m".into()],
-        key: vec!["DEV".into(), "dev-extra".into()],
-        key_scope: Some("dev".into()),
+        key: vec!["dev".into()],
+        exact_key: true,
         instance: vec!["WEST".into(), "east".into()],
         ..Default::default()
     };

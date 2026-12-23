@@ -258,17 +258,24 @@ cargo run --locked -p ciallopa --example ui_demo -- 127.0.0.1:8399
 ```
 
 The demo creates a unique temporary directory by default and prints its location. An optional
-second argument selects a directory that must not already exist. It uses generated local data;
-do not use production credentials or accounts. Stop only the process you created.
+second argument selects a directory that must not already exist. It uses generated local data
+and prints its synthetic management users and passwords (`demo-root`, `demo-admin`,
+`demo-viewer`); `UI_DEMO_UNCLAIMED=1` seeds none, so `/ui` shows the setup form. Do not use
+production credentials or accounts. Stop only the process you created.
 
 ### Browser user flows
 
 `scripts/ui-browser-check.py` starts `ui_demo` on loopback with a fresh data directory.
-It checks login, legacy redirects, CSP, names containing markup, overview drill-down,
-time ranges, request search and details, multi-model filters, chart failures, subscriptions,
-user shares, settings, the system page, and layout at phone and desktop widths (including phone
-figure grids and grouped details, overlay shifts under classic scrollbars and the scroll position
-when regrouping the overview).
+It signs in as the demo's synthetic users (`demo-root`, `demo-admin`, `demo-viewer`, passwords in
+the script) and checks the setup form (on a second demo started with `UI_DEMO_UNCLAIMED=1`),
+login, change password, generated secrets, the user list per role, a demotion while a page is
+open, a viewer's read-only pages, legacy redirects, CSP, names containing markup, overview
+drill-down, time ranges, request search and details, multi-model filters, chart failures,
+subscriptions, API key shares and allowlists, settings, the system page, and layout at phone and
+desktop widths (including phone figure grids and grouped details, overlay shifts under classic
+scrollbars and the scroll position when regrouping the overview). Checks that change users,
+roles or passwords use throwaway users and restore what they change, because all checks share
+one demo; failed sign-ins stay well below the login limit.
 
 Install Chromium once with
 `uv run --no-project --with playwright==1.65.2 playwright install --only-shell chromium`.

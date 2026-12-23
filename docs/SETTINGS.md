@@ -76,7 +76,7 @@ effective proxy does not change (an address edited while the proxy is off moves 
 | `usage.retention_days` | Picked up by the writer within a minute. |
 | `usage.prices` (file content) | Reloaded; costs are computed at query time, so history is re-priced. |
 | `ui.session_idle_ttl`, `ui.session_max_ttl` | Defaults `12h` and `168h`. Use `s`, `m` or `h` with `5m ≤ idle ≤ max ≤ 720h`. Both limits apply to existing sessions on the next request. The browser retains the cookie lifetime issued at login. |
-| `ui.allow_reset_consume`, `ui.allow_config_write` | Next request. **File only.** |
+| `ui.users_path` | Restart only. **File only.** The management users database (default `~/.ciallopa/users.db`, mode `0600`). |
 | `ui.reset_credits_refresh_mins`, `ui.reset_credits_refresh_max_mins` | Range in minutes; the poller re-reads it at least every 30 s and redraws pending times from the start of their gap when it changes (`0` = on demand only; 1–60 when on; max `0` = same as min). |
 | `ui.quota_refresh_mins`, `ui.quota_refresh_max_mins` | Background 刷新额度 range for accounts with 「自动刷新额度」 on, each account at its own random time; re-read at least every 30 s (`0` = off; 1–60 when on; max `0` = same as min). |
 | `ui.reset_credits_auto_lead_mins` | Next automatic-use sweep (≤ 60 s); also re-checked right before a card is used. |
@@ -150,7 +150,7 @@ establish gateway behavior, not a real provider's support, compression ratio or 
 
 ## API key quota shares
 
-Set `quota_share_percent` on a `[[api_keys]]` entry or edit it in `/ui/accounts?tab=keys`. Accepts
+Set `quota_share_percent` on a `[[api_keys]]` entry or edit it in `/ui/keys`. Accepts
 integers from 1 to 100. Omitting it gives the key unlimited access to quota. The share
 budget is per account for a live quota window longer than 24 hours. It is the configured
 share of the included quota remaining at the cycle baseline. For example, a 50% share
@@ -185,9 +185,9 @@ the same code in a 429 error frame and stays open for the next turn.
 
 ### External credits
 
-In **订阅 → 各用户用量 → 补录外部点数**, an administrator can replace the current
-long cycle's external usage. This requires `[ui] allow_config_write = true`, an
-enabled usage recorder and the [JSON and same-origin checks](#write-rules).
+In **订阅 → 各 API Key 用量 → 补录外部点数**, an admin or root user can replace the current
+long cycle's external usage. This requires an enabled usage recorder and the
+[JSON and same-origin checks](#write-rules).
 The entry lives in the usage checkpoint. It leaves configuration, key limits and
 local request records intact. See [usage and attribution](USAGE.md#external-credits)
 for which numbers to copy and how they affect limits and capacity.
@@ -219,33 +219,64 @@ reset, plan change or account removal clears the entry automatically.
 
 ## Admin API
 
-With `ui.enabled`, the three session routes below handle browser sign-in directly. The other
-admin routes accept an admin key in a header or the `ciallopa_session` cookie. The cookie also
-works on `/usage/v1/*`. Forwarding endpoints require a key in a header.
+With `ui.enabled`, `/admin/v1/*` and `/usage/v1/*` accept only a management user session: the
+HttpOnly `ciallopa_session` cookie set by setup or login. API keys never reach them (401), and
+forwarding endpoints never accept the cookie. With `ui.enabled = false` none of these routes exist.
+Older files may still carry `[ui] allow_config_write`, `[ui] allow_reset_consume` or `admin = true`
+on a key: they load, are ignored and each logs an advisory at startup and on reload.
 
-The server holds up to 256 sessions in memory and evicts the least recently active session
-when full. Restarting clears all sessions. Changing the bound key or its label, removing it
-or revoking admin access invalidates the session on the next check. An interactive request
-updates the activity timestamp once at least `min(5m, idle / 4)` has elapsed since the last update. Requests marked `X-Ciallopa-Background: 1` and session probes leave activity unchanged.
-The absolute limit always runs from login.
+Management users live in `ui.users_path` (SQLite, `0600`). There is one `root`, plus `admin` and
+`viewer` (普通用户) users that root creates. While no root exists, `GET /admin/v1/session` answers
+`state: "setup"` and the page offers to create it; `ciallopa -c <config> root-password
+[--username NAME]` creates root from the shell or resets its password (run it as the service
+user, never as OS root on a packaged install). Usernames are 1–32 characters of `a-z 0-9 . _ -`
+(stored lowercase). Passwords have 12–256 characters, are never trimmed, and need 3 of: lowercase,
+uppercase, digit, other. Hashes are Argon2id.
+
+Sessions live in memory: up to 16 per user (the least recently active one of that user is evicted)
+and all of them end on restart. Every request re-reads the user, so deleting a user, changing its
+role, resetting its password or running `root-password` takes effect on the next request. An
+interactive request updates the activity timestamp once at least `min(5m, idle / 4)` has elapsed
+since the last update. Requests marked `X-Ciallopa-Background: 1` and session probes leave activity
+unchanged. The absolute limit always runs from login. Failed logins and wrong current passwords
+are limited per IP and per username: after 10 failures within 5 minutes, attempts get 429
+`rate_limited` with `Retry-After`; a success refunds its own attempt.
+
+| Role | Allowed |
+|---|---|
+| `viewer` | Every read (`GET`), logout and its own password. |
+| `admin` | Also settings (`PUT /admin/v1/config`, validate, reload, proxy test), every account action under `/admin/v1/accounts*` (including reset-credit consume) and `POST /usage/v1/reset-credits/refresh`. |
+| `root` | Also API keys (`/admin/v1/config/keys*`) and users (`POST`/`PATCH`/`DELETE /admin/v1/users*`). |
+
+A call the role does not allow gets 403 `{"error":{"code":"insufficient_role",…}}`. The same rule
+produces the `can` flags of `GET /admin/v1/session` (`config`, `accounts`, `keys`, `users`).
+Non-root users never see root: `GET /admin/v1/users` omits it and `last_reload.source` shows
+`admin` for page writes.
 
 | Route | |
 |---|---|
-| `GET /admin/v1/session` | Returns `authenticated` and, when signed in, `label`, `idle_ttl_secs`, `max_ttl_secs`, `expires_at_ms` and `idle_expires_at_ms`. |
-| `POST /admin/v1/session/login` | Send `{"key":"…"}` to set the HttpOnly cookie. Invalid keys get 401, non-admin keys get 403. After 10 failures from one source in 60 seconds, attempts get 429 with `Retry-After`. |
+| `GET /admin/v1/session` | `state` (`setup` / `login` / `ready`), `user` (`{username, role}` or null), `can`, `password_policy` (`min_length`, `max_length`, `min_classes`); when ready also `idle_ttl_secs`, `max_ttl_secs`, `expires_at_ms` and `idle_expires_at_ms`. |
+| `POST /admin/v1/session/setup` | `{"username", "password"}` while no root exists: creates root, sets the cookie and returns the ready session. Afterwards (or when another window won) 409; bad username 400, weak password 422. |
+| `POST /admin/v1/session/login` | `{"username", "password"}` → the ready session and the cookie. Wrong or unknown credentials get the same 401 `invalid username or password`. |
 | `POST /admin/v1/session/logout` | Send `{}` to revoke the session and clear the cookie across tabs. |
+| `POST /admin/v1/session/password` | `{"current_password", "new_password"}` → signs out the user's other sessions and renews this one. Wrong current password 400 `invalid_current_password`, weak password 422. |
+| `GET /admin/v1/users` | `{users: [{username, role, created_at_ms, updated_at_ms, last_login_at_ms}]}`. |
+| `POST /admin/v1/users` | `{"username", "role": "admin" \| "viewer"}` → `{ok, user, generated_password}`; the password is returned **once**. Taken name 409. |
+| `PATCH /admin/v1/users/{username}` | `{"role": "admin" \| "viewer"}`; open tabs of that user follow on their next request. |
+| `POST /admin/v1/users/{username}/reset-password` | `{"confirm": "<username>"}` → `{ok, username, generated_password}` and signs that user out. Root uses the session password route or `root-password` instead. |
+| `DELETE /admin/v1/users/{username}` | `{"confirm": "<username>"}`; root cannot be deleted. |
 | `GET /admin/v1/meta` | Error catalog and settings schema (`errors` and `settings_schema`). |
-| `GET /admin/v1/config` | Version and ETag, current key label, path, write permission, masked file and running values, defaults, pending restart, reload status, file error, overrides and egress. |
+| `GET /admin/v1/config` | Version and ETag, path, `has_file`, masked file and running values, defaults, pending restart, reload status, file error, overrides and egress. |
 | `GET /admin/v1/runtime` | Current `inflight`, `limit`, `ws_connections`, `ws_limit`, `buffered_bytes`, `buffered_limit`, `draining`, process counters in `refused_by_reason` and `rss_bytes` (null when unavailable). |
 | `GET /admin/v1/prices` | Read-only status of the local price table and recent unpriced models. |
-| `GET /admin/v1/keys/status` | Per-key subscription pool and cycle shares. Top-level `pool` has the routable (`n`) and live-cycle (`live`) subscription counts, their long-window `remaining_pct` range `[min, max]`, the earliest `resets_at_ms`, per-subscription `accounts`, and `share_total` (sum of set shares) with `oversold` above 100. Each key adds `share_anchors` (`unlock` / `keep10` / `keep5` / `fill`, from the saved share; `null` when not applicable) and each row adds `headroom_pct`. `?label=<L>&share=<1–100\|none>` previews one key at that share without saving: same shape, only that key, `pool.share_total` recomputed. One parameter alone or a bad share → 400, unknown label → 404. |
+| `GET /admin/v1/keys/status` | Per-key subscription pool and cycle shares, each key scoped to the subscriptions it may use. Top-level `pool` has the routable (`n`) and live-cycle (`live`) subscription counts, their long-window `remaining_pct` range `[min, max]`, the earliest `resets_at_ms`, per-subscription `accounts`, `share_total` (sum of set shares), and `oversold` with `oversold_accounts: [{account, share_total}]` for each subscription whose keys' shares add up to more than 100. Each key adds `allowed` (`null` = every subscription, else `[{account, state: ok \| disabled \| missing}]`), `share_anchors` (`unlock` / `keep10` / `keep5` / `fill`, from the saved share; `null` when not applicable) and each row adds `headroom_pct`. `?label=<L>&share=<1–100\|none>[&allowed_mode=all\|only&account=<id>…]` previews one key at that share (and allowlist) without saving: same shape, only that key, `pool.share_total` recomputed. One parameter alone or a bad share → 400, unknown label → 404. |
 | `POST /admin/v1/config/validate` | `{"changes": {"routing.strategy": "fill-first", …}}` → `{ok, errors, diff}`. Dry run; never writes. |
 | `PUT /admin/v1/config` | Same body plus `If-Match: "<version>"`. Missing → 428, stale → 412. Returns `applied`, `pending_restart`, new `version`. `null` removes the key (built-in default). |
 | `POST /admin/v1/config/reload` | Re-read the file and re-scan accounts. |
-| `POST /admin/v1/config/keys` | `{"label": "phone", "quota_share_percent": 50}` + `If-Match` → a server-generated key, returned **once**. The share is optional. Labels `.` and `..` are invalid. |
-| `PUT /admin/v1/config/keys/{label}` | `{"quota_share_percent": 50}` + `If-Match` updates the share. Use `null` to clear the cap. Editing a plain key converts it to a table entry with the same derived label. |
-| `DELETE /admin/v1/config/keys/{label}` | `If-Match`; the key used by the current session cannot delete itself. |
-| `POST /admin/v1/proxy/test` | `{"proxy_url"?: "…"}` (absent or the masked saved value = the saved address, `""` = direct; unsaved candidates allowed) → `GET <upstream origin>/cdn-cgi/trace` with a fresh client: no account, no credentials, no cookies, not the account pools. Returns `ok`, `direct`, `proxy` (masked), `target`, `latency_ms`, and `ip` / `loc` / `colo` / `status` on a response, or `stage` (`connect` / `timeout` / `transport`) and `error` on failure. Never writes; needs the admin key and the JSON/CSRF rule, not `allow_config_write`. |
+| `POST /admin/v1/config/keys` | `{"label": "phone", "quota_share_percent": 50, "allowed_accounts": ["alice"]}` + `If-Match` → a server-generated key, returned **once**. Share and allowlist are optional. Labels `.` and `..` are invalid. |
+| `PUT /admin/v1/config/keys/{label}` | `{"quota_share_percent": 50, "allowed_accounts": null}` + `If-Match` replaces both (both fields required; `null` clears). Editing a plain key converts it to a table entry with the same derived label. |
+| `DELETE /admin/v1/config/keys/{label}` | `If-Match`. |
+| `POST /admin/v1/proxy/test` | `{"proxy_url"?: "…"}` (absent or the masked saved value = the saved address, `""` = direct; unsaved candidates allowed) → `GET <upstream origin>/cdn-cgi/trace` with a fresh client: no account, no credentials, no cookies, not the account pools. Returns `ok`, `direct`, `proxy` (masked), `target`, `latency_ms`, and `ip` / `loc` / `colo` / `status` on a response, or `stage` (`connect` / `timeout` / `transport`) and `error` on failure. Never writes; needs the admin role and the JSON/CSRF rule. |
 | `GET /admin/v1/accounts` | id, email, plan, status (`normal` / `cooling` / `disabled` / `token_invalid`), account-wide cooldown end and reason (including `usage_limit`, `auth`, `workspace_deactivated` and `payment_required`), `model_cooldowns` (including `overloaded`), live `cycle_share`, `quota_full` (any live window is at least 100% used), weight, priority, last-24h requests and token counts. An account with only model cooldowns keeps status `normal`. |
 | `PATCH /admin/v1/accounts/{id}` | `{"disabled"?, "weight"?, "priority"?}`; takes effect on the next selection. |
 | `PUT /admin/v1/accounts/{id}/external-credits` | [Replace or clear external credits](#external-credits) for the identified live long cycle. |
@@ -254,28 +285,22 @@ The absolute limit always runs from login.
 | `POST /admin/v1/accounts/login/device`, `GET /admin/v1/accounts/login/{id}` | Device-code login (URL + one-time code; the server polls and saves the account). |
 | `POST /admin/v1/accounts/{id}/refresh` | `{"confirm": "<id>"}`; refresh the tokens now. Irreversible: the old refresh token stops working, so a Codex CLI sharing the same `auth.json` is logged out. ciallopa refreshes on its own before expiry. |
 | `POST /admin/v1/accounts/reload` | Re-scan `auth_dir` → `{added, removed, accounts, auth_files}`. Only a file that is gone removes its account. A file that exists but cannot be read (`permission_denied`, `read_error`) or parsed (`invalid_json`, e.g. half-written) is listed in `auth_files.skipped` with its reason; if it belonged to a loaded account, the entry has `kept: true` and the account keeps its last good content and runtime state (cooldowns, session bindings, connection pool). The file watcher follows the same rule. |
-| `POST /admin/v1/accounts/{id}/clear-cooldown` | `{}`; clears cooldowns, failure streaks, overload backoff and learned model support for the account (runtime only, audited; needs the admin key and the JSON/CSRF rule, not `allow_config_write`). |
+| `POST /admin/v1/accounts/{id}/clear-cooldown` | `{}`; clears cooldowns, failure streaks, overload backoff and learned model support for the account (runtime only, audited; needs the admin role and the JSON/CSRF rule). |
 
 ## Write rules
 
-- Protected `/admin/v1/*` calls and `POST /usage/v1/reset-credits/refresh` require an **admin**
-  client key or a session bound to one (`admin = true` on its `[[api_keys]]` entry). Plain keys and labeled keys without
-  the flag get 403. If no admin key is configured, management is unavailable for everyone (no
-  fallback to “any key”). Page-generated keys are never admin — set the flag in the file.
-  `X-Api-Key` takes precedence over `Authorization: Bearer`. A rejected header never falls back to a cookie.
-- Writes (config PUT, keys, account actions, reset-credit consume) also need the matching
-  `[ui] allow_*` switch, which can only be set in the file — the page cannot grant itself
-  permissions. Without the switch, persistent config/account-file edits answer 403 and the pages
-  label that scope as configuration read-only. Runtime actions such as clearing account cooldowns
-  remain available to admin keys; this is not a promise that every management operation is disabled. Validate and
-  reload stay available without `allow_config_write` (they only read the file the operator
-  already controls), but they still need an admin key. Edit the local price table on disk.
-- All writes, including login and logout, require `Content-Type: application/json` (else 400).
+- Writes need a session whose role allows them ([roles](#admin-api)); config writes also need a
+  config file (`has_file`). Validate, reload and the proxy test only read what the operator
+  already controls, but still need the admin role. Edit the local price table on disk.
+- `allowed_accounts` on a key is never empty. Write APIs trim, de-duplicate and sort it and require
+  every ID to name a current subscription; a file may keep IDs of deleted subscriptions, which
+  then match nothing (the key stays restricted).
+- All writes, including setup, login and logout, require `Content-Type: application/json` (else 400).
   Browsers must send `Sec-Fetch-Site` with `same-origin` or `none` when present. Otherwise
   an `Origin` header must match `Host` or `X-Forwarded-Host` (else 403). CLI clients can omit
   both browser headers.
 - Not editable from the page: `listen`, `auth_dir`, `usage.path`, `usage.prices`, `ui.enabled`,
-  `ui.allow_*`, and key plaintext (keys can only be deleted or generated).
+  `ui.users_path`, and key plaintext (keys can only be deleted or generated).
 - Secrets are never returned: keys appear as label + `sk-…abcd`, a proxy password as `***`.
 - Write-back uses `toml_edit`: only the changed keys are touched, comments and layout are kept.
   The file is replaced atomically (temp file + fsync + rename, original mode kept) and the
@@ -287,10 +312,13 @@ The absolute limit always runs from login.
 ## Audit log
 
 Applied changes are logged under the `ciallopa::audit` target with
-the actor (client key label when available), action,
+the actor (the management username when available), action,
 source and the changed keys with masked old and new values. Account actions record the account
 id and the changed fields, never tokens. Editing or clearing a key share records `admin:key-limit`.
-The `external-credits` action records the operator label, masked account and bucket amounts.
+The `external-credits` action records the operator, masked account and bucket amounts. User
+changes record `user-add`, `user-role`, `user-reset-password` and `user-delete` with the actor and
+target names (never passwords); `root-setup` and `password-change` mark the first root and own
+password changes.
 
 ## `Retry-After` and `retry-after-ms`
 

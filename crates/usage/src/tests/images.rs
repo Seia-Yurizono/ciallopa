@@ -327,7 +327,8 @@ async fn text_output_only_excludes_its_own_request_from_image_usd() {
         from_ms: base,
         to_ms: base + HOUR - 1,
         filters: Filters {
-            key_scope: Some("mine".into()),
+            key: vec!["mine".into()],
+            exact_key: true,
             ..Default::default()
         },
         ..Default::default()

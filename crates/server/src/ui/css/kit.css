@@ -284,8 +284,8 @@
 /* Sticky headers under the top bar, only for lists whose columns are laid out to fit; other tables
    keep sideways scrolling, which would trap a sticky header. */
 @media (min-width: 1024px) {
-  :is(.rq-list, .users) .tbl-wrap { overflow-x: clip; }
-  :is(.rq-list, .users) .tbl th { top: var(--topbar-h); z-index: 2; }
+  :is(.rq-list, .keys) .tbl-wrap { overflow-x: clip; }
+  :is(.rq-list, .keys) .tbl th { top: var(--topbar-h); z-index: 2; }
 }
 @container (max-width: 720px) { .tbl .p3 { display: none; } }
 @container (max-width: 480px) {

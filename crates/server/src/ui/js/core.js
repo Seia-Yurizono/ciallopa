@@ -149,27 +149,35 @@ function useObservable(o) {
 }
 
 // ---------- API ----------
+// Api.auth: null while the first probe runs, then GET /admin/v1/session as is:
+// {state: "setup" | "login" | "ready", user: {username, role} | null, can: {config, accounts, keys, users},
+// password_policy: {min_length, max_length, min_classes}}. The server decides every capability.
 const Api = (() => {
-  const auth = observable(null); // probing, signed out, signed in
+  const auth = observable(null);
   const notice = observable("");
   const eventKey = "ciallopa_auth_event";
+  const NONE = {config: false, accounts: false, keys: false, users: false};
+  const POLICY = {min_length: 12, max_length: 256, min_classes: 3};
   let revision = 0;
 
-  function setAuth(signedIn, message = "", notify = false) {
+  function setAuth(session, message = "", notify = false) {
     revision++;
     notice.set(message);
-    auth.set(signedIn);
-    if (!signedIn) Dialogs.get()?.resolve(false);
+    auth.set(session);
+    if (session?.state !== "ready") Dialogs.get()?.resolve(false);
     if (notify) Store.set(eventKey, String(Date.now()));
   }
+  // The signed-out state without asking the server (logout, or a probe that could not be answered).
+  const signedOut = () => ({state: "login", user: null, can: NONE, password_policy: auth.get()?.password_policy || POLICY});
 
-  async function probe() {
+  // keep: a background re-check (after a 403) leaves the current state alone when it fails.
+  async function probe(message = "", keep = false) {
     const id = ++revision;
     try {
       const session = await get("/admin/v1/session");
-      if (id === revision) setAuth(session.authenticated);
+      if (id === revision) setAuth(session, message);
     } catch (e) {
-      if (id === revision) setAuth(false, e.message);
+      if (id === revision && !keep) setAuth(signedOut(), e.message);
     }
   }
   addEventListener("storage", e => {
@@ -208,13 +216,18 @@ const Api = (() => {
     } catch (_) {
       // not JSON: the status decides
     }
-    if (r.status === 401 && id === revision && auth.get()) {
-      setAuth(false, "登录已失效，请重新登录", true);
+    const ready = auth.get()?.state === "ready";
+    // A session that ended (expired, logged out elsewhere, password changed) shows the login again.
+    if (r.status === 401 && id === revision && ready) {
+      Store.set(eventKey, String(Date.now()));
+      probe("登录已失效，请重新登录");
     }
+    const role = r.status === 403 && j?.error?.code === "insufficient_role";
+    // The role changed under this tab (demoted): read the capabilities again so controls follow.
+    if (role && ready) probe("", true);
     if (!r.ok) {
-      const admin = j && j.error && j.error.type === "admin_required";
-      const msg = admin ? "需要管理员 API Key" : (j && j.error && j.error.message) || "请求失败（HTTP " + r.status + "）";
-      throw failure(msg, {status: r.status, body: j});
+      const msg = role ? "当前角色无权执行此操作" : (j && j.error && j.error.message) || "请求失败（HTTP " + r.status + "）";
+      throw failure(msg, {status: r.status, code: j?.error?.code, body: j});
     }
     return j;
   }
@@ -232,8 +245,17 @@ const Api = (() => {
     const s = u.toString();
     return s ? "?" + s : "";
   }
-  return {auth, notice, setAuth, probe, req, get, send, append, qs};
+  return {auth, notice, setAuth, signedOut, probe, req, get, send, append, qs, NONE};
 })();
+
+// The signed-in user and what the role may change, for code outside components (views use useSession).
+const Session = {
+  user: () => Api.auth.get()?.user || null,
+  can: k => !!Api.auth.get()?.can?.[k],
+};
+function useSession() {
+  return useObservable(Api.auth) || {state: "login", user: null, can: Api.NONE};
+}
 
 // ---------- meta: error catalog and settings schema (GET /admin/v1/meta) ----------
 const Meta = (() => {
@@ -301,19 +323,28 @@ const Router = (() => {
     hash: decodeURIComponent(location.hash.slice(1))});
   // Old addresses keep working: a URL or location → the address it stands for. Pure, so the rewrite
   // (normalize) and the unsaved-changes guard (leaves) always agree on which page a link opens.
+  // The API Key list was a tab of 订阅 (?tab=keys&user=<label>); it is /ui/keys?key=<label> now.
   function canonical({pathname, search, hash}) {
     const path = pathname.replace(/\/+$/, "") || "/ui";
-    if (path === "/ui/keys") return {pathname: "/ui/accounts", search: "?tab=keys", hash: ""};
+    const q = new URLSearchParams(search);
+    const key = q.get("key") || q.get("user");
+    if (path === "/ui/accounts" && q.get("tab") === "keys") {
+      return {pathname: "/ui/keys", search: key ? "?" + new URLSearchParams({key}) : "", hash: ""};
+    }
+    if (path === "/ui/keys" && q.has("user")) {
+      q.delete("user");
+      if (key) q.set("key", key);
+      const s = q.toString();
+      return {pathname: path, search: s ? "?" + s : "", hash};
+    }
     if (path === "/ui/settings" && hash === "#runtime") return {pathname: "/ui/system", search: "", hash: ""};
     if (path === "/ui/settings" && hash === "#prices") return {pathname: "/ui/system", search: "", hash};
     return {pathname: path, search, hash};
   }
-  // Whether going from one location to the other changes the page (or a tab that is its own page).
+  // Whether going from one location to the other changes the page.
   function leaves(from, to) {
     const a = canonical(from), b = canonical(to);
-    const tab = x => new URLSearchParams(x.search).get("tab");
-    return a.pathname !== b.pathname || (a.pathname === "/ui/accounts" && tab(a) !== tab(b)) ||
-      (a.pathname === "/ui" && a.hash !== b.hash);
+    return a.pathname !== b.pathname || (a.pathname === "/ui" && a.hash !== b.hash);
   }
   // The location on screen: Back / Forward to another page asks the guard first and, when it says
   // stay, puts that location back.
@@ -334,7 +365,10 @@ const Router = (() => {
   // Rewrites an old address in place, before views see it.
   function normalize() {
     const to = canonical(location);
-    if (to.pathname !== cur().path) history.replaceState(null, "", to.pathname + to.search + to.hash);
+    const next = to.pathname + to.search + to.hash;
+    if (next !== location.pathname + location.search + location.hash && (to.pathname !== cur().path || to.search !== location.search)) {
+      history.replaceState(null, "", next);
+    }
     shown = location.href;
   }
   async function go(url, opts) {
@@ -395,7 +429,7 @@ const Scope = (() => {
   const RANGES = {"24h": 864e5, "7d": 7 * 864e5, "30d": 30 * 864e5};
   const RANGE_LABEL = {"24h": "24h", "7d": "7d", "30d": "30d"};
   const ENTITY = ["account", "model", "key", "instance"];
-  const ENTITY_LABEL = {account: "订阅", model: "模型", key: "用户", instance: "实例"};
+  const ENTITY_LABEL = {account: "订阅", model: "模型", key: "API Key", instance: "实例"};
   const STORE = "ciallopa_range";
   const int = v => (v && /^\d+$/.test(v) ? Number(v) : null);
 

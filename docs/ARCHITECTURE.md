@@ -44,7 +44,8 @@ flowchart LR
 
 | 层 | 实现入口 | 保持的职责 |
 | --- | --- | --- |
-| 服务装配 | `server/src/{lib,main}.rs` | 监听、客户端鉴权、控制面、静态 UI、进程生命周期 |
+| 服务装配 | `server/src/{lib,main}.rs` | 监听、API Key 鉴权、控制面、静态 UI、进程生命周期 |
+| 管理页用户 | `server/src/{users,session,users_api}.rs` | 用户库（`ui.users_path`）、Argon2id、内存会话、登录限流与角色门禁 |
 | 请求编排 | `forward/src/{lib,reqbody,classify,sse,response_body}.rs`、`forward/src/attempt/mod.rs`、`forward/src/http/{exchange,pump}.rs`、`forward/src/ws/{mod,connect,session,frames}.rs`、`forward/src/images/mod.rs` | 协议检查、响应解码、尝试与重放、输出提交、取消及记录 |
 | 准入与停机 | `forward/src/admission.rs`、`upstream/src/drain.rs` | 一次操作的共享租约、运行状态、结束等待与强制取消 |
 | 路由 | `routing`，`core::Router` | 无网络/磁盘 I/O 的账号选择与结果反馈；绑定、权重、冷却 |
@@ -171,7 +172,7 @@ usage writer收到Stop会立即结束批次等待并写出已排队内容；较�
 
 usage v27 在写入时记录请求结果和原因，并维护小时汇总、问题分类计数、延迟直方图、账号每小时最晚发送时间和周期修订号。
 首次升级时，服务端先用已加载账号和旧密钥还原匹配的账号记录，再恢复路由份额并开始监听。
-数据库保存原始账号 ID。非管理员查询使用进程内随机密钥生成的展示标识，重启后需重新获取。
+数据库保存原始账号 ID；管理页各角色看到的都是原始 ID，API Key 不能查询用量接口。
 升级条件与数据边界见 [USAGE.md](USAGE.md#schema)。
 请求列表可按完整记录ID查询并用ID游标翻页；固定时间窗加游标是弱一致浏览，不是数据库快照。
 概况与趋势复用一次summary，同一时间/账号/模型/密钥/实例范围下继续钻取请求。
@@ -243,6 +244,13 @@ SSE/WS 的异常终止日志使用有限事件类型、事件数、活动/事件
 完整定义见 [RECOVERY.md](RECOVERY.md)。不默认记录 prompt、工具参数和模型正文。
 
 [中文管理页](UI.md)使用 Preact 和 HTM，编译时嵌入二进制。
+
+两个平面互不共享凭据：API Key 只用于转发路由（`/v1/*`、`/backend-api/*`、`/api/codex/*`），
+管理页用户的 HttpOnly 会话只用于 `/ui`、`/admin/v1/*` 和 `/usage/v1/*`；`ui.enabled = false` 时后者全部不挂载。
+用户与角色（root / admin / viewer）存于 SQLite 用户库，会话只在内存中，重启后需重新登录；
+每个请求都重新读取用户行，删除、降级或改密码在下一次请求生效。方法+路径的角色规则只有一处，
+同时用于鉴权中间件和 `GET /admin/v1/session` 的 `can`。API Key 的 `allowed_accounts`
+在路由选择处统一收窄可用订阅，覆盖会话亲和、换号、模型列表和 WebSocket 轮次。
 验证保持小型：改变哪条契约就验证哪条契约，整批通过共享 gate，见 [TESTING.md](TESTING.md)。
 
 

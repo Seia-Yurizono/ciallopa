@@ -6,24 +6,31 @@
         [--self-test] [--check NAME] [--evidence DIR]
 
 Each check drives the admin pages the way a user does in Chromium and states its expected result
-independently of the page code (from the demo's fixed data or from the API): login, no console /
-page / CSP errors, old paths redirect, names containing markup stay text, the overview drills into
-requests with exact filters (user `dev` lists no `dev-test` rows), a `?range=24h` link survives a
-remembered 7-day range and a reload, request search / problem tabs / filter chips / request conditions /
-detail, the 请求内容 failure class and an overview total that matches the list it opens, a failed
-distribution refresh shows no stale chart, subscription and user maintenance, reset-card
-refresh and consume results, the share editor's live preview, quick shares and hints, settings search / `@modified` grouped by section, save, the leave guard
-(links and Back) and restart-only field names, runtime counters, a full-sidebar icon hover that the icon
-rail and reduced motion skip, phone figure grids without holes, chevrons that stay in their row and
-grouped request details, no sideways scrolling from 390 to 1920 px, two fuzzy-picked models
-whose link, reload and chip removals keep list / counts / distribution totals equal, 筛选 and search
-candidates limited to the active time range, no main-column
-shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
-switches rows and returns focus, an overview regrouping that keeps the scroll position, a 5h / 7d
-card that opens its subscription, an image-only cooldown that leaves the subscription normal but
-offers 清除冷却, the read-only settings ⓘ that explains how to enable writing, and
-native image rows (built-in image prices, partly unpriced model groups, the image token split and
-its unknown state in request details).
+independently of the page code (from the demo's fixed data or from the API). The demo seeds the
+management users `demo-root`, `demo-admin` and `demo-viewer` with fixed synthetic passwords (see
+USERS); the setup check starts a second demo with `UI_DEMO_UNCLAIMED=1` (no users).
+
+Sign-in: the setup form (password-manager attributes, live rules, a second window that loses the
+race), the login form (refused in place, password sent untrimmed), 修改密码 (hidden username, other
+browsers signed out), generated passwords shown once as text, the user list per role, a demoted
+admin whose page turns read-only after a 403, and a viewer for whom every write control is disabled.
+Pages: no console / page / CSP errors for each role, old paths redirect (the API Key tab of 订阅 →
+/ui/keys), names containing markup stay text, the overview drills into requests with exact filters
+(API Key `dev` lists no `dev-test` rows), a `?range=24h` link survives a remembered 7-day range and
+a reload, request search / problem tabs / filter chips / request conditions / detail, the 请求内容
+failure class and an overview total that matches the list it opens, a failed distribution refresh
+shows no stale chart, subscription and API Key maintenance, the allowlist editor and its tags,
+reset-card refresh and consume results, the share editor's live preview, quick shares and hints,
+settings search / `@modified` grouped by section, save, the leave guard (links and Back) and
+restart-only field names, runtime counters, a full-sidebar icon hover that the icon rail and reduced
+motion skip, phone figure grids without holes, chevrons that stay in their row and grouped request
+details, no sideways scrolling from 390 to 1920 px, two fuzzy-picked models whose link, reload and
+chip removals keep list / counts / distribution totals equal, 筛选 and search candidates limited to
+the active time range, no main-column shift from overlays under classic scrollbars, a desktop
+request drawer that overlays the list, switches rows and returns focus, an overview regrouping that
+keeps the scroll position, a 5h / 7d card that opens its subscription, an image-only cooldown that
+leaves the subscription normal but offers 清除冷却, and native image rows (built-in image prices,
+partly unpriced model groups, the image token split and its unknown state in request details).
 
 `--self-test` also runs a check against a fault injected at a boundary the page does not control (an
 HTTP reply, a DOM API, a style) and requires that run to fail with the expected message, so a check
@@ -31,6 +38,7 @@ that can no longer fail is reported. Exit 0 passed, 1 failed, 77 browser tooling
 """
 import argparse
 import asyncio
+import http.cookiejar
 import json
 import os
 import re
@@ -40,6 +48,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -52,10 +61,12 @@ except ImportError:
     print("playwright is not installed; run through `uv run --with playwright==1.65.2`", file=sys.stderr)
     sys.exit(77)
 
-DEMO_KEY = "sk-demo-0123456789abcdef"  # crates/server/examples/ui_demo.rs
+# crates/server/examples/ui_demo.rs: synthetic management users and their fixed passwords.
+USERS = {"demo-root": "Demo-root-pass-1", "demo-admin": "Demo-admin-pass-1", "demo-viewer": "Demo-viewer-pass-1"}
 EVIL = '<img src=x onerror="window.__xss=1">'  # the demo's account email, key label and model name
-PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/accounts?tab=keys", "/ui/settings", "/ui/system"]
+PAGES = ["/ui", "/ui/requests", "/ui/accounts", "/ui/keys", "/ui/users", "/ui/settings", "/ui/system"]
 WAIT_MS = 15_000  # watchdog for one user-visible result, not a speed requirement
+DEMO_BINARY = None  # --demo: the setup check starts its own unclaimed demo
 
 
 class CheckFailed(Exception):
@@ -127,16 +138,24 @@ CSP_WATCH = """document.addEventListener('securitypolicyviolation', e =>
   (window.__csp ||= []).push(e.violatedDirective + ' ' + (e.blockedURI || e.sample || '')));"""
 
 
-async def login(run, path="/ui", key=DEMO_KEY):
-    page = run.page
-    await page.goto(run.base + path)
-    await page.get_by_label("API Key", exact=True).fill(key)
-    await page.get_by_role("button", name="登录", exact=True).click()
-    if key == DEMO_KEY:
+async def login(run, path="/ui", user="demo-root", password=None, page=None):
+    """Signs in through the login form; a password other than the user's own expects a refusal."""
+    page = page or run.page
+    if path is not None:
+        await page.goto(run.base + path)
+    form = page.locator("form.login-card")
+    await form.get_by_label("用户名", exact=True).fill(user)
+    await form.get_by_label("密码", exact=True).fill(USERS[user] if password is None else password)
+    await form.get_by_role("button", name="登录", exact=True).click()
+    if password is None:
         try:
             await nav(page).wait_for()
         except PlaywrightTimeout:
-            raise CheckFailed(f"{run.step_name}: main navigation never appeared after login")
+            raise CheckFailed(f"{run.step_name}: main navigation never appeared after login as {user}")
+
+
+def login_form(page):
+    return page.locator("form.login-card").filter(has=page.get_by_role("heading", name="登录", exact=True))
 
 
 def nav(page):
@@ -178,13 +197,13 @@ def is_list_reply(r, **want):
 
 
 async def rows_of(page, records):
-    """Waits until the list shows exactly the rows of one reply (never an older table); returns its 用户 column."""
+    """Waits until the list shows exactly the rows of one reply (never an older table); returns its API Key column."""
     table = results(page).get_by_role("table", name="请求列表")
     ids = [r["request_id"] for r in records]
     await page.wait_for_function("""(ids) => { const rows = [...document.querySelectorAll(
         '[aria-label="筛选结果"] table tbody tr[data-key]')].map(r => r.dataset.key);
         return rows.length === ids.length && rows.every((k, i) => k === ids[i]); }""", arg=ids)
-    return await column_texts(page, table, "用户")
+    return await column_texts(page, table, "API Key")
 
 
 def answering(body):
@@ -195,43 +214,90 @@ async def settled(page):
     await page.evaluate("() => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)))")
 
 
-def api(base, path, method="GET", body=None, headers=None):
-    req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Authorization": "Bearer " + DEMO_KEY, "Content-Type": "application/json", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return json.loads(r.read() or b"null")
+_SESSIONS = {}  # (base, user) → urllib opener holding that user's session cookie
+
+
+def _opener(base, user, fresh=False):
+    key = (base, user)
+    if fresh or key not in _SESSIONS:
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        req = urllib.request.Request(base + "/admin/v1/session/login", method="POST",
+                                     data=json.dumps({"username": user, "password": USERS[user]}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with opener.open(req, timeout=30) as r:
+            r.read()
+        _SESSIONS[key] = opener
+    return _SESSIONS[key]
+
+
+def api(base, path, method="GET", body=None, headers=None, user="demo-root"):
+    """The management API with a cookie session of `user` (signed in again when the session ended)."""
+    for fresh in (False, True):
+        req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with _opener(base, user, fresh).open(req, timeout=10) as r:
+                return json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or fresh:
+                raise
 
 
 # ---- checks -------------------------------------------------------------------------------------
 
 
 async def check_login(run, fault=None):
-    """A wrong key is refused with a message; the demo key opens the overview."""
-    page = await run.open()
+    """A wrong password is refused in place (same form, values kept); the password is sent untrimmed;
+    rate limits and gateway pages have their own message; the right password opens the overview."""
+    page = await run.open(init_script=FORM_REMOUNT if fault == "form-remount" else None)
     if fault == "api-401":
         await page.route("**/admin/v1/session/login", lambda r: r.fulfill(status=401, json={"error": {"message": "x"}}))
-    run.step("wrong key")
-    await login(run, key="sk-wrong-0000000000000000")
-    await page.get_by_role("alert").filter(has_text="API Key 无效").wait_for()
+    run.step("wrong password")
+    await page.goto(run.base + "/ui")
+    form = login_form(page)
+    handle = await form.element_handle()
+    await login(run, path=None, password="Wrong-password-1")
+    await page.get_by_role("alert").filter(has_text="用户名或密码错误").wait_for()
+    run.check(await handle.evaluate("e => e.isConnected"), "login form was remounted after a failed login")
+    run.check(await form.get_by_label("用户名", exact=True).input_value() == "demo-root"
+              and await form.get_by_label("密码", exact=True).input_value() == "Wrong-password-1",
+              "a failed login cleared the fields")
     if not fault:
-        await login(run, key="sk-demo-dev-0123456789")
-        await page.get_by_role("alert").filter(has_text="需要管理员").wait_for()
+        run.step("password is sent as typed")
+        sent = []
+
+        async def capture(route):
+            sent.append(route.request.post_data_json)
+            await route.fulfill(status=401, json={"error": {"message": "invalid username or password"}})
+        await page.route("**/admin/v1/session/login", capture, times=1)
+        await form.get_by_label("用户名", exact=True).fill("  demo-root ")
+        await form.get_by_label("密码", exact=True).fill("  spaced pass 1A  ")
+        await form.get_by_role("button", name="登录", exact=True).click()
+        await page.wait_for_function("() => document.querySelector('.login-err')?.textContent.includes('用户名或密码错误')")
+        run.check(sent == [{"username": "demo-root", "password": "  spaced pass 1A  "}], f"login body {sent}")
         for status, mime, message in [(429, "application/json", "登录尝试过多"), (200, "text/html", "网关要求重新登录")]:
             run.step(f"authentication {status} {mime}")
             await page.route("**/admin/v1/session/login", lambda r: r.fulfill(status=status, content_type=mime, body="{}"), times=1)
-            await page.get_by_role("button", name="登录", exact=True).click()
+            await form.get_by_role("button", name="登录", exact=True).click()
             await page.get_by_role("alert").filter(has_text=message).wait_for()
-    run.step("demo key")
-    await login(run)
-    run.check(not await page.get_by_label("API Key", exact=True).is_visible(), "login form still visible")
+    run.step("right password")
+    await login(run, path=None)
+    run.check(not await handle.evaluate("e => e.isConnected"), "login form still mounted")
     await page.get_by_role("button", name=re.compile("^请求量")).wait_for()
     await run.assert_clean()
 
 
+# A login form that is rebuilt after an error loses the browser's link between the typed values and
+# the password manager's prompt.
+FORM_REMOUNT = """new MutationObserver(() => { const err = document.querySelector('.login-err');
+  if (err && err.textContent && !window.__remounted) { window.__remounted = 1;
+    const f = err.closest('form'); f.replaceWith(f.cloneNode(true)); } })
+  .observe(document, {subtree: true, childList: true, characterData: true});"""
+
+
 async def check_session(run, fault=None):
     """Observe the real polling callback and the Cookie shared between two tabs."""
-    page = await run.open(init_script="""sessionStorage.setItem("ciallopa_key", "legacy-test-value");
-        const interval = window.setInterval;
+    page = await run.open(init_script="""const interval = window.setInterval;
         window.setInterval = (fn, ms, ...args) => {
           if (ms === 30000) window.firePoll = fn;
           if (ms === 5000) window.fireRuntimePoll = fn;
@@ -243,7 +309,7 @@ async def check_session(run, fault=None):
     other.set_default_timeout(WAIT_MS)
     run.step("anonymous tab")
     await other.goto(run.base + "/ui")
-    await other.get_by_label("API Key", exact=True).wait_for()
+    await login_form(other).wait_for()
     run.step("shared login")
     await login(run, "/ui/requests")
     await nav(other).wait_for()
@@ -253,9 +319,8 @@ async def check_session(run, fault=None):
     cookies = [c for c in await run.ctx.cookies() if c["name"] == "ciallopa_session"]
     run.check(len(cookies) == 1 and cookies[0]["httpOnly"] and cookies[0]["sameSite"] == "Lax",
               "missing HttpOnly Lax session cookie")
-    run.check(await page.evaluate("sessionStorage.getItem('ciallopa_key') === null"), "legacy key survived upgrade")
-    run.check(not await page.evaluate("key => JSON.stringify([localStorage, sessionStorage]).includes(key)", DEMO_KEY),
-              "admin key in browser storage")
+    run.check(not await page.evaluate("pw => JSON.stringify([localStorage, sessionStorage]).includes(pw)", USERS["demo-root"]),
+              "password in browser storage")
     run.step("automatic refresh")
     start = len(requests)
     async with page.expect_response(lambda r: urlsplit(r.url).path == "/usage/v1/records"):
@@ -284,7 +349,7 @@ async def check_session(run, fault=None):
     await page.get_by_title("退出登录", exact=True).click()
     await page.get_by_role("button", name="退出登录", exact=True).last.click()
     for tab in (page, other):
-        await tab.get_by_label("API Key", exact=True).wait_for()
+        await login_form(tab).wait_for()
     run.check(not any(c["name"] == "ciallopa_session" for c in await run.ctx.cookies()), "cookie survived logout")
     run.check(all("authorization" not in r.headers for r in requests), "UI sent Authorization")
     run.check(all("x-ciallopa-background" not in r.headers for r in requests if r not in polls),
@@ -293,20 +358,43 @@ async def check_session(run, fault=None):
 
 
 async def check_clean_and_redirects(run, fault=None):
-    """Every page loads without console / CSP errors; /ui/keys still opens the users tab."""
+    """Every page loads without console / CSP errors; the old API Key tab of 订阅 opens /ui/keys."""
     page = await run.open(init_script=INLINE_STYLE if fault == "inline-style" else None)
-    await login(run)
-    for path in PAGES:
-        run.step(path)
-        await page.goto(run.base + path)
-        await page.locator("main .card, main table, main .sec-list").first.wait_for()
-        await page.wait_for_load_state("networkidle")
-    run.step("/ui/keys")
-    await page.goto(run.base + "/ui/keys")
-    tab = nav(page).get_by_role("link", name="用户", exact=True)
-    await tab.wait_for()
-    run.check(urlsplit(page.url).path == "/ui/accounts" and query(page).get("tab") == "keys", f"landed on {page.url}")
-    run.check(await tab.get_attribute("aria-current") == "page", "the 用户配额 tab is not selected")
+    for user in ["demo-viewer", "demo-admin", "demo-root"]:
+        await run.ctx.clear_cookies()
+        await login(run, user=user)
+        for width in [1280, 390]:
+            await page.set_viewport_size({"width": width, "height": 844})
+            for path in PAGES:
+                run.step(f"{user} {path} at {width}px")
+                await page.goto(run.base + path)
+                await page.locator("main .card, main table, main .sec-list").first.wait_for()
+                await page.wait_for_load_state("networkidle")
+                wide = await page.evaluate("() => document.documentElement.scrollWidth - innerWidth")
+                run.check(wide <= 0, f"the page scrolls sideways by {wide}px")
+    await page.set_viewport_size({"width": 1280, "height": 900})
+    page = run.page = await run.ctx.new_page()  # a fresh history: Chromium caps history.length at 50
+    page.set_default_timeout(WAIT_MS)
+    page.on("pageerror", lambda e: run.page_errors.append(f"{run.step_name}: {e}"))
+    page.on("console", run._console)
+    for old, want in [("/ui/accounts?tab=keys", "/ui/keys"), ("/ui/accounts?tab=keys&user=dev", "/ui/keys?key=dev"),
+                      ("/ui/keys?user=dev", "/ui/keys?key=dev")]:
+        run.step(old)
+        await page.goto(run.base + "/ui")
+        await nav(page).wait_for()
+        before = await page.evaluate("history.length")
+        await page.evaluate("url => { history.pushState(null, '', url); dispatchEvent(new PopStateEvent('popstate')); }", old)
+        tab = nav(page).get_by_role("link", name="API Key", exact=True)
+        await tab.wait_for()
+        await page.get_by_role("table", name="API Key 列表", exact=True).wait_for()
+        run.check(page.url == run.base + want, f"{old} landed on {page.url}, want {want}")
+        run.check(await page.evaluate("history.length") == before + 1, f"{old}: the rewrite added a history entry")
+        await page.goto(run.base + old)
+        await page.get_by_role("table", name="API Key 列表", exact=True).wait_for()
+        run.check(page.url == run.base + want, f"{old} loaded at {page.url}, want {want}")
+        run.check(await tab.get_attribute("aria-current") == "page", "the API Key page is not selected")
+        if "key=dev" in want:
+            await page.get_by_role("dialog", name="dev", exact=True).wait_for()
     await run.assert_clean()
 
 
@@ -317,7 +405,7 @@ async def check_navigation(run, fault=None):
     await login(run)
     await page.get_by_role("table", name="分组明细").wait_for()
     await page.wait_for_load_state("networkidle")
-    labels = ["概览", "请求", "订阅", "用户", "设置", "系统"]
+    labels = ["概览", "请求", "订阅", "API Key", "用户", "设置", "系统"]
     links = nav(page).get_by_role("link")
     desktop = await links.evaluate_all("es => es.map(e => e.ariaLabel || e.innerText.trim())")
     top = await page.locator(".topbar").text_content()
@@ -331,6 +419,27 @@ async def check_navigation(run, fault=None):
     run.check(desktop == labels and mobile == labels[3:] and "出口：" not in top and not load and not runtime,
               f"navigation {desktop}, 更多 {mobile}, topbar {top!r}, 实时负载 {load}, runtime requests {runtime}")
     run.check(await more.last.get_attribute("href") == "/ui/system", "更多 → 系统 has the wrong target")
+    run.step("更多 page: user, password, appearance, logout")
+    main = page.locator("main")
+    me = main.locator(".me-row")
+    run.check(await me.get_by_text("demo-root", exact=True).is_visible() and await me.get_by_text("root", exact=True).is_visible(),
+              "更多 does not show the signed-in user and role")
+    for name in ["修改密码", "退出登录"]:
+        run.check(await main.get_by_role("button", name=name, exact=True).is_visible(), f"更多 has no {name}")
+    run.check(await main.get_by_text("外观与刷新", exact=True).is_visible(), "更多 has no 外观与刷新")
+    run.step("phone tab bar")
+    tabbar = page.locator("nav.tabbar")
+    tabs = [t.strip() for t in await tabbar.get_by_role("link").evaluate_all("es => es.map(e => e.ariaLabel)")]
+    run.check(tabs == ["概览", "请求", "订阅", "更多"], f"tab bar {tabs}")
+    for path in ["/ui/keys", "/ui/users", "/ui/settings", "/ui/system"]:
+        await page.goto(run.base + path)
+        current = tabbar.get_by_role("link", name="更多", exact=True)
+        await current.wait_for()
+        run.check(await current.get_attribute("aria-current") == "page", f"更多 is not highlighted on {path}")
+    run.step("desktop groups")
+    await page.set_viewport_size({"width": 1280, "height": 900})
+    groups = [g.strip() for g in await page.locator(".side-nav .nav-g").all_inner_texts()]
+    run.check(groups == ["监控", "资源", "配置"], f"sidebar groups {groups}")
     await run.assert_clean()
 
 
@@ -416,11 +525,16 @@ async def check_names_as_text(run, fault=None):
     """Names stay text, including the unpriced model on the system page."""
     page = await run.open(init_script={"names-as-html": NAMES_AS_HTML, "uncaught": UNCAUGHT}.get(fault))
     await login(run)
-    for path in ["/ui", "/ui/requests?range=7d&model=" + EVIL, "/ui/accounts", "/ui/accounts?tab=keys", "/ui/system"]:
+    for path in ["/ui", "/ui/requests?range=7d&model=" + EVIL, "/ui/accounts", "/ui/keys", "/ui/users", "/ui/system"]:
         run.step(path.split("&")[0])
         await page.goto(run.base + path)
         if path == "/ui":
-            await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
+            await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="API Key", exact=True).click()
+        if path == "/ui/users":  # no name there carries markup; the page still renders without building any
+            await page.get_by_role("table", name="用户列表", exact=True).wait_for()
+            run.check(await page.evaluate("() => document.querySelectorAll('img[src=\"x\"], [onerror]').length") == 0,
+                      "the users page built markup")
+            continue
         if path == "/ui/system":
             await page.wait_for_load_state("networkidle")
             prices = page.get_by_role("region", name="本地价格表", exact=True)
@@ -452,7 +566,7 @@ UNCAUGHT = "window.addEventListener('load', () => setTimeout(() => { throw new E
 
 
 async def check_overview_drilldown(run, fault=None):
-    """KPIs show; the user group row for `dev` opens requests of exactly `dev` (never `dev-test`)."""
+    """KPIs show; the API Key group row for `dev` opens requests of exactly `dev` (never `dev-test`)."""
     page = await run.open()
     if fault == "exact-dropped":  # the server forgets exact matching
         await page.route("**/usage/v1/records?*", lambda r: r.continue_(url=r.request.url.replace("exact_key=1", "exact_key=0")))
@@ -485,8 +599,8 @@ async def check_overview_drilldown(run, fault=None):
     run.check(str(total) == count, f"the overview counts {count} requests, the list it opens has {total}")
     await results(page).get_by_text(re.compile("共 [\\d,]+ 条")).wait_for()
     await page.go_back()
-    run.step("group by user")
-    await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="用户", exact=True).click()
+    run.step("group by API Key")
+    await page.get_by_role("radiogroup", name="分组", exact=True).get_by_role("radio", name="API Key", exact=True).click()
     groups = page.get_by_role("table", name="分组明细", exact=True)
     row = groups.locator('tbody tr[data-key="dev"]')
     caps = await row.locator("td").last.text_content()
@@ -497,9 +611,9 @@ async def check_overview_drilldown(run, fault=None):
     q = query(page)
     run.check(q.get("key") == "dev" and q.get("exact_key") == "1" and q.get("range") == "7d", f"drill-down URL {page.url}")
     chips = results(page).get_by_role("group", name="筛选条件", exact=True)
-    await chips.get_by_role("button", name="移除筛选 用户 dev", exact=True).wait_for()
+    await chips.get_by_role("button", name="移除筛选 API Key dev", exact=True).wait_for()
     await record_rows(page)
-    users = await column_texts(page, results(page).get_by_role("table", name="请求列表"), "用户")
+    users = await column_texts(page, results(page).get_by_role("table", name="请求列表"), "API Key")
     run.check(users and set(users) == {"dev"}, f"rows other than dev: {sorted(set(users) - {'dev'})}")
     run.step("a 5h / 7d card opens its subscription")
     await page.goto(run.base + "/ui?range=7d")
@@ -561,7 +675,7 @@ async def check_request_columns(run, fault=None):
     await login(run, "/ui/requests?range=7d&key=dev-test&exact_key=1")
     rows = await record_rows(page)
     table = results(page).get_by_role("table", name="请求列表")
-    want = ["时间", "状态", "模型", "用户", "订阅", "耗时"]
+    want = ["时间", "状态", "模型", "API Key", "订阅", "耗时"]
     errors = []
     for width in [768, 1024, 1280, 1440]:
         run.step(f"request columns at {width}px")
@@ -606,7 +720,7 @@ NARROW_SUBSCRIPTION = """th => {
 
 
 async def check_request_search(run, fault=None):
-    """Search picks a user exactly, a 16-hex id opens its record, problem tabs and chips change one filter."""
+    """Search picks an API Key exactly, a 16-hex id opens its record, problem tabs and chips change one filter."""
     page = await run.open()
     await login(run, "/ui/requests?range=7d")
     rows = await record_rows(page)
@@ -617,11 +731,11 @@ async def check_request_search(run, fault=None):
     run.check((await detail.value).ok, "request detail was not fetched")
     await page.get_by_text(re.compile("^响应体")).first.click()
     await page.get_by_role("dialog").get_by_role("button", name="关闭", exact=True).click()
-    run.step("search a user")
+    run.step("search an API Key")
     await box.fill("dev-t")
     async with page.expect_response(lambda r: is_list_reply(r, key="dev-test", exact_key="1")) as reply:
         await page.get_by_role("listbox", name="搜索建议").get_by_role("option").filter(has_text="dev-test").first.click()
-    run.check(query(page).get("exact_key") == "1", f"choosing a user did not filter exactly: {page.url}")
+    run.check(query(page).get("exact_key") == "1", f"choosing an API Key did not filter exactly: {page.url}")
     records = (await (await reply.value).json())["records"]
     users = await rows_of(page, records)
     run.check(set(users) == {"dev-test"}, f"rows other than dev-test: {sorted(set(users))}")
@@ -632,7 +746,7 @@ async def check_request_search(run, fault=None):
     run.check(len(stamps) == len(records) and all(re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}", s) for s in stamps),
               f"expected MM-DD HH:MM:SS throughout the timestamp column, got {stamps}")
     run.step("remove the chip")
-    await page.get_by_role("button", name="移除筛选 用户 dev-test", exact=True).click()
+    await page.get_by_role("button", name="移除筛选 API Key dev-test", exact=True).click()
     await page.wait_for_function("() => !new URLSearchParams(location.search).has('key')")
     run.check("exact_key" not in query(page), f"the chip left exact_key behind: {page.url}")
     run.step("open a record by id")
@@ -770,7 +884,7 @@ async def check_next_steps(run, fault=None):
     await login(run, "/ui/requests?range=7d&error=timeout_connect")
     row = results(page).locator(f'tr[data-key="{rid}"]')
     dialog = page.get_by_role("dialog", name="请求 " + rid, exact=True)
-    cases = [("egress", "alice", "/ui/settings#network"), ("/ui/keys", None, "/ui/accounts?tab=keys")]
+    cases = [("egress", "alice", "/ui/settings#network"), ("/ui/keys", None, "/ui/keys")]
     for action in ["refresh_quota", "account", "cooldown"]:
         cases.extend([(action, "alice", "/ui/accounts?account=alice"), (action, None, "/ui/accounts")])
     missing = []
@@ -969,14 +1083,14 @@ async def check_cycle_share(run, fault=None):
         run.step(f"{name} with {pct} unattributed points")
         await page.get_by_role("article", name="订阅 " + name, exact=True).click()
         drawer = page.get_by_role("dialog", name=re.compile("^" + name))
-        await drawer.get_by_text("各用户用量", exact=True).wait_for()
+        await drawer.get_by_text("各 API Key 用量", exact=True).wait_for()
         other = drawer.get_by_text("其他 / 外部", exact=True)
         run.check(await other.count() == int(expected is not None), "unexpected external usage row count")
         if expected:
             run.check(await other.locator("..").get_by_text(expected, exact=True).is_visible(), "external share is wrong")
         if keys:
             run.check(await drawer.get_by_text("占订阅 2.0%", exact=True).is_visible(), "missing local share")
-            totals = drawer.get_by_role("region", name="各用户用量")
+            totals = drawer.get_by_role("region", name="各 API Key 用量")
             run.check(await totals.get_by_text("25.00", exact=True).is_visible(),
                       "missing external total without a long slot")
         await page.keyboard.press("Escape")
@@ -996,12 +1110,12 @@ async def check_external_credits(run, fault=None):
     dev = next(k["credits"] for k in share["keys"] if k["label"] == "dev")
     await login(run, "/ui/accounts?account=alice")
     drawer = page.get_by_role("dialog", name="alice@example.com", exact=True)
-    region = drawer.get_by_role("region", name="各用户用量")
+    region = drawer.get_by_role("region", name="各 API Key 用量")
     history = drawer.get_by_role("group", name="周期历史")
     editor = page.get_by_role("dialog", name="补录外部点数", exact=True)
     launch = region.get_by_role("button", name="补录外部点数")
     other = editor.get_by_label("其他 / 外部", exact=True)
-    user = editor.get_by_label("用户 dev", exact=True)
+    user = editor.get_by_label("API Key dev", exact=True)
     save = editor.get_by_role("button", name="保存", exact=True)
 
     async def submit(status):
@@ -1017,7 +1131,7 @@ async def check_external_credits(run, fault=None):
     await region.get_by_text(f"本机 {dev:,.2f} 点", exact=True).wait_for()
     await launch.click()
     await editor.get_by_text(re.compile(r"周期起点 .+已用 \d+\.\d%")).wait_for()
-    run.check(await editor.get_by_label("用户 " + EVIL, exact=True).is_visible(), "missing a configured idle user")
+    run.check(await editor.get_by_label("API Key " + EVIL, exact=True).is_visible(), "missing a configured idle API Key")
     run.check(not await editor.locator("img").count(), "a label ran as markup")
     run.check(await editor.evaluate("e => e.scrollWidth <= e.clientWidth"), "credit editor overflows the phone")
     await other.fill("-1")
@@ -1039,7 +1153,7 @@ async def check_external_credits(run, fault=None):
         await submit(200)
         await editor.wait_for(state="hidden")
         saved = next(a for a in api(run.base, "/admin/v1/accounts")["accounts"] if a["id"] == "alice")
-        run.check(saved["cycle_share"]["external"].get("by_key") == {"dev": 100}, "saved user bucket is missing")
+        run.check(saved["cycle_share"]["external"].get("by_key") == {"dev": 100}, "saved API Key bucket is missing")
         await region.get_by_text(re.compile("补录于 ")).wait_for()
         await region.get_by_text(f"补录 100.00 · 合计 {dev + 100:,.2f} 点", exact=True).wait_for()
         await history.get_by_text("6,100.75", exact=True).wait_for()
@@ -1075,7 +1189,7 @@ async def check_external_credits(run, fault=None):
 
 
 async def check_accounts(run, fault=None):
-    """Subscriptions show cards and a cycle history; users list shares and caps; a key is added and deleted."""
+    """Subscriptions show cards and a cycle history; API Keys list shares and caps; a key is added and deleted."""
     page = await run.open()
     await login(run, "/ui/accounts")
     run.step("model-only cooldown")
@@ -1130,31 +1244,31 @@ async def check_accounts(run, fault=None):
         run.check(said == text, f"{code} was reported as {said!r}")
         run.check(kind in (await shown.get_attribute("class")).split(), f"{code} is not shown as {kind}")
         await page.unroute("**/reset-credits/consume")
-    run.step("users tab")
+    run.step("API Key page")
     await page.keyboard.press("Escape")
-    await nav(page).get_by_role("link", name="用户", exact=True).click()
-    table = page.get_by_role("table", name="用户配额", exact=True)
+    await nav(page).get_by_role("link", name="API Key", exact=True).click()
+    table = page.get_by_role("table", name="API Key 列表", exact=True)
     dev = table.locator('tbody tr[data-key="dev"]')
     cap = dev.get_by_role("link", name="3", exact=True)
     href = await cap.get_attribute("href")
     run.check("error=key_account_cap" in href and "exact_key=1" in href, f"超额拦截 link {href}")
-    run.check(query(page).get("tab") == "keys", f"the users tab is not in the URL: {page.url}")
-    run.check(await table.get_by_role("button", name="删除 laptop", exact=True).is_disabled(), "login key can be removed")
-    run.step("a user's subscriptions")
+    run.check(urlsplit(page.url).path == "/ui/keys", f"the API Key page is not at /ui/keys: {page.url}")
+    run.step("an API Key's subscriptions")
     await dev.locator("b", has_text="dev").click()
     detail = page.get_by_role("dialog", name="dev", exact=True)
     await detail.get_by_text("订阅剩", exact=False).first.wait_for()
-    run.check("订阅已用" not in await detail.inner_text(), "the user drawer still reads 订阅已用")
+    run.check("订阅已用" not in await detail.inner_text(), "the API Key drawer still reads 订阅已用")
     await page.keyboard.press("Escape")
     await detail.wait_for(state="hidden")
     run.step("add a key")
-    await page.get_by_role("button", name="添加用户", exact=True).click()
-    dialog = page.get_by_role("dialog", name="添加用户", exact=True)
+    await page.get_by_role("button", name="添加 API Key", exact=True).click()
+    dialog = page.get_by_role("dialog", name="添加 API Key", exact=True)
     await dialog.get_by_label("名称").fill("ci-check")
     await dialog.get_by_label("配额（%）").fill("10")
     await dialog.get_by_role("button", name="添加", exact=True).click()
-    made = page.get_by_role("dialog", name="已添加用户「ci-check」", exact=True)
+    made = page.get_by_role("dialog", name="已添加 API Key「ci-check」", exact=True)
     run.check((await made.locator("code").text_content()).startswith("sk-"), "the new key is not shown once")
+    run.check(await made.locator("input[type=password]").count() == 0, "the new key is shown in a password field")
     await page.keyboard.press("Escape")
     await settled(page)
     run.check(await made.is_visible(), "Escape dismissed the one-time key")
@@ -1166,7 +1280,7 @@ async def check_accounts(run, fault=None):
     await table.locator('tbody tr[data-key="ci-check"]').wait_for()
     run.step("change the new key's share")
     await table.get_by_role("button", name="编辑配额 ci-check", exact=True).click()
-    edit = page.get_by_role("dialog", name="编辑配额：ci-check")
+    edit = page.get_by_role("dialog", name="编辑 API Key：ci-check")
     await edit.get_by_label("配额（%）").wait_for()
     run.check(await edit.locator(".share-track").count() == 0, "the share editor still draws a stale meter")
     await edit.get_by_label("配额（%）").fill("15")
@@ -1177,7 +1291,7 @@ async def check_accounts(run, fault=None):
     await table.locator('tr[data-key="ci-check"]').get_by_text("15%", exact=True).wait_for()
     run.step("delete the key")
     await table.get_by_role("button", name="删除 ci-check", exact=True).click()
-    confirm = page.get_by_role("dialog", name="删除用户？", exact=True)
+    confirm = page.get_by_role("dialog", name="删除 API Key？", exact=True)
     await confirm.get_by_role("textbox").fill("ci-check")
     await confirm.get_by_role("button", name="删除", exact=True).click()
     await table.locator('tbody tr[data-key="ci-check"]').wait_for(state="detached")
@@ -1193,16 +1307,16 @@ async def check_share_edit(run, fault=None):
     status = api(run.base, "/admin/v1/keys/status")
     status["pool"].update(share_total=130, oversold=True)
     await page.route("**/admin/v1/keys/status", answering(status))  # the full list only, not previews
-    await login(run, "/ui/accounts?tab=keys")
+    await login(run, "/ui/keys")
     run.step("oversold total")
-    summary = page.get_by_role("region", name="用户概况")
+    summary = page.get_by_role("region", name="API Key 概况")
     await summary.get_by_text("超配", exact=True).wait_for()
     run.check("130%" in await summary.inner_text(), "the summary does not show the share total")
     await page.unroute("**/admin/v1/keys/status")
     run.step("preview a typed share")
-    table = page.get_by_role("table", name="用户配额", exact=True)
+    table = page.get_by_role("table", name="API Key 列表", exact=True)
     await table.get_by_role("button", name="编辑配额 dev", exact=True).click()
-    edit = page.get_by_role("dialog", name="编辑配额：dev")
+    edit = page.get_by_role("dialog", name="编辑 API Key：dev")
     share = edit.get_by_label("配额（%）")
     await share.wait_for()
     run.check(await edit.locator(".share-track").count() == 0, "the share editor still draws a stale meter")
@@ -1249,7 +1363,7 @@ async def check_share_edit(run, fault=None):
               f"the save button is not visible at 390 px: {rect}")
     await page.keyboard.press("Escape")
     run.check(not puts, f"the editor saved without 保存: {puts}")
-    run.step("saving a user share refreshes 系统 config status")
+    run.step("saving an API Key share refreshes 系统 config status")
     await page.set_viewport_size({"width": 1280, "height": 800})
     orig_share = next(k["quota_share_percent"] for k in api(run.base, "/admin/v1/keys/status")["keys"] if k["label"] == "dev")
     await page.get_by_role("button", name="自动刷新", exact=True).click()
@@ -1268,7 +1382,7 @@ async def check_share_edit(run, fault=None):
             new_ver = api(run.base, "/admin/v1/config")["version"]
             await cfg_card.get_by_text(new_ver, exact=True).wait_for()
             await cfg_card.get_by_text("管理页写入", exact=False).wait_for()
-            await nav(page).get_by_role("link", name="用户", exact=True).click()
+            await nav(page).get_by_role("link", name="API Key", exact=True).click()
             await table.wait_for()
     await page.get_by_role("button", name="已暂停", exact=True).click()
     await run.assert_clean()
@@ -1629,7 +1743,7 @@ async def check_info_alignment(run, fault=None):
     page = await run.open()
     await login(run)
     errors = []
-    for path in ["/ui", "/ui/settings", "/ui/accounts?tab=keys"]:
+    for path in ["/ui", "/ui/settings", "/ui/keys"]:
         run.step(path)
         await page.goto(run.base + path)
         await page.wait_for_load_state("networkidle")
@@ -1708,7 +1822,7 @@ async def check_phone_details(run, fault=None):
         await page.wait_for_load_state("networkidle")
         await tidy(path)
     for what, path, ready in [("subscription", "/ui/accounts?account=alice", "近 24 小时"),
-                              ("user", "/ui/accounts?tab=keys&user=dev", "近 24 小时")]:
+                              ("API Key", "/ui/keys?key=dev", "近 24 小时")]:
         run.step(what + " drawer")
         await page.goto(run.base + path)
         dialog = page.get_by_role("dialog")
@@ -1787,8 +1901,8 @@ async def check_bucket_bounds(run, fault=None):
 
 async def check_cap_window(run, fault=None):
     page = await run.open(init_script=REMEMBER_7D)
-    await login(run, "/ui/accounts?tab=keys")
-    dev = page.get_by_role("table", name="用户配额").locator('[data-key="dev"]')
+    await login(run, "/ui/keys")
+    dev = page.get_by_role("table", name="API Key 列表").locator('[data-key="dev"]')
     await dev.get_by_role("link", name="3", exact=True).click()
     await record_rows(page)
     q = query(page)
@@ -1799,23 +1913,45 @@ async def check_cap_window(run, fault=None):
     await run.assert_clean()
 
 
-async def check_readonly(run, fault=None):
+async def check_viewer_readonly(run, fault=None):
+    """A viewer sees every page; every control that would change something is disabled or absent."""
     page = await run.open()
-    accounts = api(run.base, "/admin/v1/accounts")
-    await page.route("**/admin/v1/accounts", answering(dict(accounts, write_enabled=False)))
-    await login(run, "/ui/accounts")
+    if fault == "viewer-can-write":  # the page trusts a capability the server does not grant
+        async def all_can(route):
+            r = await route.fetch()
+            body = await r.json()
+            if body.get("state") == "ready":
+                body["can"] = {k: True for k in body["can"]}
+            await route.fulfill(response=r, json=body)
+        await page.route(re.compile(r"/admin/v1/session(/login)?$"), all_can)
+    await login(run, "/ui/accounts", user="demo-viewer")
+    run.step("subscriptions")
+    for name in ["刷新全部额度", "订阅维护"]:
+        run.check(await page.get_by_role("button", name=name, exact=True).is_disabled(), f"{name} enabled for a viewer")
     await page.get_by_role("article", name="订阅 alice", exact=True).click()
     for name in ["快到期时自动使用", "自动查额度"]:
         switch = page.get_by_role("switch", name=name, exact=True).first
         await switch.wait_for(state="attached")
-        run.check(await switch.is_disabled(), f"{name} enabled in read-only mode")
-    run.step("settings: how to enable writing")
-    config = api(run.base, "/admin/v1/config")
-    await page.route("**/admin/v1/config", answering(dict(config, write_enabled=False)))
+        run.check(await switch.is_disabled(), f"{name} enabled for a viewer")
     await page.keyboard.press("Escape")
-    await nav(page).get_by_role("link", name="设置").click()
-    await page.get_by_role("button", name="只读说明与开启写入方法", exact=True).click()
-    await page.get_by_role("dialog", name="开启写入", exact=True).get_by_text("allow_config_write = true").wait_for()
+    run.step("settings")
+    await nav(page).get_by_role("link", name="设置", exact=True).click()
+    await page.get_by_role("status").filter(has_text="只读：当前角色无权修改配置").wait_for()
+    await page.get_by_role("searchbox", name="搜索设置", exact=True).fill("shutdown_drain_secs")
+    await page.locator('.setting[data-key="shutdown_drain_secs"]').wait_for()
+    run.check(await page.locator('.setting[data-key="shutdown_drain_secs"] input').count() == 0, "a setting is editable for a viewer")
+    run.step("API Key")
+    await nav(page).get_by_role("link", name="API Key", exact=True).click()
+    table = page.get_by_role("table", name="API Key 列表", exact=True)
+    await table.wait_for()
+    run.check(await page.get_by_role("button", name="添加 API Key", exact=True).is_disabled(), "添加 API Key enabled for a viewer")
+    run.check(await table.get_by_role("button", name="编辑配额 dev", exact=True).is_disabled(), "编辑配额 enabled for a viewer")
+    run.check(await page.get_by_role("region", name="API Key 概况").get_by_text("只读", exact=True).is_visible(), "no 只读 tag")
+    run.step("system")
+    await nav(page).get_by_role("link", name="系统", exact=True).click()
+    reload = page.get_by_role("region", name="配置状态", exact=True).get_by_role("button", name="重新加载配置")
+    await reload.wait_for()
+    run.check(await reload.is_disabled(), "重新加载配置 enabled for a viewer")
     await run.assert_clean()
 
 
@@ -2073,7 +2209,7 @@ async def check_group_scroll(run, fault=None):
     await settled(page)
     y = await page.evaluate("() => scrollY")
     run.check(y > 0, "the overview does not scroll; the check would prove nothing")
-    for name in ["用户", "订阅", "实例", "模型"]:
+    for name in ["API Key", "订阅", "实例", "模型"]:
         run.step(f"group by {name}")
         await groups.get_by_role("radio", name=name, exact=True).click()
         await table.locator("thead th").first.filter(has_text=name).wait_for()
@@ -2093,13 +2229,407 @@ async def check_dev_document(run, fault=None):
         run.check(doc == r.read(), "dev and embedded documents differ")
 
 
+# ---- management users and sign-in forms ---------------------------------------------------------
+
+
+def temp_user(base, name, role):
+    """A throwaway management user made by root through the API (its password goes into USERS)."""
+    try:
+        api(base, "/admin/v1/users/" + name, "DELETE", {"confirm": name})
+    except urllib.error.HTTPError:
+        pass
+    made = api(base, "/admin/v1/users", "POST", {"username": name, "role": role})
+    USERS[name] = made["generated_password"]
+    _SESSIONS.pop((base, name), None)
+    return made
+
+
+def drop_user(base, name):
+    try:
+        api(base, "/admin/v1/users/" + name, "DELETE", {"confirm": name})
+    except urllib.error.HTTPError:
+        pass
+    USERS.pop(name, None)
+
+
+SETUP_RULES = "minlength: 12; maxlength: 256; required: lower; required: upper; required: digit; required: special;"
+# Password managers need the standard tokens: without them they neither save nor update the login.
+DROP_AUTOCOMPLETE = """new MutationObserver(() => document.querySelectorAll('[autocomplete]')
+  .forEach(e => e.removeAttribute('autocomplete'))).observe(document, {subtree: true, childList: true});"""
+
+
+async def check_setup(run, fault=None):
+    """A fresh server opens the setup form with password-manager attributes and a live rule list;
+    creating root signs in; a second window that submits later is sent to the login form."""
+    if not DEMO_BINARY:
+        raise CheckFailed("setup needs a fresh demo: run with --demo")
+    try:
+        proc, base = start_demo(DEMO_BINARY, run.evidence, 0, name=run.name + "-demo", env={"UI_DEMO_UNCLAIMED": "1"})
+    except SystemExit as e:
+        raise CheckFailed(str(e))
+    try:
+        run.base = base
+        page = await run.open(init_script=DROP_AUTOCOMPLETE if fault == "autocomplete-dropped" else None)
+        await page.goto(base + "/ui")
+        form = page.locator("form.login-card")
+        await form.get_by_role("heading", name="创建管理员", exact=True).wait_for()
+        run.step("setup field attributes")
+        user = form.locator('input[name="username"]')
+        pw = form.locator('input[name="new-password"]')
+        confirm = form.locator('input[name="confirm-password"]')
+        attrs = lambda e, names: e.evaluate("(e, names) => Object.fromEntries(names.map(n => [n, e.getAttribute(n)]))", names)
+        got = [await attrs(user, ["autocomplete", "autocapitalize", "spellcheck"]),
+               await attrs(pw, ["type", "autocomplete", "minlength", "maxlength", "passwordrules"]),
+               await attrs(confirm, ["type", "autocomplete"])]
+        want = [{"autocomplete": "username", "autocapitalize": "off", "spellcheck": "false"},
+                {"type": "password", "autocomplete": "new-password", "minlength": "12", "maxlength": "256", "passwordrules": SETUP_RULES},
+                {"type": "password", "autocomplete": "new-password"}]
+        run.check(got == want, f"setup field attributes {got}")
+        run.step("rules follow the typed password")
+        rules = form.get_by_role("list", name="密码要求", exact=True)
+        met = lambda: rules.locator("li.t-ok").all_inner_texts()
+        run.check(not await met(), f"rules met before typing: {await met()}")
+        await pw.fill("Aa1!")
+        texts = " ".join(await met())
+        run.check(all(k in texts for k in ["小写字母", "大写字母", "数字", "符号", "至少包含"]) and "长度" not in texts,
+                  f"rules after Aa1!: {texts}")
+        submit = form.get_by_role("button", name="创建并登录", exact=True)
+        await user.fill("ci-root")
+        await pw.fill("Setup-check-pass-1")
+        await confirm.fill("Setup-check-pass-2")
+        run.check(await submit.is_disabled(), "a mismatched confirmation can be submitted")
+        run.step("second window keeps its form")
+        other_ctx = await run.browser.new_context(locale="zh-CN")
+        try:
+            other = await other_ctx.new_page()
+            other.set_default_timeout(WAIT_MS)
+            await other.goto(base + "/ui")
+            await other.get_by_role("heading", name="创建管理员", exact=True).wait_for()
+            run.step("create root")
+            await confirm.fill("Setup-check-pass-1")
+            handle = await form.element_handle()
+            await submit.click()
+            await nav(page).wait_for()
+            run.check(not await handle.evaluate("e => e.isConnected"), "the setup form is still mounted")
+            run.check(await page.locator(".side-user").get_by_text("ci-root", exact=True).count() == 1, "not signed in as ci-root")
+            run.step("the other window submits later")
+            f2 = other.locator("form.login-card")
+            await f2.locator('input[name="username"]').fill("ci-root-2")
+            await f2.locator('input[name="new-password"]').fill("Setup-check-pass-3")
+            await f2.locator('input[name="confirm-password"]').fill("Setup-check-pass-3")
+            async with other.expect_response(lambda r: urlsplit(r.url).path == "/admin/v1/session/setup") as reply:
+                await f2.get_by_role("button", name="创建并登录", exact=True).click()
+            run.check((await reply.value).status == 409, f"a second setup answered {(await reply.value).status}")
+            await other.locator(".toast").filter(has_text="管理员已由其他窗口创建，请直接登录").wait_for()
+            await login_form(other).wait_for()
+        finally:
+            await other_ctx.close()
+        await run.assert_clean()
+    finally:
+        stop(proc)
+
+
+# A change-password form without the signed-in user's name: managers update some other login.
+DROP_USERNAME = """new MutationObserver(() => document.querySelectorAll('#change-password input[name=username]')
+  .forEach(e => e.remove())).observe(document, {subtree: true, childList: true});"""
+
+
+async def check_change_password(run, fault=None):
+    """修改密码 from 更多 and from the sidebar: the form names its user for password managers, refuses a
+    wrong current password in place, and signs out the user's other browsers."""
+    name = "ci-password"
+    temp_user(run.base, name, "viewer")
+    try:
+        page = await run.open(viewport=(390, 844), init_script=DROP_USERNAME if fault == "username-missing" else None)
+        other_ctx = await run.browser.new_context(locale="zh-CN")
+        await other_ctx.add_init_script(POLL_HOOK)
+        other = await other_ctx.new_page()
+        other.set_default_timeout(WAIT_MS)
+        try:
+            await login(run, user=name, page=other)
+            await login(run, user=name)
+            dialog = page.get_by_role("dialog", name="修改密码", exact=True)
+            run.step("from 更多")
+            await page.goto(run.base + "/ui#more")
+            await page.locator("main").get_by_role("button", name="修改密码", exact=True).click()
+            await dialog.wait_for()
+            hidden = dialog.locator('input[name="username"][autocomplete="username"][readonly]')
+            run.check(await hidden.count() == 1, "change-password form has no username for password managers")
+            run.check(await hidden.input_value() == name, f"the hidden username is {await hidden.input_value()!r}")
+            await page.keyboard.press("Escape")
+            await dialog.wait_for(state="detached")
+            run.step("from the sidebar")
+            await page.set_viewport_size({"width": 1280, "height": 900})
+            await nav(page).get_by_role("button", name="修改密码", exact=True).click()
+            await dialog.wait_for()
+            run.check(await hidden.input_value() == name, "the sidebar form names another user")
+            new = dialog.locator('input[name="new-password"]')
+            run.check(await new.get_attribute("passwordrules") == SETUP_RULES, "the new password has no passwordrules")
+            run.step("a wrong current password")
+            await dialog.get_by_label("当前密码", exact=True).fill("Not-the-password-1")
+            await new.fill("Changed-pass-word-1")
+            await dialog.locator('input[name="confirm-password"]').fill("Changed-pass-word-1")
+            await dialog.get_by_role("button", name="修改密码", exact=True).click()
+            await dialog.get_by_role("alert").filter(has_text="当前密码不正确").wait_for()
+            run.check(await new.input_value() == "Changed-pass-word-1", "a wrong current password cleared the form")
+            run.step("change it")
+            await dialog.get_by_label("当前密码", exact=True).fill(USERS[name])
+            await dialog.get_by_role("button", name="修改密码", exact=True).click()
+            await page.locator(".toast").filter(has_text="密码已修改，其他设备的登录已失效").wait_for()
+            await dialog.wait_for(state="detached")
+            USERS[name] = "Changed-pass-word-1"
+            await page.reload()
+            await nav(page).wait_for()
+            run.step("the other browser is signed out on its next poll")
+            await other.wait_for_function("typeof window.firePoll === 'function'")
+            await other.evaluate("window.firePoll()")
+            await login_form(other).get_by_text("登录已失效，请重新登录", exact=True).wait_for()
+        finally:
+            await other_ctx.close()
+        await run.assert_clean()
+    finally:
+        drop_user(run.base, name)
+
+
+POLL_HOOK = """const interval = window.setInterval;
+window.setInterval = (fn, ms, ...args) => { if (ms === 30000) window.firePoll = fn; return interval(fn, ms, ...args); };"""
+COPY_HOOK = "navigator.clipboard.writeText = async text => { window.__copied = text; };"
+# A secret shown in a password field is offered to password managers as the signed-in user's password.
+SECRET_AS_PASSWORD = """new MutationObserver(() => document.querySelectorAll('code.key-reveal:not([data-x])').forEach(c => {
+  c.dataset.x = 1; const i = document.createElement('input'); i.type = 'password'; i.value = c.textContent; c.after(i); }))
+  .observe(document, {subtree: true, childList: true});"""
+
+
+async def check_secret_reveal(run, fault=None):
+    """Generated passwords are shown once as text (never a password field), only 我已保存 closes the
+    dialog, and copying hands over the exact secret."""
+    name = "ci-secret"
+    drop_user(run.base, name)
+    page = await run.open(init_script=COPY_HOOK + (SECRET_AS_PASSWORD if fault == "password-input" else ""))
+    try:
+        await login(run, "/ui/users")
+        table = page.get_by_role("table", name="用户列表", exact=True)
+        await table.wait_for()
+
+        async def reveal(title):
+            shown = page.get_by_role("dialog", name=title, exact=True)
+            secret = (await shown.locator("code.key-reveal").text_content()).strip()
+            run.check(len(secret) >= 12, f"no secret in {title}")
+            run.check(await shown.locator("input[type=password]").count() == 0
+                      and await page.locator("input[type=password]").count() == 0, "password field in the secret dialog")
+            await page.keyboard.press("Escape")
+            await settled(page)
+            run.check(await shown.is_visible(), "Escape dismissed the secret")
+            await page.mouse.click(5, 5)
+            await settled(page)
+            run.check(await shown.is_visible(), "clicking the backdrop dismissed the secret")
+            await shown.get_by_role("button", name="复制密码", exact=True).click()
+            run.check(await page.evaluate("() => window.__copied") == secret, "copy did not hand over the exact secret")
+            await shown.get_by_role("button", name="我已保存", exact=True).click()
+            await shown.wait_for(state="detached")
+            return secret
+
+        run.step("add a user")
+        await page.get_by_role("button", name="添加用户", exact=True).click()
+        add = page.get_by_role("dialog", name="添加用户", exact=True)
+        await add.locator('input[name="new-user"]').fill(name)
+        await add.get_by_role("button", name="添加", exact=True).click()
+        first = await reveal(f"已创建用户「{name}」")
+        USERS[name] = first
+        api(run.base, "/admin/v1/session", user=name)  # the shown password signs in
+        run.step("reset the password")
+        await table.get_by_role("button", name="操作 " + name, exact=True).click()
+        await page.get_by_role("button", name="重置密码", exact=True).click()
+        await page.get_by_role("dialog", name="重置密码？", exact=True).get_by_role("button", name="重置密码", exact=True).click()
+        second = await reveal(f"已重置「{name}」的密码")
+        run.check(second != first, "the reset showed the old password")
+        USERS[name] = second
+        _SESSIONS.pop((run.base, name), None)
+        api(run.base, "/admin/v1/session", user=name)
+        run.step("delete the user")
+        await table.get_by_role("button", name="操作 " + name, exact=True).click()
+        await page.get_by_role("button", name="删除用户", exact=True).click()
+        confirm = page.get_by_role("dialog", name="删除用户？", exact=True)
+        await confirm.get_by_role("textbox").fill(name)
+        await confirm.get_by_role("button", name="删除", exact=True).click()
+        await table.locator(f'tbody tr[data-key="{name}"]').wait_for(state="detached")
+        await run.assert_clean()
+    finally:
+        drop_user(run.base, name)
+
+
+async def check_users_roles(run, fault=None):
+    """Viewers and admins read the user list without root and without actions; root sees itself
+    (no actions on its own row) and manages the others."""
+    page = await run.open()
+    if fault == "root-row-leak":  # the server answers non-root with the root row too
+        full = api(run.base, "/admin/v1/users")
+        await page.route("**/admin/v1/users", answering(full))
+    for user in ["demo-viewer", "demo-admin"]:
+        run.step(user)
+        await run.ctx.clear_cookies()
+        await login(run, "/ui/users", user=user)
+        table = page.get_by_role("table", name="用户列表", exact=True)
+        await table.locator(f'tbody tr[data-key="{user}"]').wait_for()
+        text = await page.locator("body").inner_text()
+        run.check("demo-root" not in text, f"root row visible to {user}")
+        run.check(await page.get_by_role("region", name="用户概况").get_by_text("只读", exact=True).is_visible(), f"no 只读 for {user}")
+        run.check(await page.get_by_role("button", name="添加用户", exact=True).count() == 0, f"添加用户 offered to {user}")
+        run.check(await table.get_by_role("button").count() == 0, f"user actions offered to {user}")
+        me = table.locator(f'tbody tr[data-key="{user}"]')
+        run.check(await me.get_by_text("当前", exact=True).is_visible(), f"{user} row is not marked 当前")
+    run.step("demo-root")
+    await page.unroute_all()
+    await run.ctx.clear_cookies()
+    await login(run, "/ui/users")
+    table = page.get_by_role("table", name="用户列表", exact=True)
+    root = table.locator('tbody tr[data-key="demo-root"]')
+    await root.wait_for()
+    run.check(await root.get_by_text("root", exact=True).is_visible() and await root.get_by_text("当前", exact=True).is_visible(),
+              "root row lacks root / 当前")
+    run.check(await root.get_by_role("button", name=re.compile("^操作")).count() == 0, "root can act on its own row")
+    run.check(await table.get_by_role("button", name="操作 demo-admin", exact=True).is_visible(), "root cannot act on demo-admin")
+    run.step("添加用户 form")
+    await page.get_by_role("button", name="添加用户", exact=True).click()
+    add = page.get_by_role("dialog", name="添加用户", exact=True)
+    name = add.locator('input[name="new-user"]')
+    run.check(await name.get_attribute("autocomplete") == "off", "the new user's name invites autofill")
+    role = add.get_by_role("radiogroup", name="角色", exact=True).get_by_role("radio", name="普通用户（只读）", exact=True)
+    run.check(await role.get_attribute("aria-checked") == "true", "the new user's role is not 普通用户（只读） by default")
+    await page.keyboard.press("Escape")
+    await add.wait_for(state="detached")
+    await run.assert_clean()
+
+
+# A page that ignores the 403 never learns the role changed.
+NO_REPROBE = """(() => { const f = window.fetch; let n = 0;
+  window.fetch = (url, o) => String(url).endsWith('/admin/v1/session') && ++n > 1 ? new Promise(() => {}) : f(url, o); })();"""
+
+
+async def check_role_reactivity(run, fault=None):
+    """An admin demoted while 设置 is open: the next save answers 403, the page re-reads the session in
+    the background and turns read-only."""
+    name = "ci-demoted"
+    temp_user(run.base, name, "admin")
+    try:
+        page = await run.open(init_script=NO_REPROBE if fault == "no-reprobe" else None)
+        await login(run, "/ui/settings", user=name)
+        box = page.locator("#set-shutdown_drain_secs")
+        await page.get_by_role("searchbox", name="搜索设置", exact=True).fill("shutdown_drain_secs")
+        run.check(await box.is_enabled(), "an admin cannot edit settings")
+        await box.fill("9")
+        run.step("demote while the page is open")
+        api(run.base, "/admin/v1/users/" + name, "PATCH", {"role": "viewer"})
+        bar = page.get_by_role("region", name="未保存的修改", exact=True)
+        probes = []
+        page.on("request", lambda r: urlsplit(r.url).path == "/admin/v1/session" and probes.append(r))
+        async with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/config/validate")) as reply:
+            await bar.get_by_role("button", name="检查并保存").click()
+        run.check((await reply.value).status == 403, f"the demoted save answered {(await reply.value).status}")
+        try:
+            await page.get_by_role("status").filter(has_text="只读：当前角色无权修改配置").wait_for(timeout=5000)
+        except PlaywrightTimeout:
+            raise CheckFailed(f"{run.step_name}: 403 did not re-check the session ({len(probes)} session requests)")
+        run.check(probes, "403 did not re-check the session")
+        run.check(await box.count() == 0, "settings stay editable after the demotion")
+        run.check(await bar.get_by_role("button", name="检查并保存").is_disabled(), "save stays enabled after the demotion")
+        await run.assert_clean()
+    finally:
+        drop_user(run.base, name)
+
+
+# An editor that lets an invalid allowlist through (an empty "only" list, a deleted subscription).
+SAVE_ALWAYS = """new MutationObserver(() => document.querySelectorAll('.share-popup button[disabled]')
+  .forEach(b => b.removeAttribute('disabled'))).observe(document, {subtree: true, childList: true, attributes: true});"""
+
+
+async def check_key_allowlist(run, fault=None):
+    """The allowlist editor: nothing picked or a deleted subscription blocks 保存 with its reason; tags
+    show missing / disabled / all-down subscriptions; saving replaces share and allowlist together."""
+    page = await run.open(init_script=SAVE_ALWAYS if fault == "allow-empty-only" else None)
+    await login(run, "/ui/keys")
+    table = page.get_by_role("table", name="API Key 列表", exact=True)
+    row = table.locator('tbody tr[data-key="dev-test"]')
+    run.step("tags of the demo allowlist (alice, erin, gone-sub)")
+    for tag in ["订阅缺失", "订阅已停用"]:
+        run.check(await row.get_by_text(tag, exact=True).is_visible(), f"dev-test lacks {tag}")
+    run.step("dangling subscription blocks saving")
+    await table.get_by_role("button", name="编辑配额 dev-test", exact=True).click()
+    edit = page.get_by_role("dialog", name="编辑 API Key：dev-test")
+    picker = edit.get_by_role("group", name="指定订阅", exact=True)
+    await picker.wait_for()
+    gone = picker.locator("label").filter(has_text="gone-sub")
+    run.check(await gone.get_by_text("已不存在", exact=True).is_visible(), "gone-sub is not marked 已不存在")
+    save = edit.get_by_role("button", name="保存", exact=True)
+    await edit.get_by_label("配额（%）").fill("20")
+    await edit.get_by_role("alert").filter(has_text="请先移除已不存在的订阅").wait_for()
+    run.check(await save.is_disabled(), "a deleted subscription can be saved")
+    run.step("nothing picked blocks saving")
+    checked = picker.locator("input[type=checkbox]:checked")
+    while await checked.count():
+        await checked.first.uncheck()
+    await edit.get_by_role("alert").filter(has_text="至少选择一个订阅，或切换为不限订阅").wait_for()
+    run.check(await save.is_disabled(), "an empty allowlist can be saved")
+    await page.keyboard.press("Escape")
+    await edit.wait_for(state="detached")
+    run.step("save a new allowlist: only a disabled subscription")
+    label = "ci-allow"
+    version = api(run.base, "/admin/v1/config")["version"]
+    api(run.base, "/admin/v1/config/keys", "POST", {"label": label, "allowed_accounts": ["alice"]},
+        headers={"If-Match": f'"{version}"'})
+    try:
+        await page.reload()
+        await table.get_by_role("button", name="编辑配额 " + label, exact=True).click()
+        edit = page.get_by_role("dialog", name="编辑 API Key：" + label)
+        picker = edit.get_by_role("group", name="指定订阅", exact=True)
+        await picker.locator("label").filter(has_text="alice").get_by_role("checkbox").uncheck()
+        await picker.locator("label").filter(has_text="erin").get_by_role("checkbox").check()
+        await edit.get_by_label("配额（%）").fill("20")
+        async with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/keys/" + label)) as put:
+            await edit.get_by_role("button", name="保存", exact=True).click()
+        sent = (await put.value).request.post_data_json
+        run.check((await put.value).ok and sent == {"quota_share_percent": 20, "allowed_accounts": ["erin"]},
+                  f"saved {sent} ({(await put.value).status})")
+        await table.locator(f'tbody tr[data-key="{label}"]').get_by_text("全部不可用", exact=True).wait_for()
+        run.step("back to every subscription")
+        await table.get_by_role("button", name="编辑配额 " + label, exact=True).click()
+        await edit.get_by_role("radiogroup", name="可用订阅").get_by_role("radio", name="不限订阅", exact=True).click()
+        async with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/keys/" + label)) as put:
+            await edit.get_by_role("button", name="保存", exact=True).click()
+        sent = (await put.value).request.post_data_json
+        run.check(sent == {"quota_share_percent": 20, "allowed_accounts": None}, f"unrestricting saved {sent}")
+        await table.locator(f'tbody tr[data-key="{label}"]').get_by_text("全部不可用", exact=True).wait_for(state="detached")
+    finally:
+        version = api(run.base, "/admin/v1/config")["version"]
+        api(run.base, "/admin/v1/config/keys/" + label, "DELETE", {}, headers={"If-Match": f'"{version}"'})
+    await page.unroute_all()
+    run.step("oversold accounts in the header")
+    status = api(run.base, "/admin/v1/keys/status")
+    status["pool"].update(share_total=130, oversold=True, oversold_accounts=[{"account": "alice", "share_total": 130}])
+    await page.route("**/admin/v1/keys/status", answering(status))
+    await page.reload()
+    await table.wait_for()
+    summary = page.get_by_role("region", name="API Key 概况")
+    await summary.get_by_text("超配", exact=True).wait_for()
+    await summary.get_by_role("button", name="超配的订阅").click()
+    await page.get_by_text("alice@example.com", exact=True).last.wait_for()
+    run.check(await page.get_by_text("130%", exact=True).last.is_visible(), "the oversold subscription lacks its total")
+    await run.assert_clean()
+
+
 CHECKS = {
     "bucket-bounds": (check_bucket_bounds, []),
     "cap-window": (check_cap_window, []),
-    "readonly": (check_readonly, []),
+    "viewer-readonly": (check_viewer_readonly, ["viewer-can-write"]),
     "refresh-snapshot": (check_refresh_snapshot, []),
     "dev-document": (check_dev_document, []),
-    "login": (check_login, ["api-401"]),
+    "login": (check_login, ["api-401", "form-remount"]),
+    "setup": (check_setup, ["autocomplete-dropped"]),
+    "change-password": (check_change_password, ["username-missing"]),
+    "secret-reveal": (check_secret_reveal, ["password-input"]),
+    "users-roles": (check_users_roles, ["root-row-leak"]),
+    "role-reactivity": (check_role_reactivity, ["no-reprobe"]),
+    "key-allowlist": (check_key_allowlist, ["allow-empty-only"]),
     "session": (check_session, []),
     "navigation": (check_navigation, []),
     "system-redirects": (check_system_redirects, []),
@@ -2138,8 +2668,16 @@ CHECKS = {
     "group-scroll": (check_group_scroll, []),
 }
 FAULT_FAILURES = {
-    "api-401": "demo key: main navigation never appeared after login",
-    "lost-credit-bucket": "saved user bucket is missing",
+    "api-401": "right password: main navigation never appeared after login",
+    "form-remount": "login form was remounted after a failed login",
+    "autocomplete-dropped": "setup field attributes",
+    "username-missing": "change-password form has no username",
+    "password-input": "password field in the secret dialog",
+    "root-row-leak": "root row visible to",
+    "no-reprobe": "403 did not re-check the session",
+    "allow-empty-only": "can be saved",
+    "viewer-can-write": "enabled for a viewer",
+    "lost-credit-bucket": "saved API Key bucket is missing",
     "inline-style": "CSP violations:",
     "names-as-html": "element(s) were built from a name's markup",
     "uncaught": "uncaught page errors:",
@@ -2160,14 +2698,14 @@ FAULT_FAILURES = {
 # ---- runner -------------------------------------------------------------------------------------
 
 
-def start_demo(binary, evidence, port):
+def start_demo(binary, evidence, port, name="demo", env=None):
     if not port:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-    log = open(evidence / "demo.log", "w")
-    proc = subprocess.Popen([str(binary), f"127.0.0.1:{port}", str(evidence / "demo-data")],
-                            stdout=subprocess.PIPE, stderr=log, text=True)
+    log = open(evidence / f"{name}.log", "w")
+    proc = subprocess.Popen([str(binary), f"127.0.0.1:{port}", str(evidence / f"{name}-data")],
+                            stdout=subprocess.PIPE, stderr=log, text=True, env={**os.environ, **(env or {})})
     ready = threading.Event()
 
     def pump():
@@ -2182,7 +2720,7 @@ def start_demo(binary, evidence, port):
     while not ready.wait(0.1):
         if proc.poll() is not None or time.monotonic() > deadline:
             stop(proc)
-            raise SystemExit(f"ui_demo did not start; see {evidence / 'demo.log'}")
+            raise SystemExit(f"ui_demo did not start; see {evidence / (name + '.log')}")
     base = f"http://127.0.0.1:{port}"
     while True:
         try:
@@ -2193,7 +2731,7 @@ def start_demo(binary, evidence, port):
             pass
         if proc.poll() is not None or time.monotonic() > deadline:
             stop(proc)
-            raise SystemExit(f"ui_demo did not serve /ui; see {evidence / 'demo.log'}")
+            raise SystemExit(f"ui_demo did not serve /ui; see {evidence / (name + '.log')}")
         time.sleep(0.1)
 
 
@@ -2264,7 +2802,8 @@ def main():
     source = ap.add_mutually_exclusive_group()
     source.add_argument("--demo", type=Path, default=Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/examples/ui_demo",
                         help="built ui_demo executable (cargo build --locked -p ciallopa --example ui_demo)")
-    source.add_argument("--url", help="base URL of an already running synthetic ui_demo (use fresh demo data)")
+    source.add_argument("--url", help="base URL of an already running synthetic ui_demo (use fresh demo data; "
+                        "skips the setup check, which needs its own demo)")
     ap.add_argument("--check", action="append", choices=list(CHECKS), help="run only this check (repeatable)")
     ap.add_argument("--self-test", action="store_true", help="also require each injected fault to fail its check")
     ap.add_argument("--evidence", type=Path, help="new directory for the demo log, screenshots and results.json")
@@ -2279,7 +2818,11 @@ def main():
         evidence = args.evidence
     else:
         evidence = Path(tempfile.mkdtemp(prefix="ciallopa-ui-browser-"))
-    proc, base = (None, args.url.rstrip("/")) if args.url else start_demo(args.demo.resolve(), evidence, args.port)
+    if args.url and not args.check:  # the setup check needs a server without users
+        args.check = [name for name in CHECKS if name != "setup"]
+    global DEMO_BINARY
+    DEMO_BINARY = None if args.url else args.demo.resolve()
+    proc, base = (None, args.url.rstrip("/")) if args.url else start_demo(DEMO_BINARY, evidence, args.port)
     try:
         code, results = asyncio.run(main_async(args, evidence, base))
     finally:

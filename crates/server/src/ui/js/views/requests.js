@@ -161,7 +161,7 @@ function SearchBox({s, onLocal, accounts}) {
       <span class="sugg-k">${c.label}</span><span class="trunc strong">${c.kind === "local" ? "“" + c.value + "”" : c.value}</span>
       ${c.alt && html`<span class="trunc muted">${c.alt}</span>`}</li>`)}</ul>`}
     <div class=${cx("sugg sugg-hint small muted", !(open && !text.trim()) && "hide")} id="rq-search-hint">
-      可搜记录 ID、模型、用户、订阅、实例、错误码、会话；其他词只查已加载记录</div>
+      可搜记录 ID、模型、API Key、订阅、实例、错误码、会话；其他词只查已加载记录</div>
   </div>`;
 }
 
@@ -362,7 +362,7 @@ function Distribution({f, includePrewarm}) {
 // `detail` name what the drawer already shows, so they have no entry.
 function nextSteps(r) {
   const account = "/ui/accounts" + (r.account ? "?account=" + encodeURIComponent(r.account) : "");
-  const steps = {egress: ["检查网络与出口", "/ui/settings#network"], "/ui/keys": ["查看用户配额", "/ui/accounts?tab=keys"],
+  const steps = {egress: ["检查网络与出口", "/ui/settings#network"], "/ui/keys": ["查看 API Key", "/ui/keys"],
     account: ["检查订阅", account], cooldown: ["查看冷却", account], refresh_quota: ["检查额度", account],
     accounts: ["查看全部订阅", "/ui/accounts"], new_session: ["新建会话后重试"]};
   return (r.next || []).map(k => steps[k]).filter(Boolean);
@@ -405,7 +405,7 @@ function RecordTable({rows, onRow, active, empty}) {
         ${effort && html`<span class="muted small">${effort}</span>`}${["priority", "fast", "flex"].includes(r.service_tier) &&
           html`<${Tag}>${TIER_LABEL[r.service_tier]}</${Tag}>`}</div>`;
     }},
-    {label: "用户", cls: "user", render: r => html`<span class="trunc" title=${r.key}>${r.key || Fmt.NONE}</span>`},
+    {label: "API Key", cls: "user", render: r => html`<span class="trunc" title=${r.key}>${r.key || Fmt.NONE}</span>`},
     {label: "订阅", cls: "subscription", render: r => html`<span class="trunc" title=${r.account}>${r.account || Fmt.NONE}</span>`},
     {label: "耗时", num: true, cls: "elapsed", render: r => html`<span class="row" title=${"TTFT " + Fmt.ms(r.ttft_ms) + " · 总耗时 " + Fmt.ms(r.duration_ms)}>
       <${Elapsed} r=${r} peak=${peak} /><span>${Fmt.ms(r.duration_ms)}</span></span>`},
@@ -533,7 +533,7 @@ function DetailBody({d}) {
     ["输出 Token", withPart(r.output_tokens, r.reasoning_tokens, "推理")],
     ["图片 Token", r.image_usage && html`<${ImageTokens} u=${r.image_usage} />`],
   ], [
-    ["用户", r.key], ["订阅", changed(r.first_account, r.account)], ["实例", r.instance],
+    ["API Key", r.key], ["订阅", changed(r.first_account, r.account)], ["实例", r.instance],
     ["传输 / 接口", [r.transport, r.endpoint].filter(Boolean).join(" · ")],
     ["HTTP 状态", (r.status || Fmt.NONE) + (r.upstream_status ? " · 上游 " + r.upstream_status : "")],
     ["重试 / 换订阅", retryText(r)],

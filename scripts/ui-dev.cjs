@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const SRC = path.join(__dirname, '../crates/server/src');
 const port = Number(process.argv[2] || 8398);
 const backend = new URL(process.argv[3] || 'http://127.0.0.1:8399');
-const PAGES = new Set(['/ui', '/ui/requests', '/ui/accounts', '/ui/keys', '/ui/settings', '/ui/system']);
+const PAGES = new Set(['/ui', '/ui/requests', '/ui/accounts', '/ui/keys', '/ui/users', '/ui/settings', '/ui/system']);
 const PROXIED = /^\/(usage|admin)\/|^\/(ui\/logo\.png|favicon\.ico|healthz)$/;
 
 function assemble() {

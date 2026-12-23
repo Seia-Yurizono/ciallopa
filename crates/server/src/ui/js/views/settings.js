@@ -11,7 +11,7 @@ const SECTIONS = [
   ["forward", "限流与容错", "限制资源占用，控制重试次数和冷却时间。"],
   ["images", "图片接口", "控制原生图片请求转发开关与默认请求头。"],
   ["usage", "用量", "管理本地用量明细与写入队列。"],
-  ["ui", "管理页与重置卡", "管理页权限、额度刷新和重置卡。"],
+  ["ui", "管理页与重置卡", "管理页登录、额度刷新和重置卡。"],
   ["general", "常规", "监听地址、实例名、订阅目录与日志。"],
 ];
 const EFFECT = {hot: ["立即生效", "ok"], restart: ["重启后生效", "warn"], new_connection: ["新连接生效", "info"],
@@ -40,6 +40,7 @@ function parseField(f, raw) {
 }
 
 function Settings({route, config}) {
+  const can = useSession().can;
   const meta = useObservable(Meta.state);
   const cfg = useFetch(opts => Api.get("/admin/v1/config", opts), [], {noAuto: true});
   // The shell's copy (navigation badge, 系统) follows every version this page shows.
@@ -86,7 +87,8 @@ function Settings({route, config}) {
   }, [dirty]);
   const c = cfg.data;
   const values = c ? c.values || c.running : {};
-  const write = !!(c && c.write_enabled);
+  // Writes need a role that may change the configuration and a file to write to.
+  const write = can.config && !!c?.has_file;
   const cur = f => (f.key in draft ? parseField(f, draft[f.key]) : {value: values[f.key]});
   const setField = (f, raw) => setDraft(d => {
     const next = Object.assign({}, d);
@@ -174,13 +176,8 @@ function Settings({route, config}) {
     ${title && html`<h3>${title}</h3>`}<section class="card flush fields">${fields.map(row)}</section></div>`;
   const basic = shown.filter(f => !f.advanced), affinity = f => f.key.startsWith("routing.session_affinity");
   return html`<div class="page settings">
-    ${!write && (!phone || !route.hash) && html`<div class="banner warn"><${Icon} name="lock" />
-      <div class="row"><span>只读：管理页不能写入配置</span>
-        <${Info} title="开启写入" label="只读说明与开启写入方法">
-          <p>在配置文件中加入下面的设置，然后在「系统」重新加载配置：</p>
-          <pre class="code">${"[ui]\nallow_config_write = true"}</pre>
-          <${KV} rows=${[["文件", c.path ? html`<code>${c.path}</code>` : "没有配置文件", {wide: true}]]} />
-        </${Info}></div></div>`}
+    ${!write && (!phone || !route.hash) && html`<div class="banner warn" role="status"><${Icon} name="lock" />
+      <span>${!can.config ? "只读：当前角色无权修改配置" : "只读：未指定配置文件"}</span></div>`}
     ${c.file_error && html`<${FileError} e=${c.file_error} />`}
     ${c.pending_restart?.length > 0 && html`<a class="banner warn" href="/ui/system"><${Icon} name="refresh" />
       <span class="grow">${c.pending_restart.length} 项修改待重启</span><${Chev} /></a>`}
@@ -246,7 +243,7 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   const compact = NUMERIC.includes(f.kind) || f.kind === "duration";
   let control;
   if (f.kind === "keys") {
-    control = html`<${MoreLink} href="/ui/accounts?tab=keys">${(value || []).length} 个，在「用户」管理</${MoreLink}>`;
+    control = html`<${MoreLink} href="/ui/keys">${(value || []).length} 个，在「API Key」管理</${MoreLink}>`;
   } else if (!editable) {
     control = html`<span class="ro mono">${f.kind === "bool" ? (value ? "开启" : "关闭") : value === null || value === undefined || value === "" ?
       Fmt.NONE : String(value)}</span>`;

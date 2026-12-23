@@ -1,10 +1,14 @@
 //! Local demo for the /ui page: deterministic synthetic usage (two instances, XSS-looking names,
-//! users `dev` and `dev-test` for exact drill-down, every error source, `key_account_cap`,
+//! API keys `dev` and `dev-test` for exact drill-down, every error source, `key_account_cap`,
 //! `image_output_missing` and native image rows with a token split), mock subscriptions with quota
 //! windows, reset cards, a cycle history, cooling accounts (account-wide, one model, image
 //! endpoints only), and live runtime counters. No provider traffic.
+//! Management users (synthetic passwords, printed on startup): `demo-root` (root), `demo-admin`
+//! (admin) and `demo-viewer` (viewer). `UI_DEMO_UNCLAIMED=1` seeds no users, so `/ui` opens the
+//! first-run setup form.
 //! `cargo run --example ui_demo -- 127.0.0.1:8399 [new-data-dir]`
 #![allow(clippy::unwrap_used)]
+use ciallopa::users::Role;
 use ciallopa_core::{Config, Router};
 use ciallopa_forward::AppState;
 use ciallopa_usage::{now_ms, ErrorDetail, Observation, QuotaObs, Record, Recorder, Transport};
@@ -13,6 +17,12 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 pub const DEMO_KEY: &str = "sk-demo-0123456789abcdef";
+/// Synthetic management users of the demo: (username, role, password).
+pub const DEMO_USERS: [(&str, Role, &str); 3] = [
+    ("demo-root", Role::Root, "Demo-root-pass-1"),
+    ("demo-admin", Role::Admin, "Demo-admin-pass-1"),
+    ("demo-viewer", Role::Viewer, "Demo-viewer-pass-1"),
+];
 const EVIL: &str = "<img src=x onerror=\"window.__xss=1\">";
 const MIN: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
@@ -67,6 +77,7 @@ async fn main() {
          [[api_keys]]\nlabel = \"laptop\"\nkey = \"{DEMO_KEY}\"\n\
          [[api_keys]]\nlabel = \"dev\"\nkey = \"sk-demo-dev-0123456789\"\nquota_share_percent = 25\n\
          [[api_keys]]\nlabel = \"dev-test\"\nkey = \"sk-demo-devtest-0123456789\"\n\
+         allowed_accounts = [\"alice\", \"erin\", \"gone-sub\"]\n\
          [[api_keys]]\nlabel = \"{}\"\nkey = \"sk-demo-evil-0123456789\"\n\
          [usage]\npath = \"{}\"\nprices = \"{}\"\nretention_days = 0\n\
          [ui]\nusers_path = \"{}\"\nreset_credits_refresh_mins = 0\n",
@@ -159,16 +170,40 @@ async fn main() {
     );
     let _ = (drain.admit(1).is_err(), drain.ws_slot(1).is_err());
     let settings = ciallopa::settings::Settings::new(state, Some(cfg_path), None);
+    let unclaimed = std::env::var_os("UI_DEMO_UNCLAIMED").is_some_and(|v| v == "1");
+    if !unclaimed {
+        let users = settings.users.get().unwrap();
+        for (name, role, password) in DEMO_USERS {
+            let hash = ciallopa::users::hash_password(password.into()).await;
+            users.insert(name, role, &hash).unwrap();
+            println!(
+                "ui demo user: {name} ({}) password {password}",
+                role.as_str()
+            );
+        }
+    }
     let ln = tokio::net::TcpListener::bind(&listen).await.unwrap();
     println!("ui demo on http://{listen}/ui (fake upstream {fake_up})");
     let warm = listen.clone();
     tokio::spawn(async move {
-        // The account list loads asynchronously: ask for the reset cards twice.
+        if unclaimed {
+            return;
+        }
+        // The account list loads asynchronously: ask for the reset cards twice, as root.
+        let http = reqwest::Client::builder()
+            .cookie_store(true)
+            .build()
+            .unwrap();
+        let (name, _, password) = DEMO_USERS[0];
+        let _ = http
+            .post(format!("http://{warm}/admin/v1/session/login"))
+            .json(&json!({"username": name, "password": password}))
+            .send()
+            .await;
         for ms in [300, 1500] {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let _ = reqwest::Client::new()
+            let _ = http
                 .post(format!("http://{warm}/usage/v1/reset-credits/refresh"))
-                .bearer_auth(DEMO_KEY)
                 .json(&json!({}))
                 .send()
                 .await;

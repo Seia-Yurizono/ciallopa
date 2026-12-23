@@ -1,9 +1,9 @@
 # Management UI (`crates/server/src/ui`)
 
-One static page served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts`, `/ui/settings` and
-`/ui/system`. Old addresses are rewritten in place by `canonical` in `core.js`, which the leave guard also
-uses: `/ui/keys` → `/ui/accounts?tab=keys`, `/ui/settings#runtime` → `/ui/system`, `/ui/settings#prices` →
-`/ui/system#prices`. Chinese only. Preact + HTM are vendored; there is no bundler, npm or external
+One static page served by `ui.rs` at `/ui`, `/ui/requests`, `/ui/accounts`, `/ui/keys`, `/ui/users`,
+`/ui/settings` and `/ui/system`. Old addresses are rewritten in place by `canonical` in `core.js`, which the
+leave guard also uses: `/ui/accounts?tab=keys[&user=L]` → `/ui/keys[?key=L]`, `/ui/keys?user=L` →
+`/ui/keys?key=L`, `/ui/settings#runtime` → `/ui/system`, `/ui/settings#prices` → `/ui/system#prices`. Chinese only. Preact + HTM are vendored; there is no bundler, npm or external
 resource, and the page is assembled at compile time.
 
 ## Files and load order
@@ -15,19 +15,21 @@ logo.png                   64×64 sidebar and login image served at /ui/logo.png
 css/tokens.css             colour / type / space / radius tokens; each colour is one light-dark() pair
 css/base.css               reset, layout utilities, controls (button, input, switch, segments, tabs, chips, tags)
 css/kit.css                the design kit: cards, grouped lists, stat grids, meters, tables, charts, layers, toasts
-css/app.css                login, shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below), directory heads, menus
+css/app.css                sign-in forms, shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below), directory heads, menus
 css/usage.css              overview, request distribution, list, filters and detail
-css/manage.css             subscriptions, cycle bars, users, settings and system
+css/manage.css             subscriptions, cycle bars, API keys, management users, settings and system
 js/vendor/preact-htm.js    Preact 10.26.9 + preact/hooks + HTM 3.1.1 (official UMD builds, MIT; globals preact, preactHooks, htm)
-js/core.js                 Store, Fmt, observables, Api, Meta, toasts / ask(), Router, Scope, refresh, hooks
+js/core.js                 Store, Fmt, observables, Api (session state), Session, Meta, toasts / ask(), Router, Scope, refresh, hooks
 js/charts.js               Charts.timeSeries (SVG; hover, click, brush, keyboard)
-js/ui.js                   shared components (Btn, Seg, Tabs, Table, Layer, Section, KV, Stats, LinkRow, Parts, TrendChart …)
+js/ui.js                   shared components (Btn, Seg, Tabs, Table, Layer, Section, KV, Stats, LinkRow, Parts, SecretReveal, TrendChart …)
 js/views/overview.js       概览 (KPIs, trend, 订阅额度, group table) + filter chips shared with 请求
 js/views/requests.js       请求 (distribution, problem tabs, search, 请求条件, chips reducer, record list, detail drawer)
-js/views/accounts.js       订阅与用户 (status filter, quota slots, subscription and user drawers, cycle history, share editor)
+js/views/accounts.js       订阅 (status filter, quota slots, subscription drawer, cycle history, external credits)
+js/views/keys.js           API Key (pool summary, share bars, allowlist tags, key drawer, share and allowlist editor)
+js/views/users.js          用户 (management users and roles, add / role / reset password / delete)
 js/views/settings.js       设置 (schema-driven fields, save and conflict handling)
 js/views/system.js         系统 (live metrics, config state and reload, egress, recorder, refusals, prices)
-js/main.js                 login, shell, URL fixups, render
+js/main.js                 NAV metadata, setup / login / change-password forms, shell, URL fixups, render
 ```
 
 The order is the `include_str!` list in `../ui.rs`, the only manifest; `scripts/ui-dev.cjs` reads it to serve
@@ -47,11 +49,22 @@ the same document from disk. A new file must be added there. All scripts share o
   `cause`, `failure_class`, `error`, `source`, `thread`, …; record `id`. A range in the URL always wins; the
   remembered range (`localStorage.ciallopa_range`) only fills a URL without one. Request filters change
   through one reducer (`rqPatch`). 订阅 keeps its status filter (`status`) and open drawer (`account`) there,
-  用户 its open drawer (`user`), so the phone's back gesture closes a drawer.
-- **Sessions** start with a read-only `GET /admin/v1/session`. Send the admin key only to
-  `POST /admin/v1/session/login`. All API calls use same-origin credentials and an HttpOnly
-  cookie. Login, logout and expiry signal other tabs through a timestamp in local storage.
-  Each tab checks the server again. Never put the key or cookie in JS state or web storage.
+  API Key its open drawer (`key`), so the phone's back gesture closes a drawer.
+- **Navigation is metadata**: each `NAV` item in `main.js` names its sidebar `group`, whether it is a phone
+  `tab` or listed on 更多 (`more`); the sidebar, tab bar and 更多 page are derived from it.
+- **Sessions**: `Api.auth` holds the reply of `GET /admin/v1/session` (`state` setup / login / ready, `user`,
+  `can`, `password_policy`); `App` shows Setup, Login or the shell from it, and views read `can.*` through
+  `useSession()` to disable what the role may not change. Passwords go only to `/admin/v1/session/{setup,
+  login,password}`. All API calls use same-origin credentials and an HttpOnly cookie. Login, logout and
+  expiry signal other tabs through a timestamp in local storage; each tab checks the server again. A 401
+  for the current session shows the login with a notice; a 403 `insufficient_role` re-reads the session in
+  the background so a demoted tab turns read-only. Never put a password or the cookie in JS state or web
+  storage.
+- **Sign-in forms** are real `<form>`s with standard `autocomplete` tokens (`username`, `current-password`,
+  `new-password`), `passwordrules` and a hidden read-only username on 修改密码, so password managers save
+  and update the right login. A form stays mounted while it shows an error. Passwords are never trimmed.
+  Generated secrets (new API keys, generated passwords) are shown once by `SecretReveal` as `<code>`,
+  never in a password field, and only 我已保存 closes it.
 - **Polling** passes `{signal, background}` from `useFetch` to `Api.get`. Only silent GETs
   (30-second refresh and the 5-second runtime poll of 系统) send `X-Ciallopa-Background: 1`. Manual
   refresh, navigation, filter changes and writes count as activity. `Shell` owns the one shared
@@ -61,10 +74,10 @@ the same document from disk. A new file must be added there. All scripts share o
   config and key edits send `If-Match` with the config version. After 412 / 428 设置 reloads the config once,
   keeps the draft and asks for another review; it never retries the write. Settings review uses the server diff from
   `POST /admin/v1/config/validate`. Subscriptions read the current window from `GET /usage/v1/quota`.
-- The six views share one shell. Request details open in a right-hand drawer that overlays the list
+- The seven views share one shell. Request details open in a right-hand drawer that overlays the list
   and never narrows it; from 768 px it is not modal, so another row switches the record, and Esc returns
   focus to that row. Below 768 px it is a full-screen dialog. Container queries adapt list columns;
-  the request table has six fixed columns (`table-layout: fixed`) and drops 用户 first.
+  the request table has six fixed columns (`table-layout: fixed`) and drops API Key first.
   Phone layouts reuse the same rows. Settings use a directory on phones and a section rail on larger screens.
 - **Little text on screen**: show the value people scan for. Definitions, thresholds, defaults, raw
   config keys and file paths go in an `Info` (ⓘ) popover, which never moves the layout. Numbers use

@@ -1001,8 +1001,7 @@ async fn rollup_matches_raw_through_reload_late_insert_partial_purge_and_duplica
     purge_db(r.path(), base + hour + 2, 17).unwrap();
     assert_eq!(r.summary(q.clone()).await.unwrap().total.usage_samples, 60);
     assert_eq!(r.scope_values(200).await.unwrap()[0][0].count, 79);
-    let [accounts, models, keys, instances] =
-        r.scope_values_in_range(None, None, None).await.unwrap();
+    let [accounts, models, keys, instances] = r.scope_values_in_range(None, None).await.unwrap();
     assert_eq!(accounts[0].count, 79);
     assert_eq!(
         [models, keys, instances],
@@ -1127,9 +1126,8 @@ async fn image_rollup_matches_raw_without_reading_requests() {
         filters: Filters {
             model: vec!["missing".into(), model.into()],
             exact_model: true,
-            key: vec!["mine".into(), "other".into()],
+            key: vec!["mine".into()],
             exact_key: true,
-            key_scope: Some("mine".into()),
             ..Default::default()
         },
         ..Default::default()
@@ -1152,15 +1150,12 @@ async fn image_rollup_matches_raw_without_reading_requests() {
     assert_eq!((t.cost_usd, t.unknown_price), (Some(155.), 2));
     assert_eq!((t.credits, t.unknown_credits), (Some(3225.), 3));
     assert_eq!(r.summary(q.clone()).await.unwrap(), expected);
-    let [_, scoped, keys, _] = r
-        .scope_values_in_range(None, None, Some("mine".into()))
-        .await
-        .unwrap();
+    let [_, models, keys, _] = r.scope_values_in_range(None, None).await.unwrap();
     assert_eq!(
-        (scoped.len(), scoped[0].count, scoped[0].last_ms),
-        (1, 7, base + 6)
+        (models.len(), models[0].count, models[0].last_ms),
+        (1, 8, base + 7)
     );
-    assert_eq!((keys.len(), keys[0].value.as_str()), (1, "mine"));
+    assert_eq!(keys.len(), 2);
     let [all, ..] = r.scope_values(100).await.unwrap();
     assert_eq!((all.len(), all[0].count, all[0].last_ms), (1, 8, base + 7));
 

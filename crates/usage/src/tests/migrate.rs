@@ -211,7 +211,7 @@ fn v25_keeps_expired_hours_and_retained_requests_without_double_counting() {
         );
         assert_eq!(crate::records::scope_values(&c, 3).unwrap()[0][0].count, 3);
         assert_eq!(
-            crate::records::scope_values_in_range(&c, None, None, None).unwrap()[1][0].count,
+            crate::records::scope_values_in_range(&c, None, None).unwrap()[1][0].count,
             3
         );
     }
@@ -344,7 +344,7 @@ fn v26_pricing_dimensions_do_not_split_visible_groups_or_scope() {
         (5, 50)
     );
     let [models, ..] = crate::records::scope_values(&c, 5).unwrap();
-    let [_, all_models, ..] = crate::records::scope_values_in_range(&c, None, None, None).unwrap();
+    let [_, all_models, ..] = crate::records::scope_values_in_range(&c, None, None).unwrap();
     for list in [models, all_models] {
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].value.as_str(), list[0].count), ("requested", 5));

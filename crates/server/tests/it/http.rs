@@ -108,6 +108,18 @@ async fn ui_pages_and_toggle() {
     use base64::Engine;
     use sha2::Digest;
     let app = app(true).await;
+    assert_eq!(
+        ciallopa::ui::PATHS,
+        [
+            "/ui",
+            "/ui/requests",
+            "/ui/accounts",
+            "/ui/keys",
+            "/ui/users",
+            "/ui/settings",
+            "/ui/system"
+        ]
+    );
     for path in ciallopa::ui::PATHS {
         let r = app
             .clone()

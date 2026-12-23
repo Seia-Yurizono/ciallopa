@@ -117,14 +117,15 @@
 .cyc-axis .axis-ticks { display: flex; grid-column: 2; justify-content: space-between; margin-inline: -4px; font-size: var(--fs-tick); }
 .cyc-axis .chart-legend { grid-column: 1 / -1; margin-top: 4px; }
 
-/* ---------- users ---------- */
-.users .tbl { table-layout: fixed; }
-.users .tbl td { height: 50px; }
+/* ---------- API keys ---------- */
+.keys .tbl { table-layout: fixed; }
+.keys .tbl td { height: 50px; }
 .key-name { width: 24%; }
 .key-name b { font-weight: 600; }
 .key-title { min-width: 0; }
 .share-edit { margin-left: -10px; font-size: var(--fs-body); font-weight: 600; }
 .share-edit .icon { width: 13px; height: 13px; color: var(--fg-3); }
+.key-allow { width: 112px; }
 .key-budget { width: 92px; }
 .key-points, .key-total, .key-cap { width: 88px; }
 .key-fail { width: 64px; }
@@ -133,7 +134,7 @@
 .key-remove .btn:hover:not(:disabled) .icon { color: var(--err); }
 .share-n { min-width: 3.6em; text-align: right; }
 @container (max-width: 920px) {
-  .users :is(.key-points, .key-fail) { display: none; }
+  .keys :is(.key-points, .key-fail) { display: none; }
   .key-name { width: 31%; }
   .key-name .row { flex-wrap: wrap; gap: 3px 6px; }
   .key-name b { max-width: 100%; }
@@ -172,6 +173,19 @@
 .share-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .share-row .trunc { flex: 1 1 auto; min-width: 0; }
 .share-row .num, .share-row .tag { flex: none; }
+/* allowed subscriptions of a key: a short scrolling checklist inside the editor */
+.allow-list { display: flex; flex-direction: column; max-height: 240px; margin-inline: -6px; overflow: auto; overscroll-behavior: contain; }
+.allow-list .tag { flex: none; }
+
+/* ---------- management users ---------- */
+.users-page .tbl { table-layout: fixed; }
+.users-page .tbl td { height: 48px; }
+.user-name b { font-weight: 600; }
+.user-seen { width: 150px; }
+.user-made { width: 130px; }
+.user-act { width: 136px; text-align: right; }
+.users-page .user-act .row { justify-content: flex-end; gap: 4px; }
+.me-row .icon { color: var(--fg-2); }
 
 /* ---------- settings ---------- */
 .settings { min-height: calc(100dvh - var(--topbar-h) - var(--bottom, 0px) - 40px); }
@@ -296,10 +310,10 @@
   .dir-x { margin-left: auto; }
   .legend-filter { order: 3; width: 100%; margin-block: -4px; }
   .dir-h:has(.legend-filter) .search { flex-basis: 100%; order: 4; }
-  .users .dir-h > .row { order: 2; }
-  .users .dir-h > .row:first-child { order: 0; }
-  .users .dir-x { order: 1; }
-  .users .dir-h .search { flex-basis: 100%; order: 3; }
+  .keys .dir-h > .row { order: 2; }
+  .keys .dir-h > .row:first-child { order: 0; }
+  .keys .dir-x { order: 1; }
+  .keys .dir-h .search { flex-basis: 100%; order: 3; }
   .headings { display: none; }
   .acct {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -331,10 +345,10 @@
   .cyc-axis .axis-ticks { grid-column: 1 / -1; margin: 0; }
   .credit-popup .layer-b { padding-inline: 16px; }
 
-  /* users: name and quota, the bar, two counts */
-  .users .tbl, .users tbody { display: block; }
-  .users thead { display: none; }
-  .users .tbl tr {
+  /* API keys: name and quota, the bar, two counts */
+  .keys .tbl, .keys tbody { display: block; }
+  .keys thead { display: none; }
+  .keys .tbl tr {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
@@ -343,14 +357,14 @@
     padding: 10px var(--pad) 13px 0;
     border-top: 1px solid var(--line);
   }
-  .users .tbl td { width: auto; max-width: none; height: auto; padding: 0; border: 0; background: none !important; }
-  .users .tbl tr.active { background: var(--accent-bg); box-shadow: calc(-1 * var(--pad)) 0 var(--accent-bg); }
-  .users .tbl .key-remove, .users .tbl .key-pool:has(.none) { display: none; }
-  .users .key-pool { grid-column: 1 / -1; }
+  .keys .tbl td { width: auto; max-width: none; height: auto; padding: 0; border: 0; background: none !important; }
+  .keys .tbl tr.active { background: var(--accent-bg); box-shadow: calc(-1 * var(--pad)) 0 var(--accent-bg); }
+  .keys .tbl .key-remove, .keys .tbl .key-allow, .keys .tbl .key-pool:has(.none) { display: none; }
+  .keys .key-pool { grid-column: 1 / -1; }
   .share-edit { margin: 0 -10px 0 0; }
-  .users .tbl :is(.key-total, .key-cap) { color: var(--fg); font-size: var(--fs-sm); text-align: left; }
-  .users .tbl .key-cap { text-align: right; }
-  .users .tbl td .phone-only { margin-right: 6px; }
+  .keys .tbl :is(.key-total, .key-cap) { color: var(--fg); font-size: var(--fs-sm); text-align: left; }
+  .keys .tbl .key-cap { text-align: right; }
+  .keys .tbl td .phone-only { margin-right: 6px; }
   .share-popup, .credit-popup { width: 100%; }
   .share-anchors .btn { height: 42px; }
 

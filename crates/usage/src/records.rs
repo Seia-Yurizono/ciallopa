@@ -175,29 +175,23 @@ pub(crate) fn scope_values_in_range(
     c: &Connection,
     from_ms: Option<i64>,
     to_ms: Option<i64>,
-    key: Option<&str>,
 ) -> Result<[Vec<ScopeValue>; 4], UsageError> {
     let mut acc: [ScopeCounts; 4] = Default::default();
     let from = from_ms.unwrap_or(0).max(0);
     let to = to_ms.unwrap_or(i64::MAX >> SEQ_BITS);
-    const FILTER: &str = "(?3 IS NULL OR key=(SELECT id FROM labels WHERE name=?3))";
     for (agg, lo, hi) in crate::summary::ranges(from, to, true) {
         let sql = if agg {
-            format!(
-                "SELECT account,model,key,instance,sum(req_count+prewarm_count),max(last_id)
-                 FROM hourly_rollup WHERE hour_ms BETWEEN ?1 AND ?2 AND {FILTER}
-                 GROUP BY account,model,key,instance"
-            )
+            "SELECT account,model,key,instance,sum(req_count+prewarm_count),max(last_id)
+             FROM hourly_rollup WHERE hour_ms BETWEEN ?1 AND ?2
+             GROUP BY account,model,key,instance"
         } else {
-            format!(
-                "SELECT account,model,key,instance,count(*),max(id)
-                 FROM requests WHERE id BETWEEN ?1 AND ?2 AND {FILTER}
-                 GROUP BY account,model,key,instance"
-            )
+            "SELECT account,model,key,instance,count(*),max(id)
+             FROM requests WHERE id BETWEEN ?1 AND ?2
+             GROUP BY account,model,key,instance"
         };
         let [lo, hi] = crate::summary::bounds(agg, lo, hi);
-        let mut st = c.prepare_cached(&sql)?;
-        let mut rows = st.query(rusqlite::params![lo, hi, key])?;
+        let mut st = c.prepare_cached(sql)?;
+        let mut rows = st.query(rusqlite::params![lo, hi])?;
         while let Some(r) = rows.next()? {
             add_scope_row(&mut acc, r)?;
         }
