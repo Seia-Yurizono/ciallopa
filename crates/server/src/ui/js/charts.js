@@ -1,9 +1,9 @@
 "use strict";
-// Charts: the hand-drawn SVG trend chart (single y axis, hairline grid, bars <= 24px with a 4px
-// rounded data end, 2px lines, a legend for 2+ series, tooltips that list every series at the
-// hovered x, mouse brushing, keyboard stepping). Colours are CSS classes (app.css) keyed by
-// s1..s4 | other | neutral | accent | ok | warn | err, so a theme switch needs no redraw. It draws
-// imperatively into a container that ui.js wraps as the <TrendChart> Preact component.
+// Charts: the hand-drawn SVG trend chart (single y axis, hairline grid, bars <= 24px with a rounded
+// data end, 2px lines, a legend for 2+ series, tooltips that list every series at the hovered x, mouse
+// brushing, keyboard stepping). Colours are CSS classes (kit.css) keyed by s1 | other | neutral | err,
+// so a theme switch needs no redraw. It draws imperatively into a container that ui.js wraps as the
+// <TrendChart> Preact component.
 const Charts = (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const make = (el, attrs, kids) => {
@@ -15,11 +15,10 @@ const Charts = (() => {
   const svg = (tag, attrs, ...kids) => make(document.createElementNS(SVG_NS, tag), typeof attrs === "string" ? {class: attrs} : attrs, kids);
   const clear = el => el.replaceChildren();
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-  const SLOTS = ["s1", "s2", "s3", "s4"];
   // Last tooltip line of a clickable chart. Touch drags scrub instead of brushing, so the hint follows
   // the pointer that showed the tooltip.
   const HINT = {mouse: "拖动框选时间段，点击柱体查看请求", touch: "再点一次查看该时段请求"};
-  const colorOf = (s, i) => s.color || SLOTS[i % SLOTS.length];
+  const colorOf = s => s.color || "s1";
 
   // Round axis maximum and step: about `ticks` gridlines.
   function niceScale(max, ticks = 4) {
@@ -33,10 +32,10 @@ const Charts = (() => {
   // Axis ticks use the same decimal K / M / B as the rest of the page.
   const tickFormat = () => Fmt.n;
 
-  // Bar path: square at the baseline, 4px rounded data end (top), r clamped to the bar size.
+  // Bar path: square at the baseline, rounded data end (top), the radius clamped to the bar's size.
   function barPath(x, y, w, hgt, rounded) {
     if (hgt <= 0 || w <= 0) return "";
-    const r = rounded ? Math.min(4, w / 2, hgt) : 0;
+    const r = rounded ? Math.min(3, w / 3, hgt / 2) : 0;
     return "M" + x + "," + (y + hgt) + "V" + (y + r) + (r ? "Q" + x + "," + y + " " + (x + r) + "," + y : "") +
       "H" + (x + w - r) + (r ? "Q" + (x + w) + "," + y + " " + (x + w) + "," + (y + r) : "") + "V" + (y + hgt) + "Z";
   }
@@ -53,8 +52,8 @@ const Charts = (() => {
   // opts.height (px, includes the x-axis band; default 200); opts.ticks (y gridlines, default 4; use 2 for
   // a chart under 100 px); opts.yFormat(v); opts.xFormat(ms, i);
   // opts.tipTitle(i); opts.tipValue(series, v, i); opts.tipExtra(i) → string[]; opts.lines (bar charts: line series
-  // on the same axis, drawn over the bars, e.g. the previous period with `dashed: true`; colour slots continue
-  // after the bars); opts.hint (last tooltip line of a clickable chart: default HINT, a string, or false);
+  // on the same axis, drawn over the bars, e.g. the previous period with `dashed: true`); opts.hint
+  // (last tooltip line of a clickable chart: default HINT, a string, or false);
   // opts.onClick(i) — bucket click / Enter / second tap; opts.onBrush(i0, i1) — mouse drag over
   // buckets (touch drag scrubs instead); opts.legend (default: shown for 2+ series); opts.label.
   // Keyboard: ←/→ step through buckets, read out by a polite live region; Enter = onClick.
@@ -118,19 +117,23 @@ const Charts = (() => {
         for (let i = 0; i < n; i++) {
           let base = 0;
           const x0 = left + band * i + (band - bw) / 2;
-          const parts = series.map((sr, si) => ({sr, si, v: Number(sr.values[i]) || 0})).filter(p => p.v > 0);
+          const parts = series.map(sr => ({sr, v: Number(sr.values[i]) || 0})).filter(p => p.v > 0);
+          let floor = y(0);
           parts.forEach((p, k) => {
-            const y1 = y(base), y2 = y(base + p.v);
             base += p.v;
+            const y1 = floor;
+            // a few failures under many successes stay visible: at least 3px, taken from the segment above
+            const y2 = Math.min(y(base), y1 - (colorOf(p.sr) === "err" ? 3 : 0));
+            floor = y2;
             const gap = k > 0 && y1 - y2 > 5 ? 1 : 0;
             const hgt = Math.max(0, y1 - y2 - gap);
             if (hgt < 0.5) return;
-            marks.appendChild(svg("path", {class: "mark-bar c-" + colorOf(p.sr, p.si), "data-i": i,
+            marks.appendChild(svg("path", {class: "mark-bar c-" + colorOf(p.sr), "data-i": i,
               d: barPath(round1(x0), round1(y2), round1(bw), round1(hgt), k === parts.length - 1)}));
           });
         }
       }
-      const drawLine = (sr, si, withArea) => {
+      const drawLine = (sr, withArea) => {
         const pts = sr.values.map((v, i) => (v === null || v === undefined ? null : [left + band * (i + 0.5), y(Number(v))]));
         let d = "", area = "", runStart = null, prev = null;
         pts.forEach((p, i) => {
@@ -151,27 +154,28 @@ const Charts = (() => {
           prev = p;
         });
         if (prev && runStart !== null) area += "L" + round1(prev[0]) + "," + y(0) + "Z";
-        if (withArea && area) marks.appendChild(svg("path", {class: "mark-area c-" + colorOf(sr, si), d: area}));
-        if (d) marks.appendChild(svg("path", {class: "mark-line c-" + colorOf(sr, si) + (sr.dashed ? " dashed" : ""), d}));
+        if (withArea && area) marks.appendChild(svg("path", {class: "mark-area c-" + colorOf(sr), d: area}));
+        if (d) marks.appendChild(svg("path", {class: "mark-line c-" + colorOf(sr) + (sr.dashed ? " dashed" : "") +
+          (band < 8 ? " dense" : ""), d}));
         // isolated points (no neighbours) would be invisible as a path: draw a dot
         pts.forEach((p, i) => {
           if (p && !pts[i - 1] && !pts[i + 1]) {
-            marks.appendChild(svg("circle", {class: "mark-dot c-" + colorOf(sr, si), cx: p[0], cy: p[1], r: 3}));
+            marks.appendChild(svg("circle", {class: "mark-dot c-" + colorOf(sr), cx: p[0], cy: p[1], r: 3}));
           }
         });
       };
-      if (kind !== "bar") series.forEach((sr, si) => drawLine(sr, si, kind === "area"));
+      if (kind !== "bar") series.forEach(sr => drawLine(sr, kind === "area"));
       // after the bars, so the comparison line stays visible on top of them
-      lines.forEach((sr, si) => drawLine(sr, series.length + si, false));
+      lines.forEach(sr => drawLine(sr, false));
       s.appendChild(marks);
       s.appendChild(svg("g", {class: "chart-overlay"}));
       root.insertBefore(s, tip);
       clear(legendBox);
       const showLegend = o.legend !== undefined ? o.legend : series.length + lines.length > 1;
       if (showLegend) {
-        legendBox.appendChild(legend(series.map((sr, si) => ({label: sr.label, color: colorOf(sr, si),
-          line: kind !== "bar", dashed: sr.dashed})).concat(lines.map((sr, si) => ({label: sr.label,
-          color: colorOf(sr, series.length + si), line: true, dashed: sr.dashed})))));
+        legendBox.appendChild(legend(series.map(sr => ({label: sr.label, color: colorOf(sr),
+          line: kind !== "bar", dashed: sr.dashed})).concat(lines.map(sr => ({label: sr.label,
+          color: colorOf(sr), line: true, dashed: sr.dashed})))));
         root.after(legendBox);
       } else legendBox.remove(); // an empty box would still take the stack's gap
       if (hover >= 0 && hover < n) showHover(hover, false);
@@ -196,12 +200,12 @@ const Charts = (() => {
       } else {
         const xx = Math.round(cx) + 0.5;
         g.appendChild(svg("line", {class: "chart-cursor", x1: xx, x2: xx, y1: geo.top, y2: geo.top + geo.plotH}));
-        o.series.forEach((sr, si) => {
+        o.series.forEach(sr => {
           const v = sr.values[i];
           if (v === null || v === undefined) return;
           const sc = niceScale(currentMax(), o.ticks);
           const yy = geo.top + geo.plotH - (Number(v) / sc.max) * geo.plotH;
-          g.appendChild(svg("circle", {class: "mark-dot c-" + colorOf(sr, si), cx, cy: yy, r: 4}));
+          g.appendChild(svg("circle", {class: "mark-dot c-" + colorOf(sr), cx, cy: yy, r: 4}));
         });
       }
       if (brush) drawBrush();
@@ -219,9 +223,9 @@ const Charts = (() => {
       const title = o.tipTitle ? o.tipTitle(i) : defaultTipTitle(o.x, i);
       tip.appendChild(h("div", "chart-tip-title", title));
       const valueOf = (sr, v) => o.tipValue ? o.tipValue(sr, v, i) : v === null || v === undefined ? Fmt.NONE : Fmt.exact(v);
-      const rows = o.series.slice().reverse().map(sr => ({sr, key: "legend-key sw-" + colorOf(sr, o.series.indexOf(sr))}))
-        .concat((o.kind || "bar") === "bar" ? (o.lines || []).map((sr, li) => ({sr,
-          key: "legend-key line sw-" + colorOf(sr, o.series.length + li) + (sr.dashed ? " dashed" : "")})) : []);
+      const rows = o.series.slice().reverse().map(sr => ({sr, key: "legend-key sw-" + colorOf(sr)}))
+        .concat((o.kind || "bar") === "bar" ? (o.lines || []).map(sr => ({sr,
+          key: "legend-key line sw-" + colorOf(sr) + (sr.dashed ? " dashed" : "")})) : []);
       const said = [];
       rows.forEach(({sr, key}) => {
         const text = valueOf(sr, sr.values[i]);
@@ -351,10 +355,11 @@ const Charts = (() => {
     return {
       el: wrap,
       update(next) {
-        const prevX = o.x;
+        const prevX = o.x, prevLabel = o.label;
         o = Object.assign({}, o, next);
         if (hover >= 0) {
-          hover = keepIndex(prevX, hover, o.x);
+          // another metric is another chart: its tooltip starts closed
+          hover = o.label !== prevLabel ? -1 : keepIndex(prevX, hover, o.x);
           if (hover < 0) hideHover();
         }
         draw();
@@ -426,8 +431,11 @@ const Charts = (() => {
     return span <= 2 * 864e5 ? ms => Fmt.hm(ms) : ms => Fmt.day(ms);
   }
 
+  // The bucket the bar stands for: "12-23 14:00 – 15:00", or the day of a daily bucket.
   function defaultTipTitle(xs, i) {
-    return Fmt.time(xs[i], true);
+    const step = xs.length > 1 ? xs[1] - xs[0] : 0;
+    if (step !== 36e5) return step > 36e5 ? Fmt.day(xs[i]) : Fmt.time(xs[i], true);
+    return Fmt.time(xs[i]) + " – " + Fmt.hm(xs[i] + step);
   }
 
   return {timeSeries, HINT};

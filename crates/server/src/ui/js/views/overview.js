@@ -1,8 +1,8 @@
 "use strict";
 // Overview (/ui) and the filter chips shared with Requests. Six headline KPIs (failure classes sit
-// in the 失败率 ⓘ), the trend chart with a metric switch, the most pressed subscriptions with their
-// 5h / long windows, performance signals that the KPIs do not show, and a grouped table whose rows
-// drill into Requests with exact filters. Every number comes from the backend; live load is on 系统.
+// in the 失败率 ⓘ), the trend chart with a metric switch beside the performance figures the KPIs do
+// not show, the most pressed subscriptions with their 5h / long windows, and a grouped table whose
+// rows drill into Requests with exact filters. Every number comes from the backend; live load is on 系统.
 
 // ---------- vocabulary shared by Overview and Requests (backend enums, not error codes) ----------
 const FAILURE_CLASSES = [
@@ -59,20 +59,28 @@ function failTrend(t, p) {
   return d >= FAIL_STEP - 1e-9 ? "bad" : d <= -FAIL_STEP + 1e-9 ? "good" : "";
 }
 
+// A shape, not a reading (the chart below has the numbers): long ranges are averaged down to a few
+// points so the line stays a line.
+const SPARK_POINTS = 28;
 function Spark({points}) {
-  const values = points.filter(Fmt.isNum);
-  if (!values.length) return null;
+  const step = Math.ceil(points.length / SPARK_POINTS);
+  const shape = Array.from({length: Math.ceil(points.length / step)}, (_, i) => {
+    const part = points.slice(i * step, (i + 1) * step).filter(Fmt.isNum);
+    return part.length ? part.reduce((a, b) => a + b, 0) / part.length : null;
+  });
+  const values = shape.filter(Fmt.isNum);
+  if (values.length < 2) return null;
   const min = Math.min(...values), span = Math.max(...values) - min;
   let last, y, x, path = "";
-  points.forEach((v, i) => {
+  shape.forEach((v, i) => {
     if (!Fmt.isNum(v)) return;
-    x = 2 + 52 * i / Math.max(1, points.length - 1);
-    y = span ? 16 - (v - min) / span * 13 : 10;
+    x = 2 + 68 * i / Math.max(1, shape.length - 1);
+    y = span ? 25 - (v - min) / span * 21 : 14;
     path += (last === i - 1 ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
     last = i;
   });
-  return html`<svg class="spark" viewBox="0 0 58 20" aria-hidden="true">
-    <path d=${path} stroke="currentColor" stroke-width="1.5" fill="none" /><circle cx=${x} cy=${y} r="3" fill="currentColor" /></svg>`;
+  return html`<svg class="spark" viewBox="0 0 74 28" aria-hidden="true">
+    <path d=${path} /><circle cx=${x} cy=${y} r="2.5" /></svg>`;
 }
 
 // The 失败率 ⓘ: definition and the failure classes, each a drill-down into Requests.
@@ -83,7 +91,7 @@ function FailInfo({t, go}) {
     <p>失败占请求的比例，客户端取消不计入。</p>
     ${classes.length > 0 && html`<section aria-label="失败分类" class="fail-classes">
       ${classes.map(([k, label, n]) => html`<button type="button" class="failure" onClick=${() => go({failure_class: k})}>
-        <span>${label}</span><i style=${{width: n / peak * 100 + "%"}} /><span class="num">${Fmt.exact(n)}</span></button>`)}
+        <span>${label}</span><i style=${{width: n / peak * 100 + "%"}} /><span class="num">${Fmt.exact(n)}</span><${Chev} /></button>`)}
     </section>`}
     <p class="small">未完成 ${Fmt.exact(t.incomplete)} · 客户端取消 ${Fmt.exact(t.cancelled)}</p>
   </${Info}>`;
@@ -116,11 +124,12 @@ function Summary({d, go}) {
     const [number, unit] = split ? [split[1], split[2]] : [text, ""];
     const value = html`${number}${unit && html`<small>${unit}</small>`}`;
     // Only 请求量 and 失败率 open a list that matches the number; the other values are plain text.
-    return html`<div class=${cx("kpi", m.bad && "bad")}>
-      <div class="row"><span class="kpi-l">${m.label}</span>${isRate ? html`<${FailInfo} t=${t} go=${go} />` : m.help && html`<${Info} title=${m.label} text=${m.help} />`}
-        <${Spark} points=${d.summary.buckets.map(m.read)} /></div>
-      ${m.drill ? html`<button type="button" class="kpi-v num" aria-label=${m.label + " " + text} onClick=${() => go(m.drill)}>${value}</button>` :
+    return html`<div class=${cx("kpi", m.bad && "bad", m.drill && "drill")}>
+      <div class="kpi-h"><span class="kpi-l">${m.label}</span>${isRate ? html`<${FailInfo} t=${t} go=${go} />` : m.help && html`<${Info} title=${m.label} text=${m.help} />`}
+        ${m.drill && html`<${Chev} />`}</div>
+      <div class="kpi-m">${m.drill ? html`<button type="button" class="kpi-v num" aria-label=${m.label + " " + text} onClick=${() => go(m.drill)}>${value}</button>` :
         html`<span class="kpi-v num" title=${m.exact || null} data-exact=${m.exact || null}>${value}</span>`}
+        <${Spark} points=${d.summary.buckets.map(m.read)} /></div>
       <div class="kpi-s num">${change && html`<span class=${cx("delta", tone)} title="较上一时段">${change}</span>`}
         ${m.sub && html`<span>${m.sub}</span>`}</div>
     </div>`;
@@ -189,12 +198,12 @@ function Overview({route, acc, accounts}) {
     ${sum.error ? html`<${Failed} error=${sum.error} onRetry=${sum.reload} />` : !d ? html`<${Skeleton} variant="kpis" />
     <div class="card"><${Skeleton} variant="chart" /></div>` : html`
     <${Summary} d=${d} go=${go} />
-    <${Trend} data=${d} metric=${metric} setMetric=${setMetric} s=${s} />
-    <div class="split">
-      <${Quotas} acc=${acc} accounts=${accounts} />
-      <${Card} title="性能明细" cls="perf"><${Perf} t=${d.summary.total} /></${Card}>
+    <div class="lead">
+      <${Trend} data=${d} metric=${metric} setMetric=${setMetric} s=${s} />
+      <${Card} title="性能明细" cls="flush perf"><${Perf} t=${d.summary.total} /></${Card}>
     </div>
-    <${Card} title="分组明细" cls="flush" extra=${html`<${Seg} label="分组" value=${group} onChange=${pickGroup}
+    <${Quotas} acc=${acc} accounts=${accounts} />
+    <${Card} title="分组明细" cls="flush group-card" extra=${html`<${Seg} label="分组" value=${group} onChange=${pickGroup}
       options=${GROUPS.map(([value, label]) => ({value, label}))} />`}>
       <div class=${cx("group-box", d.group !== group && "is-stale")} ref=${box} aria-busy=${d.group !== group ? "true" : null}>
         <${GroupTable} d=${d} s=${s} group=${d.group} onPick=${v => go(Scope.pick(d.group, [v]))} />
@@ -214,13 +223,13 @@ function Trend({data, metric, setMetric, s}) {
   const tip = fmt === Fmt.n || !fmt ? Fmt.exact : fmt;
   return html`<section class="card trend" aria-label="趋势">
     <header class="card-h"><h2 class="card-t">趋势<span class="card-hint">${Scope.bucket(data.w) === "day" ? "按天" : "按小时"}</span></h2>
-      <div class="trend-metrics"><${Seg} label="趋势指标" value=${metric} onChange=${setMetric}
-        options=${METRICS.map(([value, label]) => ({value, label}))} /></div>
       ${metric === "requests" && html`<${Switch} label="对比上一时段" checked=${compare && comparable} disabled=${!comparable}
-        onChange=${setCompare} />`}</header>
+        onChange=${setCompare} />`}
+      <${Seg} cls="trend-metrics" label="趋势指标" value=${metric} onChange=${setMetric}
+        options=${METRICS.map(([value, label]) => ({value, label}))} /></header>
     <${TrendChart} x=${b.map(x => x.start_ms)} series=${series(b)} kind=${fmt === Fmt.ms ? "line" : "bar"}
       lines=${previous ? [{label: "上一时段", color: "other", dashed: true, values: p.map(x => x.count)}] : []}
-      height=${useMedia("(max-width: 767px)") ? 176 : 220} yFormat=${fmt} label=${"趋势：" + label}
+      height=${useMedia("(max-width: 767px)") ? 184 : 240} yFormat=${fmt} label=${"趋势：" + label}
       tipValue=${(_, v) => tip(v)} onBrush=${fixRange}
       onClick=${i => Router.go(rqHref(Scope.bounds(data, i), Scope.filters(s)))} />
   </section>`;
@@ -229,29 +238,32 @@ function Trend({data, metric, setMetric, s}) {
 // ---------- subscriptions under pressure ----------
 const winShort = (m, k) => !m ? (k === "short" ? "5h" : "7d") : m % 1440 === 0 ? m / 1440 + "d" : m % 60 === 0 ? m / 60 + "h" : m + "m";
 const slotLeft = a => Math.min(...["short", "long"].map(k => a.quota_slots[k]?.remaining_pct).filter(Fmt.isNum));
-// Not-normal accounts first, then the least remaining quota; accounts without observations last.
-const pressure = a => (a.status === "normal" ? 0 : -1e3) + (Number.isFinite(slotLeft(a)) ? slotLeft(a) : 1e3);
+// What needs a person first: a login that no longer works, then cooling accounts, then the least quota
+// left; accounts without observations last. Switched-off accounts are nobody's problem.
+const TROUBLE = {token_invalid: -2e3, cooling: -1e3};
+const pressure = a => (TROUBLE[a.status] || 0) + (Number.isFinite(slotLeft(a)) ? slotLeft(a) : 1e3);
 
 function Quotas({acc, accounts}) {
-  const top = accounts.filter(a => !a.disabled).sort((a, b) => pressure(a) - pressure(b)).slice(0, 3);
+  const top = accounts.filter(a => a.status !== "disabled").sort((a, b) => pressure(a) - pressure(b)).slice(0, 4);
   const ok = accounts.filter(a => a.status === "normal").length;
-  return html`<${Card} title="订阅额度" extra=${html`<a class="link small" href="/ui/accounts">全部订阅 ›</a>`}>
-    ${acc.error && html`<${Failed} error=${acc.error} onRetry=${acc.reload} />`}
-    <div class="stack">
-      <div class="row"><span class="muted">可用订阅</span><b class="num">${acc.data ? ok + " / " + accounts.length : Fmt.NONE}</b>
-        <${Info} title="订阅额度" text="全局实时快照，不受上方时间范围与筛选影响。" /><span class="grow" />
-        ${top.length > 0 && html`<span class="card-hint">剩余额度</span>`}</div>
-      <div class="quota-list">${top.map(a => {
-        const [label, tone] = STATUS[a.status] || [a.status, ""];
-        return html`<a class="quota-acct" key=${a.id} href=${"/ui/accounts?account=" + encodeURIComponent(a.id)}
-          aria-label=${(a.email || a.id) + "（" + label + "）"}>
-          <span class="row"><i class=${cx("dot", tone)} /><b class="trunc grow">${a.email || a.id}</b>
-            ${a.status !== "normal" && html`<span class=${cx("small", "t-" + tone)}>${label}</span>`}</span>
-          ${["short", "long"].map(k => html`<${QuotaMeter} key=${k} slot=${a.quota_slots[k]} label=${winShort(a.quota_slots[k]?.window_minutes, k)} />`)}
-        </a>`;
-      })}</div>
-    </div>
-  </${Card}>`;
+  return html`<section class="card flush quotas" aria-label="订阅额度"><header class="card-h">
+      <div class="row grow"><h2 class="card-t">订阅额度</h2>
+        <${Info} title="订阅额度" text="最需要留意的几个订阅：先列登录失效和冷却中的，再按剩余额度从低到高。全局实时快照，不受上方时间范围与筛选影响。" /></div>
+      <span class="small nowrap"><span class="muted">可用订阅</span> <b class="num">${acc.data ? ok + " / " + accounts.length : Fmt.NONE}</b></span>
+      <${MoreLink} href="/ui/accounts">全部订阅</${MoreLink}></header>
+    ${acc.error && html`<div class="card-pad"><${Failed} error=${acc.error} onRetry=${acc.reload} /></div>`}
+    ${top.length > 0 && html`<div class="quota-list">${top.map(a => {
+      const [label, tone] = STATUS[a.status] || [a.status, ""];
+      return html`<a class="quota-acct" key=${a.id} href=${"/ui/accounts?account=" + encodeURIComponent(a.id)}
+        aria-label=${(a.email || a.id) + "（" + label + "）"}>
+        <span class="row"><i class=${cx("dot", tone)} /><b class="trunc grow">${a.email || a.id}</b>
+          ${a.status !== "normal" && html`<${Tag} tone=${tone}>${label}</${Tag}>`}</span>
+        ${["short", "long"].some(k => a.quota_slots[k]) ? ["short", "long"].map(k => html`<${QuotaMeter} key=${k} slot=${a.quota_slots[k]}
+          label=${winShort(a.quota_slots[k]?.window_minutes, k)} />`) : html`<span class="small muted">尚无额度观测</span>`}
+      </a>`;
+    })}</div>`}
+    ${acc.data && !top.length && html`<${Empty} title=${accounts.length ? "没有启用的订阅" : "还没有订阅"} />`}
+  </section>`;
 }
 
 function GroupTable({d, s, group, onPick}) {
@@ -282,16 +294,18 @@ function GroupTable({d, s, group, onPick}) {
     onRow=${r => name(r) && onPick(name(r))} empty=${html`<${Empty} title="该范围内没有请求" action=${reset} />`} />`;
 }
 
-// Only what the KPIs do not already show: tails, speed, cache and retries. Counts that mean a request
-// got less than it asked for are marked once they are above zero.
+// Only what the KPIs do not already show: tails, speed, cache and retries, eight figures that fill
+// their grid. Counts that mean a request got less than it asked for are marked above zero.
 function Perf({t}) {
-  return html`<${KV} cls="kv-end" rows=${[
+  return html`<${Stats} rows=${[
     ["TTFT p99", Fmt.ms(t.stream_ttft_p99_ms)],
     ["耗时 p99", Fmt.ms(t.duration_p99_ms)],
-    ["输出速度", html`<span class="row"><span title=${Fmt.isNum(t.tps) ? "全部请求 " + Fmt.tps(t.tps) : null}>${Fmt.tps(t.generation_tps)}</span>
-      <${Info} title="输出速度" text="仅统计完整成功的流式请求生成阶段。" /></span>`],
+    ["输出速度", Fmt.isNum(t.generation_tps) ? html`${Fmt.tps(t.generation_tps).replace(/ Token\/s$/, "")}<small>Token/s</small>` : null,
+      {title: Fmt.isNum(t.tps) ? "全部请求 " + Fmt.tps(t.tps) : null,
+        info: html`<${Info} title="输出速度" text="仅统计完整成功的流式请求生成阶段。" />`}],
     ["缓存命中", Fmt.pct(t.cache_ratio, 0)],
-    ["重试 / 换订阅", Fmt.exact(t.retried) + " / " + Fmt.exact(t.switched)],
+    ["重试", Fmt.exact(t.retried)],
+    ["换订阅", Fmt.exact(t.switched)],
     ["档位降级", alarm(t.downgraded, "t-warn")],
     ["超额拦截", alarm(t.key_cap_count, "t-warn")],
   ]} />`;

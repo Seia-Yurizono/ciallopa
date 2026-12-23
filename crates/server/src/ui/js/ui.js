@@ -1,7 +1,7 @@
 "use strict";
-// Shared Preact components: icons, controls, tags, meters, tables, overlays (modal and
-// drawer with focus return), toasts and the confirm dialog, plus the <TrendChart> wrapper of
-// Charts.timeSeries. Dynamic sizes go through CSS variables set with CSSOM (`style` objects), never
+// Shared Preact components: icons, controls, grouped lists, stat grids, meters, tables, overlays
+// (modal and drawer with focus return), toasts and the confirm dialog, plus the <TrendChart> wrapper
+// of Charts.timeSeries. Dynamic sizes go through CSS variables set with CSSOM (`style` objects), never
 // a style attribute string.
 
 function Icon({name, cls}) {
@@ -51,6 +51,53 @@ function Tabs({label, value, options, onChange}) {
   </div>`;
 }
 
+// ---------- grouped lists: what every drawer and every settings-like page is made of ----------
+// A titled block: heading and actions, one grouped surface, an optional footnote. `plain` leaves the
+// surface to the children (several groups, a hero).
+function Section({title, label, extra, info, foot, children, cls, plain}) {
+  return html`<section class=${cx("sect", cls)} aria-label=${label || title}>
+    ${(title || extra) && html`<header class="sect-h">${title && html`<h3>${title}</h3>`}${info}
+      ${extra && html`<div class="sect-x">${extra}</div>`}</header>`}
+    ${plain ? children : html`<div class="group">${children}</div>`}
+    ${foot && html`<p class="sect-f">${foot}</p>`}</section>`;
+}
+
+const Chev = () => html`<${Icon} name="chevron-right" cls="chev" />`;
+// A row that leads somewhere. The chevron is a flex item with a fixed size: it stays at the right edge
+// and can never wrap on its own.
+function LinkRow({icon, title, sub, value, href, onClick, tone, cls}) {
+  const inner = html`${icon && html`<${Icon} name=${icon} />`}
+    <span class=${cx("grow", tone && "t-" + tone)}>${title}${sub && html`<span class="cell-sub">${sub}</span>`}</span>
+    ${value !== undefined && value !== null && html`<span class="cell-v">${value}</span>`}<${Chev} />`;
+  return href ? html`<a class=${cx("cell cell-link", cls)} href=${href}>${inner}</a>` :
+    html`<button type="button" class=${cx("cell cell-link", cls)} onClick=${onClick}>${inner}</button>`;
+}
+// The same inside a heading or a sentence.
+const MoreLink = ({href, children}) => html`<a class="more-link" href=${href}>${children}<${Chev} /></a>`;
+
+// A row that unfolds in place.
+function Fold({title, value, children, open}) {
+  return html`<details class="fold" open=${open || null}><summary class="cell"><span class="grow">${title}</span>
+    ${value && html`<span class="cell-v">${value}</span>`}<${Chev} /></summary><div class="fold-b">${children}</div></details>`;
+}
+
+// Parts of one whole: label and headline value, one stacked bar, a legend with every part's number.
+// parts: [{label, value, text, cls}]; a bar needs a known total.
+function Parts({label, value, title, parts, note}) {
+  const known = parts.filter(p => p.value > 0), sum = known.reduce((n, p) => n + p.value, 0);
+  return html`<div class="parts">
+    <div class="parts-h"><span class="muted">${label}</span><b class="num" title=${title || null}>${value}</b></div>
+    ${sum > 0 && html`<div class="parts-bar" aria-hidden="true">
+      ${known.map(p => html`<i key=${p.label} class=${p.cls} style=${{"--w": p.value / sum * 100 + "%"}} />`)}</div>`}
+    ${(known.length > 0 || note) && html`<div class="parts-l num">${known.map(p => html`<span key=${p.label} class=${p.cls}>
+      <i aria-hidden="true" /><span class="muted">${p.label}</span>${p.text}</span>`)}${note && html`<span class="muted">${note}</span>`}</div>`}
+  </div>`;
+}
+
+// Long ids read as head…tail; the whole value is in the title and behind the copy button.
+const midId = v => v && v.length > 20 ? v.slice(0, 8) + "…" + v.slice(-6) : v;
+const IdValue = ({id, label}) => html`<span class="row"><code title=${id}>${midId(id)}</code><${CopyBtn} text=${id} what=${label} /></span>`;
+
 function Tag({tone, children, title}) {
   return html`<span class=${cx("tag", tone)} title=${title || null}>${children}</span>`;
 }
@@ -92,23 +139,25 @@ function Failed({error, onRetry}) {
 }
 
 // Placeholder shaped like what loads in its place: variant "kpis" (the KPI strip card), "chart" (a
-// 220 px plot, size "sm" for 72 px; goes inside the chart's card), "table" (`rows` row bars), or
-// `rows` text lines by default.
+// 240 px plot, size "sm" for 72 px; goes inside the chart's card), "table" (`rows` row bars), "group"
+// (`rows` grouped lists of a drawer), or `rows` text lines by default.
 function Skeleton({rows, variant, size}) {
   const blocks = k => Array.from({length: k}, (_, i) => html`<span key=${i} class="skel-block" />`);
   const cls = variant === "kpis" ? "card skel skel-kpis" : variant === "chart" ? cx("skel skel-chart", size) :
-    variant === "table" ? "skel skel-table" : "skel";
+    variant ? "skel skel-" + variant : "skel";
   return html`<div class=${cls} role="status" aria-busy="true" aria-label="加载中">${
     variant === "kpis" ? blocks(6) : variant === "chart" ? [html`<span key="t" class="skel-line w40" />`, ...blocks(1)] :
-    variant === "table" ? blocks(rows || 6) : Array.from({length: rows || 3}, (_, i) => html`<span key=${i} class="skel-line" />`)}</div>`;
+    variant ? blocks(rows || 6) : Array.from({length: rows || 3}, (_, i) => html`<span key=${i} class="skel-line" />`)}</div>`;
 }
 
-// Remaining quota of one subscription window, shared by Overview and Subscriptions: red < 10 %, amber
-// < 25 %; 无观测 without a reading, 待刷新 once the window has reset; hatched while estimated.
+// Remaining quota of one subscription window, shared by Overview and Subscriptions. It reads like a
+// battery: red < 10 %, amber < 25 %, else green; 无观测 without a reading, 待刷新 once the window has reset; hatched while estimated.
 // compact: no visible label (a table column names it), reset time under the bar.
-const quotaTone = left => !Fmt.isNum(left) ? "none" : left < 10 ? "err" : left < 25 ? "warn" : null;
+const quotaTone = left => !Fmt.isNum(left) ? "none" : left < 10 ? "err" : left < 25 ? "warn" : "ok";
 const quotaWhen = s => !s ? "" : s.expired || (s.resets_at_ms && s.resets_at_ms <= Date.now()) ? "待刷新" :
   s.resets_at_ms ? Fmt.rel(s.resets_at_ms) + "重置" : "";
+// Quota in running text: only a low reading is coloured.
+const quotaInk = left => ["err", "warn"].includes(quotaTone(left)) ? "t-" + quotaTone(left) : null;
 function QuotaMeter({slot, label, compact}) {
   const left = slot?.remaining_pct, known = Fmt.isNum(left);
   const est = slot?.expired || (slot?.estimate?.status === "ok" && slot.estimate.coverage_gap);
@@ -118,6 +167,16 @@ function QuotaMeter({slot, label, compact}) {
       text=${known ? Fmt.pts(left, 0) : "无观测"} />
     <span class="qm-when small muted num" title=${slot?.resets_at_ms ? Fmt.full(slot.resets_at_ms) : null}>${quotaWhen(slot)}</span>
   </div>`;
+}
+
+// The same reading as a headline tile, for the one subscription a drawer is about.
+function QuotaTile({slot, label}) {
+  const left = slot?.remaining_pct, known = Fmt.isNum(left);
+  const est = slot?.expired || (slot?.estimate?.status === "ok" && slot.estimate.coverage_gap);
+  return html`<div class="qt"><span class="qt-l">${label} 剩余</span>
+    <span class=${cx("qt-v num", !known && "none")}>${known ? html`${Fmt.pts(left, 0).slice(0, -1)}<small>%</small>` : "无观测"}</span>
+    <${Meter} title=${label + " 剩余额度"} value=${known ? left / 100 : null} tone=${cx(quotaTone(left), est && "est")} text="" />
+    <span class="small muted num" title=${slot?.resets_at_ms ? Fmt.full(slot.resets_at_ms) : null}>${quotaWhen(slot)}</span></div>`;
 }
 
 function Card({title, extra, children, cls, id}) {
@@ -144,16 +203,19 @@ function TrendChart(props) {
   return html`<div class=${cx("chart-box", props.disabled && "is-disabled")} ref=${box} />`;
 }
 
-function Switch({checked, onChange, label, disabled, busy, id}) {
-  return html`<label class=${cx("switch", disabled && "is-disabled")}>
+// row: the label takes the row and the switch sits at its right edge, as in system settings.
+function Switch({checked, onChange, label, disabled, busy, id, row}) {
+  return html`<label class=${cx("switch", row && "switch-row", disabled && "is-disabled")}>
     <input type="checkbox" id=${id} role="switch" checked=${!!checked} disabled=${disabled || busy}
       onChange=${e => onChange(e.currentTarget.checked)} /><span class="switch-ui" aria-hidden="true" />
     ${label && html`<span class="switch-l">${label}</span>`}</label>`;
 }
 
-function CopyBtn({text, label}) {
-  return html`<${Btn} size="sm" kind="ghost" icon="copy" title=${label || "复制"} aria-label=${label || "复制"}
-    onClick=${() => copyText(text)}>${label && label}</${Btn}>`;
+// label: visible text; what: names the value in the accessible name of an icon-only button.
+function CopyBtn({text, label, what}) {
+  const name = label || "复制" + (what ? " " + what : "");
+  return html`<${Btn} size="sm" kind="ghost" icon="copy" title=${name} aria-label=${name}
+    onClick=${() => copyText(text)}>${label}</${Btn}>`;
 }
 
 // Responsive compact table: one DOM for every width. Columns carry a priority; the table's own
@@ -194,16 +256,20 @@ addEventListener("keydown", e => {
 // synchronously, even when the owner unmounts directly (route changes, Save, Escape).
 // `modal: false` keeps the page behind a drawer usable (request rows switch the detail).
 // `dismissible: false` drops the ✕ and ignores Escape and outside clicks: only the layer's own
-// buttons close it (e.g. a secret shown once that must be saved first).
-function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown,
-  modal: wanted, dismissible = true}) {
+// buttons close it (e.g. a secret shown once that must be saved first). `dirty` protects a form that
+// was edited: ✕ and Escape ask first, outside clicks do nothing.
+function Layer({title, label, onClose: leave, onOutside, kind = "dialog", children, foot, tools, cls, anchor, onKeyDown,
+  modal: wanted, dismissible = true, dirty = false}) {
+  const onClose = !dirty ? leave : async () => {
+    if (await ask({title: "放弃未保存的内容？", body: "已填写的内容不会保留。", ok: "放弃", cancel: "继续编辑", danger: true})) leave();
+  };
   const phone = useMedia("(max-width: 767px)");
   const modal = wanted ?? (kind !== "info" && (kind !== "popup" || phone));
   const host = useMemo(() => document.createElement("div"), [modal]);
   const close = useRef(onClose), outside = useRef(onOutside);
   const ignore = () => {};
   close.current = dismissible ? onClose : ignore;
-  outside.current = dismissible ? onOutside : ignore;
+  outside.current = !dismissible || dirty ? ignore : onOutside || onClose;
   const back = kind === "drawer" || kind === "add";
   useLayoutEffect(() => {
     render(html`<dialog class=${cx("layer-box", "layer-" + kind, cls)} aria-label=${label || title}
@@ -232,7 +298,9 @@ function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", chi
       const right = document.documentElement.clientWidth - w - 8;
       const bottom = innerHeight - h - 8;
       const top = r.bottom + 6 > bottom && r.top > h + 14 ? r.top - h - 6 : r.bottom + 6;
-      node.style.setProperty("--x", Math.max(8, Math.min(right, r.left)) + "px");
+      // open towards the middle of the page: right edges meet for an anchor in the right half
+      const x = r.left + r.width / 2 > innerWidth / 2 ? r.right - w : r.left;
+      node.style.setProperty("--x", Math.max(8, Math.min(right, x)) + "px");
       node.style.setProperty("--y", Math.max(8, Math.min(bottom, top)) + "px");
     };
     const dismiss = e => {
@@ -278,10 +346,6 @@ function Layer({title, label, onClose, onOutside = onClose, kind = "dialog", chi
     };
   }, [host]);
   return null;
-}
-
-function Drawer(props) {
-  return html`<${Layer} ...${props} kind="drawer" />`;
 }
 
 function FilterInput({value, onChange, label}) {
@@ -418,12 +482,24 @@ function ToastHost() {
     <button type="button" class="toast-x" aria-label="关闭提示" onClick=${() => dismissToast(t.id)}><${Icon} name="x" /></button></div>`)}</div>`;
 }
 
-// Key/value grid (detail panes). cls: "kv-end" (values flush right) or "kv-grid" ("kv-grid kv-2") counter tiles.
-// A row without a value reads "—", or is left out with `sparse`.
+// Label / value rows, label left and value right. rows: [label, value, {wide, info}]; `wide` puts a long
+// value (a path, an agent string) under its label. A row without a value reads "—", or is left out
+// with `sparse`.
 const hasValue = v => v !== null && v !== undefined && v !== "" && v !== Fmt.NONE;
+const kvRows = (rows, sparse) => rows.filter(r => r && (!sparse || hasValue(r[1])));
+const dt = (k, o) => (o?.info ? html`<span>${k}</span>${o.info}` : k);
 function KV({rows, cls, sparse}) {
-  return html`<dl class=${cx("kv", cls)}>${rows.filter(r => r && (!sparse || hasValue(r[1]))).map(([k, v]) =>
-    html`<div class="kv-row" key=${k}><dt>${k}</dt><dd>${hasValue(v) ? v : Fmt.NONE}</dd></div>`)}</dl>`;
+  const shown = kvRows(rows, sparse);
+  return shown.length > 0 && html`<dl class=${cx("kv", cls)}>${shown.map(([k, v, o]) =>
+    html`<div class=${cx("kv-row", o?.wide && "wide")} key=${k}><dt>${dt(k, o)}</dt><dd>${hasValue(v) ? v : Fmt.NONE}</dd></div>`)}</dl>`;
+}
+
+// The same pairs as a grid of figures, two to a row. `wide` allows three or four columns on larger
+// screens, only when that divides the count: a grid never ends in a hole.
+function Stats({rows, wide, sparse}) {
+  const shown = kvRows(rows, sparse), n = shown.length;
+  return html`<dl class=${cx("stats", wide && (n % 4 === 0 ? "four" : n % 3 === 0 && "three"))}>${shown.map(([k, v, o]) =>
+    html`<div class="kv-row stat" key=${k}><dt>${dt(k, o)}</dt><dd class="num" title=${o?.title || null}>${hasValue(v) ? v : Fmt.NONE}</dd></div>`)}</dl>`;
 }
 
 // Zero is the normal state of a loss counter; only a count above it is marked.

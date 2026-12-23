@@ -19,6 +19,12 @@ const EFFECT = {hot: ["立即生效", "ok"], restart: ["重启后生效", "warn"
 const UNIT = {s: "秒", ms: "毫秒", min: "分钟", days: "天", count: "个", times: "次"};
 const NUMERIC = ["int", "float"];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// The address belongs under its switch, wherever the schema lists it.
+function ordered(fields) {
+  const child = fields.find(f => f.key === "proxy_url");
+  if (!child || !fields.some(f => f.key === "proxy_enabled")) return fields;
+  return fields.filter(f => f !== child).flatMap(f => f.key === "proxy_enabled" ? [f, child] : [f]);
+}
 
 // Draft text → typed value, or {error}.
 function parseField(f, raw) {
@@ -45,7 +51,7 @@ function Settings({route, config}) {
   const phone = useMedia("(max-width: 767px)");
   const [review, setReview] = useState(null);
   const section = SECTIONS.find(([k]) => k === route.hash) || SECTIONS[0];
-  const [sec, label] = section;
+  const [sec, label, about] = section;
   const clearFilters = () => {
     setQuery("");
     setPill({modified: false, unsaved: false});
@@ -152,8 +158,8 @@ function Settings({route, config}) {
   }, "保存");
   if (cfg.error && !c) return html`<${Failed} error=${cfg.error} onRetry=${cfg.reload} />`;
   if (meta.error) return html`<${Failed} error=${{message: meta.error}} onRetry=${Meta.load} />`;
-  if (!c || !meta.loaded) return html`<${Skeleton} rows=${10} />`;
-  const shown = meta.schema.filter(visible);
+  if (!c || !meta.loaded) return html`<div class="card"><${Skeleton} variant="table" rows=${8} /></div>`;
+  const shown = ordered(meta.schema.filter(visible));
   const advanced = shown.filter(f => f.advanced);
   const index = phone && !route.hash && !searching;
   const discard = async () => {
@@ -164,59 +170,64 @@ function Settings({route, config}) {
   };
   const row = f => html`<${SettingRow} key=${f.key} f=${f} c=${c} write=${write} raw=${f.key in draft ? draft[f.key] : null}
     state=${cur(f)} onChange=${raw => setField(f, raw)} />`;
+  const block = (title, fields) => fields.length > 0 && html`<div class="sect" key=${title}>
+    ${title && html`<h3>${title}</h3>`}<section class="card flush fields">${fields.map(row)}</section></div>`;
+  const basic = shown.filter(f => !f.advanced), affinity = f => f.key.startsWith("routing.session_affinity");
   return html`<div class="page settings">
-    ${!write && (!phone || !route.hash) && html`<div class="row">
-      <${Tag} tone="warn">只读</${Tag}>
-      <${Info} title="开启写入" label="只读说明与开启写入方法">
-        <p>管理页不能写入配置。在配置文件中加入下面的设置，然后在「系统」重新加载配置：</p>
-        <pre class="code">${"[ui]\nallow_config_write = true"}</pre>
-        <${KV} rows=${[["文件", c.path ? html`<code>${c.path}</code>` : "没有配置文件"]]} />
-      </${Info}></div>`}
+    ${!write && (!phone || !route.hash) && html`<div class="banner warn"><${Icon} name="lock" />
+      <div class="row"><span>只读：管理页不能写入配置</span>
+        <${Info} title="开启写入" label="只读说明与开启写入方法">
+          <p>在配置文件中加入下面的设置，然后在「系统」重新加载配置：</p>
+          <pre class="code">${"[ui]\nallow_config_write = true"}</pre>
+          <${KV} rows=${[["文件", c.path ? html`<code>${c.path}</code>` : "没有配置文件", {wide: true}]]} />
+        </${Info}></div></div>`}
     ${c.file_error && html`<${FileError} e=${c.file_error} />`}
-    ${c.pending_restart?.length > 0 && html`<a class="t-warn" href="/ui/system">${c.pending_restart.length} 项修改待重启 ·
-      ${" "}<span class="link">在「系统」查看</span></a>`}
-    ${errors && html`<div class="banner err" role="alert"><ul>${errors.map(e => html`<li>${e.key} ${e.message || String(e)}</li>`)}</ul></div>`}
+    ${c.pending_restart?.length > 0 && html`<a class="banner warn" href="/ui/system"><${Icon} name="refresh" />
+      <span class="grow">${c.pending_restart.length} 项修改待重启</span><${Chev} /></a>`}
+    ${errors && html`<div class="banner err" role="alert"><${Icon} name="alert" /><ul class="grow">${errors.map(e => html`<li>${e.key} ${e.message || String(e)}</li>`)}</ul></div>`}
     <div class="settings-body">
-      ${(!phone || !route.hash || searching) && html`<nav class="sec-nav stack" aria-label="设置分区">
+      ${(!phone || !route.hash || searching) && html`<nav class="sec-nav" aria-label="设置分区">
         <${FilterInput} label="搜索设置" value=${query} onChange=${setQuery} />
-        <div class="toolbar"><button type="button" class=${cx("pill", pill.modified && "on")} aria-pressed=${String(pill.modified)}
+        <div class="chips"><button type="button" class=${cx("pill", pill.modified && "on")} aria-pressed=${String(pill.modified)}
           title="只看与默认值不同的设置" onClick=${() => setPill(p => ({...p, modified: !p.modified}))}>非默认值</button>
           ${dirty > 0 && html`<button type="button" class=${cx("pill", pill.unsaved && "on")} aria-pressed=${String(pill.unsaved)}
             title="只看未保存的设置" onClick=${() => setPill(p => ({...p, unsaved: !p.unsaved}))}>未保存 <span class="num">${dirty}</span></button>`}</div>
         ${(!phone || index) && [[0, 4, "转发"], [4, 6, "数据与订阅"], [6, 7, "实例"]].map(([start, end, title]) =>
-          html`<div><div class="small muted group-label">${title}</div><div class="sec-list">
-            ${SECTIONS.slice(start, end).map(([k, l, desc]) => html`<button class="row" aria-current=${!searching && !index && k === sec ? "page" : null}
-              onClick=${() => jump(k)}><span class="stack-s grow">${l}<span class="phone-only small muted">${desc}</span></span>
+          html`<div key=${title}><div class="nav-g">${title}</div><div class="sec-list">
+            ${SECTIONS.slice(start, end).map(([k, l, desc]) => html`<button type="button" aria-current=${!searching && !index && k === sec ? "page" : null}
+              onClick=${() => jump(k)}><span class="grow">${l}<span class="phone-only cell-sub">${desc}</span></span>
               ${meta.schema.some(f => f.section === k && f.key in draft) && html`<i class="dot dirty" title="未保存" />`}
-              <${Icon} cls="phone-only" name="chevron-right" /></button>`)}
+              <span class="phone-only"><${Chev} /></span></button>`)}
           </div></div>`)}
       </nav>`}
       ${!index && html`<div class="page" key=${sec}>
-        ${!searching && html`<div>
-          <${Btn} cls="phone-only" kind="ghost" icon="back" onClick=${() => jump("")}>设置</${Btn}>
-          <h2>${label}</h2></div>`}
-        ${!shown.length ? html`<${Empty} title="没有匹配的设置" action=${searching ? {label: "清除筛选", onClick: clearFilters} : null} />` : html`
-          ${searching ? SECTIONS.filter(([k]) => shown.some(f => f.section === k)).map(([k, title]) => html`<div class="stack" key=${k}>
-            <h3>${title}</h3><section class="card flush fields">${shown.filter(f => f.section === k).map(row)}</section></div>`) :
-            sec === "routing" ? ["订阅选择", "会话亲和"].map((title, i) => html`<div class="stack">
-            <h3>${title}</h3><section class="card flush fields">
-              ${shown.filter(f => !f.advanced && f.key.startsWith("routing.session_affinity") === Boolean(i)).map(row)}
-            </section></div>`) : html`<section class="card flush fields">${shown.filter(f => !f.advanced).map(row)}</section>`}
-          ${!searching && advanced.length > 0 && html`<details class="advanced" open=${advanced.some(f => f.key in draft)}>
-            <summary>高级设置（<span class="num">${advanced.length}</span>）</summary><section class="card flush fields">${advanced.map(row)}</section></details>`}`}
+        ${!searching && html`<header class="sec-h">
+          <${Btn} cls="phone-only" kind="ghost" icon="back" onClick=${() => jump("")}>全部设置</${Btn}>
+          <h2>${label}</h2><p class="muted">${about}</p></header>`}
+        ${!shown.length ? html`<section class="card"><${Empty} title="没有匹配的设置" action=${searching ? {label: "清除筛选", onClick: clearFilters} : null} /></section>` :
+          searching ? SECTIONS.map(([k, title]) => block(title, shown.filter(f => f.section === k))) : html`
+          ${sec === "routing" ? [block("订阅选择", basic.filter(f => !affinity(f))), block("会话亲和", basic.filter(affinity))] : block(null, basic)}
+          ${advanced.length > 0 && html`<details class="advanced fold card flush" open=${advanced.some(f => f.key in draft)}>
+            <summary class="cell"><span class="grow">高级设置</span><span class="cell-v">${advanced.length} 项</span><${Chev} /></summary>
+            <section class="fields">${advanced.map(row)}</section></details>`}`}
       </div>`}
     </div>
-    ${dirty > 0 && html`<div class="savebar row" role="region" aria-label="未保存的修改">
-      <span class="grow num">${dirty} 项未保存${invalid.length ? " · " + invalid.length + " 项有误" : ""}</span>
+    ${dirty > 0 && html`<div class="savebar" role="region" aria-label="未保存的修改">
+      <i class=${cx("dot", invalid.length ? "err" : "dirty")} /><span class="grow num">${dirty} 项未保存${invalid.length ? "，" + invalid.length + " 项有误" : ""}</span>
       <${Btn} kind="ghost" onClick=${discard}>放弃</${Btn}>
-      <${Btn} busy=${checking || saving} disabled=${invalid.length > 0 || !write} onClick=${check}>检查并保存</${Btn}></div>`}
+      <${Btn} kind="primary" busy=${checking || saving} disabled=${invalid.length > 0 || !write} onClick=${check}>检查并保存</${Btn}></div>`}
     ${review && html`<${Layer} cls="review" title="确认配置变更" onClose=${() => !saving && setReview(null)}
       foot=${html`<${Btn} disabled=${saving} onClick=${() => setReview(null)}>取消</${Btn}>
         <${Btn} kind="primary" busy=${saving} onClick=${save}>保存并应用</${Btn}>`}>
-      <div class="stack"><div class="banner info"><${Icon} name="info" />共 ${review.diff.length} 项变更，确认后写入配置文件并应用</div>
-        ${review.diff.map(item => html`<div class="change"><code>${item.key}</code>
-          <span class="num">${displayValue(item.old)} → <b>${displayValue(item.new)}</b></span><span class="small muted">${EFFECT[item.effect]?.[0] || item.effect}</span></div>`)}
-      </div></${Layer}>`}
+      <p class="muted">共 ${review.diff.length} 项变更，确认后写入配置文件并应用。</p>
+      <ul class="changes">${review.diff.map(item => {
+        const f = meta.schema.find(x => x.key === item.key);
+        const unit = f?.unit && typeof item.new === "number" ? " " + (UNIT[f.unit] || f.unit) : "";
+        const [effect, tone] = EFFECT[item.effect] || [item.effect, ""];
+        return html`<li key=${item.key}><div class="row wrap"><b>${f?.desc || item.key}</b><${Tag} tone=${tone === "warn" ? tone : null}>${effect}</${Tag}></div>
+          <code class="muted small">${item.key}</code>
+          <div class="change num"><span class="muted">${displayValue(item.old)}${unit}</span><span class="muted">→</span><b>${displayValue(item.new)}${unit}</b></div></li>`;
+      })}</ul></${Layer}>`}
   </div>`;
 }
 
@@ -231,24 +242,24 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   const [eff, tone] = EFFECT[f.effect] || [f.effect, ""];
   const id = "set-" + f.key;
   const unit = f.unit && (UNIT[f.unit] || f.unit);
+  // Numbers and durations share one compact, right-aligned width; paths, URLs and secrets stay wide.
+  const compact = NUMERIC.includes(f.kind) || f.kind === "duration";
   let control;
   if (f.kind === "keys") {
-    control = html`<span>${(value || []).length} 个 · <a class="link" href="/ui/accounts?tab=keys">在「用户」管理</a></span>`;
+    control = html`<${MoreLink} href="/ui/accounts?tab=keys">${(value || []).length} 个，在「用户」管理</${MoreLink}>`;
   } else if (!editable) {
     control = html`<span class="ro mono">${f.kind === "bool" ? (value ? "开启" : "关闭") : value === null || value === undefined || value === "" ?
       Fmt.NONE : String(value)}</span>`;
   } else if (f.kind === "bool") {
-    control = html`<${Switch} id=${id} checked=${!!value} onChange=${onChange} label=${value ? "开启" : "关闭"} />`;
+    control = html`<${Switch} id=${id} checked=${!!value} onChange=${onChange} />`;
   } else if (f.kind === "enum") {
     const opts = f.choices && f.choices.length ? f.choices : (f.options || []).map(o => ({value: o, label: o}));
     control = html`<div class="choices" role="radiogroup" aria-label=${f.desc}>
       ${opts.map(o => html`<button type="button" role="radio" aria-checked=${String(value === o.value)}
-        onClick=${() => onChange(o.value)}><span class="choice-dot" /><span class="stack-s">
+        onClick=${() => onChange(o.value)}><span class="choice-dot" /><span class="grow">
           <b>${o.label}</b>${o.help && html`<span class="small muted">${o.help}</span>`}</span></button>`)}
     </div>`;
   } else {
-    // Numbers and durations share one compact, right-aligned width; paths, URLs and secrets stay wide.
-    const compact = NUMERIC.includes(f.kind) || f.kind === "duration";
     control = html`<div class="input-unit"><input class=${cx("input", compact && "compact", state.error && "bad")} id=${id}
       inputmode=${NUMERIC.includes(f.kind) ? "decimal" : null} spellcheck="false" autocomplete="off"
       value=${value === null || value === undefined ? "" : String(value)} placeholder=${f.secret ? "已隐藏" : null}
@@ -256,7 +267,9 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   }
   const sub = f.key.startsWith("routing.session_affinity_") || f.key === "proxy_url" ||
     (f.section === "images" && f.key !== "images.enabled");
+  // Choices and long text take a line of their own; everything else shares the label's.
   const choice = f.kind === "enum" && editable;
+  const long = editable && !choice && !compact && !["bool", "keys"].includes(f.kind);
   const lo = Fmt.isNum(f.min) && !(f.zero_off && f.min === 0) ? f.min : null, hi = Fmt.isNum(f.max) ? f.max : null;
   const bound = lo !== null && hi !== null ? lo + "–" + hi : lo !== null ? "≥ " + lo : hi !== null ? "≤ " + hi : "";
   const range = bound && bound + (unit ? " " + unit : "");
@@ -265,19 +278,18 @@ function SettingRow({f, c, write, raw, state, onChange}) {
     editable && f.kind !== "keys" && !isDefault && html`<span>默认：${displayValue(def)} <button type="button" class="link"
       onClick=${() => onChange(def)}>恢复默认</button></span>`,
   ].filter(Boolean);
-  return html`<div class=${cx("setting", raw !== null && "changed", sub && "child", choice && "choice-row")} data-key=${f.key}>
-    <div class="setting-l row wrap">
-      <label class="strong" for=${id}>${f.desc}</label>
+  return html`<div class=${cx("setting", raw !== null && "changed", sub && "child", choice && "choice-row", long && "long-row")} data-key=${f.key}>
+    <div class="setting-l">
+      <label for=${id}>${f.desc}</label>
       <${Info} title=${f.desc} label=${f.desc + "说明"}>
         ${f.help && html`<p>${f.help}</p>`}
-        <${KV} rows=${[f.kind !== "keys" && ["默认", displayValue(def)], range && ["范围", range], ["配置键", html`<code>${f.key}</code>`]]} />
+        <${KV} rows=${[f.kind !== "keys" && ["默认", displayValue(def)], range && ["范围", range], ["配置键", html`<code>${f.key}</code>`, {wide: true}]]} />
       </${Info}>
       ${f.effect !== "hot" && html`<${Tag} tone=${tone}>${eff}</${Tag}>`}
       ${raw !== null && html`<span class="small unsaved">未保存</span>`}
     </div>
-    <div class="setting-c stack-s">${control}
-      ${state.error && html`<span class="field-e" role="alert">${state.error}</span>`}
-      ${meta.length > 0 && html`<div class="field-h setting-meta">${meta}</div>`}
-    </div>
+    <div class="setting-c">${control}</div>
+    ${(state.error || meta.length > 0) && html`<div class="setting-meta small muted">
+      ${state.error && html`<span class="field-e" role="alert">${state.error}</span>`}${meta}</div>`}
   </div>`;
 }

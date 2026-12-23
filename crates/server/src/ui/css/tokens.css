@@ -1,237 +1,146 @@
-/* Design tokens. Values follow Radix Colors v3 (slate neutrals, blue accent, green/amber/red
-   status); light text colours are a step darker so they also read on the grey page and on tints.
-   Dark mode maps step by step to the dark scales instead of inverting; its values are written twice
-   (system preference, forced theme) and must change together. The four chart series colours were
-   checked with the dataviz validate_palette.js script on the card surfaces (#ffffff, #18191b): all
-   checks pass; light aqua is below 3:1 so series always carry a legend or direct label. */
+/* Design tokens. Every colour is one light-dark(light, dark) pair, so both themes change in one
+   place; `color-scheme` picks the side (system preference, or data-theme when forced).
+
+   Four surface steps, always in this order:
+     page     the desk everything lies on
+     surface  a card or a grouped list: page + a hairline ring + a trace of shadow
+     well     recessed into a surface: tracks, code, segmented controls
+     raised   floats over the page: popovers, sheets, toasts
+   Three meanings of colour, never mixed:
+     accent   can be clicked, is selected or has focus
+     data     how much: chart volume, progress, shares
+     ok / warn / err   how it is doing; quota left reads like a battery */
 :root {
-  color-scheme: light;
+  color-scheme: light dark;
 
-  /* surfaces: cards stand out from the page by colour, not by a border; -2..-4 are subtle /
-     control / pressed steps */
-  --page: #f0f0f3;
-  --surface: #ffffff;
-  --surface-2: #f9f9fb;
-  --surface-3: #e8e8ec;
-  --surface-4: #e0e1e6;
-  --side-bg: #f0f0f3;
+  --page: light-dark(#f3f4f6, #0a0b0d);
+  --surface: light-dark(#ffffff, #141518);
+  --surface-2: light-dark(#fafbfc, #18191d);
+  --raised: light-dark(#ffffff, #1b1d21);
+  --well: light-dark(#eceef2, #212328);
+  --well-2: light-dark(#e1e4ea, #2c2f35);
+  --hover: light-dark(rgba(20, 28, 45, 0.035), rgba(255, 255, 255, 0.04));
+  --press: light-dark(rgba(20, 28, 45, 0.075), rgba(255, 255, 255, 0.08));
+  --selected: light-dark(#e9ecf1, #212328); /* the current entry of a side list */
+  --thumb: light-dark(#ffffff, #3a3e46); /* the raised choice inside a well */
+  --bar: light-dark(rgba(243, 244, 246, 0.82), rgba(10, 11, 13, 0.78));
 
-  --line: #e8e8ec;
-  --line-2: #d9d9e0;
-  --line-3: #b9bbc6;
+  /* hairlines are translucent, so one value works on every surface */
+  --line: light-dark(rgba(20, 28, 45, 0.085), rgba(255, 255, 255, 0.085));
+  --line-2: light-dark(rgba(20, 28, 45, 0.16), rgba(255, 255, 255, 0.16));
+  --line-3: light-dark(#b3b9c4, #565c67);
 
-  --fg: #1c2024;
-  --fg-2: #60646c;
-  --fg-3: #8b8d98; /* icons and placeholders only — not body text; chart ticks use --chart-tick */
+  --fg: light-dark(#14171c, #eceef1);
+  --fg-2: light-dark(#59606c, #a3aab5);
+  --fg-3: light-dark(#8a919d, #747b87); /* icons and placeholders only, never text to read */
 
-  --accent: #0b68ba;
-  --accent-solid: #0090ff;
-  --accent-bg: #e6f4fe;
-  --accent-tint: #f4faff;
-  --accent-line: #acd8fc;
+  --accent: light-dark(#1b62cf, #7fb3ff);
+  --accent-solid: light-dark(#2a72e5, #3b83f0);
+  --accent-bg: light-dark(#e8f0fd, #14243d);
+  --accent-line: light-dark(#b4cff8, #2b4c7e);
 
-  --ok: #1a7a4c;
-  --ok-bg: #e6f6eb;
-  --ok-solid: #30a46c;
-  --warn: #955600;
-  --warn-bg: #fff7c2;
-  --warn-solid: #ffc53d;
-  --err: #c62a2f;
-  --err-bg: #feebec;
-  --err-solid: #e5484d;
+  --ok: light-dark(#17734a, #52cd92);
+  --ok-bg: light-dark(#e6f5ec, #10271c);
+  --ok-solid: light-dark(#2ea36a, #2fa56c);
+  --warn: light-dark(#8a5300, #efb650);
+  --warn-bg: light-dark(#fcf2dc, #2b2010);
+  --warn-solid: light-dark(#e9a21b, #e0a02a);
+  --err: light-dark(#bd2c2c, #ff918a);
+  --err-bg: light-dark(#fcebea, #331719);
+  --err-solid: light-dark(#dd4540, #e5534d);
 
-  --primary: #1c2024;
-  --primary-hover: #33373d;
-  --primary-fg: #ffffff;
+  --primary: light-dark(#171a20, #eceef1);
+  --primary-hover: light-dark(#2f343d, #d3d6db);
+  --primary-fg: light-dark(#ffffff, #101114);
+  --danger-bg: light-dark(#c93430, #d9433e);
+  --focus: light-dark(#2a72e5, #7fb3ff);
+  --scrim: light-dark(rgba(16, 20, 30, 0.34), rgba(0, 0, 0, 0.6));
 
-  --focus: #0b68ba;
-  --danger-bg: #ce2c31; /* solid danger button: white text 5.2:1 */
-  --scrim: rgba(17, 19, 24, 0.36);
-  --shadow-pop: 0 12px 32px -12px rgba(16, 24, 40, 0.22), 0 2px 6px -2px rgba(16, 24, 40, 0.08);
-  --shadow-sheet: 0 -8px 32px -12px rgba(16, 24, 40, 0.24);
-  --ring: 0 0 0 1px rgba(16, 24, 40, 0.06);
+  --shadow-card: 0 0 0 1px var(--line), 0 1px 2px light-dark(rgba(20, 28, 45, 0.04), transparent);
+  --shadow-ctl: 0 1px 2px light-dark(rgba(20, 28, 45, 0.06), transparent);
+  --shadow-thumb: 0 0 0 0.5px light-dark(rgba(20, 28, 45, 0.08), rgba(255, 255, 255, 0.06)),
+    0 1px 3px light-dark(rgba(20, 28, 45, 0.14), rgba(0, 0, 0, 0.5));
+  --shadow-pop: 0 0 0 1px light-dark(rgba(20, 28, 45, 0.09), rgba(255, 255, 255, 0.11)),
+    0 16px 40px -12px light-dark(rgba(20, 28, 45, 0.28), rgba(0, 0, 0, 0.8)),
+    0 4px 12px -4px light-dark(rgba(20, 28, 45, 0.1), rgba(0, 0, 0, 0.5));
 
-  /* charts: categorical slots in fixed order, then neutral / grid / axis */
-  --series-1: #2a78d6;
-  --series-2: #eb6834;
-  --series-3: #1baf7a;
-  --series-4: #6250d6;
-  --series-other: #8b8d98;
-  --chart-neutral: #cdced6;
-  --chart-grid: #f0f0f3;
-  --chart-axis: #d9d9e0;
-  --chart-cursor: #b9bbc6;
-  --chart-tick: #80838d;
-  --hatch: rgba(13, 116, 206, 0.28);
-  /* stripes over a solid fill (estimated meters): one value, so light and dark read the same */
-  --hatch-on-fill: rgba(255, 255, 255, 0.4);
-  --hatch-neutral: rgba(96, 100, 108, 0.22);
+  /* data. The series colours were checked with the dataviz validate_palette.js script on the card
+     surfaces; every series also has a legend or a direct label. */
+  --data: light-dark(#2a78d6, #3987e5);
+  --data-2: light-dark(#9cc3f1, #2b548a);
+  --series-other: light-dark(#8a919d, #747b87);
+  --chart-neutral: light-dark(#c5cad3, #464b55);
+  --chart-grid: light-dark(#eef0f3, #212328);
+  --chart-axis: light-dark(#d5d9e0, #33363d);
+  --chart-tick: light-dark(#737a87, #8d94a0);
+  --hatch: light-dark(rgba(42, 120, 214, 0.34), rgba(127, 179, 255, 0.34));
+  --hatch-on-fill: rgba(255, 255, 255, 0.38);
+  --hatch-neutral: light-dark(rgba(89, 96, 108, 0.2), rgba(163, 170, 181, 0.2));
 
-  /* type */
-  --font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
-    "Noto Sans SC", "Noto Sans CJK SC", sans-serif;
-  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
-  /* five text steps; 12px is the floor for any CJK text. --fs-tick is for ASCII axis ticks only */
-  --fs-tick: 11px;
+  /* type: Latin and digits first, then the platform's Chinese face */
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Inter, Roboto, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
+  --fs-tick: 11px; /* ASCII axis ticks and badge counts only; Chinese never goes below 12px */
   --fs-xs: 12px;
+  --fs-sm: 12px; /* labels beside a value: a step larger on phones */
   --fs-body: 13px;
-  --fs-title: 15px;
+  --fs-title: 14px;
+  --fs-head: 16px;
   --fs-page: 18px;
-  --fs-kpi: 24px;
+  --fs-stat: 18px;
+  --fs-kpi: 25px;
   --fs-input: 13px;
-  --lh: 1.6;
+  --lh: 1.55;
 
-  /* space (4px base), radius, control size */
+  /* space (4px base) */
   --s1: 4px;
   --s2: 8px;
   --s3: 12px;
   --s4: 16px;
-  --s5: 24px;
-  --s6: 32px;
-  --s7: 48px;
-  --gap: var(--s5); /* between the blocks of a page */
+  --pad: 18px; /* inside a card */
+  --gap: 16px; /* between the cards of a page */
+
+  /* radius: a control inside a card is always rounder-in than the card */
   --r1: 6px;
   --r2: 8px;
   --r3: 12px;
+  --r4: 16px;
+
   --h-ctl: 32px;
   --h-ctl-sm: 28px;
-  --h-row: 40px;
-  --hit: 32px;
+  --h-row: 42px;
+  --hit: 32px; /* smallest hit target; visuals can be smaller */
 
-  /* motion */
-  --t-fast: 100ms;
-  --t-med: 160ms;
-  --t-slow: 200ms;
+  --t-fast: 120ms;
+  --t-med: 180ms;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-in: cubic-bezier(0.4, 0, 1, 1);
 
-  /* shell geometry */
-  --side-w: 224px;
-  --rail-w: 56px;
-  --topbar-h: 56px;
-  --tabbar-h: 56px;
-  --drawer-w: 520px;
+  --side-w: 216px;
+  --rail-w: 60px;
+  --topbar-h: 60px;
+  --tabbar-h: 54px;
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
-:root[lang="en"] {
-  --lh: 1.5;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --page: #0c0d0f;
-    --surface: #18191b;
-    --surface-2: #1e2023;
-    --surface-3: #272a2d;
-    --surface-4: #2e3135;
-    --side-bg: #0c0d0f;
-    --line: #272a2d;
-    --line-2: #43484e;
-    --line-3: #5a6169;
-    --fg: #edeef0;
-    --fg-2: #b0b4ba;
-    --fg-3: #777b84;
-    --accent: #70b8ff;
-    --accent-solid: #0090ff;
-    --accent-bg: #0d2847;
-    --accent-tint: #131c2a;
-    --accent-line: #104d87;
-    --ok: #3dd68c;
-    --ok-bg: #132d21;
-    --ok-solid: #30a46c;
-    --warn: #ffca16;
-    --warn-bg: #302008;
-    --warn-solid: #ffc53d;
-    --err: #ff9592;
-    --err-bg: #3b1219;
-    --err-solid: #e5484d;
-    --primary: #edeef0;
-    --primary-hover: #d5d7da;
-    --primary-fg: #111113;
-    --focus: #70b8ff;
-    --danger-bg: #e5484d;
-    --scrim: rgba(0, 0, 0, 0.56);
-    --shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.06);
-    --shadow-sheet: 0 -8px 32px -8px rgba(0, 0, 0, 0.7);
-    --ring: 0 0 0 1px rgba(255, 255, 255, 0.08);
-    --series-1: #3987e5;
-    --series-2: #d95926;
-    --series-3: #199e70;
-    --series-4: #9085e9;
-    --series-other: #777b84;
-    --chart-neutral: #43484e;
-    --chart-grid: #232528;
-    --chart-axis: #363a3f;
-    --chart-cursor: #5a6169;
-    --chart-tick: #8f939b;
-    --hatch: rgba(112, 184, 255, 0.3);
-    --hatch-neutral: rgba(176, 180, 186, 0.22);
-  }
-}
-
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --page: #0c0d0f;
-  --surface: #18191b;
-  --surface-2: #1e2023;
-  --surface-3: #272a2d;
-  --surface-4: #2e3135;
-  --side-bg: #0c0d0f;
-  --line: #272a2d;
-  --line-2: #43484e;
-  --line-3: #5a6169;
-  --fg: #edeef0;
-  --fg-2: #b0b4ba;
-  --fg-3: #777b84;
-  --accent: #70b8ff;
-  --accent-solid: #0090ff;
-  --accent-bg: #0d2847;
-  --accent-tint: #131c2a;
-  --accent-line: #104d87;
-  --ok: #3dd68c;
-  --ok-bg: #132d21;
-  --ok-solid: #30a46c;
-  --warn: #ffca16;
-  --warn-bg: #302008;
-  --warn-solid: #ffc53d;
-  --err: #ff9592;
-  --err-bg: #3b1219;
-  --err-solid: #e5484d;
-  --primary: #edeef0;
-  --primary-hover: #d5d7da;
-  --primary-fg: #111113;
-  --focus: #70b8ff;
-  --danger-bg: #e5484d;
-  --scrim: rgba(0, 0, 0, 0.56);
-  --shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --shadow-sheet: 0 -8px 32px -8px rgba(0, 0, 0, 0.7);
-  --ring: 0 0 0 1px rgba(255, 255, 255, 0.08);
-  --series-1: #3987e5;
-  --series-2: #d95926;
-  --series-3: #199e70;
-  --series-4: #9085e9;
-  --series-other: #777b84;
-  --chart-neutral: #43484e;
-  --chart-grid: #232528;
-  --chart-axis: #363a3f;
-  --chart-cursor: #5a6169;
-  --chart-tick: #8f939b;
-  --hatch: rgba(112, 184, 255, 0.3);
-  --hatch-neutral: rgba(176, 180, 186, 0.22);
-}
-
-/* Phone layout (also short landscape phones with a coarse pointer): touch-sized controls. */
+/* Phones (short landscape phones too): larger text and rows, touch-sized targets. */
 @media (max-width: 767px), (pointer: coarse) and (max-height: 500px) {
   :root {
-    --fs-body: 14px;
-    --fs-title: 16px;
-    --fs-input: 16px;
-    --fs-kpi: 22px;
-    --h-ctl: 44px;
-    --h-ctl-sm: 36px;
+    --fs-sm: 13px;
+    --fs-body: 15px;
+    --fs-title: 15px;
+    --fs-head: 17px;
+    --fs-page: 22px;
+    --fs-stat: 19px;
+    --fs-input: 16px; /* below 16px iOS zooms into a focused field */
+    --pad: 16px;
+    --gap: 14px;
+    --r3: 14px;
+    --h-ctl: 40px;
+    --h-ctl-sm: 34px;
+    --h-row: 48px;
     --hit: 44px;
-    --topbar-h: 52px;
-    --gap: var(--s4);
+    --topbar-h: 56px;
   }
 }

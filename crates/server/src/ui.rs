@@ -22,6 +22,7 @@ const SHELL: &str = include_str!("ui/index.html");
 const CSS: &str = concat!(
     include_str!("ui/css/tokens.css"),
     include_str!("ui/css/base.css"),
+    include_str!("ui/css/kit.css"),
     include_str!("ui/css/app.css"),
     include_str!("ui/css/usage.css"),
     include_str!("ui/css/manage.css"),

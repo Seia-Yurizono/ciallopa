@@ -8,6 +8,8 @@ const NAV = [
   {url: "/ui/system", icon: "activity", label: "系统", view: System},
   {url: "/ui#more", icon: "more", label: "更多", view: More},
 ];
+// The sidebar in pairs: heading, index of its first entry.
+const NAV_GROUPS = [["监控", 0], ["资源", 2], ["配置", 4]];
 function currentScreen({path, query, hash}) {
   if (path === "/ui" && hash === "more") return NAV[6];
   if (path === "/ui/accounts" && query.get("tab") === "keys") return NAV[3];
@@ -59,11 +61,12 @@ function Login() {
     }
   };
   return html`<div class="login"><form class="login-card" onSubmit=${submit} novalidate>
-    <div class="brand"><img class="logo" src="/ui/logo.png" alt="" aria-hidden="true" />ciallopa</div>
-    <h1 class="login-t">管理员登录</h1>
-    ${notice && html`<div class="banner warn">${notice}</div>`}
-    <input class="input" name="key" type="password" aria-label="API Key" placeholder="sk-…" autocomplete="current-password"
-      spellcheck="false" autocapitalize="off" autofocus aria-invalid=${err ? "true" : null} aria-describedby="login-err" />
+    <header class="login-h"><img class="logo" src="/ui/logo.png" alt="" aria-hidden="true" />
+      <h1 class="login-t">管理员登录</h1><span class="muted">ciallopa</span></header>
+    ${notice && html`<div class="banner warn"><${Icon} name="alert" /><span>${notice}</span></div>`}
+    <label class="field"><span class="field-l">API Key</span>
+      <input class="input" name="key" type="password" placeholder="sk-…" autocomplete="current-password"
+        spellcheck="false" autocapitalize="off" autofocus aria-invalid=${err ? "true" : null} aria-describedby="login-err" /></label>
     <div class="login-err" id="login-err" role="alert">${err}</div>
     <${Btn} kind="primary" type="submit" busy=${busy}>登录</${Btn}>
     <p class="muted small">跨标签页保持登录，闲置或到期后自动退出</p>
@@ -97,13 +100,14 @@ function TopBar({nav, scope, accounts}) {
   };
   return html`<header class=${cx("topbar", scrolled && "scrolled")}>
     ${refresh.n > 0 && html`<div class="progress" key=${refresh.n} />`}
-    <h1 class="page-t">${nav.label}</h1>
+    <h1 class="page-t grow">${nav.label}</h1>
     ${scope && html`<${Seg} cls="time-range" label="时间范围" value=${scope.from === null ? scope.range : ""}
       onChange=${Scope.setRange} options=${TIME_OPTIONS} />`}
     ${scope && html`<${MultiFilter} key=${nav.url} s=${scope} accounts=${accounts} />`}
-    <div class="row refresh-group">
-      <button class="desktop" aria-pressed=${String(auto)} title=${auto ? "每 30 秒自动刷新，点击暂停" : "自动刷新已暂停，点击恢复"} onClick=${toggle}>
-        ${auto ? "自动刷新" : "已暂停"}</button>
+    <div class="refresh-group">
+      <button type="button" class="auto-btn desktop" aria-pressed=${String(auto)}
+        title=${auto ? "每 30 秒自动刷新，点击暂停" : "自动刷新已暂停，点击恢复"} onClick=${toggle}>
+        <i class=${cx("dot", auto && "ok")} />${auto ? "自动刷新" : "已暂停"}</button>
       <${Btn} kind="ghost" size="sm" icon="refresh" title="刷新" aria-label="刷新" onClick=${() => refreshNow(true)} />
     </div>
   </header>`;
@@ -124,18 +128,17 @@ function More({system}) {
   const theme = useObservable(Theme);
   const auto = useObservable(AutoRefresh);
   return html`<div class="page more-page">
-    <div class="card flush">${[3, 4, 5].map(i => html`<a class="row" href=${NAV[i].url}>
-      <${Icon} name=${NAV[i].icon} /><span class="grow">${NAV[i].label}</span>
-      ${NAV[i].view === System && system && html`<span class="small muted">${system.title}</span>`}
-      <${Icon} name="chevron-right" /></a>`)}</div>
-    <div class="card stack"><span class="muted small">主题</span>
-      <${Seg} label="主题" value=${theme} onChange=${Theme.set} options=${THEMES.map(value => ({value, label: THEME_LABEL[value]}))} />
-      <${Switch} checked=${auto} label="每 30 秒自动刷新" onChange=${v => {
+    <div class="group">${[3, 4, 5].map(i => html`<${LinkRow} icon=${NAV[i].icon} title=${NAV[i].label} href=${NAV[i].url}
+      value=${NAV[i].view === System && system ? system.title : null} />`)}</div>
+    <${Section} title="外观与刷新">
+      <div class="cell"><span class="grow">主题</span><${Seg} label="主题" value=${theme} onChange=${Theme.set}
+        options=${THEMES.map(value => ({value, label: value === "system" ? "系统" : THEME_LABEL[value], ariaLabel: THEME_LABEL[value]}))} /></div>
+      <div class="cell"><${Switch} row checked=${auto} label="每 30 秒自动刷新" onChange=${v => {
         AutoRefresh.set(v);
         Store.set("ciallopa_auto", v ? "1" : "0");
-      }} />
-    </div>
-    <button class="card row t-err" onClick=${logout}><${Icon} name="logout" />退出登录</button>
+      }} /></div>
+    </${Section}>
+    <div class="group"><button type="button" class="cell cell-link t-err" onClick=${logout}><${Icon} name="logout" />退出登录</button></div>
   </div>`;
 }
 
@@ -173,7 +176,7 @@ function Shell() {
       <div class="brand"><img class="logo" src="/ui/logo.png" alt="" aria-hidden="true" /><span class="nav-t grow">ciallopa</span>
         <${Btn} kind="ghost" size="sm" cls="collapse" aria-label=${rail ? "展开侧栏" : "折叠侧栏"} icon="panel" onClick=${collapse} /></div>
       <nav class="side-nav" aria-label="主导航">
-        ${[0, 1, 2, 3, 4, 5].map(i => item(i))}
+        ${NAV_GROUPS.map(([label, from]) => html`<span class="nav-g" aria-hidden="true"><span>${label}</span></span>${item(from)}${item(from + 1)}`)}
         <div class="side-foot">
           <button type="button" class="side-link" title=${"主题：" + THEME_LABEL[theme]}
             onClick=${() => Theme.set(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length])}>

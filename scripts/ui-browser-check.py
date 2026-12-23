@@ -14,7 +14,8 @@ detail, the 请求内容 failure class and an overview total that matches the li
 distribution refresh shows no stale chart, subscription and user maintenance, reset-card
 refresh and consume results, the share editor's live preview, quick shares and hints, settings search / `@modified` grouped by section, save, the leave guard
 (links and Back) and restart-only field names, runtime counters, a full-sidebar icon hover that the icon
-rail and reduced motion skip, no sideways scrolling from 390 to 1920 px, two fuzzy-picked models
+rail and reduced motion skip, phone figure grids without holes, chevrons that stay in their row and
+grouped request details, no sideways scrolling from 390 to 1920 px, two fuzzy-picked models
 whose link, reload and chip removals keep list / counts / distribution totals equal, 筛选 and search
 candidates limited to the active time range, no main-column
 shift from overlays under classic scrollbars, a desktop request drawer that overlays the list,
@@ -1047,6 +1048,8 @@ async def check_external_credits(run, fault=None):
         run.step("reopen on desktop and undo the overlay")
         await page.set_viewport_size({"width": 1280, "height": 900})
         await launch.click()
+        left, right = await editor.evaluate("e => { const r = e.getBoundingClientRect(); return [r.left, innerWidth - r.right]; }")
+        run.check(abs(left - right) <= 20, f"the credit editor is off centre: {left} px left, {right} px right")
         run.check(await other.input_value() == "6000.75" and await user.input_value() == "100", "draft reused the total")
         await editor.get_by_role("button", name="全部归零").click()
         run.check(await submit(200) == {**identity, "other": 0, "by_key": {}}, "clear left a bucket behind")
@@ -1643,6 +1646,86 @@ async def check_info_alignment(run, fault=None):
     await run.assert_clean()
 
 
+# Figure grids: [grid name, problem] for a row with a hole or a value beside its label.
+GRID_PROBLEMS = """() => [...document.querySelectorAll('.stats, .kpis, .tiles')].filter(g => g.offsetWidth).flatMap(grid => {
+  const box = e => e.getBoundingClientRect(), g = box(grid), rows = new Map(), out = [];
+  const name = grid.closest('[aria-label]')?.getAttribute('aria-label') + ' .' + grid.classList[0];
+  for (const cell of grid.children) { const r = box(cell), k = Math.round(r.top);
+    if (r.width) rows.set(k, (rows.get(k) || 0) + r.width);
+    const label = cell.querySelector('dt'), value = cell.querySelector('dd');
+    if (label && value && box(value).top < box(label).bottom - 1) out.push([name, 'value beside ' + label.innerText]); }
+  for (const w of rows.values()) if (Math.abs(w - g.width) > 2) out.push([name, `row fills ${Math.round(w)} of ${Math.round(g.width)} px`]);
+  return out; })"""
+# A chevron belongs at the right end of its row, level with the text, never alone on a second line.
+CHEVRON_PROBLEMS = """() => [...document.querySelectorAll('a .chev, button .chev, summary .chev')].flatMap(chev => {
+  const row = chev.closest('a, button, summary'), c = chev.getBoundingClientRect(), r = row.getBoundingClientRect();
+  if (!c.width || row.matches('.cycle button')) return [];
+  const end = r.right - parseFloat(getComputedStyle(row).paddingRight), off = (c.top + c.bottom - r.top - r.bottom) / 2;
+  return Math.abs(c.right - end) > 4 || Math.abs(off) > 3 || getComputedStyle(chev).flexShrink !== '0' ?
+    [`${row.innerText.trim().slice(0, 20)}: ${Math.round(end - c.right)} px from the end, ${off.toFixed(1)} px off centre`] : []; })"""
+# Grouped details: surfaces on a darker sheet, labels on one left edge, values on one right edge.
+GROUP_PROBLEMS = """dialog => {
+  const bg = e => getComputedStyle(e).backgroundColor, out = [], box = e => e.getBoundingClientRect();
+  const groups = [...dialog.querySelectorAll('.group')], sheet = bg(dialog);
+  if (groups.length < 4) out.push(groups.length + ' groups');
+  for (const g of groups) if (['rgba(0, 0, 0, 0)', sheet].includes(bg(g))) out.push('group without a surface: ' + g.innerText.slice(0, 20));
+  const rows = [...dialog.querySelectorAll('.kv-row:not(.wide, .stat)')].filter(r => r.offsetHeight);
+  const edges = (list, side) => new Set(list.map(e => Math.round(box(e)[side])));
+  const [left, right] = [edges(rows.map(r => r.children[0]), 'left'), edges(rows.map(r => r.children[1]), 'right')];
+  if (left.size > 1 || right.size > 1) out.push(`uneven edges: labels ${[...left]}, values ${[...right]}`);
+  for (const r of rows) if (box(r.children[1]).left < box(r.children[0]).right) out.push('label meets value: ' + r.innerText);
+  return out; }"""
+
+
+def _css_fault(rule):  # through CSSOM: the pages' CSP blocks an injected <style> element
+    return ("document.addEventListener('DOMContentLoaded', () => { const s = document.styleSheets[0]; "
+            f"s.insertRule({json.dumps(rule)}, s.cssRules.length); }});")
+
+
+PHONE_FAULTS = {
+    "grid-hole": _css_fault(".stats > :nth-child(4) { display: none !important }"),
+    "loose-chevron": _css_fault(".more-link, .cell-link { display: inline-block !important; width: 60px !important }"),
+    "bare-detail": _css_fault(".group { background: none !important }"),
+}
+
+
+async def check_phone_details(run, fault=None):
+    """390 px: figure grids have no holes, a chevron never leaves its row, details are grouped surfaces."""
+    page = await run.open(viewport=(390, 844), init_script=PHONE_FAULTS.get(fault))
+    await login(run)
+
+    async def tidy(what):
+        await settled(page)
+        grids, chevrons = await page.evaluate(GRID_PROBLEMS), await page.evaluate(CHEVRON_PROBLEMS)
+        run.check(not grids, f"{what}: uneven figure grid {grids[:3]}")
+        run.check(not chevrons, f"{what}: loose chevron {chevrons[:3]}")
+        run.check("›" not in await page.locator("body").inner_text(), f"{what}: a chevron is typed as text")
+
+    for path in PAGES:
+        run.step(path)
+        await page.goto(run.base + path)
+        await page.locator("main .card, main table, main .sec-list").first.wait_for()
+        await page.wait_for_load_state("networkidle")
+        await tidy(path)
+    for what, path, ready in [("subscription", "/ui/accounts?account=alice", "近 24 小时"),
+                              ("user", "/ui/accounts?tab=keys&user=dev", "近 24 小时")]:
+        run.step(what + " drawer")
+        await page.goto(run.base + path)
+        dialog = page.get_by_role("dialog")
+        await dialog.get_by_role("heading", name=ready, exact=True).wait_for()
+        await page.wait_for_load_state("networkidle")
+        await tidy(what)
+    run.step("request drawer")
+    await page.goto(run.base + "/ui/requests?range=7d&error=timeout_connect")
+    await (await record_rows(page)).first.click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_text("HTTP 状态", exact=True).wait_for()
+    await tidy("request")
+    problems = await dialog.evaluate(GROUP_PROBLEMS)
+    run.check(not problems, f"request detail is not a grouped list: {problems[:3]}")
+    await run.assert_clean()
+
+
 async def check_widths(run, fault=None):
     """No page scrolls sideways; wide tables scroll inside their own container."""
     page = await run.open(viewport=(390, 844), init_script={"too-wide": TOO_WIDE, "tabs-overflow": TABS_OVERFLOW}.get(fault))
@@ -2046,6 +2129,7 @@ CHECKS = {
     "side-hover": (check_side_hover, []),
     "card-layers": (check_card_layers, []),
     "info-alignment": (check_info_alignment, []),
+    "phone-details": (check_phone_details, ["grid-hole", "loose-chevron", "bare-detail"]),
     "widths": (check_widths, ["too-wide", "tabs-overflow"]),
     "multi-model": (check_multi_model, []),
     "scoped-candidates": (check_scoped_candidates, ["unscoped-candidates"]),
@@ -2064,6 +2148,9 @@ FAULT_FAILURES = {
     "unscoped-candidates": "listed outside the window",
     "focus-lost": "close with Escape: focus went to",
     "narrow-subscription": "subscription column too narrow:",
+    "grid-hole": "uneven figure grid",
+    "loose-chevron": "loose chevron",
+    "bare-detail": "group without a surface",
     "too-wide": "px wide in a 390 px viewport",
     "tabs-overflow": "request tabs scroll",
     "gutter-dropped": "subscription drawer: opening a subscription drawer moved main",

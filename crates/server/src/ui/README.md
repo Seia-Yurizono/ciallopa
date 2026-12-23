@@ -12,18 +12,19 @@ resource, and the page is assembled at compile time.
 index.html                 icon sprite, <div id="root">, <style>/*@css*/</style>, <script>/*@js*/</script>
 favicon.ico                tab icon served at /favicon.ico
 logo.png                   64×64 sidebar and login image served at /ui/logo.png
-css/tokens.css             colour / type / space / radius tokens, light + dark
-css/base.css               reset, layout utilities, controls, cards, tables, layers, toasts
-css/app.css                shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below) and login
-css/usage.css              overview, chart controls, request filters, list and responsive detail
-css/manage.css             subscriptions, cycle graphs, users, settings and system
+css/tokens.css             colour / type / space / radius tokens; each colour is one light-dark() pair
+css/base.css               reset, layout utilities, controls (button, input, switch, segments, tabs, chips, tags)
+css/kit.css                the design kit: cards, grouped lists, stat grids, meters, tables, charts, layers, toasts
+css/app.css                login, shell (sidebar ≥ 1024 px, icon rail 768–1023 px, tab bar below), directory heads, menus
+css/usage.css              overview, request distribution, list, filters and detail
+css/manage.css             subscriptions, cycle bars, users, settings and system
 js/vendor/preact-htm.js    Preact 10.26.9 + preact/hooks + HTM 3.1.1 (official UMD builds, MIT; globals preact, preactHooks, htm)
 js/core.js                 Store, Fmt, observables, Api, Meta, toasts / ask(), Router, Scope, refresh, hooks
 js/charts.js               Charts.timeSeries (SVG; hover, click, brush, keyboard)
-js/ui.js                   shared components (Btn, Seg, Tabs, Chip, Meter, Table, Layer, KV, TrendChart …)
+js/ui.js                   shared components (Btn, Seg, Tabs, Table, Layer, Section, KV, Stats, LinkRow, Parts, TrendChart …)
 js/views/overview.js       概览 (KPIs, trend, 订阅额度, group table) + filter chips shared with 请求
 js/views/requests.js       请求 (distribution, problem tabs, search, 请求条件, chips reducer, record list, detail drawer)
-js/views/accounts.js       订阅与用户 (status filter, quota slots, cycle history in the drawer, pool shares)
+js/views/accounts.js       订阅与用户 (status filter, quota slots, subscription and user drawers, cycle history, share editor)
 js/views/settings.js       设置 (schema-driven fields, save and conflict handling)
 js/views/system.js         系统 (live metrics, config state and reload, egress, recorder, refusals, prices)
 js/main.js                 login, shell, URL fixups, render
@@ -45,7 +46,8 @@ the same document from disk. A new file must be added there. All scripts share o
   `model`, `key`, `instance` with `exact_model` / `exact_key` / `exact_instance=1`; request filters `problem`,
   `cause`, `failure_class`, `error`, `source`, `thread`, …; record `id`. A range in the URL always wins; the
   remembered range (`localStorage.ciallopa_range`) only fills a URL without one. Request filters change
-  through one reducer (`rqPatch`).
+  through one reducer (`rqPatch`). 订阅 keeps its status filter (`status`) and open drawer (`account`) there,
+  用户 its open drawer (`user`), so the phone's back gesture closes a drawer.
 - **Sessions** start with a read-only `GET /admin/v1/session`. Send the admin key only to
   `POST /admin/v1/session/login`. All API calls use same-origin credentials and an HttpOnly
   cookie. Login, logout and expiry signal other tabs through a timestamp in local storage.
@@ -70,10 +72,32 @@ the same document from disk. A new file must be added there. All scripts share o
   `Fmt.tps`. Neighbouring controls get distinct names (筛选 for entities, 请求条件 for request flags).
 - **Failure colours** ignore small samples: a failure rate is red at ≥ 20 requests and ≥ 10 %; a change
   is red / green when both periods have ≥ 20 requests and it moves ≥ 2 percentage points.
-- **Few lines, few colours**: cards separate from the page by colour, not borders, and never nest outlined
-  cards. Lines stay on table rows, inputs, overlays and the scrolled top bar. Use the type and space tokens
-  (12 / 13 / 15 / 18 / 24 px; 4 / 8 / 12 / 16 / 24 / 32 / 48 px). A zero counter is never coloured (`alarm`).
 - **No jumps**: another 概览 grouping refreshes only the table and keeps the scroll position.
+- **No lost drafts**: a `Layer` with a form passes `dirty`; Esc, ✕ and the backdrop then ask first.
+
+## Design
+
+A quiet instrument panel: neutral surfaces, one hairline weight, numbers as the loudest thing on the page.
+
+- **Surface ladder**: page (grey) → card (`--surface`, with a 1 px ring in `--shadow-card`, no border) → well
+  (`--well`, for tracks, code and nested facts) → raised layers. Cards never nest. A drawer repeats the ladder: its
+  body is the page grey and its content is cards.
+- **A detail reads top down**: verdict first (`.hero`: status colour, name, who and when), then the figures
+  (`Stats`, `QuotaTile`, `Parts` bars), then grouped facts (`Section` + `KV`). Labels share the left edge, values the
+  right edge; an ID or a code has a copy button beside it. Leave out empty facts (`sparse`).
+- **Figures** use `Stats`: label above value, hairlines between cells. Its grid never ends in a hole: three or four
+  columns only when the count divides, and an odd last cell takes the row. Do not lay figures out by hand.
+- **Rows that lead somewhere** are `LinkRow` (in a list) or `MoreLink` (in a heading). Their chevron is a fixed flex
+  item at the right end. Never type `›` in a text: it wraps onto its own line.
+- **Colour carries meaning, not decoration**: blue is data, selection and links; green / amber / red are states, always
+  with a word or an icon. A quota bar is green from 25 % left, amber below, red below 10 %; hatching marks an estimate
+  or a missing reading. Neutral grey is "other" or "unfinished". A zero counter is never coloured (`alarm`). The primary button
+  is ink, one per surface.
+- **Type**: 12 / 13 / 14 / 16 / 18 / 25 px on desktop, one step larger on phones (inputs 16 px, so iOS does not zoom).
+  Chinese is never below 12 px. Numbers are tabular; units are smaller and grey.
+- **Phones** (below 768 px) follow the platform: tab bar, 44 px targets, inset grouped lists, full-screen details with a
+  paging bar at the thumb, and bottom sheets for popups. Rows are laid out again, not squeezed.
+- `light-dark()`, `:has()` and container queries are used without fallbacks (Chrome 123, Safari 17.5, Firefox 121).
 
 ## Develop and test
 
@@ -88,7 +112,8 @@ uv run --no-project --with playwright==1.65.2 python scripts/ui-browser-check.py
 
 The dev server re-reads the files on every request. `ui-browser-check.py` drives every page in headless
 Chromium against a fresh demo (login, console / CSP errors, markup in names, drill-downs, search, chips,
-detail, accounts, settings, system, layout from 390 px to 1920 px). Subscription writes that would contact
+detail, accounts, settings, system, layout from 390 px to 1920 px). `phone-details` guards the Design rules on
+stat grids, chevrons and grouped details. Subscription writes that would contact
 a provider or change subscription files are intercepted in the browser. The document check compares
 `node scripts/ui-dev.cjs --print` byte for byte with the built demo, so rebuild after UI edits.
 `--self-test` also verifies that each injected fault fails for the expected reason.
