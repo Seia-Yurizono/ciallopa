@@ -115,6 +115,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub fn text_hash(raw: &str) -> String {
+    hash(raw.as_bytes())
+}
+
 fn file_hash(path: &Path) -> String {
     hash(&std::fs::read(path).unwrap_or_default())
 }
@@ -141,8 +145,20 @@ impl Settings {
         path: Option<PathBuf>,
         oauth_pools: Option<Arc<ciallopa_upstream::ClientPool>>,
     ) -> Arc<Self> {
+        let config_hash = path.as_deref().map(file_hash);
+        Self::new_with_config_hash(st, path, config_hash, oauth_pools)
+    }
+
+    /// Like [`Settings::new`], binding the initial ETag hash directly to the bytes that produced
+    /// `st.config` so an intervening edit between startup parse and server setup cannot pair a
+    /// stale boot snapshot with a newer ETag.
+    pub fn new_with_config_hash(
+        st: AppState,
+        path: Option<PathBuf>,
+        config: Option<String>,
+        oauth_pools: Option<Arc<ciallopa_upstream::ClientPool>>,
+    ) -> Arc<Self> {
         let boot = st.config.load();
-        let config = path.as_deref().map(file_hash);
         let tables = table_hashes(&boot);
         let rc = ResetCredits::default();
         let users = Arc::new(crate::users::UserDb::new(boot.ui.users_path.clone()));

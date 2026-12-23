@@ -136,16 +136,19 @@ async fn collect(path: &Path, full: bool) -> (Vec<Check>, Vec<String>) {
     let keys = cfg.keys();
     // Retired / deprecated settings are only visible on the freshly parsed file.
     let advisories = cfg.advisories();
-    let mut config = if keys.is_empty() {
-        warn("config.parse", "no API keys configured")
-    } else if !advisories.is_empty() {
-        warn(
+    let mut config = match (keys.is_empty(), advisories.is_empty()) {
+        (true, true) => warn("config.parse", "no API keys configured"),
+        (true, false) => warn(
+            "config.parse",
+            format!("no API keys configured; {}", advisories.join("; ")),
+        )
+        .next("remove or update the settings named above"),
+        (false, false) => warn(
             "config.parse",
             format!("{} API keys; {}", keys.len(), advisories.join("; ")),
         )
-        .next("remove or update the settings named above")
-    } else {
-        pass("config.parse", format!("{} API keys", keys.len()))
+        .next("remove or update the settings named above"),
+        (false, true) => pass("config.parse", format!("{} API keys", keys.len())),
     };
     if !advisories.is_empty() {
         config = config.ev(json!({ "advisories": advisories }));

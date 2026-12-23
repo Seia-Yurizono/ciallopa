@@ -151,17 +151,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Built-in defaults have no API key: running on them would answer 401 to everything, so a
     // config that cannot be opened is an error.
-    if let Err(e) = std::fs::File::open(&config_path) {
-        eprintln!("error: cannot read {}: {e}", config_path.display());
-        if e.kind() == std::io::ErrorKind::NotFound {
-            eprintln!(
-                "Create a config with ciallopa -c {} init",
-                config_path.display()
-            );
+    let raw_config = match std::fs::read_to_string(&config_path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", config_path.display());
+            if e.kind() == std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "Create a config with ciallopa -c {} init",
+                    config_path.display()
+                );
+            }
+            std::process::exit(1);
         }
-        std::process::exit(1);
-    }
-    let cfg = match Config::load(&config_path) {
+    };
+    let boot_config_hash = ciallopa::settings::text_hash(&raw_config);
+    let cfg = match Config::parse(&raw_config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
@@ -322,7 +326,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let drain = state.upstream.drain.clone();
     let live_config = state.config.clone();
     // Live settings: file watch (debounced) + SIGHUP + admin API share one apply pipeline.
-    let settings = ciallopa::settings::Settings::new(state, Some(config_path), oauth_pools);
+    let settings = ciallopa::settings::Settings::new_with_config_hash(
+        state,
+        Some(config_path),
+        Some(boot_config_hash),
+        oauth_pools,
+    );
     if settings.running().ui.enabled {
         let users = settings.users.clone();
         let path = users.path().to_path_buf();

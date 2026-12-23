@@ -184,7 +184,7 @@ impl Env {
 async fn reload_applies_hot_keeps_live_ws_and_records_pending() {
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as M};
     let e = env("").await;
-    let mut req = format!("ws://{}/backend-api/codex/responses", e.proxy)
+    let mut req = format!("ws://{}/v1/responses", e.proxy)
         .into_client_request()
         .unwrap();
     req.headers_mut()
