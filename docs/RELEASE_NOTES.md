@@ -1,14 +1,8 @@
-## v1.2.2
-
-### New features
-
-- Add manual external-credit recording (`PUT /admin/v1/accounts/{id}/external-credits` and a `补录外部点数` editor in the subscription drawer) for the active long cycle, allowing administrators to set or clear cumulative external credits attributed to unattributed usage (`other`) or specific client keys (`by_key`) without altering raw local request logs or API cost totals.
-
-### Improvements
-
-- Show exact copyable local credit figures alongside compact labels in the subscription drawer's 30-day cycle history and per-user usage list, and display local, external, and combined totals with the last recording timestamp to make cross-instance entry accurate and prevent double counting.
-- Incorporate recorded external credits into live cycle capacity and remaining-credit estimates on `GET /usage/v1/quota`, `GET /usage/v1/quota/history`, and `GET /admin/v1/keys/status` using the aligned observation span captured at save time, keeping estimates stable as new usage accrues and reverting cleanly when cleared or when the cycle resets.
+## v1.2.3
 
 ### Bug fixes
 
-- Confirm cycle-share checkpoint persistence when saving manual external credits and return `503` if SQLite persistence fails, so retries can persist cleanly without silently dropping updates.
+- Live cycle capacity estimation now switches to a lower-bound-only (`lower_only`) floor at combined local plus external credits when manual external credits have no usable fit and native capacity falls below the combined total, preventing contradictory capacity displays below recorded usage.
+- Re-saving the same manual external-credit totals now backfills a newly available observation fit once the cycle reaches a valid span, while preserving existing share adjustments and timestamps.
+- Interrupted or cancelled HTTP, SSE, Images, and WebSocket attempts now immediately release any unconsumed pre-completion quota reservation into unattributed usage, preventing subsequent external-credit recordings from under-counting settled local keys.
+- Startup cycle-share restoration now preserves the last observed usage percentage and avoids re-running reset detection against older pre-checkpoint database snapshots, preventing false cycle resets across cumulative small downward adjustments or retried overload headers.
