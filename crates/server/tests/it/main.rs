@@ -20,6 +20,7 @@ mod shutdown;
 mod support;
 mod systemd;
 mod usage_api;
+mod user_auth_allowlist;
 mod ws_model_cooldown;
 mod ws_quota_full;
 mod ws_turn_switch;
