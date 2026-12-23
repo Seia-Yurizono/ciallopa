@@ -251,6 +251,23 @@ async fn reload_applies_hot_keeps_live_ws_and_records_pending() {
         .unwrap()
         .contains("\"n\":2"));
     // The new key works at once for client routes; API keys never reach management routes.
+    let mut req = format!("ws://{}/backend-api/codex/responses", e.proxy)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {k2}").parse().unwrap());
+    let (mut ws2, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws2.send(M::text(r#"{"type":"response.create","n":3}"#))
+        .await
+        .unwrap();
+    assert!(ws2
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .to_text()
+        .unwrap()
+        .contains("\"n\":3"));
     for p in ["/admin/v1/config", "/usage/v1/client-fingerprint"] {
         let r = e.http.get(e.url(p)).bearer_auth(k2).send().await.unwrap();
         assert_eq!(r.status(), 401, "{p}");
@@ -1616,4 +1633,61 @@ async fn disabled_ui_does_not_expose_session_or_management_endpoints() {
         );
     }
     assert!(!e.settings.users.path().exists());
+}
+
+/// `/admin/v1/keys/status` carries the config version of the exact snapshot its rows come
+/// from; the page sends it as `If-Match`, so an edit based on stale rows is refused (412)
+/// instead of silently overwriting a newer allowlist.
+#[tokio::test]
+async fn keys_status_version_pairs_with_its_rows_and_rejects_stale_edits() {
+    use reqwest::Method;
+    let e = env("\n[ui]\n").await;
+    let status = || async {
+        let r = e
+            .req(Method::GET, "/admin/v1/keys/status")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()
+    };
+    let before = status().await;
+    let (cfg, etag) = e.config().await;
+    let v0 = before["config_version"].as_str().unwrap().to_string();
+    assert_eq!(v0, cfg["version"].as_str().unwrap());
+    assert_eq!(etag, format!("\"{v0}\""));
+
+    let created = e
+        .req(Method::POST, "/admin/v1/config/keys")
+        .header("If-Match", format!("\"{v0}\""))
+        .json(&json!({"label": "s", "allowed_accounts": ["a"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    let after = status().await;
+    let v1 = after["config_version"].as_str().unwrap().to_string();
+    assert_ne!(v1, v0);
+    assert_eq!(v1, e.config().await.0["version"].as_str().unwrap());
+
+    // Rows read before the key existed cannot edit or delete it.
+    let put = |v: &str| {
+        e.req(Method::PUT, "/admin/v1/config/keys/s")
+            .header("If-Match", format!("\"{v}\""))
+            .json(&json!({"quota_share_percent": null, "allowed_accounts": null}))
+            .send()
+    };
+    assert_eq!(put(&v0).await.unwrap().status(), 412);
+    let deleted = e
+        .req(Method::DELETE, "/admin/v1/config/keys/s")
+        .header("If-Match", format!("\"{v0}\""))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 412);
+    let kept = Config::load(&e.path).unwrap().keys();
+    let s = kept.iter().find(|k| k.label == "s").unwrap();
+    assert_eq!(s.allowed_accounts.as_deref(), Some(&["a".to_string()][..]));
+    assert_eq!(put(&v1).await.unwrap().status(), 200);
 }

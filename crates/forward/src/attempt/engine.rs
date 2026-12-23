@@ -248,6 +248,15 @@ impl<T: Transport> Loop<'_, T> {
             };
             let mut refreshed = false;
             loop {
+                // Credentials, a refresh or an overload wait may have outlived the key itself:
+                // a deleted key stops, and an account dropped from the allowlist is never
+                // dialed again — the request reselects from the narrowed list instead.
+                if !crate::refresh_live_key(&self.st.config, self.route) {
+                    return Err(errors::invalid_api_key());
+                }
+                if !self.route.allows(&id) {
+                    continue 'select;
+                }
                 // Credentials, a refresh or an overload wait may have outlived the key's budget.
                 if self.st.router.key_share_exhausted(self.route, &id) {
                     if others_usable(self.st, &self.st.accounts.accounts(), self.route, &id) {

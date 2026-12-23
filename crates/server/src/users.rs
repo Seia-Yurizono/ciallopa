@@ -131,10 +131,13 @@ impl Role {
 // Usernames and passwords
 // ---------------------------------------------------------------------------------------
 
-/// Trimmed, ASCII-lowercased username, if it is 1..=32 bytes of `a-z 0-9 . _ -`.
+/// Trimmed, ASCII-lowercased username, if it is 1..=32 bytes of `a-z 0-9 . _ -` and not a
+/// URL dot-segment (`.`/`..` would be resolved away in `/admin/v1/users/{username}`).
 pub fn normalize_username(s: &str) -> Option<String> {
     let u = s.trim().to_ascii_lowercase();
     let ok = (1..=32).contains(&u.len())
+        && u != "."
+        && u != ".."
         && u.bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'));
     ok.then_some(u)

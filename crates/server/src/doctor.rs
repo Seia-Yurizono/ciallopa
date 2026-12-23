@@ -134,11 +134,22 @@ async fn collect(path: &Path, full: bool) -> (Vec<Check>, Vec<String>) {
         }
     };
     let keys = cfg.keys();
+    // Retired / deprecated settings are only visible on the freshly parsed file.
+    let advisories = cfg.advisories();
     let mut config = if keys.is_empty() {
         warn("config.parse", "no API keys configured")
+    } else if !advisories.is_empty() {
+        warn(
+            "config.parse",
+            format!("{} API keys; {}", keys.len(), advisories.join("; ")),
+        )
+        .next("remove or update the settings named above")
     } else {
         pass("config.parse", format!("{} API keys", keys.len()))
     };
+    if !advisories.is_empty() {
+        config = config.ev(json!({ "advisories": advisories }));
+    }
     config.duration_ms = start.elapsed().as_millis() as u64;
     let secrets = keys.into_iter().map(|k| k.key).collect();
     let cfg = std::sync::Arc::new(cfg);

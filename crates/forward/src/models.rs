@@ -141,6 +141,8 @@ struct Catalog {
 }
 
 enum FetchFailure {
+    /// The client key was deleted while this fetch waited on a credential refresh.
+    KeyRevoked,
     Other(&'static str),
     Status(StatusCode),
     Body(BodyFailure, Box<HeaderMap>),
@@ -148,6 +150,7 @@ enum FetchFailure {
 
 async fn fetch_headers(
     st: &AppState,
+    key_digest: Option<[u8; 32]>,
     id: &AccountId,
     url: &str,
     headers: &HeaderMap,
@@ -184,18 +187,31 @@ async fn fetch_headers(
             .await
             .map_err(|_| FetchFailure::Other("refresh"))?;
         refreshed = true;
+        // The 401 retry is a new dial: the key may have been deleted or this account
+        // dropped from its allowlist during the refresh.
+        let mut live = ciallopa_core::RouteRequest {
+            key_digest,
+            ..Default::default()
+        };
+        if !crate::refresh_live_key(&st.config, &mut live) {
+            return Err(FetchFailure::KeyRevoked);
+        }
+        if !live.allows(id) {
+            return Err(FetchFailure::Other("key_allowlist"));
+        }
     }
 }
 
 async fn fetch(
     st: &AppState,
+    key_digest: Option<[u8; 32]>,
     id: &AccountId,
     url: &str,
     headers: &HeaderMap,
     timeout: Duration,
 ) -> Result<(Option<String>, Catalog), FetchFailure> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let resp = tokio::time::timeout_at(deadline, fetch_headers(st, id, url, headers))
+    let resp = tokio::time::timeout_at(deadline, fetch_headers(st, key_digest, id, url, headers))
         .await
         .map_err(|_| FetchFailure::Other(ErrorCode::HeaderTimeout.as_str()))??;
     if resp.status() != StatusCode::OK {
@@ -350,7 +366,7 @@ fn encode_catalog(models: &[Map<String, Value>]) -> serde_json::Result<Bytes> {
 pub(crate) async fn handler(
     State(st): State<AppState>,
     Extension(cache): Extension<ModelsCache>,
-    key: crate::Key,
+    client: crate::Key,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
@@ -358,7 +374,7 @@ pub(crate) async fn handler(
         return errors::json_error(StatusCode::NOT_FOUND, "not_found", "unknown path");
     };
     // The live key, not the admission snapshot: a narrowed allowlist applies at once.
-    let allowed = match &key {
+    let allowed = match &client {
         None => None,
         Some(k) => match st
             .config
@@ -425,12 +441,18 @@ pub(crate) async fn handler(
     upstream.insert(ACCEPT_ENCODING, HeaderValue::from_static(encoding));
 
     let url = st.upstream.url(&key.path);
+    let digest = client.as_ref().map(|k| k.key_digest);
     let timeout = timing::scale(&st, MODEL_FETCH_TIMEOUT);
     let requests: Vec<_> = candidates
         .into_iter()
         .map(|account| {
             let (st, url, h) = (&st, &url, &upstream);
-            async move { (account, fetch(st, &account.id, url, h, timeout).await) }
+            async move {
+                (
+                    account,
+                    fetch(st, digest, &account.id, url, h, timeout).await,
+                )
+            }
         })
         .collect();
     let candidates = requests.len();
@@ -460,6 +482,7 @@ pub(crate) async fn handler(
             }
         };
         match result {
+            Err(FetchFailure::KeyRevoked) => return errors::invalid_api_key(),
             Ok((plan, catalog)) => {
                 if st.accounts.generation() == acct_gen {
                     if let Some(plan) = &plan {

@@ -64,7 +64,7 @@ function Users({auth}) {
         <span class="row nowrap"><span class="dir-n"><b class="num">${users.length}</b> 个用户</span>
           <${Info} title="用户与角色" label="用户与角色说明">
             <${KV} rows=${[["管理员", "修改设置与订阅，查看全部数据"], ["普通用户", "只读，查看全部数据"],
-              ["root", "另可管理 API Key 与用户"]]} />
+              can.users && ["root", "另可管理 API Key 与用户"]].filter(Boolean)} />
             <p class="small">用户只用于登录管理页；客户端调用 /v1 使用「API Key」。</p>
           </${Info}></span>
         <span class="grow" />

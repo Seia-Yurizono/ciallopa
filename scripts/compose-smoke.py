@@ -340,6 +340,7 @@ class Smoke:
         self.legacy = False  # the old image (--upgrade-from) authenticates management with the API key
         self.login = None  # {"username", "password"} of the root user, once created
         self.cookie = None
+        self.forwards = 0  # accepted fixture /v1/responses requests (one usage row and upstream hit each)
         self.evidence = {'project': self.project, 'image': image, 'checks': [], 'commands': []}
 
     def command(self, *args, check=True, timeout=90, secret=False):
@@ -411,12 +412,14 @@ class Smoke:
         require(status == 200 and json.loads(data)['state'] == 'setup', f'session probe: {status} {data[:200]!r}')
         status, _, _ = self.send('/admin/v1/config', headers={'X-Api-Key': self.key})
         require(status == 401, f'an API key reached the management API: {status}')
+        # UPG-01: the existing API key forwards before any management user exists.
+        self.forward()
         out = self.compose('exec', '-T', 'ciallopa', 'ciallopa', 'root-password', secret=True).stdout
         fields = dict(re.findall(r'^(Root user|Password):\s+(\S+)$', out, re.MULTILINE))
         require(set(fields) == {'Root user', 'Password'}, 'root-password printed no credentials')
         self.login = {'username': fields['Root user'], 'password': fields['Password']}
         self.sign_in()
-        self.checked('legacy config boots with advisories and setup; root-password signs in')
+        self.checked('legacy config boots with advisories, /v1 and setup; root-password signs in')
 
     def inspect(self):
         cid = self.compose('ps', '-aq', 'ciallopa').stdout.strip()
@@ -441,16 +444,34 @@ class Smoke:
                 require(st.st_uid == os.getuid() and st.st_gid == os.getgid(), f'wrong owner: {path}')
                 require(st.st_mode & 0o077 == 0, f'file not private: {path}')
 
+    def forward(self):
+        """One fixture request through `/v1` with the API key (no management session needed)."""
+        output = self.request('/v1/responses', 'POST', {'model': 'smoke-model', 'stream': True,
+                                                       'input': 'Compose fixture'}, raw=True)
+        require(b'compose fixture ok' in output and b'response.completed' in output, 'SSE response incomplete')
+        self.forwards += 1
+
+    def records(self):
+        """The usage rows once every fixture forward so far is recorded."""
+        deadline = time.monotonic() + 5
+        while True:
+            records = self.request('/usage/v1/records?limit=10')
+            if records['total'] >= self.forwards:
+                require(records['total'] == self.forwards, f'expected {self.forwards} usage records: {records}')
+                return records['records']
+            require(time.monotonic() < deadline, 'usage writer did not record the request')
+            time.sleep(0.05)
+
     def persisted(self, row_id):
         cfg = self.request('/admin/v1/config')
         require(cfg['running']['routing.strategy'] == 'fill-first', 'setting did not persist')
         require(self.request('/admin/v1/runtime')['inflight'] == 0, 'unexpected inflight request')
         accounts = self.request('/admin/v1/accounts')['accounts']
         require(len(accounts) == 1 and accounts[0]['id'] == 'fixture', 'account did not persist')
-        records = self.request('/usage/v1/records?limit=10')
-        require(records['total'] == 1, f'expected one usage record: {records}')
-        row = records['records'][0]
-        require(row['request_id'] == row_id and row['account'] == 'fixture', 'wrong persisted record/account')
+        records = self.records()
+        require(all(r['account'] == 'fixture' for r in records), f'wrong persisted account: {records}')
+        row = next((r for r in records if r['request_id'] == row_id), None)
+        require(row is not None, f'persisted record {row_id} missing: {records}')
         require(row['status'] == 200 and not row['error'] and not row['incomplete'], 'request was not completed')
         require(row['input_tokens'] == 7 and row['output_tokens'] == 3, 'usage tokens did not persist')
         self.private_files()
@@ -528,17 +549,9 @@ class Smoke:
                      {'If-Match': '"' + cfg['version'] + '"'})
         config_hash = digest(config_path)
         require(config_path.with_suffix('.toml.bak').is_file(), 'settings backup missing')
-        output = self.request('/v1/responses', 'POST', {'model': 'smoke-model', 'stream': True,
-                                                       'input': 'Compose fixture'}, raw=True)
-        require(b'compose fixture ok' in output and b'response.completed' in output, 'SSE response incomplete')
-        deadline = time.monotonic() + 5
-        while True:
-            records = self.request('/usage/v1/records?limit=10')
-            if records['total']:
-                break
-            require(time.monotonic() < deadline, 'usage writer did not record the request')
-            time.sleep(0.05)
-        row_id = records['records'][0]['request_id']
+        self.forward()
+        # Request IDs are fixed-width hex of increasing row IDs: the newest is this request.
+        row_id = max(r['request_id'] for r in self.records())
         self.evidence['record'] = self.persisted(row_id)
         self.checked('settings write and one real forwarded fixture usage record')
 
@@ -589,8 +602,8 @@ class Smoke:
         for directory in [source, self.active]:
             require(digest(directory / 'config/config.toml') == config_hash, 'config changed across recovery')
             require(digest(directory / 'data/auths/fixture.json') == account_hash, 'account changed across recovery')
-        require(len(self.mock.requests) == 1 and self.mock.requests[0]['accepted']
-                and self.mock.requests[0]['account'] == 'compose-fixture',
+        require(len(self.mock.requests) == self.forwards
+                and all(r['accepted'] and r['account'] == 'compose-fixture' for r in self.mock.requests),
                 f'unexpected upstream activity: {self.mock.requests}')
         self.checked('offline image load and empty-directory recovery preserve state')
         self.active_stream_shutdown()

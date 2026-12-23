@@ -606,7 +606,9 @@ async fn share_preview_matches_saved_share_and_unlock_reopens_the_key() {
             assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
         }
     };
+    // The save moves the config version the preview was computed from.
     let without_anchors = |mut v: Value| {
+        v.as_object_mut().unwrap().remove("config_version");
         for k in v["keys"].as_array_mut().unwrap() {
             k.as_object_mut().unwrap().remove("share_anchors");
         }

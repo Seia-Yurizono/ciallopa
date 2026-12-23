@@ -45,7 +45,8 @@ function applyTheme(t) {
 // Real <form>s with standard autocomplete tokens, so password managers offer, save and update the
 // right credential. A form stays mounted while it shows an error and unmounts only on success.
 // Passwords are sent exactly as typed (never trimmed).
-const USERNAME_RE = /^[a-z0-9._-]{1,32}$/;
+// `.`/`..` are URL dot-segments (the server rejects them too).
+const USERNAME_RE = /^(?!\.\.?$)[a-z0-9._-]{1,32}$/;
 const USERNAME_HELP = "1–32 位小写字母、数字或 . _ -";
 const PASSWORD_RULES = "minlength: 12; maxlength: 256; required: lower; required: upper; required: digit; required: special;";
 const PASSWORD_CLASSES = [["小写字母 a-z", c => c >= "a" && c <= "z"], ["大写字母 A-Z", c => c >= "A" && c <= "Z"],
@@ -363,7 +364,9 @@ function App() {
   }, [ready]);
   if (!auth || (ready && !meta.loaded)) return null;
   const screen = auth.state === "setup" ? html`<${Setup} policy=${auth.password_policy} />` :
-    ready ? html`<${Shell} auth=${auth} />` : html`<${Login} />`;
+    // Keyed by principal: a switched identity (e.g. root → viewer through another tab) remounts the whole
+    // shell, so no page state, open Layer or SecretReveal of the previous identity survives.
+    ready ? html`<${Shell} key=${Api.principal(auth)} auth=${auth} />` : html`<${Login} />`;
   return html`${screen}<${DialogHost} /><${ToastHost} />`;
 }
 

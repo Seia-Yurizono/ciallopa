@@ -158,7 +158,19 @@ fn usr09_username_normalization() {
     assert_eq!(normalize_username(" Alice ").as_deref(), Some("alice"));
     assert_eq!(normalize_username("A_B-c.d").as_deref(), Some("a_b-c.d"));
     assert!(normalize_username(&"x".repeat(32)).is_some());
-    for bad in ["", "   ", "a b", "ä", "a/b", "Ａ", &"x".repeat(33)] {
+    assert_eq!(normalize_username("...").as_deref(), Some("..."));
+    for bad in [
+        "",
+        "   ",
+        "a b",
+        "ä",
+        "a/b",
+        "Ａ",
+        ".",
+        "..",
+        " .. ",
+        &"x".repeat(33),
+    ] {
         assert_eq!(normalize_username(bad), None, "{bad:?}");
     }
 }

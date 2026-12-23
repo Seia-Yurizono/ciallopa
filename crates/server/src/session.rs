@@ -556,7 +556,12 @@ async fn setup(State(s): State<StateRef>, req: Request) -> Response {
         Ok(store) => store,
         Err(r) => return r,
     };
-    let claimed = || err(StatusCode::CONFLICT, "root already exists; sign in instead");
+    let claimed = || {
+        err(
+            StatusCode::CONFLICT,
+            "setup already completed; sign in instead",
+        )
+    };
     match store.has_root() {
         Ok(false) => {}
         Ok(true) => return claimed(),

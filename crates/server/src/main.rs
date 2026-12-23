@@ -172,6 +172,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     if let Some(Cmd::RootPassword { username }) = &cli.cmd {
+        // Logging is not set up for this command: legacy settings are reported on stderr.
+        for a in cfg.advisories() {
+            eprintln!("warning: {a}");
+        }
         std::process::exit(root_password(&cfg, username.as_deref()).await);
     }
     if matches!(cli.cmd, Some(Cmd::Healthcheck)) {

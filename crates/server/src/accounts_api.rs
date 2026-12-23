@@ -253,7 +253,9 @@ async fn keys_status(State(s): State<S>, Query(pairs): Query<Vec<(String, String
         Err(r) => return r,
     };
     let st = &s.st;
-    let cfg = st.config.load();
+    // `config_version` belongs to exactly this snapshot: key writes send it as `If-Match`,
+    // so an edit based on these rows can never overwrite a newer allowlist.
+    let (cfg, config_version) = s.running_versioned();
     let all = cfg.keys();
     if let Some(p) = &preview {
         if !all.iter().any(|k| k.label == p.label) {
@@ -324,8 +326,10 @@ async fn keys_status(State(s): State<S>, Query(pairs): Query<Vec<(String, String
         })
         .collect();
     let commitments: Vec<_> = all.iter().map(|k| (share_of(k), allow_of(k))).collect();
-    Json(json!({"strategy":cfg.routing.strategy,
-        "pool":pool_summary(&pool, &commitments), "keys":keys}))
+    Json(
+        json!({"strategy":cfg.routing.strategy, "config_version": config_version,
+        "pool":pool_summary(&pool, &commitments), "keys":keys}),
+    )
     .into_response()
 }
 

@@ -13,7 +13,8 @@ USERS); the setup check starts a second demo with `UI_DEMO_UNCLAIMED=1` (no user
 Sign-in: the setup form (password-manager attributes, live rules, a second window that loses the
 race), the login form (refused in place, password sent untrimmed), 修改密码 (hidden username, other
 browsers signed out), generated passwords shown once as text, the user list per role, a demoted
-admin whose page turns read-only after a 403, and a viewer for whom every write control is disabled.
+admin whose page turns read-only after a 403, a sign-in as another user in a second tab that closes a
+generated password shown in the first, and a viewer for whom every write control is disabled.
 Pages: no console / page / CSP errors for each role, old paths redirect (the API Key tab of 订阅 →
 /ui/keys), names containing markup stay text, the overview drills into requests with exact filters
 (API Key `dev` lists no `dev-test` rows), a `?range=24h` link survives a remembered 7-day range and
@@ -2478,6 +2479,12 @@ async def check_users_roles(run, fault=None):
         run.check(await table.get_by_role("button").count() == 0, f"user actions offered to {user}")
         me = table.locator(f'tbody tr[data-key="{user}"]')
         run.check(await me.get_by_text("当前", exact=True).is_visible(), f"{user} row is not marked 当前")
+        await page.get_by_role("button", name="用户与角色说明", exact=True).click()
+        roles = page.get_by_role("dialog", name="用户与角色", exact=True)
+        help_text = await roles.inner_text()
+        run.check("管理员" in help_text and "root" not in help_text, f"role help names root to {user}: {help_text!r}")
+        await page.keyboard.press("Escape")
+        await roles.wait_for(state="detached")
     run.step("demo-root")
     await page.unroute_all()
     await run.ctx.clear_cookies()
@@ -2532,7 +2539,56 @@ async def check_role_reactivity(run, fault=None):
             raise CheckFailed(f"{run.step_name}: 403 did not re-check the session ({len(probes)} session requests)")
         run.check(probes, "403 did not re-check the session")
         run.check(await box.count() == 0, "settings stay editable after the demotion")
-        run.check(await bar.get_by_role("button", name="检查并保存").is_disabled(), "save stays enabled after the demotion")
+        # The shell is keyed by username and role: the admin's draft goes with the admin's pages.
+        run.check(await bar.count() == 0, "the admin's unsaved draft survived the demotion")
+        await run.assert_clean()
+    finally:
+        drop_user(run.base, name)
+
+
+async def check_identity_switch(run, fault=None):
+    """Another tab signs in as a viewer while root has a generated password open: the first tab follows
+    the new identity at once, the password dialog closes and no root-only data (root row, user actions,
+    the secret) stays on the page."""
+    name = "ci-switch"
+    drop_user(run.base, name)
+    page = await run.open()
+    try:
+        await login(run, "/ui/users")
+        table = page.get_by_role("table", name="用户列表", exact=True)
+        await table.locator('tbody tr[data-key="demo-root"]').wait_for()
+        if fault == "same-principal":  # the new identity's session reply still names root
+            root = api(run.base, "/admin/v1/session")
+            await page.route("**/admin/v1/session", answering(root))
+        run.step("generate a password and leave it open")
+        await page.get_by_role("button", name="添加用户", exact=True).click()
+        add = page.get_by_role("dialog", name="添加用户", exact=True)
+        await add.locator('input[name="new-user"]').fill(name)
+        await add.get_by_role("button", name="添加", exact=True).click()
+        shown = page.get_by_role("dialog", name=f"已创建用户「{name}」", exact=True)
+        secret = (await shown.locator("code.key-reveal").text_content()).strip()
+        run.check(len(secret) >= 12, "no generated password shown")
+        run.step("another tab signs in as demo-viewer")
+        other = await run.ctx.new_page()
+        await other.goto(run.base + "/ui")
+        await nav(other).wait_for()
+        # What the login form does: sign in, then tell the other tabs.
+        await other.evaluate("""([username, password]) => Api.send("POST", "/admin/v1/session/login", {username, password})
+            .then(session => Api.setAuth(session, "", true))""", ["demo-viewer", USERS["demo-viewer"]])
+        await other.close()
+        run.step("the first tab follows the new identity")
+        try:  # the closed dialog leaves with its inert exit-animation portal
+            await shown.wait_for(state="detached", timeout=5000)
+            await page.locator("code.key-reveal").wait_for(state="detached", timeout=5000)
+        except PlaywrightTimeout:
+            raise CheckFailed(f"{run.step_name}: generated password survived the identity switch")
+        await page.get_by_role("region", name="用户概况").get_by_text("只读", exact=True).wait_for()
+        await table.locator('tbody tr[data-key="demo-viewer"]').get_by_text("当前", exact=True).wait_for()
+        text = await page.locator("body").inner_text()
+        run.check("demo-root" not in text, "root row survived the identity switch")
+        run.check(secret not in text and await page.locator("code.key-reveal").count() == 0,
+                  "generated password survived the identity switch")
+        run.check(await table.get_by_role("button").count() == 0, "user actions survived the identity switch")
         await run.assert_clean()
     finally:
         drop_user(run.base, name)
@@ -2629,6 +2685,7 @@ CHECKS = {
     "secret-reveal": (check_secret_reveal, ["password-input"]),
     "users-roles": (check_users_roles, ["root-row-leak"]),
     "role-reactivity": (check_role_reactivity, ["no-reprobe"]),
+    "identity-switch": (check_identity_switch, ["same-principal"]),
     "key-allowlist": (check_key_allowlist, ["allow-empty-only"]),
     "session": (check_session, []),
     "navigation": (check_navigation, []),
@@ -2675,6 +2732,7 @@ FAULT_FAILURES = {
     "password-input": "password field in the secret dialog",
     "root-row-leak": "root row visible to",
     "no-reprobe": "403 did not re-check the session",
+    "same-principal": "generated password survived the identity switch",
     "allow-empty-only": "can be saved",
     "viewer-can-write": "enabled for a viewer",
     "lost-credit-bucket": "saved API Key bucket is missing",

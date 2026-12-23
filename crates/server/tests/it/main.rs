@@ -1,6 +1,7 @@
 //! All server integration tests in one binary (one link step instead of one per file).
 #![allow(clippy::unwrap_used)]
 mod accounts_api;
+mod advisories;
 mod affinity_restart;
 mod auto_reset;
 mod codex_protocol_updates;
@@ -11,6 +12,7 @@ mod fingerprint;
 mod forward;
 mod forward_policy;
 mod http;
+mod key_retry_revocation;
 mod model_unsupported_failover;
 mod models_catalog;
 mod reset_credits;
@@ -23,4 +25,5 @@ mod usage_api;
 mod user_auth_allowlist;
 mod ws_model_cooldown;
 mod ws_quota_full;
+mod ws_refused_turn;
 mod ws_turn_switch;

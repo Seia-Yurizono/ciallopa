@@ -56,7 +56,10 @@ function ApiKeys({route, accounts, config}) {
   if (st.error && !st.data) return html`<${Failed} error=${st.error} onRetry=${reload} />`;
   if (!st.data) return html`<div class="card"><${Skeleton} variant="table" rows=${5} /></div>`;
   const c = cfg.data;
-  const write = can.keys && !!c?.has_file;
+  // The If-Match of every key write: the config version of the exact snapshot these rows come
+  // from (never /admin/v1/config's, which a concurrent change could make newer than the rows).
+  const ver = st.data.config_version;
+  const write = can.keys && !!c?.has_file && !!ver;
   const readonly = !can.keys ? "当前角色只能查看" : c && !c.has_file ? "未指定配置文件" : null;
   const usage = new Map((sum.data ? sum.data.summary.groups : []).map(g => [g.group.key, g]));
   const keys = st.data.keys;
@@ -65,7 +68,7 @@ function ApiKeys({route, accounts, config}) {
   const remove = async k => {
     if (!(await ask({title: "删除 API Key？", body: `使用「${k.label}」的客户端将立即无法访问。`, ok: "删除", danger: true, confirmText: k.label}))) return;
     try {
-      await Api.send("DELETE", "/admin/v1/config/keys/" + enc(k.label), {}, {ifMatch: c.version});
+      await Api.send("DELETE", "/admin/v1/config/keys/" + enc(k.label), {}, {ifMatch: ver});
       toast("已删除 " + k.label);
       if (open === k.label) setOpen(null);
     } catch (e) {
@@ -84,7 +87,7 @@ function ApiKeys({route, accounts, config}) {
     return n ? html`<a class=${cx("link", cap && "t-err")} href=${requests(k, cap)}>${Fmt.exact(n)}</a>` : Fmt.exact(n);
   };
   const edit = (k, text) => html`<${Btn} cls=${text ? null : "share-edit num"} size="sm" kind=${text ? null : "ghost"} disabled=${!write}
-    aria-label=${"编辑配额 " + k.label} onClick=${e => setEditing({k, anchor: e.currentTarget, version: c.version})}>
+    aria-label=${"编辑配额 " + k.label} onClick=${e => setEditing({k, anchor: e.currentTarget, version: ver})}>
     ${text ? html`<${Icon} name="edit" />${text}` : html`${k.quota_share_percent == null ? "不限" : k.quota_share_percent + "%"}<${Icon} name="edit" />`}</${Btn}>`;
   const email = id => accounts.find(a => a.id === id)?.email || id;
   const cols = [
@@ -142,7 +145,7 @@ function ApiKeys({route, accounts, config}) {
         <${Icon} name="trash" /><span class="grow">删除 API Key</span></button></div>
     </${Layer}>`}
     ${editing && html`<${KeyEdit} ...${editing} pool=${pool} accounts=${accounts} onClose=${() => setEditing(null)} reload=${reload} />`}
-    ${adding && html`<${NewKey} version=${c?.version} accounts=${accounts} onClose=${() => setAdding(false)} onMade=${r => {
+    ${adding && html`<${NewKey} version=${ver} accounts=${accounts} onClose=${() => setAdding(false)} onMade=${r => {
       setMade(r);
       reload();
     }} />`}

@@ -160,11 +160,17 @@ const Api = (() => {
   const POLICY = {min_length: 12, max_length: 256, min_classes: 3};
   let revision = 0;
 
+  // Who the page acts as: "<username>:<role>" while signed in, else "". The shell is keyed by it, so
+  // another principal or role (a sign-in in another tab, a demotion) never inherits page state.
+  const principal = s => s?.state === "ready" && s.user ? s.user.username + ":" + s.user.role : "";
+
   function setAuth(session, message = "", notify = false) {
     revision++;
     notice.set(message);
+    // An open confirmation belongs to the principal that opened it: dismissed on sign-out and on
+    // any identity switch (ready → ready included), before the new session renders.
+    if (session?.state !== "ready" || principal(session) !== principal(auth.get())) Dialogs.get()?.resolve(false);
     auth.set(session);
-    if (session?.state !== "ready") Dialogs.get()?.resolve(false);
     if (notify) Store.set(eventKey, String(Date.now()));
   }
   // The signed-out state without asking the server (logout, or a probe that could not be answered).
@@ -245,7 +251,7 @@ const Api = (() => {
     const s = u.toString();
     return s ? "?" + s : "";
   }
-  return {auth, notice, setAuth, signedOut, probe, req, get, send, append, qs, NONE};
+  return {auth, notice, principal, setAuth, signedOut, probe, req, get, send, append, qs, NONE};
 })();
 
 // The signed-in user and what the role may change, for code outside components (views use useSession).

@@ -172,6 +172,14 @@ impl Settings {
         self.st.config.load()
     }
 
+    /// The running snapshot with the version (`If-Match` value) of the file text it was
+    /// loaded from; `None` without a config file. Both are read under the lock the reload
+    /// swaps them under, so a write sent with this version applies to exactly this snapshot.
+    pub(crate) fn running_versioned(&self) -> (Arc<Config>, Option<String>) {
+        let status = lock(&self.status);
+        (self.st.config.load(), status.config.clone())
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -279,6 +287,9 @@ impl Settings {
             }
         };
         let cur = self.st.config.load();
+        // From the parsed file: the effective copy is a serde round-trip that drops the
+        // retired / deprecated settings the advisories name.
+        let advisories = new.advisories();
         let eff = cs::effective(&self.boot, &new);
         let applied = cs::diff(&cur, &eff);
 
@@ -306,7 +317,6 @@ impl Settings {
             u.set_retention_days(eff.usage.retention_days);
             u.set_prices(p);
         }
-        self.st.config.store(eff);
 
         let pending: Vec<Change> = cs::diff(&self.boot, &new)
             .into_iter()
@@ -321,17 +331,21 @@ impl Settings {
             version: hash(text.as_bytes()),
         };
         {
+            // Swapped under the status lock with its version: `running_versioned` never pairs
+            // a snapshot with another snapshot's version.
             let mut s = lock(&self.status);
+            self.st.config.store(eff);
             s.config = Some(rep.version.clone());
             s.tables = tables;
             s.pending = pending;
             s.last = Some(rep.clone());
         }
+        // Every successful reload restates them: a retired flag alone changes no effective value.
+        for a in &advisories {
+            tracing::warn!(source, "{a}");
+        }
         if !applied.is_empty() {
             tracing::info!(source, changed = applied.len(), "config reloaded");
-            for a in self.st.config.load().advisories() {
-                tracing::warn!(source, "{a}");
-            }
             let action = if source == "admin:key-limit" {
                 source
             } else {

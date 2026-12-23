@@ -42,9 +42,15 @@ const TOO_BIG_PEEK: Duration = Duration::from_millis(200);
 const UP_LOOKAHEAD_FRAMES: usize = 64;
 const UP_LOOKAHEAD_BYTES: usize = 1 << 20;
 
-struct UpLink {
+struct UpIo {
     tx: futures::stream::SplitSink<UpstreamWs, WsMessage>,
     rx: futures::stream::SplitStream<UpstreamWs>,
+}
+
+struct UpLink {
+    /// The socket halves; `None` once retired after a refused turn (the socket is then owned
+    /// by a bounded background close and is never read or written again).
+    io: Option<UpIo>,
     /// Frames read during a pending upstream write, replayed to the relay loop in order.
     queue: UpQueue<tungstenite::Error>,
     account: AccountId,
@@ -57,8 +63,7 @@ impl UpLink {
     fn new(ws: UpstreamWs, quota: HeaderMap, account: AccountId, gen: u64) -> Self {
         let (tx, rx) = ws.split();
         Self {
-            tx,
-            rx,
+            io: Some(UpIo { tx, rx }),
             queue: UpQueue::default(),
             account,
             gen,
@@ -275,8 +280,6 @@ struct Session {
     /// The account the connection was opened on, while it has served no other.
     initial_account: Option<AccountId>,
     up: UpLink,
-    /// `up` was closed after a refused turn: it is never read or written again.
-    up_retired: bool,
     down: Down,
     state: Conn,
     max_switches: usize,
@@ -308,7 +311,6 @@ pub(super) async fn relay(
         route,
         initial_account,
         up: UpLink::new(up, handshake, account, gen),
-        up_retired: false,
         down: Down {
             tx,
             rx,
@@ -344,7 +346,7 @@ impl Session {
             let client_turn = self.state.cut_until().is_none() && self.up.queue.items.is_empty();
             let flow = tokio::select! {
                 m = next_downstream(&mut self.down.rx, &mut self.down.queued), if client_turn => self.on_client(m).await,
-                m = next_upstream(&mut self.up.rx, &mut self.up.queue, self.state.cut_until()), if !self.up_retired => self.on_upstream(m).await,
+                m = next_live_upstream(self.up.io.as_mut(), &mut self.up.queue, self.state.cut_until()), if self.up.io.is_some() => self.on_upstream(m).await,
                 _ = egress.changed() => self.on_egress(*egress.borrow_and_update()),
                 _ = drain.changed(), if self.state.cut_until().is_none() => self.on_drain(*drain.borrow_and_update()),
                 _ = &mut self.sleep, if self.state.turn().is_some() => self.on_idle(),
@@ -522,10 +524,10 @@ impl Session {
             tracker.obs_upstream_request_id(replacement.request_id.as_deref());
         }
         let old = std::mem::replace(&mut self.up, replacement);
-        if !std::mem::take(&mut self.up_retired) && !old.queue.torn {
+        if let Some(io) = old.io.filter(|_| !old.queue.torn) {
             tokio::spawn(drain_close(
-                old.tx,
-                old.rx,
+                io.tx,
+                io.rx,
                 timing::scale(&self.st, Duration::from_secs(2)),
             ));
         }
@@ -556,17 +558,19 @@ impl Session {
         turn.overload_reported = false;
         turn.held();
         turn.start(&self.st, &self.up.account, &mut self.route);
+        let up = &mut self.up;
+        let io = up.io.as_mut().expect("a redialed link is live");
         let result = write_replay(
-            send_message(&mut self.up.tx, WsMessage::Text(request)),
+            send_message(&mut io.tx, WsMessage::Text(request)),
             &mut self.down.rx,
             &mut self.down.queued,
-            &mut self.up.rx,
-            &mut self.up.queue,
+            &mut io.rx,
+            &mut up.queue,
             &self.st.upstream.drain,
             &mut turn.progress,
-            self.up.connected_at,
-            &self.up.account,
-            self.up.request_id.as_deref(),
+            up.connected_at,
+            &up.account,
+            up.request_id.as_deref(),
             turn.tracker.as_mut(),
         )
         .await;
@@ -653,11 +657,11 @@ impl Session {
                 ErrorCode::KeySubscriptionsUnavailable.as_str(),
                 "account removed from key allowlist",
             )
-        } else if self.up_retired || !accounts.iter().any(|a| a.id == *id && !a.disabled) {
+        } else if self.up.io.is_none() || !accounts.iter().any(|a| a.id == *id && !a.disabled) {
             (
                 Redial::AccountUnavailable,
                 ErrorCode::NoUsableAccount.as_str(),
-                if self.up_retired {
+                if self.up.io.is_none() {
                     "upstream connection closed after a refused turn"
                 } else {
                     "account disabled or removed"
@@ -709,7 +713,7 @@ impl Session {
             Ok(()) => Ok(()),
             Err(RedialFailed::Refused(response)) => {
                 if disallowed {
-                    self.retire_up().await;
+                    self.retire_up();
                 }
                 Err(self.refuse_turn(response).await)
             }
@@ -733,11 +737,18 @@ impl Session {
         self.refuse_turn(response).await
     }
 
-    /// Closes the idle upstream socket; the next turn must redial before it sends anything.
-    async fn retire_up(&mut self) {
-        let grace = timing::scale(&self.st, Duration::from_secs(2));
-        let _ = tokio::time::timeout(grace, self.up.tx.send(WsMessage::Close(None))).await;
-        self.up_retired = true;
+    /// Hands the idle upstream socket to a bounded background close (a stalled peer cannot
+    /// hold it open); the next turn must redial before it sends anything.
+    fn retire_up(&mut self) {
+        if let Some(io) = self.up.io.take() {
+            if !self.up.queue.torn {
+                tokio::spawn(drain_close(
+                    io.tx,
+                    io.rx,
+                    timing::scale(&self.st, Duration::from_secs(2)),
+                ));
+            }
+        }
     }
 
     async fn refuse_turn(&mut self, response: axum::response::Response) -> Flow {
@@ -915,16 +926,22 @@ impl Session {
             }
         }
         if let Some(message) = to_up(message) {
+            // Only control frames (Ping/Pong) reach here without a turn; a retired upstream
+            // has no socket to carry them, and the downstream connection stays open.
+            if self.up.io.is_none() {
+                return Flow::Continue;
+            }
             if started.is_some() {
                 if let Some(tracker) = self.tracker_mut() {
                     tracker.prep(std::time::Instant::now());
                 }
             }
+            let io = self.up.io.as_mut().expect("checked live above");
             let result = write_watched(
-                send_message(&mut self.up.tx, message),
+                send_message(&mut io.tx, message),
                 &mut self.down.rx,
                 &mut self.down.queued,
-                &mut self.up.rx,
+                &mut io.rx,
                 &mut self.up.queue,
             )
             .await;
@@ -935,9 +952,9 @@ impl Session {
                 WriteResult::Close(reason) => return Flow::Close(reason),
                 WriteResult::Sent(Err(error)) => {
                     let forced = self.st.upstream.drain.phase() == Phase::Force;
+                    let io = self.up.io.as_mut().expect("written link is live");
                     if !forced
-                        && upstream_close_code(&mut self.up.rx, &mut self.up.queue, TOO_BIG_PEEK)
-                            .await
+                        && upstream_close_code(&mut io.rx, &mut self.up.queue, TOO_BIG_PEEK).await
                             == Some(CLOSE_TOO_BIG)
                     {
                         // The upstream refused the message as too big: a property of the
@@ -1675,10 +1692,10 @@ async fn close(reason: Close, tx: DownTx, rx: DownRx, up: UpLink, grace: Duratio
         .await;
     };
     let upstream = async {
-        match reason {
-            Close::Interrupted | Close::TooBig(_) => drop(up),
-            _ if up.queue.torn => drop(up),
-            _ => drain_close(up.tx, up.rx, grace).await,
+        match (&reason, up.io) {
+            (_, None) | (Close::Interrupted | Close::TooBig(_), _) => {}
+            _ if up.queue.torn => {}
+            (_, Some(io)) => drain_close(io.tx, io.rx, grace).await,
         }
     };
     tokio::join!(downstream, upstream);
@@ -1759,6 +1776,21 @@ where
     match tokio::time::timeout_at(deadline, rx.next()).await {
         Ok(item) => Upstream::Next(item),
         Err(_) => Upstream::CutDone,
+    }
+}
+
+/// [`next_upstream`] of a live link; a retired link (no socket) never yields.
+async fn next_live_upstream<E>(
+    io: Option<&mut UpIo>,
+    queue: &mut UpQueue<E>,
+    cut: Option<tokio::time::Instant>,
+) -> Upstream<Result<WsMessage, E>>
+where
+    futures::stream::SplitStream<UpstreamWs>: futures::Stream<Item = Result<WsMessage, E>>,
+{
+    match io {
+        Some(io) => next_upstream(&mut io.rx, queue, cut).await,
+        None => std::future::pending().await,
     }
 }
 

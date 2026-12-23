@@ -21,12 +21,14 @@ const context = {
   },
 };
 const source = fs.readFileSync(path.join(__dirname, "../crates/server/src/ui/js/core.js"), "utf8");
-const {Api: api, Fmt, Router, Session, Scope} = vm.runInNewContext(source + "\n({Api, Fmt, Router, Session, Scope})", context);
+const {Api: api, Fmt, Router, Session, Scope, ask, Dialogs} =
+  vm.runInNewContext(source + "\n({Api, Fmt, Router, Session, Scope, ask, Dialogs})", context);
 
 const NONE = {config: false, accounts: false, keys: false, users: false};
 const POLICY = {min_length: 12, max_length: 256, min_classes: 3};
 const ready = (role, can) => ({state: "ready", user: {username: "demo-" + role, role}, can, password_policy: POLICY});
 const ADMIN = ready("admin", {config: true, accounts: true, keys: false, users: false});
+const ROOT = ready("root", {config: true, accounts: true, keys: true, users: true});
 const VIEWER = ready("viewer", NONE);
 const settle = () => new Promise(r => setTimeout(r, 0));
 const next = () => requests[requests.length - 1];
@@ -140,6 +142,25 @@ async function check() {
   await settle();
   assert.equal(api.auth.get().state, "login");
   assert.equal(api.notice.get(), "登录已失效，请重新登录");
+
+  // An identity switch while signed in (root → viewer through another tab's sign-in) changes the
+  // principal the shell is keyed by and dismisses an open confirmation; the same principal keeps it.
+  assert.equal(api.principal(ROOT), "demo-root:root");
+  assert.equal(api.principal(VIEWER), "demo-viewer:viewer");
+  assert.equal(api.principal({...ADMIN, user: {username: "demo-admin", role: "viewer"}}), "demo-admin:viewer");
+  for (const s of [null, api.signedOut(), {state: "setup", user: null, can: NONE, password_policy: POLICY}]) {
+    assert.equal(api.principal(s), "");
+  }
+  api.setAuth(ROOT);
+  const kept = ask({title: "keep"});
+  api.setAuth({...ROOT, user: {...ROOT.user}});
+  assert.equal(Dialogs.get()?.title, "keep", "a re-read of the same principal dismissed the dialog");
+  api.setAuth(VIEWER);
+  assert.equal(await kept, false, "an identity switch kept the previous principal's dialog");
+  assert.equal(Dialogs.get(), null);
+  const demoted = ask({title: "demoted"});
+  api.setAuth({...VIEWER, user: {username: "demo-viewer", role: "admin"}});
+  assert.equal(await demoted, false, "a role change kept the dialog");
 
   for (const {options} of requests) {
     assert.equal(options.credentials, "same-origin");
