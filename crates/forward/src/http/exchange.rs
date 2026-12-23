@@ -227,7 +227,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 &info.tried,
                 res.as_ref()
                     .ok()
-                    .map(|c| &c.account)
+                    .map(|c| &c.attempt.account)
                     .or(last_tried.as_ref()),
             );
             if let Ok(c) = &res {
@@ -256,7 +256,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 let b = c.resp.bytes().await.unwrap_or_default();
                 let v = serde_json::from_slice::<serde_json::Value>(&b).ok();
                 if let Some(msg) = v.as_ref().and_then(crate::encrypted::rejection) {
-                    tracing::info!(account = %ciallopa_core::a(&c.account), "upstream rejected the encrypted content in the request history (HTTP 400)");
+                    tracing::info!(account = %ciallopa_core::a(&c.attempt.account), "upstream rejected the encrypted content in the request history (HTTP 400)");
                     if let Some(t) = trk.as_mut() {
                         t.rec.status = 400;
                         t.rec.transport = ciallopa_usage::Transport::Http;
@@ -274,21 +274,21 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         let up_headers = c.resp.headers().clone();
         let mut headers = downstream_headers(c.resp.headers());
         ensure_sse_content_type(&mut headers);
-        let (route, account) = (c.route, c.account);
+        let (route, account) = (c.route, &c.attempt.account);
         let (prelude, end) = Prelude::read(Up::Live(c.resp.bytes_stream().boxed()), idle, |q| {
             if let Some(at) = route.attempt_at {
                 st.router
-                    .observe_quota_for_attempt(&account, q, at, route.usage_request_id);
+                    .observe_quota_for_attempt(account, q, at, route.usage_request_id);
             }
         })
         .await;
         if matches!(end, PreludeEnd::Commit(Commit::Content)) {
-            info.content_ok(st, &route, &account);
+            info.content_ok(st, &route, account);
         }
         let others = matches!(
             end,
             PreludeEnd::Overloaded(..) | PreludeEnd::ModelUnsupported(..) | PreludeEnd::Quota(..)
-        ) && others_usable(st, &st.accounts.accounts(), &route, &account);
+        ) && others_usable(st, &st.accounts.accounts(), &route, account);
         // The event's own retry advice wins over the response's headers.
         let advice = match &end {
             PreludeEnd::Overloaded(_, frame) | PreludeEnd::ModelUnsupported(_, frame) => {
@@ -311,12 +311,12 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         let confirmed = matches!(end, PreludeEnd::ModelUnsupported(..))
             && st
                 .router
-                .has_eligible_supporter(&route, &account, &st.accounts.accounts());
+                .has_eligible_supporter(&route, account, &st.accounts.accounts());
         let ctx = ReplayCtx {
             others,
             overload_wait: match overload {
                 OverloadPlan::WaitRetry(wait)
-                    if !st.router.key_share_exhausted(&route, &account) =>
+                    if !st.router.key_share_exhausted(&route, account) =>
                 {
                     Some(wait)
                 }
@@ -357,7 +357,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 Some(overload_outcome(
                     st,
                     &route,
-                    &account,
+                    account,
                     others,
                     ciallopa_upstream::retry::retry_after(&advice),
                 )),
@@ -379,8 +379,8 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
             _ => None,
         };
         if let Some((outcome, code, next)) = failure {
-            let cooled = outcome.and_then(|o| report_cooling(st, &route, &account, &o));
-            let mut attempt = errors::attempt(&account, "stream");
+            let cooled = outcome.and_then(|o| report_cooling(st, &route, account, &o));
+            let mut attempt = errors::attempt(account, "stream");
             attempt.upstream_request_id = errors::request_id(&up_headers);
             attempt.status = Some(status.as_u16());
             attempt.code = Some(code);
@@ -394,9 +394,8 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         match verdict {
             PreludeVerdict::Replay(replay) => {
                 drop(prelude);
-                if let Some(id) = route.usage_request_id {
-                    st.router.abandon_quota_attempt(&account, id);
-                }
+                let account = account.clone();
+                drop(c.attempt);
                 if let Some(t) = trk.as_mut() {
                     t.reset_attempt();
                 }
@@ -424,8 +423,8 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                     unreachable!()
                 };
                 let value = serde_json::from_str::<serde_json::Value>(&event).ok();
-                tracing::info!(account = %ciallopa_core::a(&account), "upstream rejected the encrypted content in the request history");
-                let mut attempt = errors::attempt(&account, "stream");
+                tracing::info!(account = %ciallopa_core::a(account), "upstream rejected the encrypted content in the request history");
+                let mut attempt = errors::attempt(account, "stream");
                 attempt.upstream_request_id = errors::request_id(&up_headers);
                 attempt.status = Some(status.as_u16());
                 attempt.code = Some(crate::encrypted::CODE.into());
@@ -488,7 +487,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 prelude.progress.warn(
                     None,
                     warn,
-                    &account,
+                    account,
                     errors::request_id(&up_headers).as_deref(),
                     trk.as_ref(),
                 );
@@ -501,7 +500,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                     });
                 }
                 if report {
-                    st.router.report(&route, &account, &Outcome::Transport);
+                    st.router.report(&route, account, &Outcome::Transport);
                 }
                 let buf = prelude.buf.freeze();
                 let body = observed(st.upstream.drain.clone(), None, move |tx| async move {
@@ -529,7 +528,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                     headers,
                     route,
                     c.tier,
-                    account,
+                    c.attempt,
                     prelude.buf.freeze(),
                     prelude.up,
                     trk,

@@ -337,6 +337,16 @@ impl CycleData {
         let Some(external) = external else { return cap };
         let extra = external.total();
         let total = cap.credits_used + extra;
+        // A local-only fit may contradict known spend. Keep a lower bound
+        // unless the saved external fit below can replace it.
+        if cap.capacity.is_some_and(|c| c < total) {
+            cap.capacity = None;
+            cap.remaining = None;
+            cap.hi = None;
+            if cap.confidence != Confidence::Unpriced {
+                cap.confidence = Confidence::LowerOnly;
+            }
+        }
         if cap.capacity.is_none() {
             cap.lo = Some(total);
         }
@@ -534,6 +544,40 @@ mod tests {
         write::{insert_batch, WriterState},
         QuotaObs, Record, Transport,
     };
+
+    #[test]
+    fn external_without_fit_cannot_leave_capacity_below_total() {
+        let data = CycleData {
+            cap: Some(estimate::estimate(
+                &[
+                    Point {
+                        pct: 0.,
+                        credits: 0.,
+                    },
+                    Point {
+                        pct: 50.,
+                        credits: 550.,
+                    },
+                ],
+                550.,
+                false,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(data.capacity().confidence, Confidence::Ok);
+        let cap = data.open_capacity(Some(&ExternalCredits {
+            other: 6000.,
+            by_key: Default::default(),
+            as_of_ms: 1,
+            adjustment_pct: Default::default(),
+            fit: None,
+        }));
+        assert_eq!(cap.capacity, None);
+        assert_eq!(cap.remaining, None);
+        assert_eq!(cap.hi, None);
+        assert_eq!(cap.lo, Some(6550.));
+        assert_eq!(cap.confidence, Confidence::LowerOnly);
+    }
 
     #[test]
     fn incremental_windows_equal_fresh_scan_including_unresolved_tail() {

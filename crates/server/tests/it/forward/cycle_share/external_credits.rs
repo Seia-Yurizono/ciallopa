@@ -2,8 +2,10 @@
 //! real HTTP routes, cycle ledger, recorder, and restart path.
 use super::{
     assert_cap, get, http_client, json, post, proxy_state, serve, sse, Arc, Config, CpaRouter,
-    Json, ReplayProxy, Router, Store, Value, KEY, LIMITED_KEY, WEEK,
+    IntoResponse, Json, ReplayProxy, Router, Store, Value, WebSocketUpgrade, KEY, LIMITED_KEY,
+    WEEK,
 };
+use ciallopa_core::Router as _;
 
 const ILLYA: &str = "sk-illya-0123456789abcdef";
 const PRICED: &str = "gpt-6.2-astra";
@@ -21,8 +23,20 @@ impl Fixture {
 
     async fn with_refresh(rin_limit: u8, refresh_pct: u8) -> Self {
         let reset = ciallopa_usage::now_ms() / 1000 + 3600;
+        let output = || json!({"type": "response.output_text.delta", "delta": "hello"});
         let responses = post(move |Json(body): Json<Value>| async move {
             let event = body["instructions"].as_str().unwrap();
+            if event == "truncate" {
+                return (
+                    [
+                        ("x-codex-primary-used-percent", "10".to_owned()),
+                        ("x-codex-primary-window-minutes", WEEK.to_string()),
+                        ("x-codex-primary-reset-at", reset.to_string()),
+                    ],
+                    sse(&[output()]),
+                )
+                    .into_response();
+            }
             let mut done = json!({"type": "response.completed", "response": {"id": "ok"}});
             if let Some(amount) = event.strip_prefix("spend ") {
                 // Standard output on PRICED costs 1,000 included credits per million.
@@ -40,6 +54,18 @@ impl Fixture {
                 "primary": {"used_percent": pct, "window_minutes": WEEK, "reset_at": reset}
             }});
             sse(&[limits, done])
+        })
+        .get(move |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |mut socket| async move {
+                socket.recv().await.unwrap().unwrap();
+                for event in [super::limits(10), output()] {
+                    socket
+                        .send(axum::extract::ws::Message::text(event.to_string()))
+                        .await
+                        .unwrap();
+                }
+                // End the upstream turn after committing output, before usage.
+            })
         });
         // A manual refresh has no pending forwarding attempt that could claim the increase.
         let usage = get(move || async move {
@@ -624,6 +650,154 @@ async fn five_points_above_a_nonzero_baseline_are_enough_to_fit() {
         near(&row["remaining_credits"], 7500.);
     }
     e.shutdown().await;
+}
+
+async fn assert_lower_bound(e: &ReplayProxy, total: f64) {
+    for row in e.estimates().await {
+        near(&row["total_credits"], total);
+        assert!(row["capacity_credits"].is_null(), "{row}");
+        assert!(row["capacity_hi"].is_null(), "{row}");
+        assert!(row["remaining_credits"].is_null(), "{row}");
+        near(&row["capacity_lo"], total);
+        assert_eq!(row["confidence"], "lower_only");
+    }
+}
+
+#[tokio::test]
+async fn full_window_first_save_and_replacement_discard_contradictory_capacity() {
+    let fixture = Fixture::new(100).await;
+    let e = fixture.start().await;
+    e.settle(900, 50).await;
+    e.event(LIMITED_KEY, "spend 200").await;
+    e.event(KEY, "100").await;
+    let share = e.share().await;
+    for extra in [6000., 8000.] {
+        e.save(&buckets(&share, extra, json!({}))).await;
+        assert_lower_bound(&e, 1100. + extra).await;
+    }
+    e.shutdown().await;
+}
+
+async fn grow_past_fit_threshold(e: &ReplayProxy) -> Value {
+    e.settle(400, 4).await;
+    let body = buckets(&e.share().await, 6000., json!({}));
+    e.save(&body).await;
+    e.event(LIMITED_KEY, "spend 4600").await;
+    e.event(KEY, "50").await;
+    body
+}
+
+#[tokio::test]
+async fn four_point_save_still_bounds_capacity_after_growth() {
+    let fixture = Fixture::new(100).await;
+    let e = fixture.start().await;
+    grow_past_fit_threshold(&e).await;
+    assert_lower_bound(&e, 11000.).await;
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn identical_save_backfills_only_the_missing_fit_and_persists_it() {
+    let fixture = Fixture::new(100).await;
+    let e = fixture.start().await;
+    let body = grow_past_fit_threshold(&e).await;
+    let mut expected = e
+        .router
+        .cycle_share_baselines()
+        .remove("a")
+        .unwrap()
+        .external
+        .unwrap();
+    assert!(expected.fit.is_none());
+    expected.fit = Some(ciallopa_core::ExternalFit {
+        local_credits: 5000.,
+        delta_pct: 50.,
+    });
+    e.save(&body).await;
+    assert_eq!(
+        e.router.cycle_share_baselines()["a"].external.as_ref(),
+        Some(&expected)
+    );
+    for row in e.estimates().await {
+        near(&row["capacity_credits"], 22000.);
+        near(&row["remaining_credits"], 11000.);
+    }
+    let generation = e.router.cycle_share_generation();
+    e.save(&body).await;
+    assert_eq!(e.router.cycle_share_generation(), generation);
+    e.shutdown().await;
+    let restored = fixture.start().await;
+    assert_eq!(
+        restored.router.cycle_share_baselines()["a"]
+            .external
+            .as_ref(),
+        Some(&expected)
+    );
+    restored.shutdown().await;
+}
+
+async fn assert_interrupted_growth(e: &ReplayProxy) {
+    e.flush().await;
+    let share = e.share().await;
+    near(&share["current_used_pct"], 10.);
+    near(&key(&share, "rin")["used_pct"], 5.);
+    e.save(&buckets(&share, 500., json!({}))).await;
+    let adjusted = e.share().await;
+    near(&key(&adjusted, "rin")["used_pct"], 5.);
+    near(&adjusted["unattributed_pct"], 5.);
+    assert_eq!(
+        e.router.cycle_share_baselines()["a"].pending_attempt_id,
+        None
+    );
+}
+
+#[tokio::test]
+async fn truncated_sse_releases_header_growth_before_external_save() {
+    let fixture = Fixture::new(100).await;
+    let e = fixture.start().await;
+    e.settle(500, 5).await;
+    let r = e.post(KEY, PRICED, "truncate", "default").await;
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("hello") && body.contains("response.failed"),
+        "{body}"
+    );
+    assert_interrupted_growth(&e).await;
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_ws_turn_releases_growth_before_external_save() {
+    let fixture = Fixture::new(100).await;
+    let e = fixture.start().await;
+    e.settle(500, 5).await;
+    let mut ws = e.dial(KEY).await.unwrap();
+    let output = super::ws_event(&mut ws, PRICED, "truncate", true).await;
+    assert_eq!(output["delta"], "hello");
+    drop(ws);
+    assert_interrupted_growth(&e).await;
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_preserves_settlements_after_cumulative_small_corrections() {
+    let fixture = Fixture::new(100).await;
+    let e = fixture.start().await;
+    e.event(KEY, "40").await;
+    e.event(LIMITED_KEY, "spend 100").await;
+    e.event(KEY, "41").await;
+    e.save(&buckets(&e.share().await, 100., json!({}))).await;
+    e.event(KEY, "37").await;
+    e.event(KEY, "34").await;
+    let before = e.share().await;
+    near(&before["baseline_used_pct"], 40.);
+    near(&before["current_used_pct"], 34.);
+    near(&before["external"]["other"], 100.);
+    near(&key(&before, "rin")["used_pct"], 0.5);
+    e.shutdown().await;
+    let restored = fixture.start().await;
+    assert_eq!(restored.share().await, before);
+    restored.shutdown().await;
 }
 
 async fn assert_no_fit(pct: u8, unpriced: bool) {

@@ -7,7 +7,9 @@ use crate::attempt::{
 use crate::budget::PreparationBudget;
 use crate::classify::{classify, Class, Terminal};
 use crate::timing;
-use crate::usage::{endpoint_of, start_attempt, Created, End, StreamObservation, Tracker, WsEnd};
+use crate::usage::{
+    endpoint_of, start_attempt, Created, End, QuotaAttempt, StreamObservation, Tracker, WsEnd,
+};
 use crate::ws_upgrade::DownWs;
 use crate::AppState;
 use ciallopa_core::catalog::ErrorCode;
@@ -177,6 +179,7 @@ struct Turn {
     is_prewarm: bool,
     created: Option<Created>,
     tier: ciallopa_usage::Tier,
+    attempt: Option<QuotaAttempt>,
     _slot: ciallopa_upstream::drain::Lease,
     tracker: Option<Tracker>,
     budget: PreparationBudget,
@@ -223,6 +226,11 @@ impl Held {
 }
 
 impl Turn {
+    fn start(&mut self, st: &AppState, account: &AccountId, route: &mut RouteRequest) {
+        start_attempt(route, self.tracker.as_mut(), !self.is_prewarm);
+        self.attempt = Some(QuotaAttempt::new(st, account.clone(), route));
+    }
+
     fn request(&self) -> Option<tungstenite::Utf8Bytes> {
         match &self.phase {
             TurnPhase::Prelude {
@@ -536,9 +544,10 @@ impl Session {
         why: Redial<'_>,
     ) -> Result<(), RedialFailed> {
         // Redial replaces both the account and the attempt metadata.
-        if let Some(id) = self.route.usage_request_id {
-            self.st.router.abandon_quota_attempt(&self.up.account, id);
-        }
+        self.state
+            .turn_mut()
+            .expect("replay needs a running turn")
+            .attempt = None;
         self.redial(why).await?;
         Head::parse(&request)
             .ok_or(RedialFailed::WriteFailed)?
@@ -552,7 +561,7 @@ impl Session {
         let turn = self.state.turn_mut().expect("replay needs a running turn");
         turn.overload_reported = false;
         turn.held();
-        start_attempt(&mut self.route, turn.tracker.as_mut(), !turn.is_prewarm);
+        turn.start(&self.st, &self.up.account, &mut self.route);
         let result = write_replay(
             send_message(&mut self.up.tx, WsMessage::Text(request)),
             &mut self.down.rx,
@@ -844,6 +853,7 @@ impl Session {
                     tier: ciallopa_usage::Tier::from_service_tier(
                         head.as_ref().and_then(Head::tier),
                     ),
+                    attempt: None,
                     _slot: slot,
                     tracker,
                     budget: PreparationBudget::new(self.ctx.preparation_limit),
@@ -883,10 +893,10 @@ impl Session {
                 }
                 // A handshake can predate a reset by many turns. From here onward
                 // all reports and token attribution belong to this send.
-                start_attempt(
+                self.state.turn_mut().expect("admitted turn").start(
+                    &self.st,
+                    &self.up.account,
                     &mut self.route,
-                    self.state.turn_mut().and_then(|t| t.tracker.as_mut()),
-                    !is_prewarm,
                 );
             }
         }

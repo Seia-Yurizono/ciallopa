@@ -10,7 +10,7 @@ use transport::HttpTransport;
 
 use crate::errors;
 use crate::headers::downstream_headers;
-use crate::usage::Tracker;
+use crate::usage::{QuotaAttempt, Tracker};
 use crate::AppState;
 use axum::body::Body;
 use axum::response::Response;
@@ -36,7 +36,7 @@ pub(crate) struct Outbound {
 pub(crate) struct Chosen {
     pub tier: ciallopa_usage::Tier,
     pub resp: reqwest::Response,
-    pub account: AccountId,
+    pub attempt: QuotaAttempt,
     pub route: RouteRequest,
     /// Captured before upstream work; keep the same idle limit through body completion.
     pub idle: Duration,
@@ -199,7 +199,7 @@ pub(crate) async fn send_tracked(
         let last = info.attempts.list.last().map(|a| &a.account);
         t.accounts(
             &info.tried,
-            result.as_ref().ok().map(|c| &c.account).or(last),
+            result.as_ref().ok().map(|c| &c.attempt.account).or(last),
         );
         if let Ok(c) = &result {
             t.quota(c.resp.headers());
@@ -261,7 +261,7 @@ pub(crate) async fn send_info(
                 body,
             } => rebuild(status, &headers, body),
         },
-        account,
+        attempt: QuotaAttempt::new(st, account, &route),
         route,
         idle: budget.idle,
         tier: ob.tier,
@@ -272,7 +272,7 @@ pub(crate) async fn send_info(
         && chosen.resp.status().is_success()
         && !crate::http::pump::is_sse(chosen.resp.headers(), ob.expect_sse)
     {
-        info.content_ok(st, &chosen.route, &chosen.account);
+        info.content_ok(st, &chosen.route, &chosen.attempt.account);
     }
     Ok(chosen)
 }

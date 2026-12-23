@@ -222,6 +222,7 @@ impl CycleShareState {
         ledger.resets_at_ms = resets_at_ms;
         ledger.fresh_reset = false;
         cycle.current_used_pct = pct;
+        ledger.last_used_pct = Some(pct);
         let delta = pct - ledger.high_water_pct;
         if delta <= 0.0 {
             return changed;
@@ -390,15 +391,23 @@ impl CycleShareState {
             fit,
         };
         external.by_key.retain(|_, v| *v != 0.0);
-        if b.external
-            .as_ref()
-            .is_some_and(|old| old.other == external.other && old.by_key == external.by_key)
+        if let Some(old) = self
+            .baseline
+            .external
+            .as_mut()
+            .filter(|old| old.other == external.other && old.by_key == external.by_key)
         {
+            // A wider span can now support a fit without redistributing later settlements.
+            if old.fit.is_none() && external.fit.is_some() {
+                old.fit = external.fit;
+                return Ok(true);
+            }
             return Ok(false);
         }
 
         // Consume unattributed growth first. Never take points away from
         // settled keys if the checkpoint lacks complete local credit totals.
+        let b = &self.baseline;
         let growth = self.growth();
         let settled: f64 = b.settled_pct.values().sum();
         let unassigned = (growth - settled).max(0.0);

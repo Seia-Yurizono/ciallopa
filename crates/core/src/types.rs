@@ -285,6 +285,9 @@ pub struct CycleShareCheckpoint {
     pub baseline_used_pct: f64,
     pub baseline_started_ms: i64,
     pub fresh_reset: bool,
+    /// Reset detection compares consecutive observations, including small corrections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_pct: Option<f64>,
     #[serde(default)]
     pub high_water_pct: f64,
     #[serde(default)]
@@ -344,6 +347,7 @@ impl Default for CycleShareCheckpoint {
             baseline_used_pct: 0.0,
             baseline_started_ms: 0,
             fresh_reset: false,
+            last_used_pct: None,
             high_water_pct: 0.0,
             settled_pct: BTreeMap::new(),
             pending_pct: 0.0,

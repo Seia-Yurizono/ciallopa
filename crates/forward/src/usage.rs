@@ -47,6 +47,32 @@ pub(crate) fn start_attempt(
     }
 }
 
+/// Own the pending quota increase until this attempt settles or is dropped.
+/// A completion with usage has already consumed its increase by then.
+pub(crate) struct QuotaAttempt {
+    pub router: Arc<dyn Router>,
+    pub account: AccountId,
+    id: Option<i64>,
+}
+
+impl QuotaAttempt {
+    pub fn new(st: &AppState, account: AccountId, route: &RouteRequest) -> Self {
+        Self {
+            router: st.router.clone(),
+            account,
+            id: route.usage_request_id,
+        }
+    }
+}
+
+impl Drop for QuotaAttempt {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.router.abandon_quota_attempt(&self.account, id);
+        }
+    }
+}
+
 /// Keep the first response.created pricing hints even without a recorder.
 pub(crate) struct Created {
     model: Option<String>,

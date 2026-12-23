@@ -1018,7 +1018,7 @@ impl Router for CpaRouter {
         baseline.high_water_pct = baseline.high_water_pct.max(baseline.baseline_used_pct);
         baseline.discard_unbound_pending();
         a.cycle = Some(CycleShareState {
-            current_used_pct: baseline.baseline_used_pct,
+            current_used_pct: baseline.last_used_pct.unwrap_or(baseline.baseline_used_pct),
             baseline,
         });
         if cursor.is_none() && data.events.is_empty() {

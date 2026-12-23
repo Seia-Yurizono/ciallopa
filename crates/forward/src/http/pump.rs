@@ -3,7 +3,7 @@ use crate::classify::{sse_observation, Class, Terminal};
 use crate::errors;
 use crate::headers::downstream_headers;
 use crate::sse::{Frame, Framer};
-use crate::usage::{Attribution, End, StreamObservation, Tracker};
+use crate::usage::{Attribution, End, QuotaAttempt, StreamObservation, Tracker};
 use crate::AppState;
 use axum::body::Body;
 use axum::response::Response;
@@ -79,7 +79,7 @@ fn stream_back(
         headers,
         c.route,
         c.tier,
-        c.account,
+        c.attempt,
         Bytes::new(),
         Up::Live(c.resp.bytes_stream().boxed()),
         trk,
@@ -681,7 +681,7 @@ pub(crate) fn stream_body(
     headers: HeaderMap,
     route: RouteRequest,
     tier: ciallopa_usage::Tier,
-    account: AccountId,
+    attempt: QuotaAttempt,
     prefix: Bytes,
     up: Up,
     mut trk: Option<Tracker>,
@@ -751,17 +751,16 @@ pub(crate) fn stream_body(
     if route.images && status.is_success() {
         headers.remove(http::header::CONTENT_LENGTH);
     }
-    let router = st.router.clone();
-    let late_overload = overload_outcome(st, &route, &account, false, None);
+    let late_overload = overload_outcome(st, &route, &attempt.account, false, None);
     let body = crate::downstream::observed(st.upstream.drain.clone(), link, move |tx| async move {
         BodyPump {
             up,
             observer,
             trk,
-            router: router.as_ref(),
+            router: attempt.router.as_ref(),
             tier,
             route: &route,
-            account: &account,
+            account: &attempt.account,
             late_overload,
             upstream_request_id,
             status,
