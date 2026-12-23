@@ -267,18 +267,6 @@ enum Flow {
     Close(Close),
 }
 
-fn refresh_share(config: &ciallopa_core::settings::SharedConfig, route: &mut RouteRequest) -> bool {
-    let Some(label) = route.client_key_label.as_deref() else {
-        return true;
-    };
-    let keys = config.keys();
-    let Some(key) = keys.iter().find(|k| k.label == label) else {
-        return false;
-    };
-    route.quota_share_percent = key.quota_share_percent;
-    true
-}
-
 struct Session {
     st: AppState,
     ctx: Ctx,
@@ -287,6 +275,8 @@ struct Session {
     /// The account the connection was opened on, while it has served no other.
     initial_account: Option<AccountId>,
     up: UpLink,
+    /// `up` was closed after a refused turn: it is never read or written again.
+    up_retired: bool,
     down: Down,
     state: Conn,
     max_switches: usize,
@@ -318,6 +308,7 @@ pub(super) async fn relay(
         route,
         initial_account,
         up: UpLink::new(up, handshake, account, gen),
+        up_retired: false,
         down: Down {
             tx,
             rx,
@@ -353,7 +344,7 @@ impl Session {
             let client_turn = self.state.cut_until().is_none() && self.up.queue.items.is_empty();
             let flow = tokio::select! {
                 m = next_downstream(&mut self.down.rx, &mut self.down.queued), if client_turn => self.on_client(m).await,
-                m = next_upstream(&mut self.up.rx, &mut self.up.queue, self.state.cut_until()) => self.on_upstream(m).await,
+                m = next_upstream(&mut self.up.rx, &mut self.up.queue, self.state.cut_until()), if !self.up_retired => self.on_upstream(m).await,
                 _ = egress.changed() => self.on_egress(*egress.borrow_and_update()),
                 _ = drain.changed(), if self.state.cut_until().is_none() => self.on_drain(*drain.borrow_and_update()),
                 _ = &mut self.sleep, if self.state.turn().is_some() => self.on_idle(),
@@ -512,6 +503,9 @@ impl Session {
             self.initial_account = None;
         }
         let code = match why {
+            Redial::AccountUnavailable if !self.route.allows(&self.up.account) => {
+                ErrorCode::KeySubscriptionsUnavailable.as_str()
+            }
             Redial::AccountUnavailable => ErrorCode::NoUsableAccount.as_str(),
             Redial::ModelCooldown => ErrorCode::ModelCooldown.as_str(),
             Redial::QuotaFull => ErrorCode::QuotaFull.as_str(),
@@ -528,7 +522,7 @@ impl Session {
             tracker.obs_upstream_request_id(replacement.request_id.as_deref());
         }
         let old = std::mem::replace(&mut self.up, replacement);
-        if !old.queue.torn {
+        if !std::mem::take(&mut self.up_retired) && !old.queue.torn {
             tokio::spawn(drain_close(
                 old.tx,
                 old.rx,
@@ -652,11 +646,22 @@ impl Session {
         let accounts = self.st.accounts.accounts();
         let router = &self.st.router;
         let id = &self.up.account;
-        let (why, code, reason) = if !accounts.iter().any(|a| a.id == *id && !a.disabled) {
+        let disallowed = !self.route.allows(id);
+        let (why, code, reason) = if disallowed {
+            (
+                Redial::AccountUnavailable,
+                ErrorCode::KeySubscriptionsUnavailable.as_str(),
+                "account removed from key allowlist",
+            )
+        } else if self.up_retired || !accounts.iter().any(|a| a.id == *id && !a.disabled) {
             (
                 Redial::AccountUnavailable,
                 ErrorCode::NoUsableAccount.as_str(),
-                "account disabled or removed",
+                if self.up_retired {
+                    "upstream connection closed after a refused turn"
+                } else {
+                    "account disabled or removed"
+                },
             )
         } else if router.key_share_exhausted(&self.route, id) {
             if !replayable && !router.usable_other(&self.route, id, &accounts) {
@@ -698,10 +703,16 @@ impl Session {
             );
             return Err(Flow::Close(Close::Replay));
         }
-        // A failed redial leaves the old upstream connection intact for the next turn.
+        // A failed redial leaves the old upstream connection intact for the next turn, except
+        // one pinned to an account the key may no longer use: that idle socket is closed.
         match self.redial(why).await {
             Ok(()) => Ok(()),
-            Err(RedialFailed::Refused(response)) => Err(self.refuse_turn(response).await),
+            Err(RedialFailed::Refused(response)) => {
+                if disallowed {
+                    self.retire_up().await;
+                }
+                Err(self.refuse_turn(response).await)
+            }
             Err(failure) => Err(self.replay_failed(failure, code, reason)),
         }
     }
@@ -720,6 +731,13 @@ impl Session {
             );
         }
         self.refuse_turn(response).await
+    }
+
+    /// Closes the idle upstream socket; the next turn must redial before it sends anything.
+    async fn retire_up(&mut self) {
+        let grace = timing::scale(&self.st, Duration::from_secs(2));
+        let _ = tokio::time::timeout(grace, self.up.tx.send(WsMessage::Close(None))).await;
+        self.up_retired = true;
     }
 
     async fn refuse_turn(&mut self, response: axum::response::Response) -> Flow {
@@ -870,12 +888,8 @@ impl Session {
                     },
                 });
                 self.reset_idle();
-                if !refresh_share(&self.st.config, &mut self.route) {
-                    let response = crate::errors::with_json(
-                        http::StatusCode::UNAUTHORIZED,
-                        serde_json::json!({"error":{"type":"authentication_error","code":"invalid_api_key","message":"Invalid API key."}}),
-                    );
-                    return self.refuse_turn(response).await;
+                if !crate::refresh_live_key(&self.st.config, &mut self.route) {
+                    return self.refuse_turn(crate::errors::invalid_api_key()).await;
                 }
                 if let Err(flow) = self.admit_turn(known_turn).await {
                     return flow;

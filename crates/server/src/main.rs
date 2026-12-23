@@ -35,8 +35,16 @@ enum Cmd {
     /// Run the proxy (default).
     Serve,
     /// Write a new config file (the -c / CIALLOPA_CONFIG path, default ./config.toml) from the
-    /// bundled example with a random admin API key, and print how to use it. Never overwrites.
+    /// bundled example with a random API key, and print how to use it. Never overwrites.
     Init,
+    /// Create the root management user (if unclaimed) or reset root's password, printing the new
+    /// generated password once to stdout. Invalidates all existing root browser sessions.
+    RootPassword {
+        /// Username when creating root for the first time (must match root if it exists;
+        /// default "root").
+        #[arg(long)]
+        username: Option<String>,
+    },
     /// Add an account: device code (default), paste callback URL, PKCE on 127.0.0.1:1455, or import.
     Login {
         #[arg(long, value_parser = ["device", "paste", "pkce", "import"], default_value = "device")]
@@ -61,6 +69,43 @@ enum Cmd {
         #[arg(long)]
         full: bool,
     },
+}
+
+/// `ciallopa root-password`: exit status.
+async fn root_password(cfg: &Config, username: Option<&str>) -> i32 {
+    let path = &cfg.ui.users_path;
+    if ciallopa::host::euid() == Some(0) && ciallopa::host::service_user().is_some() {
+        // A database created as root is unreadable for the service user.
+        eprintln!(
+            "error: running root-password as OS root would create or modify {} owned by root, where the {u} service cannot access it. Run it as the service user:\n  sudo -u {u} HOME=/var/lib/{u} ciallopa -c {} root-password",
+            path.display(),
+            ciallopa::host::DEB_CONFIG,
+            u = ciallopa::host::SERVICE_USER,
+        );
+        return 1;
+    }
+    let store = match ciallopa::users::UserStore::open(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let password = ciallopa::users::generate_password();
+    let hash = ciallopa::users::hash_password(password.clone()).await;
+    match store.root_password(username, &hash) {
+        Ok(name) => {
+            println!("Root user: {name}\nPassword:  {password}");
+            eprintln!(
+                "Existing root sessions are signed out. If the server is rate-limiting sign-ins for this user, that cooldown ends within 5 minutes or on a service restart."
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,6 +171,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     };
+    if let Some(Cmd::RootPassword { username }) = &cli.cmd {
+        std::process::exit(root_password(&cfg, username.as_deref()).await);
+    }
     if matches!(cli.cmd, Some(Cmd::Healthcheck)) {
         let ok = ciallopa::healthcheck(cfg.listen, HEALTHCHECK_TIMEOUT).await;
         std::process::exit(if ok { 0 } else { 1 });
@@ -178,7 +226,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("saved account {id} in {}", ciallopa::host::shown(&dir));
             return Ok(());
         }
-        Cmd::Serve | Cmd::Healthcheck | Cmd::Init | Cmd::Doctor { .. } => {}
+        Cmd::Serve
+        | Cmd::Healthcheck
+        | Cmd::Init
+        | Cmd::RootPassword { .. }
+        | Cmd::Doctor { .. } => {}
     }
     if cfg.api_keys.is_empty() {
         tracing::warn!("api_keys is empty: every proxied request will get 401");
@@ -267,6 +319,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let live_config = state.config.clone();
     // Live settings: file watch (debounced) + SIGHUP + admin API share one apply pipeline.
     let settings = ciallopa::settings::Settings::new(state, Some(config_path), oauth_pools);
+    if settings.running().ui.enabled {
+        let users = settings.users.clone();
+        let path = users.path().to_path_buf();
+        let claimed = tokio::task::spawn_blocking(move || {
+            ciallopa::users::warm_up();
+            users.get().and_then(|u| u.has_root())
+        })
+        .await?;
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(path = %path.display(), "management UI has no root user yet (users: unclaimed); open /ui or run `ciallopa root-password`")
+            }
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "users database unavailable: nobody can sign in to the management UI")
+            }
+        }
+    }
     let background = ciallopa::spawn_background(settings.clone()).await;
     affinity.load(&|id| known.contains(id));
     let _affinity_writer = affinity.spawn();

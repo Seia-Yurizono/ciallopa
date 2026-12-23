@@ -1,7 +1,9 @@
 //! TOML config (see README "Config example (v3)").
+use crate::types::AccountId;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
@@ -182,17 +184,17 @@ impl Default for ImagesConfig {
     }
 }
 
-/// Built-in management page at `/ui` (read-only except the opt-in reset-credit action).
+/// Built-in management page at `/ui` plus the management (`/admin/v1/*`) and usage
+/// (`/usage/v1/*`) APIs, authenticated by UI users (`users_path`), never by API keys.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub enabled: bool,
+    /// SQLite database of management users and roles (`-wal` / `-shm` siblings live next to
+    /// it). Restart-only; never editable from the page.
+    pub users_path: PathBuf,
     pub session_idle_ttl: String,
     pub session_max_ttl: String,
-    /// Allow `POST /admin/v1/accounts/{id}/reset-credits/consume` (spends a 重置卡; irreversible).
-    /// Default `false`: the API answers 403 and the page shows no button. Only gates the
-    /// manual action; automatic use is the per-account switch on the accounts page.
-    pub allow_reset_consume: bool,
     /// Background refresh of the reset-credit lists (read-only GET): shortest gap between two
     /// rounds, minutes. `0` = only on demand; when on, `1..=60`. Each next round is drawn at
     /// random between this and [`Self::reset_credits_refresh_max_mins`].
@@ -212,10 +214,6 @@ pub struct UiConfig {
     /// Automatic use (accounts with the per-account switch on): use a card this many minutes
     /// before it expires. `5..=1440`.
     pub reset_credits_auto_lead_mins: u64,
-    /// Allow configuration and account changes from the management page / admin API
-    /// (`PUT /admin/v1/config`, key and account management). Default `false`: read-only.
-    /// Like `allow_reset_consume`, it can only be turned on in the config file.
-    pub allow_config_write: bool,
 }
 /// A background refresh range in minutes: `None` = off (`min == 0`), else `(min, max)` with
 /// `max == 0` read as `min` (fixed interval).
@@ -253,15 +251,14 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            users_path: PathBuf::from("~/.ciallopa/users.db"),
             session_idle_ttl: "12h".into(),
             session_max_ttl: "168h".into(),
-            allow_reset_consume: false,
             reset_credits_refresh_mins: 0,
             reset_credits_refresh_max_mins: 0,
             quota_refresh_mins: 0,
             quota_refresh_max_mins: 0,
             reset_credits_auto_lead_mins: 10,
-            allow_config_write: false,
         }
     }
 }
@@ -282,41 +279,112 @@ impl Default for LogConfig {
     }
 }
 
-/// One client key. Config accepts a plain string (label = `key-<sha256(key)[:8]>`) or a
-/// table `{ label = "laptop", key = "sk-...", admin = true }`. Only tables with
-/// `admin = true` may call `/admin/v1/*` (settings, key / account management, reset-credit
-/// consume); plain strings are never admin.
+/// Table form of a client key: `{ label = "laptop", key = "sk-...", quota_share_percent = 30,
+/// allowed_accounts = ["alice@example.com-plus"] }`. Unknown fields are rejected, so a typo
+/// such as `allowed_acount` fails closed instead of leaving the key unrestricted.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabeledKey {
+    pub label: String,
+    pub key: String,
+    /// Deprecated and ignored at runtime; kept deserialize-only so legacy configs load cleanly.
+    #[serde(default, skip_serializing)]
+    pub admin: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_share_percent: Option<u8>,
+    /// Accounts this key may be routed to; `None` = every account. Never empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_accounts: Option<Vec<String>>,
+}
+
+/// One client key. Config accepts a plain string (label = `key-<sha256(key)[:8]>`) or a
+/// [`LabeledKey`] table. API keys only authenticate the forwarding routes (`/v1/*`,
+/// `/backend-api/*`, `/api/codex/*`); the management page uses UI users.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum ApiKeyEntry {
     Plain(String),
-    Labeled {
-        label: String,
-        key: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        admin: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        quota_share_percent: Option<u8>,
-    },
+    Labeled(LabeledKey),
+}
+
+/// Strings are plain keys and maps go straight to [`LabeledKey`], so its exact
+/// `unknown field` error reaches the operator (an `untagged` derive would hide it).
+impl<'de> Deserialize<'de> for ApiKeyEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entry;
+        impl<'de> serde::de::Visitor<'de> for Entry {
+            type Value = ApiKeyEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a key string or a { label, key } table")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<ApiKeyEntry, E> {
+                Ok(ApiKeyEntry::Plain(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<ApiKeyEntry, E> {
+                Ok(ApiKeyEntry::Plain(v))
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                m: M,
+            ) -> Result<ApiKeyEntry, M::Error> {
+                LabeledKey::deserialize(serde::de::value::MapAccessDeserializer::new(m))
+                    .map(ApiKeyEntry::Labeled)
+            }
+        }
+        d.deserialize_any(Entry)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey {
     pub label: String,
     pub key: String,
-    /// May call the management API (`/admin/v1/*`).
-    pub admin: bool,
+    /// SHA-256 of `key`: identifies the secret across reloads even when a label is reused.
+    pub key_digest: [u8; 32],
     pub quota_share_percent: Option<u8>,
+    /// Sorted, deduplicated list of allowed account IDs; `None` = unrestricted.
+    pub allowed_accounts: Option<Arc<[AccountId]>>,
 }
 impl std::fmt::Debug for ApiKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiKey")
             .field("label", &self.label)
             .field("key", &"<redacted>")
-            .field("admin", &self.admin)
             .field("quota_share_percent", &self.quota_share_percent)
+            .field(
+                "allowed_accounts_count",
+                &self.allowed_accounts.as_ref().map(|a| a.len()),
+            )
             .finish()
     }
+}
+impl ApiKey {
+    /// Whether this key may be routed to `account_id`.
+    pub fn allows(&self, account_id: &str) -> bool {
+        self.allowed_accounts
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|a| a == account_id))
+    }
+}
+
+/// Account id syntax (the auth file stem): printable ASCII without `/`, `\`, `%` or a leading
+/// dot, at most 200 bytes.
+pub fn valid_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with('.')
+        && !id.contains('/')
+        && !id.contains('\\')
+        && id != ".."
+        && id.bytes().all(|b| b.is_ascii_graphic() && b != b'%')
+}
+
+/// Trimmed, sorted and deduplicated allowlist.
+pub fn canonical_accounts<S: AsRef<str>>(ids: &[S]) -> Vec<AccountId> {
+    let mut out: Vec<AccountId> = ids.iter().map(|s| s.as_ref().trim().to_string()).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Default label for an unlabeled key: never the key itself.
@@ -327,25 +395,30 @@ pub fn default_key_label(key: &str) -> String {
     format!("key-{hex}")
 }
 
+fn key_digest(key: &str) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(key.as_bytes()).into()
+}
+
 impl ApiKeyEntry {
     pub fn resolve(&self) -> ApiKey {
         match self {
             ApiKeyEntry::Plain(k) => ApiKey {
                 label: default_key_label(k),
                 key: k.clone(),
-                admin: false,
+                key_digest: key_digest(k),
                 quota_share_percent: None,
+                allowed_accounts: None,
             },
-            ApiKeyEntry::Labeled {
-                label,
-                key,
-                admin,
-                quota_share_percent,
-            } => ApiKey {
-                label: label.trim().to_string(),
-                key: key.clone(),
-                admin: *admin,
-                quota_share_percent: *quota_share_percent,
+            ApiKeyEntry::Labeled(k) => ApiKey {
+                label: k.label.trim().to_string(),
+                key: k.key.clone(),
+                key_digest: key_digest(&k.key),
+                quota_share_percent: k.quota_share_percent,
+                allowed_accounts: k
+                    .allowed_accounts
+                    .as_deref()
+                    .map(|a| canonical_accounts(a).into()),
             },
         }
     }
@@ -439,6 +512,9 @@ pub struct Config {
     pub log: LogConfig,
     pub usage: UsageConfig,
     pub ui: UiConfig,
+    /// Deprecation notes for retired keys stripped by [`Config::parse`].
+    #[serde(skip)]
+    retired_advisories: Vec<String>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -464,9 +540,26 @@ impl Default for Config {
             log: LogConfig::default(),
             usage: UsageConfig::default(),
             ui: UiConfig::default(),
+            retired_advisories: Vec::new(),
         }
     }
 }
+
+/// Retired `(section, key, advisory)`: removed before strict deserialization so older files
+/// keep loading; every other unknown key still fails.
+const RETIRED: &[(&str, &str, Option<&str>)] = &[
+    ("usage", "quota_weights", None),
+    (
+        "ui",
+        "allow_config_write",
+        Some("ui.allow_config_write is retired and ignored; write permissions are now controlled by user roles (root / admin / viewer)"),
+    ),
+    (
+        "ui",
+        "allow_reset_consume",
+        Some("ui.allow_reset_consume is retired and ignored; manual reset-credit consume is now controlled by user roles (root / admin)"),
+    ),
+];
 
 /// The placeholder key in `config.example.toml`. A config that still contains it is rejected
 /// (it is an admin key everyone can read in the repository).
@@ -478,19 +571,37 @@ impl Config {
         Self::parse(&s)
     }
     pub fn parse(s: &str) -> Result<Self, ConfigError> {
-        // Ignore only the retired table. Keep strict unknown-key checks everywhere else.
-        let mut c: Config = if s.contains("quota_weights") {
+        // Ignore only the retired keys. Keep strict unknown-key checks everywhere else.
+        let mut retired = Vec::new();
+        let mut c: Config = if RETIRED.iter().any(|(_, key, _)| s.contains(key)) {
             let mut doc: toml::Table = toml::from_str(s)?;
-            if let Some(usage) = doc.get_mut("usage").and_then(toml::Value::as_table_mut) {
-                usage.remove("quota_weights");
+            for (section, key, note) in RETIRED {
+                let removed = doc
+                    .get_mut(*section)
+                    .and_then(toml::Value::as_table_mut)
+                    .and_then(|t| t.remove(*key));
+                if let (Some(_), Some(note)) = (removed, note) {
+                    retired.push((*note).to_string());
+                }
             }
             doc.try_into()?
         } else {
             toml::from_str(s)?
         };
+        c.retired_advisories = retired;
         c.auth_dir = expand_tilde(&c.auth_dir);
         c.usage.path = expand_tilde(&c.usage.path);
         c.usage.prices = expand_tilde(&c.usage.prices);
+        c.ui.users_path = expand_tilde(&c.ui.users_path);
+        for entry in &mut c.api_keys {
+            if let ApiKeyEntry::Labeled(k) = entry {
+                if let Some(list) = &mut k.allowed_accounts {
+                    if !list.is_empty() {
+                        *list = canonical_accounts(list);
+                    }
+                }
+            }
+        }
         if c.instance_id.trim().is_empty() {
             c.instance_id = hostname();
         }
@@ -508,6 +619,17 @@ impl Config {
                  disconnect first, so the turn is recorded as client_closed (Codex retries) \
                  instead of idle_timeout"
             ));
+        }
+        out.extend(self.retired_advisories.iter().cloned());
+        for entry in &self.api_keys {
+            if let ApiKeyEntry::Labeled(k) = entry {
+                if k.admin.is_some() {
+                    out.push(format!(
+                        "api_keys {:?}: `admin` is deprecated and ignored; API keys only access /v1 forwarding routes (manage UI users at /ui/users)",
+                        k.label.trim()
+                    ));
+                }
+            }
         }
         out
     }
@@ -535,6 +657,11 @@ impl Config {
         }
         self.routing.ttl()?;
         self.ui.session_ttls()?;
+        if self.ui.users_path.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid(
+                "ui.users_path must not be empty".into(),
+            ));
+        }
         if !(5..=1440).contains(&self.ui.reset_credits_auto_lead_mins) {
             return Err(ConfigError::Invalid(
                 "ui.reset_credits_auto_lead_mins must be in 5..=1440".into(),
@@ -586,6 +713,26 @@ impl Config {
                 return Err(ConfigError::Invalid(
                     "proxy_url scheme must be http/https/socks5/socks5h".into(),
                 ));
+            }
+        }
+        for entry in &self.api_keys {
+            let ApiKeyEntry::Labeled(k) = entry else {
+                continue;
+            };
+            let Some(raw) = &k.allowed_accounts else {
+                continue;
+            };
+            if raw.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "api_keys {:?} allowed_accounts must not be empty; omit allowed_accounts for unrestricted access",
+                    k.label.trim()
+                )));
+            }
+            if let Some(bad) = raw.iter().find(|id| !valid_account_id(id.trim())) {
+                return Err(ConfigError::Invalid(format!(
+                    "api_keys {:?} allowed_accounts has an invalid account id {bad:?}",
+                    k.label.trim()
+                )));
             }
         }
         let keys = self.keys();
@@ -1026,6 +1173,7 @@ api_keys = ["sk-plain-0123456789abcdef", { label = "laptop", key = "sk-laptop-01
         .unwrap();
         let k = c.keys();
         assert!(k.iter().all(|k| k.quota_share_percent.is_none()));
+        assert!(k.iter().all(|k| k.allowed_accounts.is_none()));
         assert_eq!(k[0].label, default_key_label("sk-plain-0123456789abcdef"));
         assert!(k[0].label.starts_with("key-") && k[0].label.len() == 12);
         assert!(!k[0].label.contains("sk-"));
@@ -1040,6 +1188,194 @@ api_keys = ["sk-plain-0123456789abcdef", { label = "laptop", key = "sk-laptop-01
             "api_keys = [{ label = \"a\", key = \"sk-0123456789abcdefg\" }, { label = \"a\", key = \"sk-0123456789abcdefh\" }]"
         )
         .is_err());
+    }
+
+    const KEY: &str = "sk-test-allow-0123456789";
+
+    fn keyed(extra: &str) -> Result<Config, ConfigError> {
+        Config::parse(&format!(
+            "api_keys = [{{ label = \"k\", key = \"{KEY}\"{extra} }}]\n"
+        ))
+    }
+
+    #[test]
+    fn users_path_defaults_under_the_data_dir_and_must_not_be_empty() {
+        let h = Path::new("/h");
+        let rest = Path::new(".ciallopa/users.db");
+        assert_eq!(
+            resolve_home(h, rest, |_| false),
+            (PathBuf::from("/h/.ciallopa/users.db"), false)
+        );
+        assert_eq!(
+            resolve_home(h, rest, |p| p == Path::new("/h/.cpa-lite")),
+            (PathBuf::from("/h/.cpa-lite/users.db"), true)
+        );
+        assert_eq!(
+            UiConfig::default().users_path,
+            PathBuf::from("~/.ciallopa/users.db")
+        );
+        assert!(!Config::parse("")
+            .unwrap()
+            .ui
+            .users_path
+            .as_os_str()
+            .is_empty());
+        let e = Config::parse("[ui]\nusers_path = \"\"").unwrap_err();
+        assert!(e.to_string().contains("users_path"), "{e}");
+        assert!(Config::parse("[ui]\nallow_config_writ = true").is_err());
+    }
+
+    #[test]
+    fn retired_ui_flags_are_stripped_exactly_with_advisories() {
+        let c =
+            Config::parse("[ui]\nallow_config_write = true\nallow_reset_consume = false").unwrap();
+        let a = c.advisories();
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(
+            a[0].starts_with("ui.allow_config_write is retired"),
+            "{a:?}"
+        );
+        assert!(
+            a[1].starts_with("ui.allow_reset_consume is retired"),
+            "{a:?}"
+        );
+        let text = toml::to_string(&c).unwrap();
+        assert!(!text.contains("allow_config_write") && !text.contains("allow_reset_consume"));
+        // Only the exact (section, key) pairs are retired.
+        assert!(Config::parse("allow_config_write = true").is_err());
+        assert!(Config::parse("[usage]\nallow_reset_consume = true").is_err());
+        let e = Config::parse("[ui]\nallow_config_write = true\nbogus = 1").unwrap_err();
+        assert!(e.to_string().contains("bogus"), "{e}");
+        // The substring check is only a hint: the table path keeps every other value.
+        let c = Config::parse("instance_id = \"allow_config_write\"").unwrap();
+        assert_eq!(c.instance_id, "allow_config_write");
+        assert!(c.advisories().is_empty());
+    }
+
+    #[test]
+    fn key_entries_fail_closed_on_unknown_fields_and_other_shapes() {
+        for (typo, field) in [
+            (", allowed_acount = [\"a\"]", "allowed_acount"),
+            (", quota_share = 50", "quota_share"),
+            (", enabled = false", "enabled"),
+        ] {
+            let e = keyed(typo).unwrap_err().to_string();
+            assert!(e.contains(&format!("unknown field `{field}`")), "{e}");
+            // Same through JSON (settings::effective / flatten round-trips).
+            let json = serde_json::json!({"label": "k", "key": KEY, field: 1});
+            let e = serde_json::from_value::<ApiKeyEntry>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&format!("unknown field `{field}`")), "{e}");
+        }
+        for bad in ["[1]", "[true]", "[[\"a\"]]"] {
+            assert!(
+                Config::parse(&format!("api_keys = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        let plain: ApiKeyEntry = serde_json::from_value(serde_json::json!(KEY)).unwrap();
+        assert!(matches!(plain, ApiKeyEntry::Plain(k) if k == KEY));
+    }
+
+    #[test]
+    fn deprecated_admin_flag_parses_with_one_advisory_and_is_never_serialized() {
+        for flag in ["true", "false"] {
+            let c = keyed(&format!(", admin = {flag}")).unwrap();
+            let a = c.advisories();
+            assert_eq!(a.len(), 1, "{a:?}");
+            assert!(
+                a[0].starts_with("api_keys \"k\": `admin` is deprecated"),
+                "{a:?}"
+            );
+            assert!(!toml::to_string(&c).unwrap().contains("admin"));
+        }
+        assert!(keyed("").unwrap().advisories().is_empty());
+    }
+
+    #[test]
+    fn allowlists_are_validated_canonicalized_and_may_dangle() {
+        let e = keyed(", allowed_accounts = []").unwrap_err().to_string();
+        assert!(
+            e.contains("api_keys \"k\" allowed_accounts must not be empty; omit allowed_accounts for unrestricted access"),
+            "{e}"
+        );
+        for bad in [
+            "", ".hidden", "..", "a/b", "a\\\\b", "a%2F", "a b", "é", "a\\tb",
+        ] {
+            assert!(
+                keyed(&format!(", allowed_accounts = [\"{bad}\"]")).is_err(),
+                "{bad:?}"
+            );
+        }
+        let c = keyed(", allowed_accounts = [\" b\", \"a\", \"b\", \"ghost-id\"]").unwrap();
+        let k = &c.keys()[0];
+        let list: Vec<&str> = k
+            .allowed_accounts
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(list, ["a", "b", "ghost-id"]);
+        assert!(k.allows("a") && k.allows("ghost-id") && !k.allows("c"));
+        assert!(keyed("").unwrap().keys()[0].allows("anything"));
+        let debug = format!("{k:?}");
+        assert!(debug.contains("<redacted>") && debug.contains("allowed_accounts_count"));
+        assert!(
+            !debug.contains(KEY) && !debug.contains("ghost-id"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn valid_account_id_corpus() {
+        for ok in ["alice@example.com-plus", &"a".repeat(200), "a.b"] {
+            assert!(valid_account_id(ok), "{ok}");
+        }
+        assert!(valid_account_id(" alice ".trim()));
+        for bad in [
+            "",
+            ".hidden",
+            "..",
+            "a/b",
+            "a\\b",
+            "a%2F",
+            "a b",
+            "é",
+            "a\tb",
+            &"a".repeat(201),
+        ] {
+            assert!(!valid_account_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn key_digest_is_the_sha256_of_the_secret() {
+        use sha2::Digest;
+        let a = keyed("").unwrap().keys().remove(0);
+        assert_eq!(
+            a.key_digest,
+            <[u8; 32]>::from(sha2::Sha256::digest(KEY.as_bytes()))
+        );
+        let b = Config::parse("api_keys = [{ label = \"k\", key = \"sk-test-allow-other-0123\" }]")
+            .unwrap()
+            .keys()
+            .remove(0);
+        assert_eq!(a.label, b.label);
+        assert_ne!(a.key_digest, b.key_digest);
+    }
+
+    #[test]
+    fn example_config_parses_without_advisories() {
+        let example = include_str!("../../../config.example.toml");
+        for retired in ["admin = true", "allow_config_write", "allow_reset_consume"] {
+            assert!(!example.contains(retired), "{retired}");
+        }
+        assert!(example.contains("users_path") && example.contains("allowed_accounts"));
+        let c = Config::parse(&example.replace(EXAMPLE_API_KEY, "sk-cpa-example-replaced-0123"))
+            .unwrap();
+        assert!(c.advisories().is_empty(), "{:?}", c.advisories());
     }
 
     #[test]

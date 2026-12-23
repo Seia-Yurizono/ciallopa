@@ -13,7 +13,7 @@ async fn app(enabled: bool) -> axum::Router {
         router: Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone())),
         upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
         usage: None,
-        config: Arc::new(cfg.into()),
+        config: Arc::new(crate::support::isolated(cfg).into()),
         egress: Default::default(),
     };
     ciallopa::build_app(state)
@@ -165,5 +165,32 @@ async fn ui_pages_and_toggle() {
                 .status(),
             StatusCode::NOT_FOUND
         );
+    }
+}
+
+/// H-01 (HARNESS-01): every fixture keeps `ui.users_path` out of the developer's home, and a
+/// management round trip on a default config creates only the isolated database.
+#[tokio::test]
+async fn fixtures_keep_the_users_db_out_of_home() {
+    let default = Config::parse("").unwrap().ui.users_path;
+    let existed = default.exists();
+    let state = super::support::app_state(
+        Config::parse("api_keys = [\"sk-cpa-0123456789abcdef\"]").unwrap(),
+        Arc::new(super::support::FixedStore::new(&[])),
+        Arc::new(ciallopa_routing::CpaRouter::new(Default::default())),
+        None,
+    );
+    let path = state.config.load().ui.users_path.clone();
+    assert_ne!(path, default);
+    assert!(
+        path.starts_with(env!("CARGO_TARGET_TMPDIR")),
+        "{}",
+        path.display()
+    );
+    let app = ciallopa::build_app(state);
+    super::support::oneshot_root_cookie(&app).await;
+    assert!(path.is_file(), "{}", path.display());
+    if !existed {
+        assert!(!default.exists(), "{} was created", default.display());
     }
 }

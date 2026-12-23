@@ -41,13 +41,33 @@ use ciallopa_core::{AccountStore, RouteRequest, Router as AccountRouter};
 use ciallopa_upstream::UpstreamClient;
 use std::sync::Arc;
 
-/// Label (and admin flag) of the client key that authenticated the request (inserted by the
-/// server's key middleware as a request extension). Never the key itself.
+/// The client key that authenticated the request (inserted by the server's key middleware as
+/// a request extension): label, secret digest and limits. Never the key itself.
 #[derive(Clone, Debug)]
 pub struct ClientKey {
     pub label: Arc<str>,
-    pub admin: bool,
+    /// SHA-256 of the secret; finds the live key again after a hot reload.
+    pub key_digest: [u8; 32],
     pub quota_share_percent: Option<u8>,
+    pub allowed_accounts: Option<Arc<[ciallopa_core::AccountId]>>,
+}
+
+/// Re-reads the key's limits from the live config, matched by secret digest (never by label).
+/// `false` when the key was deleted or rotated out: the caller answers `invalid_api_key`.
+/// Exempt routes (no `client_key_label`) keep `quota_share_percent = None`.
+pub(crate) fn refresh_live_key(config: &SharedConfig, route: &mut RouteRequest) -> bool {
+    let Some(digest) = route.key_digest else {
+        return true; // synthetic RouteRequest without a ClientKey
+    };
+    let keys = config.keys();
+    let Some(live) = keys.iter().find(|k| k.key_digest == digest) else {
+        return false;
+    };
+    route.allowed_accounts = live.allowed_accounts.clone();
+    if route.client_key_label.is_some() {
+        route.quota_share_percent = live.quota_share_percent;
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -145,7 +165,9 @@ pub(crate) fn session_route(
             .to_string(),
         session: ciallopa_routing::extract_session(headers, body),
         client_key_label: key.as_ref().map(|k| k.label.clone()),
+        key_digest: key.as_ref().map(|k| k.key_digest),
         quota_share_percent: key.as_ref().and_then(|k| k.quota_share_percent),
+        allowed_accounts: key.as_ref().and_then(|k| k.allowed_accounts.clone()),
         ..Default::default()
     }
 }
@@ -212,6 +234,7 @@ async fn forward(
     };
     let mut route = session_route(&headers, parsed.as_ref(), &key);
     if admission::exempt(&method, uri.path()) {
+        // Share accounting is off, but the allowlist and the key digest still apply.
         route.quota_share_percent = None;
         route.client_key_label = None;
     }
@@ -433,5 +456,42 @@ mod tests {
         );
         assert_eq!(m("/v1/chat/completions"), None);
         assert_eq!(m("/backend-apix"), None);
+    }
+}
+
+#[cfg(test)]
+mod live_key_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_live_key_matches_the_digest_and_keeps_exempt_shares_off() {
+        let cfg = ciallopa_core::Config::parse(
+            "api_keys = [{ label = 'k', key = 'sk-live-key-0123456789', quota_share_percent = 40, allowed_accounts = ['b'] }]",
+        )
+        .unwrap();
+        let live = cfg.keys().remove(0);
+        let shared = SharedConfig::new(cfg);
+        assert!(refresh_live_key(&shared, &mut RouteRequest::default()));
+        let mut route = RouteRequest {
+            client_key_label: Some("k".into()),
+            key_digest: Some(live.key_digest),
+            ..Default::default()
+        };
+        assert!(refresh_live_key(&shared, &mut route));
+        assert_eq!(route.quota_share_percent, Some(40));
+        assert!(route.allows("b") && !route.allows("a"));
+        let mut exempt = RouteRequest {
+            key_digest: Some(live.key_digest),
+            ..Default::default()
+        };
+        assert!(refresh_live_key(&shared, &mut exempt));
+        assert_eq!(exempt.quota_share_percent, None);
+        assert!(!exempt.allows("a"));
+        let mut gone = RouteRequest {
+            client_key_label: Some("k".into()),
+            key_digest: Some([7; 32]),
+            ..Default::default()
+        };
+        assert!(!refresh_live_key(&shared, &mut gone));
     }
 }

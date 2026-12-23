@@ -21,6 +21,7 @@ const META: &[(&str, &str, &str)] = &[
     ("config.parse", "config", "Configuration"),
     ("paths.auth_dir", "storage", "Account directory"),
     ("db.open", "storage", "SQLite and schema"),
+    ("users.db", "storage", "Management users"),
     ("egress.connect", "network", "Proxy and upstream TLS"),
     ("upstream.ws", "network", "WebSocket upgrade"),
     ("accounts.expiry", "accounts", "Account expiry"),
@@ -152,19 +153,23 @@ async fn collect(path: &Path, full: bool) -> (Vec<Check>, Vec<String>) {
             let start = Instant::now();
             let mut db = database(&local, full);
             db.duration_ms = start.elapsed().as_millis() as u64;
-            (accounts, db)
+            let start = Instant::now();
+            let mut users = users_db(&local, full);
+            users.duration_ms = start.elapsed().as_millis() as u64;
+            (accounts, db, users)
         }),
         timed(probe_upstream(&cfg)),
         timed(probe_ws(&cfg))
     );
-    let ([dir, expiry], db) = files.unwrap_or_else(|_| {
+    let ([dir, expiry], db, users) = files.unwrap_or_else(|_| {
         let failed = |id| mk(id, Status::Error, "local check interrupted");
         (
             [failed("paths.auth_dir"), failed("accounts.expiry")],
             failed("db.open"),
+            failed("users.db"),
         )
     });
-    (vec![config, dir, db, http, ws, expiry], secrets)
+    (vec![config, dir, db, users, http, ws, expiry], secrets)
 }
 
 async fn timed(probe: impl std::future::Future<Output = Check>) -> Check {
@@ -251,6 +256,67 @@ fn database(cfg: &Config, full: bool) -> Check {
         _ => fail(ID, format!("unsupported schema v{version}")),
     }
     .ev(json!({"schema":version,"quick_check":full}))
+}
+
+/// `ui.users_path`: permissions, schema and whether root is claimed. Never creates anything
+/// and never shows a username.
+fn users_db(cfg: &Config, full: bool) -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    const ID: &str = "users.db";
+    if !cfg.ui.enabled {
+        return skip(ID, "ui disabled");
+    }
+    let path = &cfg.ui.users_path;
+    let unclaimed = || {
+        warn(ID, "users: unclaimed (no root user yet)")
+            .next("open /ui or run ciallopa root-password to create root")
+    };
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return warn(ID, "users: unclaimed (database not created yet)")
+                .next("open /ui or run ciallopa root-password to create root")
+        }
+        Err(e) => return fail(ID, e.to_string()),
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return fail(ID, format!("permissions {mode:04o}, expected 0600"))
+            .next(format!("chmod 600 {}", crate::host::shown(path)));
+    }
+    let conn = match open_db(path) {
+        Ok(Some(c)) => c,
+        Ok(None) => return warn(ID, "incomplete WAL sidecars, cannot read without recovery"),
+        Err(e) => return fail(ID, e),
+    };
+    let version: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(e) => return fail(ID, e.to_string()),
+    };
+    match version {
+        0 => return unclaimed(),
+        crate::users::USER_SCHEMA_VERSION => {}
+        v => return fail(ID, format!("unsupported users schema v{v}")),
+    }
+    if full {
+        match conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)) {
+            Ok(result) if result == "ok" => {}
+            Ok(_) => return fail(ID, "SQLite quick_check failed"),
+            Err(e) => return fail(ID, e.to_string()),
+        }
+    }
+    let counts = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN role = 'root' THEN 1 ELSE 0 END), 0) FROM users",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    );
+    match counts {
+        Ok((_, 0)) => unclaimed(),
+        Ok((total, _)) => pass(ID, format!("schema v1, root claimed ({total} users)")).ev(json!({
+            "schema": version, "root_claimed": true, "users": total, "quick_check": full,
+        })),
+        Err(e) => fail(ID, e.to_string()),
+    }
 }
 
 // Do not create WAL sidecars when opening an idle database.

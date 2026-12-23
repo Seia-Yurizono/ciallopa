@@ -35,6 +35,9 @@ struct CacheKey {
     originator: String,
     accounts_generation: u64,
     plan_generation: u64,
+    /// Canonical allowlist of the client key: restricted keys never share a catalog with
+    /// keys that may see other subscriptions.
+    allowed_accounts: Option<Arc<[AccountId]>>,
 }
 
 struct Entry {
@@ -347,11 +350,25 @@ fn encode_catalog(models: &[Map<String, Value>]) -> serde_json::Result<Bytes> {
 pub(crate) async fn handler(
     State(st): State<AppState>,
     Extension(cache): Extension<ModelsCache>,
+    key: crate::Key,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     let Some(path) = map_path(pq(&uri)) else {
         return errors::json_error(StatusCode::NOT_FOUND, "not_found", "unknown path");
+    };
+    // The live key, not the admission snapshot: a narrowed allowlist applies at once.
+    let allowed = match &key {
+        None => None,
+        Some(k) => match st
+            .config
+            .keys()
+            .iter()
+            .find(|l| l.key_digest == k.key_digest)
+        {
+            Some(live) => live.allowed_accounts.clone(),
+            None => return errors::invalid_api_key(),
+        },
     };
     // Read the generation before taking the snapshot so a concurrent publication cannot
     // make an older snapshot cacheable under its new generation.
@@ -367,14 +384,18 @@ pub(crate) async fn handler(
             .to_owned(),
         accounts_generation: acct_gen,
         plan_generation: st.router.plan_generation(),
+        allowed_accounts: allowed.clone(),
     };
     let relogin: HashSet<_> = st.accounts.relogin_required().await.into_iter().collect();
     let candidates: Vec<_> = accounts
         .iter()
+        .filter(|a| allowed.as_ref().is_none_or(|list| list.contains(&a.id)))
         .filter(|a| !a.disabled && !relogin.contains(&a.id) && !st.router.is_hard_cooling(&a.id))
         .collect();
     if candidates.is_empty() {
-        let code = if accounts.is_empty() {
+        let code = if allowed.is_some() {
+            ErrorCode::KeySubscriptionsUnavailable.as_str()
+        } else if accounts.is_empty() {
             ErrorCode::NoAccount.as_str()
         } else {
             ErrorCode::NoUsableAccount.as_str()
@@ -544,6 +565,7 @@ mod tests {
             originator: "codex".into(),
             accounts_generation: 1,
             plan_generation: 2,
+            allowed_accounts: None,
         }
     }
 
@@ -765,6 +787,12 @@ mod tests {
             ..cli.clone()
         };
         let expired = key("expired");
+        let scoped = |ids: &[&str]| CacheKey {
+            allowed_accounts: Some(ids.iter().map(|s| s.to_string()).collect::<Vec<_>>().into()),
+            ..cli.clone()
+        };
+        assert!(cli != scoped(&["a"]) && scoped(&["a"]) != scoped(&["a", "b"]));
+        assert!(scoped(&["a", "b"]) == scoped(&["a", "b"]));
         let mut cache = HashMap::from([
             (cli.clone(), entry(Duration::from_secs(1))),
             (other_cli.clone(), entry(Duration::ZERO)),

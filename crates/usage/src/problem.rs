@@ -290,6 +290,7 @@ pub fn classify(f: &Facts) -> Class {
             Some("upstream" | "stream") => vec!["attempts"],
             Some("request") => vec!["detail"],
             Some("network") => vec!["egress", "attempts"],
+            Some("gateway") if code == "key_subscriptions_unavailable" => vec!["/ui/keys"],
             Some("gateway") if catalog::is_account_error(code) => vec!["accounts"],
             Some("gateway" | "unconfirmed") => vec!["detail"],
             _ => vec![],
@@ -394,5 +395,20 @@ mod tests {
         assert_eq!(class.cause, Some("quota"));
         assert_eq!(class.next, ["/ui/keys"]);
         assert!(!class.upstream_fault);
+    }
+
+    #[test]
+    fn key_subscriptions_unavailable_points_at_the_key_page() {
+        let next = |code| {
+            classify(&Facts {
+                status: 503,
+                error: Some(code),
+                source: Some("local"),
+                ..Default::default()
+            })
+            .next
+        };
+        assert_eq!(next("key_subscriptions_unavailable"), ["/ui/keys"]);
+        assert_eq!(next("no_usable_account"), ["accounts"]);
     }
 }

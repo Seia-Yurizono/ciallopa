@@ -1,4 +1,4 @@
-//! Shared management error responses, account checks and write provenance guards.
+//! Shared management error responses, account checks and the CSRF provenance check.
 use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -63,14 +63,6 @@ fn same_origin(headers: &HeaderMap) -> bool {
 fn strip_default_port(host: &str, https: bool) -> &str {
     host.strip_suffix(if https { ":443" } else { ":80" })
         .unwrap_or(host)
-}
-
-pub(crate) fn write_guard(config: &ciallopa_core::Config, headers: &HeaderMap) -> Option<Response> {
-    if !config.ui.allow_config_write {
-        return Some(err(StatusCode::FORBIDDEN,
-            "changes from the management page are disabled; set [ui] allow_config_write = true in the config file"));
-    }
-    csrf(headers)
 }
 
 pub(crate) async fn require_account(

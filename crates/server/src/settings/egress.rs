@@ -1,8 +1,8 @@
 //! One credential-free egress probe for doctor and the management API.
-use super::{cs, csrf, err, Config, S};
+use super::{cs, err, Config, S};
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
@@ -37,14 +37,7 @@ pub(super) struct ProxyTestReq {
 
 /// Egress check: `GET <upstream origin>/cdn-cgi/trace` through the candidate proxy with a
 /// fresh client: no account, no credentials, no cookies, not the account pools.
-pub(super) async fn proxy_test(
-    State(s): State<S>,
-    headers: HeaderMap,
-    body: Option<Json<ProxyTestReq>>,
-) -> Response {
-    if let Some(r) = csrf(&headers) {
-        return r;
-    }
+pub(super) async fn proxy_test(State(s): State<S>, body: Option<Json<ProxyTestReq>>) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let saved = s
         .read_file()

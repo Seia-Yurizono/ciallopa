@@ -19,7 +19,10 @@ def lock(p):
 # Usage-log storage stack (crates/usage): not on the network path, cannot affect TLS/h2/WS
 # fingerprints. sqlite-wasm-rs and rsqlite-vfs are wasm32-only (never compiled on native
 # targets; no longer in the lock since rusqlite 0.41).
-ALLOW = {"rusqlite", "fallible-iterator", "fallible-streaming-iterator", "rsqlite-vfs", "sqlite-wasm-rs"}
+ALLOW = {"rusqlite", "fallible-iterator", "fallible-streaming-iterator", "rsqlite-vfs", "sqlite-wasm-rs",
+# Management password hashing (crates/server users.rs): pure Rust, no network code. Its
+# other dependencies (blake2, base64ct, rand_core) already match codex-rs.
+         "argon2", "password-hash"}
 # Security updates ahead of codex-rs, pinned to the exact version so any other drift still fails.
 # Drop an entry once codex-rs ships the same (or a newer) version.
 SECURITY = {

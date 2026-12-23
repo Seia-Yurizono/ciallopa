@@ -355,7 +355,7 @@ overload_retry_wait_secs = 0
             accounts: mock.store.clone(),
             router: rec.clone(),
             upstream: up,
-            config: Arc::new(config.into()),
+            config: Arc::new(crate::support::isolated(config).into()),
             usage: usage.clone(),
             egress: Default::default(),
         };

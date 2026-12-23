@@ -217,7 +217,7 @@ async fn ws_local_error_frame_carries_the_turn_request_id() {
     for _ in 0..100 {
         let r: serde_json::Value = super::support::http_client()
             .get(format!("http://{proxy}/usage/v1/records?limit=5"))
-            .bearer_auth(KEY)
+            .header("cookie", crate::support::mgmt(&proxy).await)
             .send()
             .await
             .unwrap()

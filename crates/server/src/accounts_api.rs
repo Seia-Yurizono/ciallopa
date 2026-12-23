@@ -3,11 +3,12 @@
 //! login and manual token refresh. Every change needs `[ui] allow_config_write = true` and the
 //! same CSRF rules as the reset-credit action; auth files are written under the same locks as
 //! token refresh.
-use crate::http::{csrf, err};
+use crate::http::err;
+use crate::session::AuthUser;
 use crate::settings::{actor, Settings};
 use axum::{
     extract::{rejection::JsonRejection, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
@@ -18,7 +19,6 @@ use ciallopa_core::{
     same_reset_ms, share_at_least, AccountPatch, AuthError, CycleShareSnapshot,
     ExternalCreditsError, ExternalCreditsUpdate, ImportOutcome,
 };
-use ciallopa_forward::ClientKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -128,7 +128,6 @@ async fn list(State(s): State<S>, Query(lq): Query<ListQ>) -> Response {
     }
     let cfg = st.config.load();
     Json(json!({
-        "write_enabled": cfg.ui.allow_config_write,
         "strategy": cfg.routing.strategy,
         "usage_enabled": st.usage.is_some(),
         "accounts": out,
@@ -171,11 +170,71 @@ fn quota_slots(quota: Option<&ciallopa_usage::AccountQuota>, now: i64) -> Value 
     json!({"short":short,"long":long})
 }
 
-#[derive(Deserialize, Default)]
-struct StatusQ {
-    /// With `share`: preview one user at a hypothetical share (`1..=100` or `none`).
-    label: Option<String>,
-    share: Option<String>,
+/// Effective subscription allowlist of a key (`None` = unrestricted).
+type Allow = Option<Vec<String>>;
+
+fn allows(allow: &Allow, id: &str) -> bool {
+    allow.as_ref().is_none_or(|ids| ids.iter().any(|a| a == id))
+}
+
+/// A preview of one key: its share and, optionally, its allowlist.
+struct Preview {
+    label: String,
+    share: Option<u8>,
+    allow: Option<Allow>,
+}
+
+/// `?label=<L>&share=<1..100|none>[&allowed_mode=all|only][&account=<id>...]`.
+#[allow(clippy::result_large_err)] // the ready-made 400 of the request
+fn preview_of(pairs: Vec<(String, String)>) -> Result<Option<Preview>, Response> {
+    let (mut label, mut share, mut mode, mut accounts) = (None, None, None, Vec::new());
+    for (k, v) in pairs {
+        match k.as_str() {
+            "label" => label = Some(v),
+            "share" => share = Some(v),
+            "allowed_mode" => mode = Some(v),
+            "account" => accounts.push(v),
+            _ => {}
+        }
+    }
+    let (label, share) = match (label, share) {
+        (None, None) if mode.is_none() && accounts.is_empty() => return Ok(None),
+        (Some(label), Some(share)) => (label, share),
+        _ => return Err(err(StatusCode::BAD_REQUEST, "label and share go together")),
+    };
+    let share = match share.as_str() {
+        "none" => None,
+        n if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => match n.parse::<u8>() {
+            Ok(n @ 1..=100) => Some(n),
+            _ => return Err(err(StatusCode::BAD_REQUEST, "share must be 1-100 or none")),
+        },
+        _ => return Err(err(StatusCode::BAD_REQUEST, "share must be 1-100 or none")),
+    };
+    let allow = match mode.as_deref() {
+        None if accounts.is_empty() => None,
+        Some("all") if accounts.is_empty() => Some(None),
+        Some("only") => {
+            let ids = ciallopa_core::config::canonical_accounts(&accounts);
+            if ids.is_empty() || !ids.iter().all(|id| valid_account_id(id)) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "allowed_mode=only needs at least one valid account",
+                ));
+            }
+            Some(Some(ids))
+        }
+        _ => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "allowed_mode must be all, or only with account=<id> values",
+            ))
+        }
+    };
+    Ok(Some(Preview {
+        label,
+        share,
+        allow,
+    }))
 }
 
 /// A routable subscription as every user sees it.
@@ -187,40 +246,26 @@ struct PoolAccount {
     cooling: bool,
 }
 
-async fn keys_status(State(s): State<S>, Query(q): Query<StatusQ>) -> Response {
+async fn keys_status(State(s): State<S>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
     use ciallopa_core::config::Strategy;
-    let preview = match (q.label, q.share) {
-        (None, None) => None,
-        (Some(label), Some(share)) => {
-            let share = match share.as_str() {
-                "none" => None,
-                n if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
-                    match n.parse::<u8>() {
-                        Ok(n @ 1..=100) => Some(n),
-                        _ => return err(StatusCode::BAD_REQUEST, "share must be 1-100 or none"),
-                    }
-                }
-                _ => return err(StatusCode::BAD_REQUEST, "share must be 1-100 or none"),
-            };
-            Some((label, share))
-        }
-        _ => return err(StatusCode::BAD_REQUEST, "label and share go together"),
+    let preview = match preview_of(pairs) {
+        Ok(p) => p,
+        Err(r) => return r,
     };
     let st = &s.st;
     let cfg = st.config.load();
     let all = cfg.keys();
-    if let Some((label, _)) = &preview {
-        if !all.iter().any(|k| &k.label == label) {
+    if let Some(p) = &preview {
+        if !all.iter().any(|k| k.label == p.label) {
             return err(StatusCode::NOT_FOUND, "no such key");
         }
     }
     let quotas = quotas(st).await;
     let relogin = st.accounts.relogin_required().await;
     let now = ciallopa_usage::now_ms();
-    let pool: Vec<_> = st
-        .accounts
-        .list()
-        .await
+    let listed = st.accounts.list().await;
+    let known: std::collections::HashSet<String> = listed.iter().map(|a| a.id.clone()).collect();
+    let pool: Vec<_> = listed
         .into_iter()
         .filter(|a| {
             !a.disabled
@@ -257,18 +302,30 @@ async fn keys_status(State(s): State<S>, Query(q): Query<StatusQ>) -> Response {
             }
         })
         .collect();
-    // A preview swaps the one user's share everywhere it counts: its own rows and the total.
-    let share_of = |k: &ApiKey| match &preview {
-        Some((label, share)) if *label == k.label => *share,
-        _ => k.quota_share_percent,
+    // A preview swaps the one user's share and allowlist everywhere it counts: its own rows
+    // and the per-subscription totals.
+    let mine = |k: &ApiKey| preview.as_ref().filter(|p| p.label == k.label);
+    let share_of = |k: &ApiKey| mine(k).map_or(k.quota_share_percent, |p| p.share);
+    let allow_of = |k: &ApiKey| -> Allow {
+        match mine(k).and_then(|p| p.allow.clone()) {
+            Some(allow) => allow,
+            None => k.allowed_accounts.as_ref().map(|ids| ids.to_vec()),
+        }
     };
     let keys: Vec<_> = all
         .iter()
-        .filter(|k| preview.as_ref().is_none_or(|(label, _)| *label == k.label))
-        .map(|k| key_status(k, share_of(k), &pool))
+        .filter(|k| preview.as_ref().is_none_or(|p| p.label == k.label))
+        .map(|k| {
+            let allow = allow_of(k);
+            let scoped: Vec<&PoolAccount> = pool.iter().filter(|a| allows(&allow, &a.id)).collect();
+            let mut v = key_status(k, share_of(k), &scoped);
+            v["allowed"] = allowed_states(&allow, &known, &pool);
+            v
+        })
         .collect();
+    let commitments: Vec<_> = all.iter().map(|k| (share_of(k), allow_of(k))).collect();
     Json(json!({"strategy":cfg.routing.strategy,
-        "pool":pool_summary(&pool, all.iter().map(share_of)), "keys":keys}))
+        "pool":pool_summary(&pool, &commitments), "keys":keys}))
     .into_response()
 }
 
@@ -284,9 +341,57 @@ fn key_used(c: &CycleShareSnapshot, label: &str) -> f64 {
         .map_or(0.0, |k| k.used_pct)
 }
 
-/// Subscription headroom shown above the users table, plus the sum of the set shares.
-fn pool_summary(pool: &[PoolAccount], shares: impl Iterator<Item = Option<u8>>) -> Value {
-    let share_total: u32 = shares.flatten().map(u32::from).sum();
+/// `null` for an unrestricted key, else every listed id as `ok` (routable), `disabled` (exists,
+/// not routable) or `missing` (no such subscription).
+fn allowed_states(
+    allow: &Allow,
+    known: &std::collections::HashSet<String>,
+    pool: &[PoolAccount],
+) -> Value {
+    let Some(ids) = allow else {
+        return Value::Null;
+    };
+    ids.iter()
+        .map(|id| {
+            let state = if pool.iter().any(|a| a.id == *id) {
+                "ok"
+            } else if known.contains(id) {
+                "disabled"
+            } else {
+                "missing"
+            };
+            json!({"account": id, "state": state})
+        })
+        .collect()
+}
+
+/// Subscription headroom shown above the keys table, plus the committed quota shares: per
+/// routable subscription the sum of the shares of the keys allowed on it; `share_total` is the
+/// highest of them and every subscription above 100 is listed as oversold.
+fn pool_summary<P: std::borrow::Borrow<PoolAccount>>(
+    pool: &[P],
+    keys: &[(Option<u8>, Allow)],
+) -> Value {
+    let committed: Vec<(&str, u32)> = pool
+        .iter()
+        .map(|a| {
+            let id = a.borrow().id.as_str();
+            let total = keys
+                .iter()
+                .filter(|(_, allow)| allows(allow, id))
+                .filter_map(|(share, _)| *share)
+                .map(u32::from)
+                .sum();
+            (id, total)
+        })
+        .collect();
+    let share_total = committed.iter().map(|c| c.1).max().unwrap_or(0);
+    let oversold_accounts: Vec<_> = committed
+        .iter()
+        .filter(|c| c.1 > 100)
+        .map(|(id, total)| json!({"account": id, "share_total": total}))
+        .collect();
+    let pool: Vec<&PoolAccount> = pool.iter().map(|a| a.borrow()).collect();
     let live: Vec<_> = pool
         .iter()
         .filter_map(|a| Some((a.id.as_str(), a.cycle.as_ref()?)))
@@ -300,11 +405,17 @@ fn pool_summary(pool: &[PoolAccount], shares: impl Iterator<Item = Option<u8>>) 
         .collect();
     json!({"n":pool.len(), "live":live.len(), "remaining_pct":range,
         "resets_at_ms":live.iter().map(|(_, c)| c.resets_at_ms).min(), "accounts":accounts,
-        "share_total":share_total, "oversold":share_total > 100})
+        "share_total":share_total, "oversold":share_total > 100,
+        "oversold_accounts":oversold_accounts})
 }
 
 /// One user's rows and pool share at `share`; the anchors always follow the saved share.
-fn key_status(key: &ApiKey, share: Option<u8>, pool: &[PoolAccount]) -> Value {
+fn key_status<P: std::borrow::Borrow<PoolAccount>>(
+    key: &ApiKey,
+    share: Option<u8>,
+    pool: &[P],
+) -> Value {
+    let pool: Vec<&PoolAccount> = pool.iter().map(|a| a.borrow()).collect();
     let rows: Vec<_> = pool
         .iter()
         .map(|a| {
@@ -346,8 +457,8 @@ fn key_status(key: &ApiKey, share: Option<u8>, pool: &[PoolAccount]) -> Value {
             }
         })
         .collect();
-    json!({"label":key.label, "admin":key.admin, "quota_share_percent":share,
-        "share_anchors":share_anchors(&key.label, key.quota_share_percent, pool),
+    json!({"label":key.label, "quota_share_percent":share,
+        "share_anchors":share_anchors(&key.label, key.quota_share_percent, &pool),
         "accounts":rows, "pool_share":pool_share(&rows, share.is_some())})
 }
 
@@ -355,7 +466,7 @@ fn key_status(key: &ApiKey, share: Option<u8>, pool: &[PoolAccount]) -> Value {
 /// `unlock` reopens at least one subscription, `keepN` leaves every subscription N points for
 /// others without locking this user out, `fill` can use up every subscription's remaining
 /// quota. Only live cycles with distributable quota and a long window that is not full count.
-fn share_anchors(label: &str, saved: Option<u8>, pool: &[PoolAccount]) -> Value {
+fn share_anchors(label: &str, saved: Option<u8>, pool: &[&PoolAccount]) -> Value {
     let subs: Vec<_> = pool
         .iter()
         .filter_map(|a| a.cycle.as_ref())
@@ -533,12 +644,11 @@ fn pool_share(rows: &[KeyRow<'_>], capped: bool) -> Value {
 
 async fn external_credits(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
+    key: Option<axum::Extension<AuthUser>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     body: Result<Json<ExternalCreditsUpdate>, JsonRejection>,
 ) -> Response {
-    if let Some(r) = s.write_guard(&headers).or_else(|| bad_id(&id)) {
+    if let Some(r) = bad_id(&id) {
         return r;
     }
     if let Err(r) = crate::http::require_account(&s.st, &id).await {
@@ -608,12 +718,7 @@ async fn external_credits(
             return conflict()
         }
     };
-    s.audit_account(
-        actor(&key).as_deref(),
-        "external-credits",
-        &crate::usage_api::mask_account(&id),
-        detail,
-    );
+    s.audit_account(actor(&key).as_deref(), "external-credits", &id, detail);
     // Even an identical replacement may be retrying a failed checkpoint.
     if rec.flush().await.is_err() {
         return err(
@@ -626,15 +731,11 @@ async fn external_credits(
 
 async fn update(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
+    key: Option<axum::Extension<AuthUser>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     body: Option<Json<AccountPatch>>,
 ) -> Response {
     if let Some(r) = bad_id(&id) {
-        return r;
-    }
-    if let Some(r) = s.write_guard(&headers) {
         return r;
     }
     let Some(Json(p)) = body else {
@@ -664,15 +765,11 @@ struct ConfirmReq {
 
 async fn remove(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
+    key: Option<axum::Extension<AuthUser>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     body: Option<Json<ConfirmReq>>,
 ) -> Response {
     if let Some(r) = bad_id(&id) {
-        return r;
-    }
-    if let Some(r) = s.write_guard(&headers) {
         return r;
     }
     if body.map(|b| b.0.confirm) != Some(id.clone()) {
@@ -699,13 +796,9 @@ struct ImportReq {
 
 async fn import(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
-    headers: HeaderMap,
+    key: Option<axum::Extension<AuthUser>>,
     body: Option<Json<ImportReq>>,
 ) -> Response {
-    if let Some(r) = s.write_guard(&headers) {
-        return r;
-    }
     let Some(Json(req)) = body else {
         return err(
             StatusCode::BAD_REQUEST,
@@ -744,15 +837,11 @@ async fn import(
 /// sharing the same auth.json is logged out). Like delete, the body must name the account.
 async fn refresh(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
+    key: Option<axum::Extension<AuthUser>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     body: Option<Json<ConfirmReq>>,
 ) -> Response {
     if let Some(r) = bad_id(&id) {
-        return r;
-    }
-    if let Some(r) = s.write_guard(&headers) {
         return r;
     }
     if body.map(|b| b.0.confirm) != Some(id.clone()) {
@@ -771,14 +860,10 @@ async fn refresh(
 /// an admin key and the CSRF header but not `allow_config_write`.
 async fn clear_cooldown(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
+    key: Option<axum::Extension<AuthUser>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
     if let Some(r) = bad_id(&id) {
-        return r;
-    }
-    if let Some(r) = csrf(&headers) {
         return r;
     }
     if !s.st.accounts.accounts().iter().any(|a| a.id == id) {
@@ -796,10 +881,7 @@ async fn clear_cooldown(
     Json(json!({"ok": true, "cleared": cleared})).into_response()
 }
 
-async fn reload(State(s): State<S>, headers: HeaderMap) -> Response {
-    if let Some(r) = csrf(&headers) {
-        return r;
-    }
+async fn reload(State(s): State<S>) -> Response {
     match s.sync_accounts_diff().await {
         Ok((added, gone)) => Json(json!({
             "ok": true,
@@ -884,13 +966,9 @@ async fn import_one(s: &Settings, f: &ImportFile) -> Value {
 /// are left as they are. New accounts take requests at once.
 async fn import_files(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
-    headers: HeaderMap,
+    key: Option<axum::Extension<AuthUser>>,
     body: Option<Json<ImportFilesReq>>,
 ) -> Response {
-    if let Some(r) = s.write_guard(&headers) {
-        return r;
-    }
     let Some(Json(req)) = body else {
         return err(
             StatusCode::BAD_REQUEST,
@@ -998,14 +1076,7 @@ impl Logins {
 
 /// Start the existing device-code flow (`ciallopa login`): returns the verification URL and
 /// one-time code; the server polls in the background and saves the account when approved.
-async fn device_start(
-    State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(r) = s.write_guard(&headers) {
-        return r;
-    }
+async fn device_start(State(s): State<S>, key: Option<axum::Extension<AuthUser>>) -> Response {
     let cfg = s.st.config.load();
     let oauth = match crate::oauth_client(&cfg) {
         Ok(o) => o,
@@ -1251,7 +1322,7 @@ mod share_tests {
     }
 
     fn anchors(label: &str, saved: Option<u8>, pool: &[PoolAccount]) -> [Option<u64>; 4] {
-        let v = share_anchors(label, saved, pool);
+        let v = share_anchors(label, saved, &pool.iter().collect::<Vec<_>>());
         ["unlock", "keep10", "keep5", "fill"].map(|k| v[k].as_u64())
     }
 
@@ -1348,8 +1419,9 @@ mod share_tests {
         let key = |share| ApiKey {
             label: "k".into(),
             key: String::new(),
-            admin: false,
+            key_digest: [0; 32],
             quota_share_percent: share,
+            allowed_accounts: None,
         };
         let headroom = |share| {
             let v = key_status(&key(share), share, &pool);
@@ -1370,21 +1442,60 @@ mod share_tests {
     #[test]
     fn pool_summary_ranges_and_share_total() {
         let pool = [sub(0.0, 73.0, &[]), open(), sub(10.0, 40.0, &[])];
-        let p = pool_summary(&pool, [Some(60), None, Some(40)].into_iter());
+        let all = |shares: &[Option<u8>]| -> Vec<(Option<u8>, Allow)> {
+            shares.iter().map(|s| (*s, None)).collect()
+        };
+        let p = pool_summary(&pool, &all(&[Some(60), None, Some(40)]));
         assert_eq!(p["n"], 3);
         assert_eq!(p["live"], 2);
         assert_eq!(p["remaining_pct"], json!([27.0, 60.0]));
         assert_eq!(p["resets_at_ms"], 1_000);
         assert_eq!(p["accounts"].as_array().unwrap().len(), 2);
         assert_eq!(p["accounts"][1]["remaining_pct"], 60.0);
+        // Unrestricted keys commit their shares on every subscription.
         assert_eq!(p["share_total"], 100);
         assert_eq!(p["oversold"], false);
-        let over = pool_summary(&pool, [Some(60), None, Some(41)].into_iter());
+        assert_eq!(p["oversold_accounts"], json!([]));
+        let over = pool_summary(&pool, &all(&[Some(60), None, Some(41)]));
         assert_eq!(over["share_total"], 101);
         assert_eq!(over["oversold"], true);
-        let none = pool_summary(&[open()], [None].into_iter());
+        assert_eq!(over["oversold_accounts"].as_array().unwrap().len(), 3);
+        let none = pool_summary(&[open()], &all(&[None]));
         assert_eq!(none["live"], 0);
         assert!(none["remaining_pct"].is_null() && none["resets_at_ms"].is_null());
         assert_eq!(none["share_total"], 0);
+        // An empty pool commits nothing, whatever the shares.
+        let empty: [PoolAccount; 0] = [];
+        assert_eq!(
+            pool_summary(&empty, &all(&[Some(90), Some(90)]))["share_total"],
+            0
+        );
+    }
+
+    #[test]
+    fn oversold_is_per_subscription_and_follows_allowlists() {
+        let pool = [open(), sub(0.0, 50.0, &[])];
+        let (a, b) = (pool[0].id.clone(), pool[1].id.clone());
+        let keys = [
+            (Some(60), Some(vec![a.clone()])),
+            (Some(60), Some(vec![b.clone()])),
+            (None, None),
+            (Some(30), Some(vec!["ghost".to_string()])),
+        ];
+        let p = pool_summary(&pool, &keys);
+        assert_eq!(p["share_total"], 60);
+        assert_eq!(p["oversold"], false);
+        let keys = [
+            (Some(60), Some(vec![a.clone()])),
+            (Some(50), None),
+            (Some(10), Some(vec![b.clone()])),
+        ];
+        let p = pool_summary(&pool, &keys);
+        assert_eq!(p["share_total"], 110);
+        assert_eq!(p["oversold"], true);
+        assert_eq!(
+            p["oversold_accounts"],
+            json!([{"account": a, "share_total": 110}])
+        );
     }
 }

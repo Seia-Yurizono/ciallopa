@@ -7,18 +7,20 @@
 //! the running process unchanged. Keys that only take effect at startup keep their running
 //! value and are reported as `pending_restart`.
 pub(crate) mod egress;
-use crate::http::{csrf, err};
+use crate::http::err;
 use crate::reset_credits::ResetCredits;
+use crate::session::AuthUser;
+use crate::users::Role;
 use axum::{
     extract::{rejection::JsonRejection, Path as AxPath, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use ciallopa_core::settings::{self as cs, Change, Effect};
 use ciallopa_core::Config;
-use ciallopa_forward::{AppState, ClientKey};
+use ciallopa_forward::AppState;
 use ciallopa_usage::now_ms;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -97,6 +99,8 @@ pub struct Settings {
     status: Mutex<Status>,
     known_accounts: Mutex<HashSet<String>>,
     pub(crate) logins: crate::accounts_api::Logins,
+    /// Management users (`ui.users_path`, restart-only), opened on first use.
+    pub users: Arc<crate::users::UserDb>,
 }
 
 pub fn hash(b: &[u8]) -> String {
@@ -141,6 +145,7 @@ impl Settings {
         let config = path.as_deref().map(file_hash);
         let tables = table_hashes(&boot);
         let rc = ResetCredits::default();
+        let users = Arc::new(crate::users::UserDb::new(boot.ui.users_path.clone()));
         if let Some(rec) = &st.usage {
             rc.load(rec);
         }
@@ -158,6 +163,7 @@ impl Settings {
             }),
             known_accounts: Default::default(),
             logins: Default::default(),
+            users,
         })
     }
 
@@ -621,6 +627,7 @@ fn set_path(t: &mut toml_edit::Table, parts: &[&str], value: Option<toml_edit::V
 }
 
 const KEY_SHARE_FIELD: &str = "quota_share_percent";
+const KEY_ALLOWED_FIELD: &str = "allowed_accounts";
 
 fn key_table(label: &str, key: &str) -> toml_edit::InlineTable {
     let mut t = toml_edit::InlineTable::new();
@@ -630,10 +637,10 @@ fn key_table(label: &str, key: &str) -> toml_edit::InlineTable {
 }
 
 /// Append a labeled key to `api_keys` (array or array of tables).
-fn add_key(text: &str, label: &str, key: &str, share: Option<u8>) -> Result<String, ApplyError> {
+fn add_key(text: &str, label: &str, key: &str, limits: &KeyLimits) -> Result<String, ApplyError> {
     let mut doc = document(text)?;
     let mut t = key_table(label, key);
-    set_key_share(&mut t, share);
+    set_key_limits(&mut t, limits);
     match doc.get_mut("api_keys") {
         Some(toml_edit::Item::ArrayOfTables(a)) => a.push(t.into_table()),
         Some(toml_edit::Item::Value(toml_edit::Value::Array(a))) => a.push(t),
@@ -647,17 +654,30 @@ fn add_key(text: &str, label: &str, key: &str, share: Option<u8>) -> Result<Stri
     Ok(doc.to_string())
 }
 
-fn set_key_share(table: &mut dyn toml_edit::TableLike, share: Option<u8>) {
-    if let Some(share) = share {
+/// Quota share and subscription allowlist of a key (`None` = field absent).
+struct KeyLimits {
+    share: Option<u8>,
+    allowed: Option<Vec<String>>,
+}
+
+/// Writes both fields (a `None` removes it); any other field, e.g. a legacy `admin`, stays.
+fn set_key_limits(table: &mut dyn toml_edit::TableLike, limits: &KeyLimits) {
+    if let Some(share) = limits.share {
         table.insert(KEY_SHARE_FIELD, toml_edit::value(i64::from(share)));
     } else {
         table.remove(KEY_SHARE_FIELD);
+    }
+    if let Some(ids) = &limits.allowed {
+        let a: toml_edit::Array = ids.iter().map(String::as_str).collect();
+        table.insert(KEY_ALLOWED_FIELD, toml_edit::value(a));
+    } else {
+        table.remove(KEY_ALLOWED_FIELD);
     }
 }
 
 enum KeyChange {
     Remove,
-    Limit(Option<u8>),
+    Limits(KeyLimits),
 }
 
 // Config resolves explicit and implicit labels in the same order as the TOML entries.
@@ -674,20 +694,20 @@ fn change_key(text: &str, label: &str, change: KeyChange) -> Result<String, Appl
         (Some(toml_edit::Item::ArrayOfTables(a)), KeyChange::Remove) => {
             a.remove(i);
         }
-        (Some(toml_edit::Item::ArrayOfTables(a)), KeyChange::Limit(share)) => set_key_share(
+        (Some(toml_edit::Item::ArrayOfTables(a)), KeyChange::Limits(limits)) => set_key_limits(
             a.get_mut(i)
                 .ok_or_else(|| ApplyError::invalid("invalid api_keys entry"))?,
-            share,
+            &limits,
         ),
         (Some(toml_edit::Item::Value(toml_edit::Value::Array(a))), change) => match change {
             KeyChange::Remove => {
                 a.remove(i);
             }
-            KeyChange::Limit(share) => match a.get_mut(i) {
-                Some(toml_edit::Value::InlineTable(t)) => set_key_share(t, share),
+            KeyChange::Limits(limits) => match a.get_mut(i) {
+                Some(toml_edit::Value::InlineTable(t)) => set_key_limits(t, &limits),
                 Some(toml_edit::Value::String(key)) => {
                     let mut t = key_table(label, key.value());
-                    set_key_share(&mut t, share);
+                    set_key_limits(&mut t, &limits);
                     a.replace(i, t);
                 }
                 _ => return Err(ApplyError::invalid("invalid api_keys entry")),
@@ -804,17 +824,24 @@ pub fn spawn_sighup(s: Arc<Settings>) {
 
 // ---------------- HTTP API ----------------
 
-impl Settings {
-    pub(crate) fn write_guard(&self, headers: &HeaderMap) -> Option<Response> {
-        crate::http::write_guard(&self.running(), headers)
+/// Audit actor: the signed-in user (server log only, never in a response).
+pub(crate) fn actor(u: &Option<axum::Extension<AuthUser>>) -> Option<String> {
+    u.as_ref().map(|u| u.0.username.clone())
+}
+
+/// `last_reload.source` as shown to `caller`: page-originated sources (`admin`, `admin:*`,
+/// `user:*`) collapse to `admin` for everyone but root, so no username can ever leak.
+fn shown_source(source: &str, caller: Option<Role>) -> String {
+    let page = source == "admin" || source.starts_with("admin:") || source.starts_with("user:");
+    if page && caller != Some(Role::Root) {
+        "admin".to_string()
+    } else {
+        source.to_string()
     }
 }
 
-pub(crate) fn actor(k: &Option<axum::Extension<ClientKey>>) -> Option<String> {
-    k.as_ref().map(|k| k.0.label.to_string())
-}
-
-/// Shared preconditions for every write. The version is compared under the apply lock.
+/// Shared preconditions for every write (session, CSRF and role are checked by the router
+/// gate). The version is compared under the apply lock.
 struct Edit {
     version: String,
     actor: Option<String>,
@@ -822,10 +849,7 @@ struct Edit {
 
 impl axum::extract::FromRequestParts<S> for Edit {
     type Rejection = Response;
-    async fn from_request_parts(parts: &mut http::request::Parts, s: &S) -> Result<Self, Response> {
-        if let Some(r) = s.write_guard(&parts.headers) {
-            return Err(r);
-        }
+    async fn from_request_parts(parts: &mut http::request::Parts, _: &S) -> Result<Self, Response> {
         let version = parts
             .headers
             .get(http::header::IF_MATCH)
@@ -842,8 +866,8 @@ impl axum::extract::FromRequestParts<S> for Edit {
             .to_string();
         let actor = parts
             .extensions
-            .get::<ClientKey>()
-            .map(|k| k.label.to_string());
+            .get::<AuthUser>()
+            .map(|u| u.username.clone());
         Ok(Self { version, actor })
     }
 }
@@ -872,7 +896,7 @@ pub fn routes(s: S) -> Router {
         .with_state(s)
 }
 
-async fn get_config(State(s): State<S>, key: Option<axum::Extension<ClientKey>>) -> Response {
+async fn get_config(State(s): State<S>, user: Option<axum::Extension<AuthUser>>) -> Response {
     let (text, version) = match s.file_version() {
         Ok(x) => x,
         Err(e) => return e.into_response(),
@@ -882,12 +906,14 @@ async fn get_config(State(s): State<S>, key: Option<axum::Extension<ClientKey>>)
         Ok(c) => (Some(c), None),
         Err(e) => (None, Some(ciallopa_core::config::config_error_view(&e))),
     };
-    let last = lock(&s.status).last.clone();
+    let mut last = lock(&s.status).last.clone();
+    if let Some(l) = &mut last {
+        l.source = shown_source(&l.source, user.as_ref().map(|u| u.role));
+    }
     let body = json!({
         "version": version,
-        "current_key_label": actor(&key),
         "path": s.path().map(|p| p.display().to_string()),
-        "write_enabled": running.ui.allow_config_write && s.path().is_some(),
+        "has_file": s.path().is_some(),
         "values": file_cfg.as_ref().map(cs::masked_values),
         "running": cs::masked_values(&running),
         "file_error": file_error,
@@ -909,12 +935,8 @@ struct ChangesReq {
 /// Dry run: what a PUT with these changes would do. Never writes.
 async fn validate(
     State(s): State<S>,
-    headers: HeaderMap,
     body: Option<Json<ChangesReq>>,
 ) -> Result<Response, ApplyError> {
-    if let Some(r) = csrf(&headers) {
-        return Ok(r);
-    }
     let Some(Json(req)) = body else {
         return Ok(err(
             StatusCode::BAD_REQUEST,
@@ -965,31 +987,67 @@ fn after_write(s: &Settings, result: Result<LastReload, ApplyError>) -> Response
     )
 }
 
-async fn reload_api(
-    State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(r) = csrf(&headers) {
-        return r;
-    }
-    let r = s.reload("api", actor(&key).as_deref()).await;
+async fn reload_api(State(s): State<S>, user: Option<axum::Extension<AuthUser>>) -> Response {
+    let r = s.reload("api", actor(&user).as_deref()).await;
     let _ = s.sync_accounts().await;
     after_write(&s, r)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NewKeyReq {
     label: String,
+    #[serde(default)]
     quota_share_percent: Option<u8>,
+    #[serde(default)]
+    allowed_accounts: Option<Vec<String>>,
 }
 
+/// Full replace of a key's limits: both fields are required, an explicit null clears one.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyLimitReq {
-    // Explicit JSON null clears the limit. A missing field is an invalid patch.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     quota_share_percent: Option<u8>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    allowed_accounts: Option<Vec<String>>,
+}
+
+/// Canonical allowlist (trimmed, sorted, deduplicated) of subscriptions that exist now.
+async fn allowlist_check(
+    s: &Settings,
+    ids: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, Response> {
+    let Some(ids) = ids else {
+        return Ok(None);
+    };
+    let ids = ciallopa_core::config::canonical_accounts(&ids);
+    if ids.is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "allowed_accounts must not be empty; send null for unrestricted access",
+        ));
+    }
+    if let Some(bad) = ids.iter().find(|id| !ciallopa_core::valid_account_id(id)) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid account id {bad:?}"),
+        ));
+    }
+    let known: HashSet<String> =
+        s.st.accounts
+            .list()
+            .await
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+    if let Some(gone) = ids.iter().find(|id| !known.contains(*id)) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            &format!("unknown account {gone:?}"),
+        ));
+    }
+    Ok(Some(ids))
 }
 
 fn share_error(share: Option<u8>) -> Option<Response> {
@@ -1016,13 +1074,17 @@ async fn new_key(
     let Ok(Json(req)) = body else {
         return err(
             StatusCode::BAD_REQUEST,
-            "body must be JSON with label and an optional quota_share_percent",
+            "body must be JSON with label and optional quota_share_percent / allowed_accounts",
         );
     };
     let share = req.quota_share_percent;
     if let Some(error) = share_error(share) {
         return error;
     }
+    let allowed = match allowlist_check(&s, req.allowed_accounts).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let label = req.label.trim().to_string();
     let ok = !matches!(label.as_str(), "" | "." | "..")
         && label.len() <= 64
@@ -1040,16 +1102,20 @@ async fn new_key(
     }
     let new = gen_key();
     let (write_label, write_key) = (label.clone(), new.clone());
+    let limits = KeyLimits {
+        share,
+        allowed: allowed.clone(),
+    };
     match s
         .write_and_apply(edit, "admin:key-add", move |text| {
-            add_key(text, &write_label, &write_key, share)
+            add_key(text, &write_label, &write_key, &limits)
         })
         .await
     {
         Ok(r) => {
             let version = r.version;
             with_etag(
-                Json(json!({"ok": true, "label": label, "key": new, "version": version, "quota_share_percent": share}))
+                Json(json!({"ok": true, "label": label, "key": new, "version": version, "quota_share_percent": share, "allowed_accounts": allowed}))
                     .into_response(),
                 &version,
             )
@@ -1067,28 +1133,30 @@ async fn put_key_limit(
     let Ok(Json(req)) = body else {
         return err(
             StatusCode::BAD_REQUEST,
-            "body must contain only quota_share_percent",
+            "body must contain exactly quota_share_percent and allowed_accounts (null clears)",
         );
     };
     let share = req.quota_share_percent;
     if let Some(error) = share_error(share) {
         return error;
     }
+    let allowed = match allowlist_check(&s, req.allowed_accounts).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let result = s
         .write_and_apply(edit, "admin:key-limit", move |text| {
-            change_key(text, &label, KeyChange::Limit(share))
+            change_key(
+                text,
+                &label,
+                KeyChange::Limits(KeyLimits { share, allowed }),
+            )
         })
         .await;
     after_write(&s, result)
 }
 
 async fn delete_key(State(s): State<S>, edit: Edit, AxPath(label): AxPath<String>) -> Response {
-    if edit.actor.as_deref() == Some(label.as_str()) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "cannot delete the key used for this session",
-        );
-    }
     let result = s
         .write_and_apply(edit, "admin:key-delete", move |text| {
             change_key(text, &label, KeyChange::Remove)

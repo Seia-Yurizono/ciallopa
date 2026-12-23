@@ -29,8 +29,10 @@ auth_dir = "{}"
 enabled = false
 [ui]
 reset_credits_refresh_mins = 0
+users_path = "{}"
 "#,
-            dir.path().join("auth").display()
+            dir.path().join("auth").display(),
+            dir.path().join("users.db").display()
         ),
     )
     .expect("write fixture config");
@@ -49,6 +51,8 @@ reset_credits_refresh_mins = 0
             .arg("-c")
             .arg(&config)
             .arg("serve")
+            // H-01: `~` (the affinity file beside the default usage path) stays in the fixture.
+            .env("HOME", dir.path().join(".home"))
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

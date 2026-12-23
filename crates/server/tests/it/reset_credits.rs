@@ -194,6 +194,8 @@ async fn up_response(Json(body): Json<Value>) -> Response {
 
 struct Env {
     base: String,
+    /// Root session on `base`.
+    cookie: String,
     mock: Mock,
     router: Arc<NoRoute>,
     st: AppState,
@@ -204,17 +206,11 @@ struct Env {
 
 use super::support::{app_state, http_client, serve};
 
-async fn env(allow: bool) -> Env {
-    env_cfg(allow, false).await
-}
-
-async fn env_cfg(allow: bool, write: bool) -> Env {
-    env_with_router(allow, write, true, None).await
+async fn env() -> Env {
+    env_with_router(true, None).await
 }
 
 async fn env_with_router(
-    allow: bool,
-    write: bool,
     usage_enabled: bool,
     routing: Option<Arc<dyn ciallopa_core::Router>>,
 ) -> Env {
@@ -255,8 +251,8 @@ async fn env_with_router(
     let up = serve(up).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::parse(&format!(
-        "instance_id = \"inst\"\napi_keys = [{{label = \"admin\", key = \"{KEY}\", admin = true}}, {{label = \"rin\", key = \"{RIN_KEY}\", quota_share_percent = 25}}]\nupstream = \"http://{up}/backend-api\"\n\
-         [upstream_opts]\ncompress_requests = false\n[usage]\nenabled = {usage_enabled}\npath = \"{}\"\n[ui]\nallow_reset_consume = {allow}\nreset_credits_refresh_mins = 0\nquota_refresh_mins = 0\nallow_config_write = {write}\n",
+        "instance_id = \"inst\"\napi_keys = [{{label = \"admin\", key = \"{KEY}\"}}, {{label = \"rin\", key = \"{RIN_KEY}\", quota_share_percent = 25}}]\nupstream = \"http://{up}/backend-api\"\n\
+         [upstream_opts]\ncompress_requests = false\n[usage]\nenabled = {usage_enabled}\npath = \"{}\"\n[ui]\nreset_credits_refresh_mins = 0\nquota_refresh_mins = 0\n",
         dir.path().join("u.db").display()
     ))
     .unwrap();
@@ -281,6 +277,7 @@ async fn env_with_router(
     let p = serve(ciallopa::build_app_with(s)).await;
     Env {
         base: format!("http://{p}"),
+        cookie: super::support::root_cookie(p).await,
         mock,
         router,
         st: state,
@@ -298,7 +295,7 @@ impl Env {
                 "{}/admin/v1/accounts/{acct}/reset-credits/consume",
                 self.base
             ))
-            .bearer_auth(KEY)
+            .header("cookie", &self.cookie)
             .json(&body)
             .send()
             .await
@@ -309,13 +306,23 @@ impl Env {
     async fn get(&self, path: &str) -> Value {
         self.http
             .get(format!("{}{path}", self.base))
-            .bearer_auth(KEY)
+            .header("cookie", &self.cookie)
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap()
+    }
+    /// A fresh viewer session on `base`.
+    async fn viewer(&self) -> String {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!(
+            "viewer{}",
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let addr = self.base.trim_start_matches("http://");
+        super::support::user_cookie(addr, &self.cookie, &name, "viewer").await
     }
     fn n_consumes(&self) -> usize {
         self.mock.consumes.lock().unwrap().len()
@@ -324,14 +331,18 @@ impl Env {
 
 #[tokio::test]
 async fn list_refresh_and_headers() {
-    let e = env(false).await;
+    let e = env().await;
     let v = e.get("/usage/v1/reset-credits").await;
-    assert_eq!(v["consume_enabled"], false);
+    // ROLE-16: no per-caller permission flags in the listing.
+    for gone in ["consume_enabled", "can_consume", "is_admin"] {
+        assert!(v.get(gone).is_none(), "{gone}: {v}");
+    }
+    assert!(v.get("auto_available").is_some(), "{v}");
     assert!(v["accounts"][0]["reset_credits"].is_null());
     let r: Value = e
         .http
         .post(format!("{}/usage/v1/reset-credits/refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await
@@ -379,41 +390,42 @@ async fn list_refresh_and_headers() {
 }
 
 #[tokio::test]
-async fn disabled_switch_is_403() {
-    let e = env(false).await;
-    let (s, v) = e.consume("a", json!({"confirm": "a"})).await;
-    assert_eq!(s, 403, "{v}");
-    assert_eq!(e.n_consumes(), 0);
-}
-
-#[tokio::test]
-async fn guards_confirm_key_json_origin() {
-    let e = env(true).await;
+async fn guards_session_role_confirm_json_origin() {
+    let e = env().await;
     let url = format!("{}/admin/v1/accounts/a/reset-credits/consume", e.base);
     // wrong confirm
     assert_eq!(e.consume("a", json!({"confirm": "b"})).await.0, 400);
     assert_eq!(e.consume("a", json!({})).await.0, 400);
-    // no key
+    // no session, or a runtime API key instead of one
+    for key in [None, Some(KEY)] {
+        let mut rb = e.http.post(&url).json(&json!({"confirm": "a"}));
+        if let Some(key) = key {
+            rb = rb.bearer_auth(key);
+        }
+        assert_eq!(rb.send().await.unwrap().status(), 401);
+    }
+    // ROLE-15: a viewer may not spend a credit
     let s = e
         .http
         .post(&url)
+        .header("cookie", e.viewer().await)
         .json(&json!({"confirm": "a"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(s.status(), 401);
+    assert_eq!(s.status(), 403);
     // form body (no preflight) rejected
     let s = e
         .http
         .post(&url)
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .header("content-type", "text/plain")
         .body(r#"{"confirm":"a"}"#)
         .send()
         .await
         .unwrap();
     assert!(matches!(s.status().as_u16(), 400 | 415), "{}", s.status());
-    // a cross-site browser call is rejected even with a valid key (cookies play no part)
+    // a cross-site browser call is rejected even with a valid session
     for (h, v) in [
         ("origin", "https://evil.example"),
         ("sec-fetch-site", "cross-site"),
@@ -421,8 +433,7 @@ async fn guards_confirm_key_json_origin() {
         let s = e
             .http
             .post(&url)
-            .bearer_auth(KEY)
-            .header("cookie", "CF_Authorization=x")
+            .header("cookie", format!("{}; CF_Authorization=x", e.cookie))
             .header(h, v)
             .json(&json!({"confirm": "a"}))
             .send()
@@ -437,7 +448,7 @@ async fn guards_confirm_key_json_origin() {
 
 #[tokio::test]
 async fn reset_result_updates_cache_cooldown_and_audit() {
-    let e = env(true).await;
+    let e = env().await;
     let (code, w) = ("reset", 2);
     e.mock
         .replies
@@ -478,13 +489,14 @@ async fn reset_result_updates_cache_cooldown_and_audit() {
     let at = v["attempts"].as_array().unwrap();
     assert_eq!(at.len(), 1);
     assert_eq!(at[0]["code"], "reset");
-    assert_eq!(at[0]["key"], "admin");
+    // A manual use names no key and no user (the actor goes to the audit log only).
+    assert!(at[0]["key"].is_null(), "{}", at[0]);
     assert_eq!(at[0]["instance"], "inst");
 }
 
 #[tokio::test]
 async fn idempotent_retry_reuses_id() {
-    let e = env(true).await;
+    let e = env().await;
     {
         let mut r = e.mock.replies.lock().unwrap();
         r.push_back((502, json!({"error": "bad gateway"})));
@@ -533,7 +545,7 @@ async fn idempotent_retry_reuses_id() {
 
 #[tokio::test]
 async fn recovered_receipt_checks_quota_once_before_clearing_cooldown() {
-    let e = env(true).await;
+    let e = env().await;
     e.mock.replies.lock().unwrap().extend([
         (502, json!({"error": "response lost"})),
         (200, json!({"code": "already_redeemed", "windows_reset": 0})),
@@ -569,7 +581,7 @@ async fn recovered_receipt_checks_quota_once_before_clearing_cooldown() {
 #[tokio::test]
 async fn transient_http_errors_keep_the_request_id_and_do_not_query_quota() {
     for status in [408, 429, 500, 502, 503] {
-        let e = env(true).await;
+        let e = env().await;
         e.mock
             .replies
             .lock()
@@ -594,7 +606,7 @@ async fn recovered_receipt_does_not_clear_cooldown_without_restored_quota() {
         json!({"allowed": true, "limit_reached": true}),
         json!({"limit_reached": false}),
     ] {
-        let e = env(true).await;
+        let e = env().await;
         e.mock
             .replies
             .lock()
@@ -618,7 +630,7 @@ async fn recovered_receipt_does_not_clear_cooldown_without_restored_quota() {
 
 #[tokio::test]
 async fn failed_quota_refresh_keeps_the_same_throttle_and_never_consumes() {
-    let e = env(true).await;
+    let e = env().await;
     e.mock
         .usage
         .lock()
@@ -627,7 +639,7 @@ async fn failed_quota_refresh_keeps_the_same_throttle_and_never_consumes() {
     let post = || {
         e.http
             .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-            .bearer_auth(KEY)
+            .header("cookie", &e.cookie)
             .json(&json!({}))
             .send()
     };
@@ -648,7 +660,7 @@ async fn failed_quota_refresh_keeps_the_same_throttle_and_never_consumes() {
 async fn pending_blocks_a_different_spend() {
     // Core #2: account-level attempt with unknown outcome, then a card-level click must not
     // create a second redeem id (would spend two cards).
-    let e = env(true).await;
+    let e = env().await;
     {
         let mut r = e.mock.replies.lock().unwrap();
         r.push_back((502, json!({"error": "bad gateway"})));
@@ -682,25 +694,26 @@ async fn pending_blocks_a_different_spend() {
 }
 
 #[tokio::test]
-async fn refresh_admin_csrf_and_can_consume() {
-    let e = env(true).await;
-    let v = e.get("/usage/v1/reset-credits").await;
-    assert_eq!(v["can_consume"], true);
+async fn refresh_needs_a_session_and_csrf() {
+    let e = env().await;
     let url = format!("{}/usage/v1/reset-credits/refresh", e.base);
     // no JSON content type
-    let r = e.http.post(&url).bearer_auth(KEY).send().await.unwrap();
-    assert_eq!(r.status(), 400);
-    // a cookie alone never authenticates (Cloudflare Access adds CF_Authorization)
     let r = e
         .http
         .post(&url)
-        .header("cookie", "CF_Authorization=x")
-        .json(&json!({}))
+        .header("cookie", &e.cookie)
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 401);
-    // cross-site browser calls are rejected even with a valid key
+    assert_eq!(r.status(), 400);
+    // a foreign cookie or an API key never authenticates (Cloudflare Access adds CF_Authorization)
+    for rb in [
+        e.http.post(&url).header("cookie", "CF_Authorization=x"),
+        e.http.post(&url).bearer_auth(KEY),
+    ] {
+        assert_eq!(rb.json(&json!({})).send().await.unwrap().status(), 401);
+    }
+    // cross-site browser calls are rejected even with a valid session
     for hs in [
         &[("origin", "https://evil.example")][..],
         &[("origin", "null")][..],
@@ -710,7 +723,11 @@ async fn refresh_admin_csrf_and_can_consume() {
             ("origin", "https://a.example"),
         ][..],
     ] {
-        let mut rb = e.http.post(&url).bearer_auth(KEY).json(&json!({}));
+        let mut rb = e
+            .http
+            .post(&url)
+            .header("cookie", &e.cookie)
+            .json(&json!({}));
         for (h, v) in hs {
             rb = rb.header(*h, *v);
         }
@@ -718,12 +735,12 @@ async fn refresh_admin_csrf_and_can_consume() {
     }
     assert!(e.mock.lists.lock().unwrap().is_empty());
     // the management page behind Cloudflare Access: same-origin fetch that carries the Access
-    // cookie, the key in Authorization, and a public Origin that differs from the proxied Host
+    // cookie next to the session, and a public Origin that differs from the proxied Host
+    let both = format!("{}; CF_Authorization=eyJ.x.y", e.cookie);
     let r = e
         .http
         .post(&url)
-        .bearer_auth(KEY)
-        .header("cookie", "CF_Authorization=eyJ.x.y")
+        .header("cookie", &both)
         .header("origin", "https://cpa.example.com")
         .header("x-forwarded-host", "cpa.example.com")
         .json(&json!({}))
@@ -734,8 +751,7 @@ async fn refresh_admin_csrf_and_can_consume() {
     let r = e
         .http
         .post(&url)
-        .bearer_auth(KEY)
-        .header("cookie", "CF_Authorization=eyJ.x.y")
+        .header("cookie", &both)
         .header("origin", "https://cpa.example.com")
         .header("sec-fetch-site", "same-origin")
         .json(&json!({}))
@@ -748,7 +764,7 @@ async fn refresh_admin_csrf_and_can_consume() {
 
 #[tokio::test]
 async fn listing_and_quota_refresh_never_spend_an_enabled_manual_credit() {
-    let e = env(true).await;
+    let e = env().await;
     for path in [
         "/usage/v1/reset-credits/refresh",
         "/admin/v1/accounts/a/quota-refresh",
@@ -756,7 +772,7 @@ async fn listing_and_quota_refresh_never_spend_an_enabled_manual_credit() {
         let response = e
             .http
             .post(format!("{}{path}", e.base))
-            .bearer_auth(KEY)
+            .header("cookie", &e.cookie)
             .json(&json!({"account": "a"}))
             .send()
             .await
@@ -774,11 +790,11 @@ async fn listing_and_quota_refresh_never_spend_an_enabled_manual_credit() {
 
 #[tokio::test]
 async fn quota_refresh_stores_snapshot_and_rate_limits() {
-    let e = env(false).await;
+    let e = env().await;
     let post = |path: &str| {
         e.http
             .post(format!("{}{path}", e.base))
-            .bearer_auth(KEY)
+            .header("cookie", &e.cookie)
             .json(&json!({}))
             .send()
     };
@@ -856,7 +872,7 @@ async fn quota_refresh_stores_snapshot_and_rate_limits() {
     let s = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .body("{}")
         .send()
         .await
@@ -876,7 +892,7 @@ async fn quota_refresh_cooldown_table() {
         ],
         [(Some(true), Some(true), false), (None, Some(false), false)],
     ] {
-        let e = env(false).await;
+        let e = env().await;
         for (account, (allowed, reached, clears)) in ["a", "b"].into_iter().zip(cases) {
             let mut rate_limit =
                 json!({"primary_window": {"used_percent": 10.0, "reset_after_seconds": 600}});
@@ -898,7 +914,7 @@ async fn quota_refresh_cooldown_table() {
                     "{}/admin/v1/accounts/{account}/quota-refresh",
                     e.base
                 ))
-                .bearer_auth(KEY)
+                .header("cookie", &e.cookie)
                 .json(&json!({}))
                 .send()
                 .await
@@ -921,7 +937,7 @@ async fn quota_refresh_cooldown_table() {
 
 #[tokio::test]
 async fn quota_auto_switch_and_opted_in_refresh() {
-    let e = env_cfg(false, true).await;
+    let e = env().await;
     let list = e.get("/usage/v1/reset-credits").await;
     assert_eq!(list["quota_refresh_mins"], 0, "{list}");
     assert_eq!(list["refresh_mins"], 0, "{list}");
@@ -930,15 +946,12 @@ async fn quota_auto_switch_and_opted_in_refresh() {
     assert_eq!(list["accounts"][0]["quota_auto"], false);
     assert_eq!(list["accounts"][1]["quota_auto"], false);
 
-    // needs allow_config_write
-    let ro = env_cfg(false, false).await;
-    let s = ro
+    // viewers cannot change the switch
+    let viewer = e.viewer().await;
+    let s = e
         .http
-        .post(format!(
-            "{}/admin/v1/accounts/a/quota-refresh/auto",
-            ro.base
-        ))
-        .bearer_auth(KEY)
+        .post(format!("{}/admin/v1/accounts/a/quota-refresh/auto", e.base))
+        .header("cookie", viewer)
         .json(&json!({"enabled": true}))
         .send()
         .await
@@ -950,7 +963,7 @@ async fn quota_auto_switch_and_opted_in_refresh() {
     let r = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh/auto", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({"enabled": true}))
         .send()
         .await
@@ -983,7 +996,7 @@ async fn quota_auto_switch_and_opted_in_refresh() {
     let r = e
         .http
         .post(format!("{}/admin/v1/accounts/b/quota-refresh/auto", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({"enabled": true}))
         .send()
         .await
@@ -1006,7 +1019,7 @@ async fn quota_auto_switch_and_opted_in_refresh() {
 
 #[tokio::test]
 async fn quota_auto_forget_on_account_removal_via_switch_off() {
-    let e = env_cfg(false, true).await;
+    let e = env().await;
     e.rc.quota_auto().set("a", true);
     assert!(e.rc.quota_auto().is_on("a"));
     e.rc.forget("a");
@@ -1015,7 +1028,7 @@ async fn quota_auto_forget_on_account_removal_via_switch_off() {
 
 #[tokio::test]
 async fn quota_shows_purchased_credits() {
-    let e = env(false).await;
+    let e = env().await;
     e.mock.usage.lock().unwrap().push_back(json!({
         "plan_type": "pro",
         "rate_limit": {"limit_reached": true, "primary_window":
@@ -1025,7 +1038,7 @@ async fn quota_shows_purchased_credits() {
     let post = |path: String, body: Value| {
         e.http
             .post(format!("{}{path}", e.base))
-            .bearer_auth(KEY)
+            .header("cookie", &e.cookie)
             .json(&body)
             .send()
     };
@@ -1087,7 +1100,7 @@ fn limited_route() -> RouteRequest {
 #[tokio::test]
 async fn manual_and_automatic_quota_sync_store_the_router_attempt_time() {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     assert!(e.rc.quota_auto().set("b", true));
     e.mock
         .usage
@@ -1098,7 +1111,7 @@ async fn manual_and_automatic_quota_sync_store_the_router_attempt_time() {
     let reply: Value = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await
@@ -1129,7 +1142,7 @@ async fn manual_and_automatic_quota_sync_store_the_router_attempt_time() {
 #[tokio::test]
 async fn reset_card_invalidates_cycle_when_usage_refresh_fails() {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(true, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     let id = "a".to_string();
     let old = SystemTime::now() - Duration::from_secs(2);
     let end = old + Duration::from_secs(604800);
@@ -1173,7 +1186,7 @@ async fn reset_card_invalidates_cycle_when_usage_refresh_fails() {
     let refresh = || {
         e.http
             .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-            .bearer_auth(KEY)
+            .header("cookie", &e.cookie)
             .json(&json!({}))
             .send()
     };
@@ -1221,13 +1234,13 @@ async fn reset_card_invalidates_cycle_when_usage_refresh_fails() {
 #[tokio::test]
 async fn quota_refresh_and_account_cycle_share_work_without_usage_db() {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, false, Some(router.clone())).await;
+    let e = env_with_router(false, Some(router.clone())).await;
     let id = "a".to_string();
     e.mock.usage.lock().unwrap().push_back(week_usage(20.0));
     let reply: Value = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await
@@ -1263,7 +1276,7 @@ async fn quota_refresh_and_account_cycle_share_work_without_usage_db() {
 async fn restart_reuses_windows_only_across_same_plan_observations() {
     use ciallopa_usage::QuotaObs;
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     let rec = e.st.usage.as_ref().unwrap();
     let id = "a".to_string();
     let plan = |name: &str| QuotaObs {
@@ -1328,7 +1341,7 @@ async fn restart_quota(e: &Env) -> AppState {
 async fn restart_quota_full_short_only_manual_refresh_blocks_http_and_ws() {
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     e.mock.usage.lock().unwrap().push_back(json!({
         "plan_type": "pro", "rate_limit": {"allowed": false, "limit_reached": true,
             "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_after_seconds": 18000}}
@@ -1336,7 +1349,7 @@ async fn restart_quota_full_short_only_manual_refresh_blocks_http_and_ws() {
     let refresh: Value = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await
@@ -1356,7 +1369,7 @@ async fn restart_quota_full_short_only_manual_refresh_blocks_http_and_ws() {
     let accounts: Value = e
         .http
         .get(format!("http://{addr}/admin/v1/accounts"))
-        .bearer_auth(KEY)
+        .header("cookie", super::support::mgmt(&addr).await)
         .send()
         .await
         .unwrap()
@@ -1393,7 +1406,7 @@ async fn restart_quota_full_short_only_manual_refresh_blocks_http_and_ws() {
 #[tokio::test]
 async fn restart_quota_keeps_week_header_after_short_only_sse_frame() {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     let id = "a".to_owned();
     router.reset_account_quota(&id, SystemTime::now());
     let reply = e
@@ -1421,7 +1434,7 @@ async fn restart_quota_keeps_week_header_after_short_only_sse_frame() {
 #[tokio::test]
 async fn short_window_only_refresh_preserves_exhaustion_across_restart() {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     let request = |model: &str| {
         e.http
             .post(format!("{}/v1/responses", e.base))
@@ -1473,7 +1486,7 @@ async fn short_window_only_refresh_preserves_exhaustion_across_restart() {
     let refresh: Value = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await
@@ -1537,7 +1550,7 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(true, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     let mut req = format!("{}/v1/responses", e.base.replacen("http://", "ws://", 1))
         .into_client_request()
         .unwrap();
@@ -1571,7 +1584,7 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
     let quota: Value = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await
@@ -1605,7 +1618,7 @@ async fn restart_does_not_revive_a_ws_handshake_quota_after_reset() {
 #[tokio::test]
 async fn restart_preserves_native_image_modality_credits_and_quota() {
     let router = Arc::new(ciallopa_routing::CpaRouter::new(Default::default()));
-    let e = env_with_router(false, false, true, Some(router.clone())).await;
+    let e = env_with_router(true, Some(router.clone())).await;
     let reply = e
         .http
         .post(format!("{}/v1/images/generations", e.base))
@@ -1663,7 +1676,7 @@ fn is_unset(v: &Value) -> bool {
 /// the later steps go through consumes).
 #[tokio::test]
 async fn wham_usage_refresh_health_counts_failures_and_keeps_the_last_good_snapshot() {
-    let e = env(true).await;
+    let e = env().await;
     e.mock.usage.lock().unwrap().extend([
         week_usage(20.0),
         Value::Null,
@@ -1675,7 +1688,7 @@ async fn wham_usage_refresh_health_counts_failures_and_keeps_the_last_good_snaps
     let r: Value = e
         .http
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await

@@ -321,6 +321,15 @@ pub(crate) fn local(
     r
 }
 
+/// The client key was deleted or rotated out of the config while its request or WebSocket
+/// was still running (`refresh_live_key`).
+pub(crate) fn invalid_api_key() -> Response {
+    with_json(
+        StatusCode::UNAUTHORIZED,
+        serde_json::json!({"error":{"type":"authentication_error","code":"invalid_api_key","message":"Invalid API key."}}),
+    )
+}
+
 pub(crate) fn key_account_cap() -> Response {
     let code = "api_key_spend_limit_exceeded";
     let mut response = with_json(

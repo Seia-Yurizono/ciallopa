@@ -69,15 +69,7 @@ fn version(v: &Value) -> [Option<&Value>; 4] {
 }
 
 /// Account ids are single path segments under `auth_dir` (no `/`, `\`, `.`, `..`).
-pub fn valid_account_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 200
-        && !id.starts_with('.')
-        && !id.contains('/')
-        && !id.contains('\\')
-        && id != ".."
-        && id.bytes().all(|b| b.is_ascii_graphic() && b != b'%')
-}
+pub use ciallopa_core::valid_account_id;
 
 /// Create missing auth directories as 0700 so startup can watch them; preserve existing modes.
 pub fn ensure_auth_dir(dir: &Path) -> std::io::Result<()> {

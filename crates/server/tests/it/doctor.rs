@@ -94,16 +94,18 @@ fn fixture(dir: &Path, upstream: &str, port: u16) -> std::path::PathBuf {
         &path,
         format!(
             r#"listen = "127.0.0.1:{port}"
-api_keys = [{{ label = "admin", key = "{ADMIN_KEY}", admin = true }}]
+api_keys = [{{ label = "admin", key = "{ADMIN_KEY}" }}]
 upstream = "http://{upstream}/backend-api"
 auth_dir = "{}"
 [usage]
 path = "{}"
 [ui]
 reset_credits_refresh_mins = 0
+users_path = "{}"
 "#,
             auth.display(),
-            usage.path.display()
+            usage.path.display(),
+            dir.join("users.db").display()
         ),
     )
     .unwrap();
@@ -168,6 +170,7 @@ async fn doctor_reports_without_writing_or_leaking() {
         ("config.parse", "pass"),
         ("paths.auth_dir", "pass"),
         ("db.open", "pass"),
+        ("users.db", "warn"), // unclaimed: never created by a read-only doctor
         ("egress.connect", "pass"),
         ("upstream.ws", "pass"),     // 401 without credentials
         ("accounts.expiry", "fail"), // codex-gone: expired, no refresh token
@@ -182,7 +185,7 @@ async fn doctor_reports_without_writing_or_leaking() {
         ciallopa_usage::SCHEMA_VERSION
     );
     assert_eq!(report["checks"][2]["evidence"]["quick_check"], true);
-    let expiry = &report["checks"][5];
+    let expiry = &report["checks"][6];
     assert!(expiry["detail"].as_str().unwrap().contains("codex-gone"));
     assert!(!expiry["detail"].as_str().unwrap().contains("codex-ok"));
 

@@ -27,6 +27,8 @@ tracing = { workspace = true }
 clap = { workspace = true }
 reqwest = { workspace = true }
 sha2 = "=0.10.9"
+# Management passwords (Argon2id). Pure Rust, no network code; shares digest 0.10 with sha2.
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 base64 = { workspace = true }
 rand = { workspace = true }
 notify = { workspace = true }

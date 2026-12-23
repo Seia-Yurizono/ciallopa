@@ -1,10 +1,12 @@
 listen = "127.0.0.1:8317"
-# Plain strings may only forward requests; the management API (/admin/v1/*, /ui/settings,
-# /ui/accounts, /ui/keys, reset-credit consume) needs a table entry with admin = true.
-# Optional quota_share_percent in each [[api_keys]] table (or inline table below) is an
-# integer from 1 to 100. Omit it for unlimited access. 100 caps the key at the included
+# API keys only authenticate the forwarding routes (/v1/*, /backend-api/*, /api/codex/*).
+# The management page (/ui) uses its own user accounts stored in [ui] users_path, never
+# API keys. Optional quota_share_percent in each [[api_keys]] table (or inline table below)
+# is an integer from 1 to 100. Omit it for unlimited access. 100 caps the key at the included
 # long-cycle quota remaining at the cycle baseline, with zero use of purchased credits.
-api_keys = [{ label = "laptop", key = "sk-cpa-change-me-0123456789", admin = true }]
+# Optional allowed_accounts = ["alice@example.com-plus"] restricts the key to those
+# subscriptions (never empty; omit it for every subscription).
+api_keys = [{ label = "laptop", key = "sk-cpa-change-me-0123456789" }]
 upstream = "https://chatgpt.com/backend-api"
 auth_dir = "~/.ciallopa/auths"
 # Egress proxy for every outbound connection (Codex traffic, token refresh, usage polling,
@@ -72,6 +74,9 @@ retention_days = 90   # default 90; 0 = keep forever (requests + error details)
 
 [ui]
 enabled = true
+# Management users and roles (root / admin / viewer), SQLite; restart to change.
+# Claim root on first visit to /ui, or run `ciallopa root-password`.
+# users_path = "~/.ciallopa/users.db"
 # Management sessions (s/m/h, hot reload): 5m <= idle <= max <= 720h.
 session_idle_ttl = "12h"   # automatic page refresh does not count as activity
 session_max_ttl = "168h"   # absolute lifetime since login
@@ -82,9 +87,7 @@ reset_credits_refresh_mins = 0     # read-only listing refresh, one round over a
 reset_credits_refresh_max_mins = 0
 quota_refresh_mins = 0             # background 刷新额度 for accounts with 自动刷新额度 on, each at its own random time; 0 = off
 quota_refresh_max_mins = 0
-allow_reset_consume = false       # true = allow manually spending a 重置卡 (irreversible)
 reset_credits_auto_lead_mins = 10 # accounts with 快到期时自动使用 on: use a card this many minutes before it expires (5-1440)
-allow_config_write = false        # true = allow settings / key / account changes from /ui/settings and /ui/accounts (file only)
 
 [images]
 enabled = true                         # enable both native JSON POST paths under each prefix

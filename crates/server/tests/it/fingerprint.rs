@@ -83,7 +83,7 @@ async fn learned_fingerprint_end_to_end() {
     let upa = serve(up).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::parse(&format!(
-        "api_keys = [{{label = \"laptop\", key = \"{KEY}\", admin = true}}]\nupstream = \"http://{upa}/backend-api\"\n\
+        "api_keys = [{{label = \"laptop\", key = \"{KEY}\"}}]\nupstream = \"http://{upa}/backend-api\"\n\
          [usage]\npath = \"{}\"\n[ui]\nreset_credits_refresh_mins = 0\n",
         dir.path().join("u.db").display()
     ))
@@ -95,7 +95,7 @@ async fn learned_fingerprint_end_to_end() {
         router: Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone())),
         upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
         usage: Some(usage.clone()),
-        config: Arc::new(cfg.clone().into()),
+        config: Arc::new(crate::support::isolated(cfg.clone()).into()),
         egress: Default::default(),
     };
     let p = serve(ciallopa::build_app(state)).await;
@@ -104,7 +104,7 @@ async fn learned_fingerprint_end_to_end() {
         ciallopa_auth::OAuthClient::with_issuer(&format!("http://{upa}"), reqwest::Client::new());
     let fp = || async {
         http.get(format!("http://{p}/usage/v1/client-fingerprint"))
-            .bearer_auth(KEY)
+            .header("cookie", crate::support::mgmt(&p).await)
             .send()
             .await
             .unwrap()
@@ -114,7 +114,7 @@ async fn learned_fingerprint_end_to_end() {
     };
     let refresh_list = || async {
         http.post(format!("http://{p}/usage/v1/reset-credits/refresh"))
-            .bearer_auth(KEY)
+            .header("cookie", crate::support::mgmt(&p).await)
             .json(&json!({}))
             .send()
             .await
@@ -173,6 +173,15 @@ async fn learned_fingerprint_end_to_end() {
     assert_eq!(v["user_agent"], ua1);
     assert_eq!(v["originator"], "codex_cli_rs");
     assert_eq!(v["key"], "laptop");
+    // AUTH-28: only runtime requests teach; a management call with a newer Codex UA does not.
+    http.get(format!("http://{p}/usage/v1/summary"))
+        .header("cookie", crate::support::mgmt(&p).await)
+        .header("user-agent", "codex_cli_rs/0.171.0 (Linux; x86_64)")
+        .header("originator", "codex_cli_rs")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fp().await["user_agent"], ua1);
     assert!(v["learned_at_ms"].as_i64().unwrap() > 0);
     refresh_list().await;
     assert_eq!(

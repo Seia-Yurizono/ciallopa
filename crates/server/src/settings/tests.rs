@@ -45,7 +45,7 @@ fn patch_keeps_comments_and_layout() {
     // not editable / wrong type
     let mut bad = Map::new();
     bad.insert("listen".into(), json!("0.0.0.0:1"));
-    bad.insert("ui.allow_config_write".into(), json!(true));
+    bad.insert("ui.users_path".into(), json!("/tmp/elsewhere.db"));
     bad.insert("routing.session_affinity".into(), json!("yes"));
     assert_eq!(patch_document(src, &bad).unwrap_err().errors.len(), 3);
     // null = back to default
@@ -63,7 +63,11 @@ fn keys_add_remove_all_layouts() {
         "[[api_keys]]\nlabel = \"a\"\nkey = \"sk-a-0123456789abcdef\"\n",
         "listen = \"127.0.0.1:1\"\n[routing]\nstrategy = \"fill-first\"\n",
     ] {
-        let t = add_key(src, "new", "sk-cpa-new-0123456789abcdef", None).unwrap();
+        let none = KeyLimits {
+            share: None,
+            allowed: None,
+        };
+        let t = add_key(src, "new", "sk-cpa-new-0123456789abcdef", &none).unwrap();
         let c = Config::parse(&t).unwrap();
         assert!(c.keys().iter().any(|k| k.label == "new"), "{t}");
         let t2 = change_key(&t, "new", KeyChange::Remove).unwrap();
@@ -83,4 +87,64 @@ fn keys_add_remove_all_layouts() {
     .unwrap();
     assert!(Config::parse(&t).unwrap().keys().is_empty());
     assert!(change_key("api_keys = []\n", "x", KeyChange::Remove).is_err());
+}
+
+#[test]
+fn key_limits_are_written_and_cleared_together_keeping_other_fields() {
+    let limits = |share, allowed: Option<&[&str]>| KeyLimits {
+        share,
+        allowed: allowed.map(|a| a.iter().map(|s| s.to_string()).collect()),
+    };
+    // A plain string entry is promoted to an inline table.
+    let src = "api_keys = [\"sk-plain-0123456789abcdef\"]\n";
+    let lab = ciallopa_core::config::default_key_label("sk-plain-0123456789abcdef");
+    let t = change_key(
+        src,
+        &lab,
+        KeyChange::Limits(limits(Some(30), Some(&["a", "b"]))),
+    )
+    .unwrap();
+    let k = &Config::parse(&t).unwrap().keys()[0];
+    assert_eq!(k.quota_share_percent, Some(30));
+    assert_eq!(k.allowed_accounts.as_deref().map(|a| a.len()), Some(2));
+    // A legacy `admin` flag and comments survive a limit change.
+    let src = "# keep\napi_keys = [{ label = \"ops\", key = \"sk-ops-0123456789abcdef\", admin = true, allowed_accounts = [\"a\"] }]\n";
+    let t = change_key(src, "ops", KeyChange::Limits(limits(None, None))).unwrap();
+    assert!(t.contains("# keep") && t.contains("admin = true"), "{t}");
+    assert!(
+        !t.contains("allowed_accounts") && !t.contains("quota_share_percent"),
+        "{t}"
+    );
+    // New keys never carry `admin`.
+    let t = add_key(
+        "",
+        "new",
+        "sk-cpa-new-0123456789abcdef",
+        &limits(Some(5), Some(&["b"])),
+    )
+    .unwrap();
+    assert!(!t.contains("admin"), "{t}");
+    let k = &Config::parse(&t).unwrap().keys()[0];
+    assert_eq!(k.quota_share_percent, Some(5));
+    assert!(k.allows("b") && !k.allows("a"));
+}
+
+#[test]
+fn last_reload_source_never_names_a_user_to_non_root() {
+    use crate::users::Role;
+    for page in [
+        "admin",
+        "admin:key-add",
+        "admin:key-limit",
+        "admin:key-delete",
+        "user:zz-root",
+    ] {
+        for caller in [None, Some(Role::Viewer), Some(Role::Admin)] {
+            assert_eq!(shown_source(page, caller), "admin", "{page} {caller:?}");
+        }
+        assert_eq!(shown_source(page, Some(Role::Root)), page);
+    }
+    for other in ["file", "sighup", "api"] {
+        assert_eq!(shown_source(other, Some(Role::Viewer)), other);
+    }
 }

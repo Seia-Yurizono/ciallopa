@@ -1,13 +1,13 @@
 //! Live settings: reload pipeline (hot apply, pending restart, rejected reload unchanged,
-//! live WebSocket kept), admin config API (ETag / If-Match, write switch, comment-preserving
-//! write-back, key management) and account management (removal cleanup).
+//! live WebSocket kept), management config API (ETag / If-Match, comment-preserving
+//! write-back, key management) and account management (removal cleanup). Management calls use
+//! a root session; API keys only reach the forwarding routes.
 #![allow(clippy::unwrap_used)]
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::{response::Response, routing::get, Router};
 use ciallopa::settings::Settings;
 use ciallopa_core::Router as _;
 use ciallopa_core::*;
-use ciallopa_forward::AppState;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ async fn up_ws(ws: WebSocketUpgrade) -> Response {
     })
 }
 
-use super::support::{app_state, http_client, serve};
+use super::support::{app_state, http_client, root_cookie, serve};
 
 async fn wait_until<F, Fut>(mut ready: F)
 where
@@ -58,11 +58,13 @@ struct Env {
     settings: Arc<Settings>,
     _dir: tempfile::TempDir,
     http: reqwest::Client,
+    /// Root session (`None` when the UI is disabled).
+    cookie: Option<String>,
 }
 
 fn base(up: &str, auth: &std::path::Path, extra: &str) -> String {
     format!(
-        "# ciallopa test config\napi_keys = [{{label = \"admin\", key = \"{KEY}\", admin = true}}]   # client keys\nupstream = \"http://{up}/backend-api\"\nauth_dir = \"{}\"\n\n[routing]\n# how accounts are picked\nstrategy = \"round-robin\"\n\n[usage]\nenabled = false\n{extra}",
+        "# ciallopa test config\napi_keys = [{{label = \"admin\", key = \"{KEY}\"}}]   # client keys\nupstream = \"http://{up}/backend-api\"\nauth_dir = \"{}\"\n\n[routing]\n# how accounts are picked\nstrategy = \"round-robin\"\n\n[usage]\nenabled = false\n{extra}",
         auth.display()
     )
 }
@@ -102,7 +104,13 @@ async fn setup(extra: &str, usage_enabled: bool) -> Env {
             ),
         );
     }
-    std::fs::write(&path, text).unwrap();
+    // H-01: the file names its own users DB, so reloads never move it back to `~`.
+    let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+    let ui = doc["ui"].or_insert(toml_edit::table());
+    if ui.get("users_path").is_none() {
+        ui["users_path"] = toml_edit::value(dir.path().join("users.db").display().to_string());
+    }
+    std::fs::write(&path, doc.to_string()).unwrap();
     let cfg = Config::load(&path).unwrap();
     let router = Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone()));
     let usage = usage_enabled.then(|| ciallopa_usage::Recorder::open(&cfg.usage).unwrap());
@@ -115,7 +123,13 @@ async fn setup(extra: &str, usage_enabled: bool) -> Env {
     let upstream = state.upstream.clone();
     let settings = Settings::new(state, Some(path.clone()), None);
     settings.init_known_accounts().await;
+    let ui = settings.running().ui.enabled;
     let proxy = serve(ciallopa::build_app_with(settings.clone())).await;
+    let cookie = if ui {
+        Some(root_cookie(&proxy).await)
+    } else {
+        None
+    };
     Env {
         proxy,
         path,
@@ -126,6 +140,7 @@ async fn setup(extra: &str, usage_enabled: bool) -> Env {
         settings,
         _dir: dir,
         http: http_client(),
+        cookie,
     }
 }
 
@@ -133,8 +148,15 @@ impl Env {
     fn url(&self, p: &str) -> String {
         format!("http://{}{p}", self.proxy)
     }
+    /// Management and usage routes with the root session, forwarding routes with the key.
     fn req(&self, m: reqwest::Method, p: &str) -> reqwest::RequestBuilder {
-        self.http.request(m, self.url(p)).bearer_auth(KEY)
+        let r = self.http.request(m, self.url(p));
+        match &self.cookie {
+            Some(c) if p.starts_with("/admin/") || p.starts_with("/usage/") => {
+                r.header("cookie", c)
+            }
+            _ => r.bearer_auth(KEY),
+        }
     }
     fn write(&self, extra: &str) {
         std::fs::write(&self.path, base(&self.up, &self.auth, extra)).unwrap();
@@ -187,8 +209,8 @@ async fn reload_applies_hot_keeps_live_ws_and_records_pending() {
     std::fs::write(
         &e.path,
         base(&e.up, &e.auth, "").replace(
-            &format!("api_keys = [{{label = \"admin\", key = \"{KEY}\", admin = true}}]"),
-            &format!("api_keys = [{{label = \"admin\", key = \"{KEY}\", admin = true}}, {{ label = \"two\", key = \"{k2}\" }}]\nlisten = \"127.0.0.1:1\""),
+            &format!("api_keys = [{{label = \"admin\", key = \"{KEY}\"}}]"),
+            &format!("api_keys = [{{label = \"admin\", key = \"{KEY}\"}}, {{ label = \"two\", key = \"{k2}\" }}]\nlisten = \"127.0.0.1:1\""),
         ).replace("strategy = \"round-robin\"", "strategy = \"fill-first\"")
             + "[upstream_opts]\nconnect_timeout_secs = 5\ncloudflare_cookies = true\n",
     )
@@ -228,23 +250,11 @@ async fn reload_applies_hot_keeps_live_ws_and_records_pending() {
         .to_text()
         .unwrap()
         .contains("\"n\":2"));
-    // new key works immediately for client routes; /admin needs admin = true
-    let r = e
-        .http
-        .get(e.url("/admin/v1/config"))
-        .bearer_auth(k2)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403);
-    let r = e
-        .http
-        .get(e.url("/usage/v1/client-fingerprint"))
-        .bearer_auth(k2)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
+    // The new key works at once for client routes; API keys never reach management routes.
+    for p in ["/admin/v1/config", "/usage/v1/client-fingerprint"] {
+        let r = e.http.get(e.url(p)).bearer_auth(k2).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{p}");
+    }
 }
 
 /// Egress proxy switch: idle WebSockets get a normal close (the client reconnects through
@@ -253,10 +263,9 @@ async fn reload_applies_hot_keeps_live_ws_and_records_pending() {
 #[tokio::test]
 async fn egress_switch_closes_idle_ws_and_proxy_test() {
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as M};
-    let e = env("[ui]\nallow_config_write = true\n").await;
+    let e = env("[ui]\n").await;
     let with_top = |top: &str| {
-        base(&e.up, &e.auth, "[ui]\nallow_config_write = true\n")
-            .replace("auth_dir = ", &format!("{top}\nauth_dir = "))
+        base(&e.up, &e.auth, "[ui]\n").replace("auth_dir = ", &format!("{top}\nauth_dir = "))
     };
     let ws_req = || {
         let mut req = format!("ws://{}/backend-api/codex/responses", e.proxy)
@@ -474,12 +483,10 @@ async fn write_api_switch_etag_comments_keys() {
             .header("if-match", etag)
             .json(&json!({"changes": {"routing.strategy": "fill-first"}}))
     };
-    // disabled by default
-    assert_eq!(put(&etag).send().await.unwrap().status(), 403);
-    e.write("\n[ui]\nallow_config_write = true\n");
-    assert_eq!(e.reload().await.status(), 200);
-    let (c, etag) = e.config().await;
-    assert_eq!(c["write_enabled"], true);
+    // Role-based writes: no config switch and no per-key session fields.
+    let (c, etag) = (e.config().await.0, etag);
+    assert!(c.get("write_enabled").is_none() && c.get("current_key_label").is_none());
+    assert_eq!(c["has_file"], true);
     assert!(!c.to_string().contains("0123456789abcdef"), "key leaked");
     // stale version → 412, missing → 428
     assert_eq!(put("\"stale\"").send().await.unwrap().status(), 412);
@@ -555,7 +562,7 @@ async fn write_api_switch_etag_comments_keys() {
     let r = e
         .req(reqwest::Method::PUT, "/admin/v1/config")
         .header("if-match", &etag)
-        .json(&json!({"changes": {"ui.allow_reset_consume": true}}))
+        .json(&json!({"changes": {"ui.users_path": "/tmp/elsewhere.db"}}))
         .send()
         .await
         .unwrap();
@@ -575,15 +582,20 @@ async fn write_api_switch_etag_comments_keys() {
     assert!(k.starts_with("sk-cpa-") && k.len() > 40);
     let (c, etag) = e.config().await;
     assert!(!c.to_string().contains(&k));
-    let ok = e
+    let models = |k: String| {
+        let r = e.http.get(e.url("/v1/models")).bearer_auth(k).send();
+        async move { r.await.unwrap().status() }
+    };
+    // usable at once, for forwarding only
+    assert_ne!(models(k.clone()).await, 401);
+    let r = e
         .http
         .get(e.url("/admin/v1/config"))
         .bearer_auth(&k)
         .send()
         .await
         .unwrap();
-    // usable at once, but page-generated keys are never admin keys
-    assert_eq!(ok.status(), 403);
+    assert_eq!(r.status(), 401);
     let r = e
         .req(reqwest::Method::DELETE, "/admin/v1/config/keys/phone")
         .header("if-match", &etag)
@@ -592,29 +604,13 @@ async fn write_api_switch_etag_comments_keys() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    let gone = e
-        .http
-        .get(e.url("/admin/v1/config"))
-        .bearer_auth(&k)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(gone.status(), 401);
+    assert_eq!(models(k).await, 401);
 }
 
 #[tokio::test]
 async fn account_management_and_removal_cleanup() {
     let e = env("").await;
     let patch = json!({"weight": 5, "priority": 2});
-    let r = e
-        .req(reqwest::Method::PATCH, "/admin/v1/accounts/b")
-        .json(&patch)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403, "writes need allow_config_write");
-    e.write("\n[ui]\nallow_config_write = true\n");
-    assert_eq!(e.reload().await.status(), 200);
     let r = e
         .req(reqwest::Method::PATCH, "/admin/v1/accounts/b")
         .json(&patch)
@@ -887,112 +883,9 @@ async fn file_watch_applies_and_external_auth_removal_cleans_up() {
 }
 
 #[tokio::test]
-async fn admin_api_needs_admin_key() {
-    // Security #1: a non-admin key may forward but never manage.
-    let e = env("\n[ui]\nallow_config_write = true\n").await;
-    let (_, etag) = e.config().await;
-    let r = e
-        .req(reqwest::Method::POST, "/admin/v1/config/keys")
-        .header("if-match", &etag)
-        .json(&json!({"label": "phone"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let phone = r.json::<Value>().await.unwrap()["key"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (c, etag) = e.config().await;
-    let keys = c.to_string();
-    assert!(
-        keys.contains("\"admin\":true") && keys.contains("\"admin\":false"),
-        "{keys}"
-    );
-    for (m, p) in [
-        (reqwest::Method::GET, "/admin/v1/config"),
-        (reqwest::Method::POST, "/admin/v1/config/reload"),
-        (reqwest::Method::DELETE, "/admin/v1/config/keys/admin"),
-        (reqwest::Method::GET, "/admin/v1/accounts"),
-        (reqwest::Method::PATCH, "/admin/v1/accounts/a"),
-        (
-            reqwest::Method::POST,
-            "/admin/v1/accounts/a/reset-credits/consume",
-        ),
-    ] {
-        let r = e
-            .http
-            .request(m.clone(), e.url(p))
-            .bearer_auth(&phone)
-            .header("if-match", &etag)
-            .json(&json!({"confirm": "a", "disabled": true}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 403, "{m} {p}");
-    }
-    // still a valid client key for read APIs
-    let r = e
-        .http
-        .get(e.url("/usage/v1/client-fingerprint"))
-        .bearer_auth(&phone)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let v: Value = e
-        .http
-        .get(e.url("/usage/v1/reset-credits"))
-        .bearer_auth(&phone)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(v["can_consume"], false);
-    assert_eq!(v["is_admin"], false);
-    // admin key still works
-    assert!(e.config().await.0.is_object());
-}
-
-#[tokio::test]
-async fn no_admin_key_means_no_management() {
-    // When every key lacks admin = true, /admin is forbidden even with a valid key.
-    let dir = tempfile::tempdir().unwrap();
-    let auth = dir.path().join("auths");
-    std::fs::create_dir_all(&auth).unwrap();
-    let cfg = Config::parse(&format!(
-        "api_keys = [\"{KEY}\"]\nauth_dir = \"{}\"\n[usage]\nenabled = false\n",
-        auth.display()
-    ))
-    .unwrap();
-    let accounts = Arc::new(ciallopa_auth::FileAccountStore::open(auth).await.unwrap());
-    let state = AppState {
-        accounts,
-        router: Arc::new(ciallopa_routing::CpaRouter::new(cfg.routing.clone())),
-        upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
-        usage: None,
-        config: Arc::new(cfg.into()),
-        egress: Default::default(),
-    };
-    let app = ciallopa::build_app(state);
-    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = ln.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(ln, app).await.unwrap() });
-    let r = reqwest::Client::new()
-        .get(format!("http://{addr}/admin/v1/config"))
-        .bearer_auth(KEY)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403);
-}
-
-#[tokio::test]
 async fn account_id_path_traversal_rejected_before_lock() {
     // Security #2: no lock file may appear outside auth_dir.
-    let e = env("\n[ui]\nallow_config_write = true\n").await;
+    let e = env("\n[ui]\n").await;
     let r = e
         .req(reqwest::Method::PATCH, "/admin/v1/accounts/%2F..%2Fpwn")
         .json(&json!({"weight": 2}))
@@ -1088,7 +981,7 @@ async fn rescan_and_watcher_keep_accounts_whose_file_exists_but_cannot_load() {
 
 #[tokio::test]
 async fn max_body_mb_is_hot_for_forwarding_and_management_routes() {
-    let e = env("\n[ui]\nallow_config_write = true\n").await;
+    let e = env("\n[ui]\n").await;
     let big = json!({"changes": {"routing.strategy": "x".repeat(1536 * 1024)}});
     // 64 MiB default: a 1.5 MiB management body is read (and rejected on its merits).
     let r = e
@@ -1135,7 +1028,7 @@ async fn max_body_mb_is_hot_for_forwarding_and_management_routes() {
 /// through the API and applied hot; min > max is refused with a clear message.
 #[tokio::test]
 async fn refresh_range_old_value_and_write() {
-    let e = env("\n[ui]\nallow_config_write = true\nquota_refresh_mins = 15\nreset_credits_refresh_mins = 30\n").await;
+    let e = env("\n[ui]\nquota_refresh_mins = 15\nreset_credits_refresh_mins = 30\n").await;
     let (c, etag) = e.config().await;
     assert_eq!(c["running"]["ui.quota_refresh_mins"], 15, "{c}");
     assert_eq!(c["running"]["ui.quota_refresh_max_mins"], 0, "{c}");
@@ -1173,30 +1066,31 @@ async fn refresh_range_old_value_and_write() {
 }
 
 #[tokio::test]
-async fn disabled_usage_still_authenticates_and_config_identifies_current_key() {
+async fn disabled_usage_still_authenticates_and_config_has_no_key_identity() {
     let e = env("").await;
     let url = e.url("/usage/v1/summary");
-    let invalid = e
-        .http
-        .get(&url)
-        .bearer_auth("invalid")
+    for key in ["invalid", KEY] {
+        let r = e.http.get(&url).bearer_auth(key).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{key}");
+    }
+    let valid = e
+        .req(reqwest::Method::GET, "/usage/v1/summary")
         .send()
         .await
         .unwrap();
-    assert_eq!(invalid.status(), 401);
-    let valid = e.http.get(&url).bearer_auth(KEY).send().await.unwrap();
     assert_eq!(valid.status(), 404);
     assert_eq!(
         valid.json::<Value>().await.unwrap()["error"]["message"],
         "usage log disabled"
     );
-    assert_eq!(e.config().await.0["current_key_label"], "admin");
+    let c = e.config().await.0;
+    assert!(c.get("current_key_label").is_none() && c.get("write_enabled").is_none());
+    assert_eq!(c["has_file"], true);
 }
-
 #[tokio::test]
 async fn key_limits_hot_reload_with_masking_etag_and_plain_key_conversion() {
     use reqwest::Method;
-    let e = env("\n[ui]\nallow_config_write = true\n").await;
+    let e = env("\n[ui]\n").await;
     let plain = "sk-plain-0123456789abcdef";
     let label = ciallopa_core::config::default_key_label(plain);
     let raw = std::fs::read_to_string(&e.path).unwrap().replace(
@@ -1230,6 +1124,8 @@ async fn key_limits_hot_reload_with_masking_etag_and_plain_key_conversion() {
         json!({"quota_share_percent": 50.0}),
         json!({"quota_share_percent": "50"}),
         json!({"quota_share_percent": null, "admin": true}),
+        json!({"quota_share_percent": 50}),
+        json!({"allowed_accounts": null}),
     ] {
         assert_eq!(
             put(&etag, bad.clone()).await.unwrap().status(),
@@ -1260,16 +1156,22 @@ async fn key_limits_hot_reload_with_masking_etag_and_plain_key_conversion() {
     assert_eq!(created["label"], "new");
     assert_eq!(created["quota_share_percent"], 1);
     assert_eq!(
-        put(&etag, json!({"quota_share_percent": 50}))
-            .await
-            .unwrap()
-            .status(),
+        put(
+            &etag,
+            json!({"quota_share_percent": 50, "allowed_accounts": null})
+        )
+        .await
+        .unwrap()
+        .status(),
         412
     );
 
-    let edited = put(&current, json!({"quota_share_percent": 50}))
-        .await
-        .unwrap();
+    let edited = put(
+        &current,
+        json!({"quota_share_percent": 50, "allowed_accounts": null}),
+    )
+    .await
+    .unwrap();
     assert_eq!(edited.status(), 200);
     let tag = edited.headers()["etag"].to_str().unwrap().to_string();
     let edited: Value = edited.json().await.unwrap();
@@ -1291,14 +1193,18 @@ async fn key_limits_hot_reload_with_masking_etag_and_plain_key_conversion() {
         let values = cfg[view]["api_keys"].as_array().unwrap();
         let k = values.iter().find(|k| k["label"] == label).unwrap();
         assert_eq!(k["quota_share_percent"], 50);
-        assert_eq!(k["admin"], false);
+        assert!(k.get("admin").is_none());
+        assert!(k["allowed_accounts_count"].is_null());
         assert!(k["hint"].is_string());
     }
     assert_eq!(
-        put(&tag, json!({"quota_share_percent": null}))
-            .await
-            .unwrap()
-            .status(),
+        put(
+            &tag,
+            json!({"quota_share_percent": null, "allowed_accounts": null})
+        )
+        .await
+        .unwrap()
+        .status(),
         200
     );
     let (cfg, _) = e.config().await;
@@ -1556,27 +1462,29 @@ async fn unpriced_models_skip_builtin_image_prices() {
 }
 
 #[tokio::test]
-async fn admin_session_cookie_is_scoped_and_revocable() {
+async fn user_session_cookie_is_scoped_and_revocable() {
     async fn send(req: reqwest::RequestBuilder) -> reqwest::Response {
         req.send().await.unwrap()
     }
-    let e = setup("[ui]\nallow_config_write = true", true).await;
+    let e = setup("", true).await;
     let session = e.url("/admin/v1/session");
-    let anonymous = json!({"authenticated":false});
     let probe = send(e.http.get(&session)).await;
     assert_eq!(probe.status(), 200);
     assert_eq!(probe.headers()["cache-control"], "no-store");
-    assert_eq!(probe.json::<Value>().await.unwrap(), anonymous);
+    let anonymous = probe.json::<Value>().await.unwrap();
+    assert_eq!(anonymous["state"], "login");
+    assert!(anonymous["user"].is_null());
 
-    let login = |key: &str| {
+    let login = |pw: &str| {
         e.http
             .post(format!("{session}/login"))
-            .json(&json!({"key":key}))
+            .json(&json!({"username": "root", "password": pw}))
     };
     let cross = "https://other.example";
-    assert_eq!(send(login(KEY).header("origin", cross)).await.status(), 403);
+    let pw = super::support::ROOT_PW;
+    assert_eq!(send(login(pw).header("origin", cross)).await.status(), 403);
     assert_eq!(send(login(&"a".repeat(8192))).await.status(), 413);
-    let r = send(login(KEY)).await;
+    let r = send(login(pw)).await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["cache-control"], "no-store");
     let set_cookie = r.headers()["set-cookie"].to_str().unwrap();
@@ -1588,8 +1496,8 @@ async fn admin_session_cookie_is_scoped_and_revocable() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(info["authenticated"], true);
-    assert_eq!(info["label"], "admin");
+    assert_eq!(info["state"], "ready");
+    assert_eq!(info["user"], json!({"username": "root", "role": "root"}));
     assert_eq!(info["idle_ttl_secs"], 43200);
     assert_eq!(info["max_ttl_secs"], 604800);
     assert_eq!(
@@ -1597,12 +1505,13 @@ async fn admin_session_cookie_is_scoped_and_revocable() {
         561600000
     );
 
+    // Any key may be deleted from a session: sessions are not tied to a key.
     let config = send(get("/admin/v1/config"))
         .await
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(config["current_key_label"], "admin");
+    assert!(config.get("current_key_label").is_none());
     let delete = || {
         e.http
             .delete(e.url("/admin/v1/config/keys/admin"))
@@ -1611,13 +1520,19 @@ async fn admin_session_cookie_is_scoped_and_revocable() {
             .json(&json!({}))
     };
     assert_eq!(send(delete().header("origin", cross)).await.status(), 403);
-    assert_eq!(send(delete()).await.status(), 400);
+    let deleted = send(delete()).await;
+    assert_eq!(deleted.status(), 200);
+    let version = deleted.json::<Value>().await.unwrap()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(send(get("/admin/v1/config")).await.status(), 200);
 
     let edit = e
         .http
         .put(e.url("/admin/v1/config"))
         .header("cookie", cookie)
-        .header("if-match", config["version"].as_str().unwrap())
+        .header("if-match", version)
         .json(&json!({"changes": {"ui.session_idle_ttl":"15m", "ui.session_max_ttl":"1h"}}));
     assert_eq!(send(edit).await.status(), 200);
     let changed = send(get("/admin/v1/session"))
@@ -1647,9 +1562,8 @@ async fn admin_session_cookie_is_scoped_and_revocable() {
     let protected = ["/admin/v1/meta", "/usage/v1/summary"];
     for path in protected {
         assert_eq!(send(get(path)).await.status(), 200, "{path}");
-        assert_eq!(send(get(path).bearer_auth("wrong")).await.status(), 401);
-        let both = get(path).bearer_auth(KEY).header("x-api-key", "wrong");
-        assert_eq!(send(both).await.status(), 401);
+        // A junk API key next to the cookie is ignored.
+        assert_eq!(send(get(path).bearer_auth("wrong")).await.status(), 200);
     }
     for path in [
         "/v1/models",
@@ -1668,35 +1582,38 @@ async fn admin_session_cookie_is_scoped_and_revocable() {
     assert_eq!(r.json::<Value>().await.unwrap(), json!({"ok":true}));
     for path in protected {
         assert_eq!(send(get(path)).await.status(), 401);
-        assert_eq!(send(get(path).bearer_auth(KEY)).await.status(), 200);
+        // No API-key fallback after logout.
+        assert_eq!(send(get(path).bearer_auth(KEY)).await.status(), 401);
     }
-    assert_eq!(
-        send(get("/admin/v1/session"))
-            .await
-            .json::<Value>()
-            .await
-            .unwrap(),
-        anonymous
-    );
+    let after = send(get("/admin/v1/session"))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(after["state"], "login");
+    assert!(after["user"].is_null());
 }
-
 #[tokio::test]
-async fn disabled_ui_does_not_expose_session_endpoints() {
+async fn disabled_ui_does_not_expose_session_or_management_endpoints() {
     let e = env("[ui]\nenabled = false").await;
-    for (method, suffix) in [
-        (reqwest::Method::GET, ""),
-        (reqwest::Method::POST, "/login"),
-        (reqwest::Method::POST, "/logout"),
+    for (method, path) in [
+        (reqwest::Method::GET, "/admin/v1/session"),
+        (reqwest::Method::POST, "/admin/v1/session/setup"),
+        (reqwest::Method::POST, "/admin/v1/session/login"),
+        (reqwest::Method::POST, "/admin/v1/session/logout"),
+        (reqwest::Method::GET, "/admin/v1/config"),
+        (reqwest::Method::GET, "/usage/v1/summary"),
     ] {
-        let path = format!("/admin/v1/session{suffix}");
         assert_eq!(
-            e.req(method, &path)
+            e.req(method, path)
                 .json(&json!({}))
                 .send()
                 .await
                 .unwrap()
                 .status(),
-            404
+            404,
+            "{path}"
         );
     }
+    assert!(!e.settings.users.path().exists());
 }

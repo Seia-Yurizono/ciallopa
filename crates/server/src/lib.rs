@@ -1,4 +1,5 @@
-//! HTTP server wiring: /healthz (no auth) + client-key middleware + forward routes.
+//! HTTP server wiring: /healthz (no auth), API-key forwarding routes, and the session-gated
+//! management plane when the UI is enabled.
 //! **Owner: lead.**
 use axum::{
     body::Body,
@@ -29,6 +30,8 @@ mod session;
 pub mod settings;
 pub mod ui;
 pub mod usage_api;
+pub mod users;
+mod users_api;
 
 fn presented_key(h: &HeaderMap) -> Option<&str> {
     if let Some(v) = h.get("x-api-key").and_then(|v| v.to_str().ok()) {
@@ -50,12 +53,6 @@ pub fn key_index(keys: &[ciallopa_core::config::ApiKey], got: &str) -> Option<us
     found
 }
 
-/// `/admin/...` (management API). Paths are matched after percent-decoding-free routing, so a
-/// plain prefix check is exact for axum's router.
-pub fn is_admin_path(p: &str) -> bool {
-    p == "/admin" || p.starts_with("/admin/")
-}
-
 /// Body limit for the management and usage APIs, read from live config so a hot
 /// `max_body_mb` change applies to the next request. Forwarding routes enforce the same
 /// limit (and the buffered-body budget) in their own extractor.
@@ -72,49 +69,26 @@ async fn live_body_limit(
     }
 }
 
-fn admin_required() -> Response {
-    let error = serde_json::json!({
-        "type": "admin_required",
-        "message": "this client key is not an admin key; set admin = true on its [[api_keys]] entry in the config file"
-    });
-    (
-        StatusCode::FORBIDDEN,
-        axum::Json(serde_json::json!({"error":error})),
-    )
-        .into_response()
-}
-
+/// Runtime plane: `/v1` forwarding routes accept API keys only (never a session cookie).
 async fn require_key(
-    State(sessions): State<Arc<session::Sessions>>,
+    State(config): State<Arc<ciallopa_core::settings::SharedConfig>>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
     // Current snapshot on every request: added / removed keys apply immediately.
-    let keys = sessions.config.keys();
-    let headers = req.headers();
-    let path = req.uri().path();
-    let index = if headers.contains_key("authorization") || headers.contains_key("x-api-key") {
-        presented_key(headers).and_then(|k| key_index(&keys, k))
-    } else if path.starts_with("/admin/v1/") || path.starts_with("/usage/v1/") {
-        sessions.authenticate(headers, &keys)
-    } else {
-        None
-    };
-    match index {
+    let keys = config.keys();
+    match presented_key(req.headers()).and_then(|k| key_index(&keys, k)) {
         Some(i) => {
+            let k = &keys[i];
             // Only the label travels with the request (usage log); never the key.
-            let label: Arc<str> = Arc::from(keys[i].label.as_str());
-            // Management API (settings, keys, accounts, reset-credit consume): admin keys only.
-            // No admin key configured ⇒ nobody can call it (never falls back to "any key").
-            if is_admin_path(req.uri().path()) && !keys[i].admin {
-                return admin_required();
-            }
+            let label: Arc<str> = Arc::from(k.label.as_str());
             // Learn the Codex client fingerprint (validated UA + originator pair; HTTP and WS).
             ciallopa_core::fingerprint::observe(req.headers(), Some(&label));
             req.extensions_mut().insert(ciallopa_forward::ClientKey {
                 label,
-                admin: keys[i].admin,
-                quota_share_percent: keys[i].quota_share_percent,
+                key_digest: k.key_digest,
+                quota_share_percent: k.quota_share_percent,
+                allowed_accounts: k.allowed_accounts.clone(),
             });
             next.run(req).await
         }
@@ -206,44 +180,57 @@ pub async fn hydrate_cycle_shares(state: &AppState) {
 }
 
 /// Construct routes without starting timers, writers or detached tasks.
+///
+/// Two planes that never share credentials: `/v1` forwarding behind API keys, and (only when
+/// `ui.enabled`) the management page with its `/admin/v1` + `/usage/v1` APIs behind user
+/// sessions. With the UI off nothing of the second plane is mounted and `users.db` is never
+/// opened.
 pub fn build_router(s: Arc<settings::Settings>) -> Router {
     let state = s.st.clone();
     if let Some(rec) = &state.usage {
         rec.track_cycle_share_baselines(state.router.clone());
     }
     let cfg = state.config.load();
-    let sessions = Arc::new(session::Sessions::new(state.config.clone()));
-    let usage = usage_api::routes(
-        state.usage.clone(),
-        state.accounts.clone(),
-        state.egress.clone(),
-        Some(state.config.clone()),
-    );
-    let ui_on = cfg.ui.enabled;
-    let rc = s.rc.clone();
-    let resets = reset_credits::routes(state.clone(), rc);
-    let live_cfg = state.config.clone();
-    let admin = usage
-        .merge(resets)
-        .merge(runtime_api::routes(state.clone()))
-        .merge(client_fp::routes())
-        .merge(settings::routes(s.clone()))
-        .merge(accounts_api::routes(s))
-        .layer(middleware::from_fn_with_state(live_cfg, live_body_limit))
-        .layer(DefaultBodyLimit::disable());
-    let protected =
-        ciallopa_forward::routes(state)
-            .merge(admin)
-            .layer(middleware::from_fn_with_state(
+    let runtime = ciallopa_forward::routes(state.clone()).layer(middleware::from_fn_with_state(
+        state.config.clone(),
+        require_key,
+    ));
+    let mut app = Router::new().route("/healthz", get(healthz)).merge(runtime);
+    if cfg.ui.enabled {
+        let sessions = Arc::new(session::Sessions::new(
+            state.config.clone(),
+            s.users.clone(),
+        ));
+        let usage = usage_api::routes(
+            state.usage.clone(),
+            state.accounts.clone(),
+            state.egress.clone(),
+            Some(state.config.clone()),
+        );
+        let resets = reset_credits::routes(state.clone(), s.rc.clone());
+        let management = usage
+            .merge(resets)
+            .merge(runtime_api::routes(state.clone()))
+            .merge(client_fp::routes())
+            .merge(settings::routes(s.clone()))
+            .merge(accounts_api::routes(s))
+            .merge(users_api::routes(sessions.clone()))
+            .merge(session::routes(sessions.clone()))
+            .route_layer(middleware::from_fn_with_state(
+                state.config.clone(),
+                live_body_limit,
+            ))
+            .route_layer(DefaultBodyLimit::disable())
+            .route_layer(middleware::from_fn_with_state(
                 sessions.clone(),
-                require_key,
+                session::require_session,
             ));
-    let mut app = Router::new().route("/healthz", get(healthz));
-    if ui_on {
-        app = app.merge(ui::routes()).merge(session::routes(sessions));
+        app = app
+            .merge(ui::routes())
+            .merge(session::public_routes(sessions))
+            .merge(management);
     }
-    app.merge(protected)
-        .fallback(|| async { StatusCode::NOT_FOUND })
+    app.fallback(|| async { StatusCode::NOT_FOUND })
 }
 
 /// Owned background work. Dropping it cancels every timer and persister.

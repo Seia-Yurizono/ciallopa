@@ -25,6 +25,7 @@ const CAP: &str = "api_key_spend_limit_exceeded";
 
 struct Env {
     base: String,
+    cookie: String,
     router: Arc<CpaRouter>,
     calls: Arc<Mutex<Vec<String>>>,
     release_completion: Arc<tokio::sync::Notify>,
@@ -147,7 +148,7 @@ async fn env(ids: &[&str]) -> Env {
     let cfg = Config::parse(&format!(
         r#"
 upstream = "http://{up}/backend-api"
-api_keys = [{{label="admin", key="{KEY}", admin=true}}, {{label="rin", key="{LIMITED_KEY}", quota_share_percent=50}}]
+api_keys = [{{label="admin", key="{KEY}"}}, {{label="rin", key="{LIMITED_KEY}", quota_share_percent=50}}]
 [routing]
 quota_avoid_threshold = 0.0
 cooldown_wait_secs = 0
@@ -170,9 +171,10 @@ reset_credits_refresh_mins = 0
     });
     let router = Arc::new(CpaRouter::new(cfg.routing.clone()));
     let state = proxy_state(cfg, Arc::new(accounts), router.clone(), Some(usage.clone()));
-    let base = format!("http://{}", serve(ciallopa::build_app(state)).await);
+    let addr = serve(ciallopa::build_app(state)).await;
     Env {
-        base,
+        base: format!("http://{addr}"),
+        cookie: crate::support::root_cookie(&addr).await,
         router,
         calls,
         release_completion,
@@ -219,7 +221,7 @@ impl Env {
     async fn get_json(&self, path: &str) -> Value {
         http_client()
             .get(format!("{}{path}", self.base))
-            .bearer_auth(KEY)
+            .header("cookie", &self.cookie)
             .send()
             .await
             .unwrap()
@@ -269,7 +271,7 @@ async fn refresh_after_local_spend() -> Env {
     e.quota("a", 52.);
     let reply: Value = http_client()
         .post(format!("{}/admin/v1/accounts/a/quota-refresh", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .json(&json!({}))
         .send()
         .await
@@ -627,7 +629,7 @@ impl ReplayFixture {
         let config = Config::parse(&format!(
             r#"
 upstream = "http://{upstream}/backend-api"
-api_keys = [{{label="illya", key="{KEY}", admin=true}}, {{label="rin", key="{LIMITED_KEY}", quota_share_percent=50}}]
+api_keys = [{{label="illya", key="{KEY}"}}, {{label="rin", key="{LIMITED_KEY}", quota_share_percent=50}}]
 [routing]
 quota_avoid_threshold = 0.0
 cooldown_wait_secs = 0
@@ -667,6 +669,7 @@ reset_credits_refresh_mins = 0
 
 struct ReplayProxy {
     addr: std::net::SocketAddr,
+    cookie: String,
     router: Arc<CpaRouter>,
     usage: Arc<ciallopa_usage::Recorder>,
     state: ciallopa_forward::AppState,
@@ -699,6 +702,7 @@ impl ReplayProxy {
         });
         ReplayProxy {
             addr,
+            cookie: crate::support::root_cookie(addr).await,
             router,
             usage,
             state,
@@ -1467,12 +1471,14 @@ mod edges {
                 recorder.track_cycle_share_baselines(before);
                 recorder
             });
+            let key_digest = cfg.keys()[0].key_digest;
             let router = Arc::new(CpaRouter::new(cfg.routing.clone()));
             let state = proxy_state(cfg, Arc::new(Store::new(ids)), router, usage);
             let app = ciallopa_forward::routes(state.clone()).layer(axum::Extension(ClientKey {
                 label: "rin".into(),
-                admin: false,
+                key_digest,
                 quota_share_percent: Some(50),
+                allowed_accounts: None,
             }));
             let addr = serve(app.clone()).await;
             let env = Self {

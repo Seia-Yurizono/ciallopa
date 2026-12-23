@@ -4551,3 +4551,91 @@ fn base_rate_limit_windows_still_update_quota_and_cycle() {
         );
     }
 }
+
+fn allow(mut req: RouteRequest, ids: &[&str]) -> RouteRequest {
+    req.allowed_accounts = Some(ids.iter().map(|s| s.to_string()).collect::<Vec<_>>().into());
+    req
+}
+
+#[test]
+fn allowlist_scopes_every_strategy() {
+    let pool = [acct("a1"), acct("a2"), acct("a3")];
+    for strategy in [
+        Strategy::FillFirst,
+        Strategy::RoundRobin,
+        Strategy::WeightedRoundRobin,
+    ] {
+        let (r, _) = router(cfg(strategy));
+        let req = allow(rq("m"), &["a2"]);
+        for _ in 0..100 {
+            assert_eq!(pick(&r, &req, &pool), "a2", "{strategy:?}");
+        }
+        let ghost = allow(rq("m"), &["ghost"]);
+        assert_eq!(r.select(&ghost, &pool), Err(RouteError::NoAccounts));
+    }
+}
+
+#[test]
+fn allowlist_scopes_supporter_and_alternative_checks() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let pool = [acct("a1"), acct("a2"), acct("a3")];
+    r.observe_models(&"a1".into(), HashSet::from(["m".to_string()]));
+    let req = allow(rq("m"), &["a2", "a3"]);
+    assert!(r.has_eligible_supporter(&rq("m"), &"a3".into(), &pool));
+    assert!(!r.has_eligible_supporter(&req, &"a3".into(), &pool));
+    assert!(!r.has_usable_supporter(&req, &"a3".into(), &pool));
+    let only = allow(rq("m"), &["a2"]);
+    assert!(!r.usable_other(&only, &"a2".into(), &pool));
+    assert!(r.usable_other(&rq("m"), &"a2".into(), &pool));
+    assert!(!r.prefer_other(&only, &"a2".into(), &pool));
+}
+
+#[test]
+fn bound_session_rebinds_at_once_when_its_account_leaves_the_allowlist() {
+    let (r, _) = router(aff(RebindOn::Quota, true));
+    let pool = [acct("a1"), acct("a2")];
+    let req = rq_s("m", "codex:s");
+    assert_eq!(pick(&r, &req, &pool), "a1");
+    let narrowed = allow(req.clone(), &["a2"]);
+    let sel = r.select(&narrowed, &pool).unwrap();
+    assert_eq!(sel.account, "a2");
+    assert!(!sel.from_binding);
+    // The binding moved: an unrestricted request now follows it to a2.
+    assert_eq!(pick(&r, &req, &pool), "a2");
+    // Inside the scope a transient cooldown still preserves the binding (quota rebind).
+    let both = allow(req.clone(), &["a1", "a2"]);
+    for _ in 0..3 {
+        r.report(
+            &both,
+            &"a2".into(),
+            &Outcome::ServerError {
+                status: 500,
+                cooldown: Some(TRANSIENT_COOLDOWN),
+            },
+        );
+    }
+    assert_eq!(pick(&r, &both, &pool), "a1");
+    assert_eq!(pick(&r, &allow(req, &["a1", "a2"]), &pool), "a1");
+}
+
+#[test]
+fn all_cooling_is_computed_over_the_allowlist_only() {
+    let (r, _) = router(cfg(Strategy::FillFirst));
+    let pool = [acct("a1"), acct("a2")];
+    let req = allow(rq("m"), &["a2"]);
+    for _ in 0..3 {
+        r.report(
+            &req,
+            &"a2".into(),
+            &Outcome::ServerError {
+                status: 500,
+                cooldown: Some(TRANSIENT_COOLDOWN),
+            },
+        );
+    }
+    assert!(matches!(
+        r.select(&req, &pool),
+        Err(RouteError::AllCoolingDown { .. })
+    ));
+    assert_eq!(pick(&r, &rq("m"), &pool), "a1");
+}

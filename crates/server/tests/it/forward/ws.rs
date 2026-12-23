@@ -1084,7 +1084,7 @@ async fn ws_downstream_observation_per_turn() {
     let summary: serde_json::Value = e
         .http
         .get(format!("http://{}/usage/v1/summary", e.proxy))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&e.proxy).await)
         .send()
         .await
         .unwrap()

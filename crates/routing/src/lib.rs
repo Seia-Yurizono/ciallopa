@@ -577,6 +577,8 @@ impl CpaRouter {
         exclude: &[AccountId],
         extra: impl Fn(&State, &AccountId, &str, SystemTime) -> bool,
     ) -> bool {
+        let scoped = req.scope(accounts);
+        let accounts = scoped.as_ref();
         let now = (self.clock)();
         let model = canonical_model_key(&req.model);
         let weighted = self.cfg.load().strategy == Strategy::WeightedRoundRobin;
@@ -1199,6 +1201,9 @@ impl Router for CpaRouter {
         })
     }
     fn select(&self, req: &RouteRequest, accounts: &[Account]) -> Result<Selection, RouteError> {
+        // The key's allowlist bounds everything below, including preserved session bindings.
+        let scoped = req.scope(accounts);
+        let accounts = scoped.as_ref();
         let now = (self.clock)();
         let model = canonical_model_key(&req.model);
         let cfg = self.cfg.load_full();

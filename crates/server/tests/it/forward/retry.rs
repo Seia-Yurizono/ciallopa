@@ -34,7 +34,9 @@ async fn pending_connect_keeps_its_egress_classification_across_reload() {
             "api_keys = [\"{KEY}\"]\nupstream = \"https://127.0.0.1:1/backend-api\"\nproxy_url = \"http://{address}\""
         )).unwrap();
         let upstream = Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap());
-        let config = Arc::new(ciallopa_core::settings::SharedConfig::new(cfg.clone()));
+        let config = Arc::new(ciallopa_core::settings::SharedConfig::new(
+            crate::support::isolated(cfg.clone()),
+        ));
         let rec = Arc::new(Rec::default());
         let dir = tempfile::tempdir().unwrap();
         let usage = usage_recorder(dir.path());
@@ -358,7 +360,7 @@ async fn http_refresh_error_must_not_authfail() {
         router: rec.clone(),
         upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
         usage: None,
-        config: Arc::new(cfg.into()),
+        config: Arc::new(crate::support::isolated(cfg).into()),
         egress: Default::default(),
     };
     let proxy = serve(ciallopa::build_app(state)).await;
@@ -572,7 +574,7 @@ async fn cloudflare_block_is_egress_not_auth() {
     let q: serde_json::Value = e
         .http
         .get(format!("http://{}/usage/v1/quota", e.proxy))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&e.proxy).await)
         .send()
         .await
         .unwrap()
@@ -580,7 +582,7 @@ async fn cloudflare_block_is_egress_not_auth() {
         .await
         .unwrap();
     let b = &q["egress_block"];
-    assert!(b["account"].as_str().unwrap().starts_with("acct_"), "{b}");
+    assert_eq!(b["account"], "a", "{b}");
     assert!(q["accounts"]
         .as_array()
         .unwrap()
@@ -595,7 +597,7 @@ async fn cloudflare_block_is_egress_not_auth() {
     let q: serde_json::Value = e
         .http
         .get(format!("http://{}/usage/v1/quota", e.proxy))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&e.proxy).await)
         .send()
         .await
         .unwrap()

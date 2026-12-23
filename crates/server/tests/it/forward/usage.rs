@@ -71,7 +71,7 @@ async fn no_account_record_has_no_selected_account() {
         accounts: Arc::new(Store::rotating(&[])),
         router: Arc::new(Rec::default()),
         upstream: Arc::new(ciallopa_upstream::UpstreamClient::new(&cfg).unwrap()),
-        config: Arc::new(cfg.into()),
+        config: Arc::new(crate::support::isolated(cfg).into()),
         usage: Some(usage.clone()),
         egress: Default::default(),
     });
@@ -226,7 +226,7 @@ async fn usage_sse_rows() {
     let s: serde_json::Value = e
         .http
         .get(format!("http://{}/usage/v1/summary", e.proxy))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&e.proxy).await)
         .send()
         .await
         .unwrap()
@@ -516,7 +516,7 @@ async fn usage_captures_response_model_effort_and_tier() {
             "http://{}/usage/v1/summary?group=response_model",
             e.proxy
         ))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&e.proxy).await)
         .send()
         .await
         .unwrap()
@@ -602,7 +602,7 @@ async fn usage_normalizes_persistent_wire_effort_without_rewriting_upstream() {
     let summary: serde_json::Value = e
         .http
         .get(format!("http://{}/usage/v1/summary?group=effort", e.proxy))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&e.proxy).await)
         .send()
         .await
         .unwrap()
@@ -685,11 +685,13 @@ async fn usage_key_label_instance_and_quota_api() {
         "{u}"
     );
     assert_eq!(u["price_status"], "ok");
+    let cookie = e.mgmt().await;
     let get = |path: String| {
         let h = e.http.clone();
+        let cookie = cookie.clone();
         async move {
             h.get(path)
-                .bearer_auth(USAGE_ADMIN)
+                .header("cookie", cookie)
                 .send()
                 .await
                 .unwrap()

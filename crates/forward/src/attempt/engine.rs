@@ -140,6 +140,11 @@ impl<T: Transport> Loop<'_, T> {
         let mut last_net = None;
         'select: loop {
             self.info.leave_account();
+            // Every attempt (retry, hold wake-up, WS handshake and redial) re-reads the live
+            // key: a deleted key stops, a narrowed allowlist applies before the next dial.
+            if !crate::refresh_live_key(&self.st.config, self.route) {
+                return Err(errors::invalid_api_key());
+            }
             let accounts = self.st.accounts.accounts();
             let id = match self.st.router.select(self.route, &accounts) {
                 Ok(s) => s.account,
@@ -172,9 +177,7 @@ impl<T: Transport> Loop<'_, T> {
                 Err(RouteError::NoAccounts) => {
                     // A confirmed rejection after prelude failover leaves the
                     // known supporter excluded for this request only.
-                    let code = if accounts.is_empty() {
-                        ErrorCode::NoAccount.as_str()
-                    } else if self.route.exclude.last().is_some_and(|last| {
+                    let code = if self.route.exclude.last().is_some_and(|last| {
                         let model = ciallopa_routing::canonical_model_key(&self.route.model);
                         self.st
                             .router
@@ -184,6 +187,11 @@ impl<T: Transport> Loop<'_, T> {
                             })
                     }) {
                         "server_is_overloaded"
+                    } else if self.route.allowed_accounts.is_some() {
+                        // Never names or counts the allowed subscriptions to the API key caller.
+                        ErrorCode::KeySubscriptionsUnavailable.as_str()
+                    } else if accounts.is_empty() {
+                        ErrorCode::NoAccount.as_str()
                     } else {
                         ErrorCode::NoUsableAccount.as_str()
                     };

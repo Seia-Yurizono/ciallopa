@@ -195,13 +195,8 @@ async fn admission_holds_http_body_and_hot_limit_keeps_existing_occupancy() {
     let e = env(300).await;
     let mut cfg = (*e.config.load()).clone();
     cfg.max_inflight_requests = 1;
-    cfg.api_keys = vec![ciallopa_core::config::ApiKeyEntry::Labeled {
-        label: "admin".into(),
-        key: KEY.into(),
-        admin: true,
-        quota_share_percent: None,
-    }];
     e.config.store(cfg.clone());
+    let cookie = crate::support::oneshot_root_cookie(&e.app).await;
     let first = held_response(&e).await;
     assert_eq!(first.status(), 200);
     assert_eq!(e.drain.inflight(), 1, "headers do not release the slot");
@@ -231,7 +226,7 @@ async fn admission_holds_http_body_and_hot_limit_keeps_existing_occupancy() {
             .clone()
             .oneshot(
                 http::Request::get(path)
-                    .header("authorization", format!("Bearer {KEY}"))
+                    .header("cookie", &cookie)
                     .body(Body::empty())
                     .unwrap(),
             )

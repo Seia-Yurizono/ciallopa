@@ -33,6 +33,7 @@ async fn seeded_records_summary_and_observation_contracts() {
         Arc::new(super::support::RecordingRouter::default()),
         Some(rec.clone()),
     ));
+    let cookie = super::support::oneshot_root_cookie(&app).await;
     let window = format!("from={}&to={now}", now - 3_600_000);
     let summary =
         format!("/usage/v1/summary?{window}&group=error,err_source&compare=1&bucket=hour&tz=0");
@@ -49,9 +50,12 @@ async fn seeded_records_summary_and_observation_contracts() {
         ("/usage/v1/records?from=2&to=1", true, 400),
     ] {
         let mut req = Request::get(path);
-        if auth {
-            req = req.header("authorization", format!("Bearer {key}"));
-        }
+        req = if auth {
+            req.header("cookie", &cookie)
+        } else {
+            // A runtime API key is not a management credential.
+            req.header("authorization", format!("Bearer {key}"))
+        };
         let r = app
             .clone()
             .oneshot(req.body(Body::empty()).unwrap())
@@ -230,7 +234,7 @@ async fn v24_alias_upgrade_rolls_back_and_merges_existing_raw_account() {
 }
 
 #[tokio::test]
-async fn v24_alias_upgrade_hydrates_before_listening_and_rotates_public_ids() {
+async fn v24_alias_upgrade_hydrates_before_listening_and_lists_live_ids() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = legacy_db(dir.path());
     let auth = dir.path().join("auth");
@@ -243,27 +247,35 @@ async fn v24_alias_upgrade_hydrates_before_listening_and_rotates_public_ids() {
     let config = dir.path().join("config.toml");
     let admin = "sk-migration-admin-0123456789";
     let user = "sk-migration-team-0123456789";
-    std::fs::write(&config, format!(r#"
+    std::fs::write(
+        &config,
+        format!(
+            r#"
 listen = "127.0.0.1:0"
 upstream = "http://127.0.0.1:1/backend-api"
-api_keys = [{{label="admin",key="{admin}",admin=true}}, {{label="team",key="{user}",quota_share_percent=20}}]
+api_keys = [{{label="admin",key="{admin}"}}, {{label="team",key="{user}",quota_share_percent=20}}]
 auth_dir = "{}"
 [usage]
 path = "{}"
 [ui]
 reset_credits_refresh_mins = 0
-"#, auth.display(), cfg.path.display())).unwrap();
+"#,
+            auth.display(),
+            cfg.path.display()
+        ),
+    )
+    .unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let mut masks = Vec::new();
     for _ in 0..2 {
         let (mut child, addr) = super::support::start_server(&config, &[]).await;
-        let get = |path: &str, key: &str| {
+        let cookie = super::support::root_cookie(addr).await;
+        let get = |path: &str| {
             client
                 .get(format!("http://{addr}/{path}"))
-                .bearer_auth(key)
+                .header("cookie", &cookie)
                 .send()
         };
-        let live: Value = get("admin/v1/accounts", admin)
+        let live: Value = get("admin/v1/accounts")
             .await
             .unwrap()
             .json()
@@ -290,24 +302,18 @@ reset_credits_refresh_mins = 0
         assert_eq!(blocked.status(), 429);
         let body: Value = blocked.json().await.unwrap();
         assert_eq!(body["error"]["code"], "api_key_spend_limit_exceeded");
-        let public: Value = get("usage/v1/quota", user)
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ids: Vec<_> = public["accounts"]
+        let quota: Value = get("usage/v1/quota").await.unwrap().json().await.unwrap();
+        let mut ids: Vec<_> = quota["accounts"]
             .as_array()
             .unwrap()
             .iter()
             .map(|a| a["account"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(ids.len(), 2);
-        assert!(ids.iter().all(|id| id.starts_with("acct_")));
-        masks.push(ids);
+        ids.sort();
+        // ROLE-18: sessions read live ids, stable across restarts.
+        assert_eq!(ids, ["bob", RAW]);
         child.kill().await.unwrap();
     }
-    assert_ne!(masks[0], masks[1]);
 }
 
 const ADMIN: &str = "sk-scope-admin-0123456789";
@@ -319,7 +325,7 @@ fn scope_app(dir: &std::path::Path) -> (axum::Router, Arc<Recorder>, i64) {
     let mut cfg = Config::parse(&format!(
         r#"
         instance_id = "idle-box"
-        api_keys = [{{label="idle",key="{ADMIN}",admin=true}},{{label="dev",key="{DEV}"}}]
+        api_keys = [{{label="idle",key="{ADMIN}"}},{{label="dev",key="{DEV}"}}]
     "#
     ))
     .unwrap();
@@ -356,9 +362,16 @@ fn scope_app(dir: &std::path::Path) -> (axum::Router, Arc<Recorder>, i64) {
     (app, rec, start)
 }
 
-async fn scope_get(app: &axum::Router, path: &str, key: &str, status: u16) -> Value {
+/// Root and viewer sessions on a `scope_app`.
+async fn sessions(app: &axum::Router) -> (String, String) {
+    let root = super::support::oneshot_root_cookie(app).await;
+    let viewer = super::support::oneshot_user_cookie(app, &root, "viewer", "viewer").await;
+    (root, viewer)
+}
+
+async fn scope_get(app: &axum::Router, path: &str, cookie: &str, status: u16) -> Value {
     let req = Request::get(format!("/usage/v1/{path}"))
-        .header("authorization", format!("Bearer {key}"))
+        .header("cookie", cookie)
         .body(Body::empty())
         .unwrap();
     let response = app.clone().oneshot(req).await.unwrap();
@@ -387,6 +400,7 @@ const TOTALS: [(&str, &str); 3] = [
 async fn repeated_scope_across_rollups_pages_and_comparison() {
     let dir = tempfile::tempdir().unwrap();
     let (app, rec, start) = scope_app(dir.path());
+    let root = super::support::oneshot_root_cookie(&app).await;
     let window = format!("from={start}&to={}&exclude_prewarm=1", start + 3_599_999);
     let multi = format!("account=sub-a&account={ENCODED}&account=missing&model={ENCODED}&model=m1&exact_model=1&key=dev&key={ENCODED}&exact_key=1&instance=box&instance={ENCODED}&exact_instance=1");
     for (scope, expected) in [
@@ -405,7 +419,7 @@ async fn repeated_scope_across_rollups_pages_and_comparison() {
         ),
     ] {
         for (path, ptr) in TOTALS {
-            let body = scope_get(&app, &format!("{path}?{window}&{scope}"), ADMIN, 200).await;
+            let body = scope_get(&app, &format!("{path}?{window}&{scope}"), &root, 200).await;
             assert_eq!(
                 body.pointer(ptr).and_then(Value::as_u64),
                 Some(expected),
@@ -416,16 +430,16 @@ async fn repeated_scope_across_rollups_pages_and_comparison() {
     let summary = scope_get(
         &app,
         &format!("summary?{window}&{multi}&compare=1&group=account,model"),
-        ADMIN,
+        &root,
         200,
     )
     .await;
     assert_eq!(summary["previous"]["total"]["count"], 1);
     let page = format!("records?{window}&{multi}&limit=1");
-    let first = scope_get(&app, &page, ADMIN, 200).await;
+    let first = scope_get(&app, &page, &root, 200).await;
     assert_eq!(first["records"][0]["key"], "dev");
     let cursor = first["next_before_id"].as_str().unwrap();
-    let second = scope_get(&app, &format!("{page}&before_id={cursor}"), ADMIN, 200).await;
+    let second = scope_get(&app, &format!("{page}&before_id={cursor}"), &root, 200).await;
     assert_eq!(second["total"], 2);
     assert_eq!(second["records"][0]["key"], SPECIAL);
     assert!(second["next_before_id"].is_null());
@@ -435,15 +449,16 @@ async fn repeated_scope_across_rollups_pages_and_comparison() {
         "summary?from=x",
         "summary?exact_model=1&exact_model=0",
     ] {
-        scope_get(&app, bad, ADMIN, 400).await;
+        scope_get(&app, bad, &root, 400).await;
     }
     rec.shutdown();
 }
 
 #[tokio::test]
-async fn full_scope_retains_history_and_limits_non_admin_visibility() {
+async fn full_scope_retains_history_and_viewers_see_it_unmasked() {
     let dir = tempfile::tempdir().unwrap();
     let (app, rec, start) = scope_app(dir.path());
+    let (root, viewer) = sessions(&app).await;
     for i in 0..55 {
         let mut row = Record::new(rec.ids.next_at(start + 10 + i), Transport::Sse, "responses");
         row.model = Some(format!("private-{i}"));
@@ -453,17 +468,17 @@ async fn full_scope_retains_history_and_limits_non_admin_visibility() {
         assert!(rec.record(row));
     }
     rec.flush_blocking().unwrap();
-    let recent = scope_get(&app, "scope-values", ADMIN, 200).await;
+    let recent = scope_get(&app, "scope-values", &root, 200).await;
     assert_eq!(recent["model"].as_array().unwrap().len(), 50);
     assert!(recent.get("account").is_none());
-    let all = scope_get(&app, "scope-values?all=1", ADMIN, 200).await;
+    let all = scope_get(&app, "scope-values?all=1", &root, 200).await;
     let values = |field: &str| all[field].as_array().unwrap();
     assert_eq!(values("model").len(), 59);
     assert_eq!(values("model")[0]["value"], "m1");
     assert_eq!(values("model")[0]["count"], 5);
     assert_eq!(values("model")[0]["last_ms"], start + 3);
     assert_eq!(values("model").last().unwrap()["value"], " old ");
-    let exact = scope_get(&app, "records?model=%20old%20&exact_model=1", ADMIN, 200).await;
+    let exact = scope_get(&app, "records?model=%20old%20&exact_model=1", &root, 200).await;
     assert_eq!(exact["total"], 1);
     assert!(values("account")
         .iter()
@@ -478,40 +493,24 @@ async fn full_scope_retains_history_and_limits_non_admin_visibility() {
             &serde_json::json!({"value":idle,"count":0,"last_ms":null,"configured":true})
         );
     }
-    let user = scope_get(&app, "scope-values?all=1", DEV, 200).await;
-    assert_eq!(user["key"].as_array().unwrap().len(), 1);
-    assert_eq!(user["key"][0]["value"], "dev");
-    assert_eq!(user["key"][0]["count"], 5);
-    let accounts = user["account"].as_array().unwrap();
-    assert_eq!(accounts.len(), 3);
-    assert!(accounts
-        .iter()
-        .all(|v| v["value"].as_str().unwrap().starts_with("acct_")));
-    assert_eq!(accounts[0]["count"], 3);
-    assert_eq!(accounts[1]["count"], 1);
-    for hidden in [
-        "sub-a", "sub-b", "removed", "dev-test", "private-", "former",
-    ] {
-        assert!(!user.to_string().contains(hidden), "{hidden}");
-    }
-    let a = accounts[0]["value"].as_str().unwrap();
-    let b = accounts[1]["value"].as_str().unwrap();
+    // ROLE-18: a viewer reads exactly what root reads, live ids and every key included.
+    assert_eq!(
+        scope_get(&app, "scope-values?all=1", &viewer, 200).await,
+        all
+    );
     for (path, ptr) in TOTALS {
-        for extra in ["", "&key=dev&key=dev-test&exact_key=1"] {
-            let valid = format!("{path}?account={a}&account={b}{extra}");
-            let data = scope_get(&app, &valid, DEV, 200).await;
-            assert_eq!(data.pointer(ptr).unwrap(), 4);
-        }
-        let others = scope_get(&app, &format!("{path}?key=dev-test&key=former"), DEV, 200).await;
-        assert_eq!(others.pointer(ptr).unwrap(), 0);
-        scope_get(&app, &format!("{path}?account={a}&account=sub-b"), DEV, 400).await;
+        let both = format!("{path}?account=sub-a&account=sub-b&key=dev&key=dev-test&exact_key=1");
+        let data = scope_get(&app, &both, &viewer, 200).await;
+        assert_eq!(data.pointer(ptr).unwrap(), 60);
+        let root = scope_get(&app, &both, &root, 200).await;
+        assert_eq!(data.pointer(ptr), root.pointer(ptr));
     }
-    assert_eq!(scope_get(&app, "scope-values", ADMIN, 200).await, recent);
+    assert_eq!(scope_get(&app, "scope-values", &root, 200).await, recent);
     rec.shutdown();
 }
 
 #[tokio::test]
-async fn native_images_share_public_scope_and_costs_but_respect_key_visibility() {
+async fn native_images_share_scope_and_costs_for_every_role() {
     use super::support::{proxy_state, serve, FixedStore, RecordingRouter};
     use axum::{routing::post, Json, Router};
     use serde_json::json;
@@ -529,7 +528,7 @@ async fn native_images_share_public_scope_and_costs_but_respect_key_visibility()
     ))
     .await;
     let mut cfg = Config::parse(&format!(
-        r#"api_keys=[{{label="admin",key="{ADMIN}",admin=true}},{{label="dev",key="{DEV}"}}]
+        r#"api_keys=[{{label="admin",key="{ADMIN}"}},{{label="dev",key="{DEV}"}}]
         upstream="http://{upstream}""#
     ))
     .unwrap();
@@ -544,6 +543,7 @@ async fn native_images_share_public_scope_and_costs_but_respect_key_visibility()
         Arc::new(RecordingRouter::default()),
         Some(rec.clone()),
     ));
+    let (root, viewer) = sessions(&app).await;
     let from = ciallopa_usage::now_ms() / 3600000 * 3600000;
     for (key, model) in [(DEV, "alias"), (ADMIN, "private-image")] {
         let req = Request::post("/backend-api/codex/images/edits")
@@ -572,45 +572,45 @@ async fn native_images_share_public_scope_and_costs_but_respect_key_visibility()
     let window = format!("from={from}&to={to}");
     let scope =
         "model=alias&model=text&model=private-image&exact_model=1&key=admin&key=dev&exact_key=1";
-    let user = scope_get(&app, "scope-values?all=1", DEV, 200).await;
-    assert_eq!(user["model"][0]["value"], "alias");
-    assert_eq!(user["model"][0]["count"], 2);
-    assert_eq!(user["key"].as_array().unwrap().len(), 1);
-    assert_eq!(user["key"][0]["value"], "dev");
-    assert!(!user.to_string().contains("private-image"));
-    let admin = scope_get(&app, "scope-values?all=1", ADMIN, 200).await;
+    // ROLE-18: no key visibility; a viewer reads exactly what root reads.
+    let admin = scope_get(&app, "scope-values?all=1", &root, 200).await;
+    assert_eq!(
+        scope_get(&app, "scope-values?all=1", &viewer, 200).await,
+        admin
+    );
+    assert_eq!(admin["model"][0]["value"], "alias");
+    assert_eq!(admin["model"][0]["count"], 2);
+    assert_eq!(admin["key"].as_array().unwrap().len(), 2);
     assert!(admin["model"]
         .as_array()
         .unwrap()
         .iter()
         .any(|m| m["value"] == "private-image"));
-    let rows = scope_get(&app, &format!("records?{window}&{scope}"), DEV, 200).await;
-    assert_eq!(rows["total"], 3);
-    assert!(!rows.to_string().contains("private-image"));
+    let rows = scope_get(&app, &format!("records?{window}&{scope}"), &viewer, 200).await;
+    assert_eq!(rows["total"], 4);
     let row = rows["records"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["endpoint"] == "images")
+        .find(|r| r["endpoint"] == "images" && r["model"] == "alias")
         .unwrap();
-    assert_eq!(row["model"], "alias");
     assert_eq!(row["response_model"], "gpt-image-2");
     assert_eq!(row["input_tokens"], 4000000);
     assert_eq!(row["cached_tokens"], 2000000);
     assert_eq!(row["output_tokens"], 1000000);
     assert_eq!(row["cost_usd"], 46.25);
-    for (key, n, usd, credits) in [(DEV, 3, 46.25, 1156.25), (ADMIN, 4, 92.5, 2312.5)] {
+    for cookie in [&viewer, &root] {
         let summary = scope_get(
             &app,
             &format!("summary?{window}&{scope}&group=model"),
-            key,
+            cookie,
             200,
         )
         .await;
         let total = &summary["summary"]["total"];
-        assert_eq!(total["count"], n);
-        assert_eq!(total["cost_usd"], usd);
-        assert_eq!(total["credits"], credits);
+        assert_eq!(total["count"], 4);
+        assert_eq!(total["cost_usd"], 92.5);
+        assert_eq!(total["credits"], 2312.5);
         let groups = summary["summary"]["groups"].as_array().unwrap();
         assert_eq!(
             groups
@@ -630,6 +630,7 @@ async fn native_images_share_public_scope_and_costs_but_respect_key_visibility()
 async fn windowed_full_scope_lists_only_values_seen_in_range() {
     let dir = tempfile::tempdir().unwrap();
     let (app, rec, start) = scope_app(dir.path());
+    let (root, viewer) = sessions(&app).await;
     let list = |v: &Value, field: &str| -> Vec<(String, u64)> {
         v[field]
             .as_array()
@@ -648,7 +649,7 @@ async fn windowed_full_scope_lists_only_values_seen_in_range() {
         v.iter().map(|(s, n)| (s.to_string(), *n)).collect()
     };
     let path = format!("scope-values?all=1&from={}&to={}", start + 1, start + 3);
-    let v = scope_get(&app, &path, ADMIN, 200).await;
+    let v = scope_get(&app, &path, &root, 200).await;
     assert_eq!(list(&v, "model"), pairs(&[("m1", 3)]));
     assert_eq!(list(&v, "account"), pairs(&[("sub-a", 2), ("sub-b", 1)]));
     assert_eq!(list(&v, "key"), pairs(&[("dev", 2), ("dev-test", 1)]));
@@ -660,7 +661,7 @@ async fn windowed_full_scope_lists_only_values_seen_in_range() {
     let v = scope_get(
         &app,
         &format!("scope-values?all=1&from={}", start + 1),
-        ADMIN,
+        &root,
         200,
     )
     .await;
@@ -668,7 +669,7 @@ async fn windowed_full_scope_lists_only_values_seen_in_range() {
     let v = scope_get(
         &app,
         &format!("scope-values?all=1&to={}", start - 1),
-        ADMIN,
+        &root,
         200,
     )
     .await;
@@ -677,26 +678,17 @@ async fn windowed_full_scope_lists_only_values_seen_in_range() {
     assert_eq!(list(&v, "key"), pairs(&[("dev", 2), ("former", 1)]));
     assert_eq!(list(&v, "instance"), pairs(&[(SPECIAL, 3)]));
     let far = start + 10 * 3_600_000;
-    let v = scope_get(&app, &format!("scope-values?all=1&from={far}"), ADMIN, 200).await;
+    let v = scope_get(&app, &format!("scope-values?all=1&from={far}"), &root, 200).await;
     for field in ["account", "model", "key", "instance"] {
         assert_eq!(list(&v, field), vec![], "{field}");
     }
-    // Non-admin callers see their own key and masked configured accounts only.
-    let user = scope_get(
-        &app,
-        &format!("scope-values?all=1&from={}", start - 3),
-        DEV,
-        200,
-    )
-    .await;
-    assert_eq!(list(&user, "key"), pairs(&[("dev", 5)]));
-    let accounts = list(&user, "account");
-    assert_eq!(accounts.iter().map(|a| a.1).collect::<Vec<_>>(), [3, 1]);
-    assert!(accounts.iter().all(|a| a.0.starts_with("acct_")));
-    for hidden in ["sub-a", "sub-b", "removed", "dev-test", "former", "idle"] {
-        assert!(!user.to_string().contains(hidden), "{hidden}");
-    }
-    scope_get(&app, "scope-values?all=1&from=2&to=1", ADMIN, 400).await;
-    scope_get(&app, "scope-values?all=1&from=x", ADMIN, 400).await;
+    // ROLE-18: viewers read the same windowed values as root.
+    let path = format!("scope-values?all=1&from={}", start - 3);
+    assert_eq!(
+        scope_get(&app, &path, &viewer, 200).await,
+        scope_get(&app, &path, &root, 200).await
+    );
+    scope_get(&app, "scope-values?all=1&from=2&to=1", &root, 400).await;
+    scope_get(&app, "scope-values?all=1&from=x", &root, 400).await;
     rec.shutdown();
 }

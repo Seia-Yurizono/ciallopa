@@ -117,7 +117,7 @@ async fn env(cool_for: Duration, reason: CooldownReason, wait_secs: u64) -> Env 
             Arc::new(up)
         },
         usage: None,
-        config: Arc::new(cfg.into()),
+        config: Arc::new(crate::support::isolated(cfg).into()),
         egress: Default::default(),
     };
     let drain = state.upstream.drain.clone();

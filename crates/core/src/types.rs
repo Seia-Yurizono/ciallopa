@@ -119,7 +119,11 @@ pub struct RouteRequest {
     /// Native image generation or editing, independent of the model name.
     pub images: bool,
     pub client_key_label: Option<std::sync::Arc<str>>,
+    /// SHA-256 of the client key secret; matches the live key across hot reloads.
+    pub key_digest: Option<[u8; 32]>,
     pub quota_share_percent: Option<u8>,
+    /// Accounts the client key may use (sorted); `None` = unrestricted.
+    pub allowed_accounts: Option<std::sync::Arc<[AccountId]>>,
     pub model: String,
     pub session: SessionInfo,
     /// Accounts already tried in this request (failover within one request).
@@ -130,6 +134,30 @@ pub struct RouteRequest {
     /// Usage row ID or a process-local negative ID without a recorder.
     /// Handshakes and prewarm turns cannot claim quota and have no ID here.
     pub usage_request_id: Option<i64>,
+}
+
+impl RouteRequest {
+    /// Whether the client key may be routed to `id`.
+    pub fn allows(&self, id: &str) -> bool {
+        self.allowed_accounts
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|a| a == id))
+    }
+
+    /// `accounts` limited to the client key's allowlist, in input order (borrowed when
+    /// unrestricted). The single routing choke point for `allowed_accounts`.
+    pub fn scope<'a>(&self, accounts: &'a [Account]) -> std::borrow::Cow<'a, [Account]> {
+        match &self.allowed_accounts {
+            None => std::borrow::Cow::Borrowed(accounts),
+            Some(list) => std::borrow::Cow::Owned(
+                accounts
+                    .iter()
+                    .filter(|a| list.iter().any(|id| id == &a.id))
+                    .cloned()
+                    .collect(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -552,4 +580,37 @@ pub enum Outcome {
     ClientError {
         status: u16,
     },
+}
+
+#[cfg(test)]
+mod route_scope_tests {
+    use super::*;
+
+    fn account(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            email: None,
+            chatgpt_account_id: None,
+            plan_type: None,
+            priority: 0,
+            weight: 1,
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn scope_borrows_when_unrestricted_and_filters_in_order() {
+        let pool = vec![account("a1"), account("a2"), account("a3")];
+        let mut req = RouteRequest::default();
+        let all = req.scope(&pool);
+        assert!(matches!(all, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(all.as_ref().as_ptr(), pool.as_ptr()));
+        assert!(req.allows("anything"));
+        req.allowed_accounts = Some(vec!["a3".to_string(), "a1".to_string()].into());
+        let ids: Vec<_> = req.scope(&pool).iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids, ["a1", "a3"]);
+        assert!(req.allows("a1") && !req.allows("a2"));
+        req.allowed_accounts = Some(vec!["ghost".to_string()].into());
+        assert!(req.scope(&pool).is_empty());
+    }
 }

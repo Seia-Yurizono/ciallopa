@@ -207,6 +207,8 @@ async fn up_usage(State(m): State<Mock>) -> Json<Value> {
 
 struct Env {
     base: String,
+    /// Root session on `base`.
+    cookie: String,
     mock: Mock,
     store: Arc<Store>,
     router: Arc<NoRoute>,
@@ -226,16 +228,17 @@ async fn serve(app: Router) -> std::net::SocketAddr {
     a
 }
 
-fn config(up: &str, db: &std::path::Path, write: bool, lead: u64) -> Config {
+fn config(up: &str, db: &std::path::Path, lead: u64) -> Config {
     Config::parse(&format!(
-        "instance_id = \"inst\"\napi_keys = [{{label = \"admin\", key = \"{KEY}\", admin = true}}]\nupstream = \"http://{up}/backend-api\"\n\
-         [usage]\npath = \"{}\"\n[ui]\nallow_reset_consume = false\nreset_credits_refresh_mins = 0\nallow_config_write = {write}\nreset_credits_auto_lead_mins = {lead}\n",
-        db.display()
+        "instance_id = \"inst\"\napi_keys = [{{label = \"admin\", key = \"{KEY}\"}}]\nupstream = \"http://{up}/backend-api\"\n\
+         [usage]\npath = \"{}\"\n[ui]\nreset_credits_refresh_mins = 0\nreset_credits_auto_lead_mins = {lead}\nusers_path = \"{}\"\n",
+        db.display(),
+        db.with_file_name("users.db").display()
     ))
     .unwrap()
 }
 
-async fn env_with(write: bool, dir: Option<tempfile::TempDir>) -> Env {
+async fn env_with(dir: Option<tempfile::TempDir>) -> Env {
     let mock = Mock::default();
     // whole seconds: the listing carries RFC 3339 seconds
     let e1 = (ciallopa_usage::now_ms() / 1000 + 3 * 3600) * 1000;
@@ -254,7 +257,7 @@ async fn env_with(write: bool, dir: Option<tempfile::TempDir>) -> Env {
         .with_state(mock.clone());
     let up = serve(up).await.to_string();
     let dir = dir.unwrap_or_else(|| tempfile::tempdir().unwrap());
-    let cfg = config(&up, &dir.path().join("u.db"), write, 10);
+    let cfg = config(&up, &dir.path().join("u.db"), 10);
     let rec = ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap();
     let usage = Some(rec);
     let router = Arc::new(NoRoute::default());
@@ -285,6 +288,7 @@ async fn env_with(write: bool, dir: Option<tempfile::TempDir>) -> Env {
     let p = serve(ciallopa::build_app_with(s)).await;
     Env {
         base: format!("http://{p}"),
+        cookie: crate::support::root_cookie(p).await,
         mock,
         store,
         router,
@@ -298,7 +302,7 @@ async fn env_with(write: bool, dir: Option<tempfile::TempDir>) -> Env {
 }
 
 async fn env() -> Env {
-    env_with(true, None).await
+    env_with(None).await
 }
 
 impl Env {
@@ -306,7 +310,7 @@ impl Env {
         let r = self
             .http
             .post(format!("{}{path}", self.base))
-            .bearer_auth(KEY)
+            .header("cookie", &self.cookie)
             .json(&body)
             .send()
             .await
@@ -317,7 +321,7 @@ impl Env {
     async fn get(&self, path: &str) -> Value {
         self.http
             .get(format!("{}{path}", self.base))
-            .bearer_auth(KEY)
+            .header("cookie", &self.cookie)
             .send()
             .await
             .unwrap()
@@ -406,14 +410,28 @@ fn gate(g: &Gate) -> (Arc<Notify>, Arc<Notify>) {
 
 #[tokio::test]
 async fn switch_api_is_gated_and_persisted() {
-    let ro = env_with(false, None).await;
-    assert_eq!(ro.switch("a", true).await, 403);
     let e = env().await;
+    let viewer = crate::support::user_cookie(
+        e.base.trim_start_matches("http://"),
+        &e.cookie,
+        "viewer",
+        "viewer",
+    )
+    .await;
+    let r = e
+        .http
+        .post(format!("{}/admin/v1/accounts/a/reset-credits/auto", e.base))
+        .header("cookie", viewer)
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "viewers cannot flip the switch");
     assert_eq!(e.switch("zz", true).await, 404);
     let r = e
         .http
         .post(format!("{}/admin/v1/accounts/a/reset-credits/auto", e.base))
-        .bearer_auth(KEY)
+        .header("cookie", &e.cookie)
         .body(r#"{"enabled":true}"#)
         .send()
         .await
@@ -463,7 +481,7 @@ async fn due_card_is_used_once_and_skips_disabled() {
     assert_eq!(v["accounts"][0]["auto_next_ms"], e.e1 - 10 * MIN);
     assert!(e.consumes().is_empty());
     // inside: the soonest card, through the manual path's log with the auto label,
-    // even though allow_reset_consume = false
+    // independently of any manual use
     e.at(e.e1 - 9 * MIN);
     let evs = e.sweep().await;
     assert_eq!(Env::ev(&evs, "a"), sent("soon", "done", Some("reset")));
@@ -478,14 +496,6 @@ async fn due_card_is_used_once_and_skips_disabled() {
     let evs = e.sweep().await;
     assert_eq!(Env::ev(&evs, "a"), Event::Skipped(SkipReason::NotDue));
     assert_eq!(e.consumes().len(), 1);
-    // the manual button stays off
-    let (s, _) = e
-        .post(
-            "/admin/v1/accounts/a/reset-credits/consume",
-            json!({"confirm": "a"}),
-        )
-        .await;
-    assert_eq!(s, 403);
 }
 
 #[tokio::test]
@@ -868,9 +878,6 @@ async fn exhausted_but_unexpired_pending_never_switches_to_another_card() {
 #[tokio::test]
 async fn expired_pending_is_closed_before_any_other_card_is_automatically_due() {
     let e = env().await;
-    let mut cfg = (*e.st.config.load()).clone();
-    cfg.ui.allow_reset_consume = true;
-    e.st.config.store(cfg);
     e.switch("a", true).await;
     e.mock
         .replies
@@ -929,9 +936,6 @@ async fn expired_pending_is_closed_before_any_other_card_is_automatically_due() 
 #[tokio::test]
 async fn saved_expiry_unblocks_a_missing_card_after_retries_and_restart() {
     let e = env().await;
-    let mut cfg = (*e.st.config.load()).clone();
-    cfg.ui.allow_reset_consume = true;
-    e.st.config.store(cfg);
     e.switch("a", true).await;
     e.mock
         .replies
@@ -1185,7 +1189,7 @@ async fn retries_are_capped_spaced_and_end_at_expiry() {
 async fn pending_is_retried_with_the_same_id_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
-    let e = env_with(true, Some(dir)).await;
+    let e = env_with(Some(dir)).await;
     e.switch("a", true).await;
     e.mock
         .replies
@@ -1200,7 +1204,7 @@ async fn pending_is_retried_with_the_same_id_after_restart() {
     let rid = e.consumes()[0]["redeem_request_id"].clone();
     // restart: fresh process state on the same usage DB (switches come back from it)
     e.rc.flush(e.st.usage.as_ref().unwrap());
-    let cfg = config("127.0.0.1:1", &path.join("u.db"), true, 10);
+    let cfg = config("127.0.0.1:1", &path.join("u.db"), 10);
     let rec = ciallopa_usage::Recorder::open_as(&cfg.usage, "inst").unwrap();
     assert_eq!(
         rec.kv_get("reset_credits_auto_accounts")
@@ -1232,19 +1236,15 @@ async fn pending_is_retried_with_the_same_id_after_restart() {
 #[tokio::test]
 async fn manual_and_auto_share_the_lock() {
     let e = env().await;
-    // manual button on for this test
-    let mut cfg = (*e.st.config.load()).clone();
-    cfg.ui.allow_reset_consume = true;
-    e.st.config.store(cfg);
     e.switch("a", true).await;
     e.at(e.e1 - 9 * MIN);
     // a manual use of `soon` is in flight (held at the upstream)
     let (entered, release) = gate(&e.mock.consume_gate);
-    let base = e.base.clone();
+    let (base, cookie) = (e.base.clone(), e.cookie.clone());
     let manual = tokio::spawn(async move {
         reqwest::Client::new()
             .post(format!("{base}/admin/v1/accounts/a/reset-credits/consume"))
-            .bearer_auth(KEY)
+            .header("cookie", cookie)
             .json(&json!({"confirm": "a", "credit_id": "soon"}))
             .send()
             .await
@@ -1273,9 +1273,6 @@ async fn manual_and_auto_share_the_lock() {
 
     // the other order: an automatic use holds the lock (re-listing) when the button is pressed
     let e = Arc::new(env().await);
-    let mut cfg = (*e.st.config.load()).clone();
-    cfg.ui.allow_reset_consume = true;
-    e.st.config.store(cfg);
     e.switch("a", true).await;
     e.post("/usage/v1/reset-credits/refresh", json!({})).await;
     e.at(e.e1 - 9 * MIN);
@@ -1283,11 +1280,11 @@ async fn manual_and_auto_share_the_lock() {
     let e2 = e.clone();
     let auto = tokio::spawn(async move { e2.sweep().await });
     entered.notified().await;
-    let base = e.base.clone();
+    let (base, cookie) = (e.base.clone(), e.cookie.clone());
     let manual = tokio::spawn(async move {
         let r = reqwest::Client::new()
             .post(format!("{base}/admin/v1/accounts/a/reset-credits/consume"))
-            .bearer_auth(KEY)
+            .header("cookie", cookie)
             .json(&json!({"confirm": "a", "credit_id": "soon"}))
             .send()
             .await
@@ -1307,9 +1304,6 @@ async fn manual_and_auto_share_the_lock() {
 
     // an unresolved manual attempt is left to a person
     let e = env().await;
-    let mut cfg = (*e.st.config.load()).clone();
-    cfg.ui.allow_reset_consume = true;
-    e.st.config.store(cfg);
     e.switch("a", true).await;
     e.mock
         .replies
@@ -1435,13 +1429,13 @@ mod process {
                 r#"
 listen = "127.0.0.1:0"
 instance_id = "process-test"
-api_keys = [{{label = "admin", key = "{KEY}", admin = true}}]
+api_keys = [{{label = "admin", key = "{KEY}"}}]
 upstream = "{}"
 auth_dir = "{}"
 [usage]
 path = "{}"
 [ui]
-allow_config_write = true
+users_path = "{}"
 reset_credits_refresh_mins = 0
 quota_refresh_mins = 0
 reset_credits_auto_lead_mins = 10
@@ -1450,7 +1444,8 @@ level = "info"
 "#,
                 e.st.config.load().upstream,
                 auth.display(),
-                e.st.usage.as_ref().unwrap().path().display()
+                e.st.usage.as_ref().unwrap().path().display(),
+                e._dir.path().join("process-users.db").display()
             ),
         )
         .unwrap();
@@ -1471,7 +1466,7 @@ level = "info"
             .post(format!(
                 "http://{addr}/admin/v1/accounts/a/reset-credits/auto"
             ))
-            .bearer_auth(KEY)
+            .header("cookie", crate::support::root_cookie(addr).await)
             .json(&json!({"enabled": true}))
             .send()
             .await

@@ -1,4 +1,4 @@
-//! `ciallopa init`: write a first config from the bundled example with a random admin key.
+//! `ciallopa init`: write a first config from the bundled example with a random API key.
 //! The generated key and next command go
 //! to stdout of this command only, never to the log.
 use crate::host;
@@ -19,7 +19,7 @@ pub struct Generated {
     pub listen: SocketAddr,
 }
 
-/// The example config with `api_keys` replaced by one admin key (and `listen` by `listen`);
+/// The example config with `api_keys` replaced by one forwarding key (and `listen` by `listen`);
 /// comments and layout stay as they are.
 pub fn render(key: &str, listen: Option<SocketAddr>) -> Result<Generated, String> {
     let mut keys = 0;
@@ -29,7 +29,7 @@ pub fn render(key: &str, listen: Option<SocketAddr>) -> Result<Generated, String
         if line.starts_with("api_keys = ") {
             keys += 1;
             out.push_str(&format!(
-                "api_keys = [{{ label = \"admin\", key = \"{key}\", admin = true }}]"
+                "api_keys = [{{ label = \"default\", key = \"{key}\" }}]"
             ));
         } else if line == EXAMPLE_LISTEN && listen.is_some() {
             listens += 1;
@@ -125,12 +125,10 @@ pub fn run(path: &Path) -> Result<String, String> {
     if path == Path::new(host::DEB_CONFIG) {
         chown_for_service(path)?;
     }
+    let p = path.display();
     Ok(format!(
-        "Created {} (listen {})\nAdmin key: {}\nAdd an account with ciallopa -c {} login",
-        path.display(),
-        g.listen,
-        g.key,
-        path.display()
+        "Created {p} (listen {})\nAPI key (/v1): {}\nStart the server and open http://{}/ui (or run `ciallopa -c {p} root-password`) to create the root user.\nAdd a subscription on /ui/accounts or with `ciallopa -c {p} login`.\n",
+        g.listen, g.key, g.listen,
     ))
 }
 
@@ -142,7 +140,7 @@ mod tests {
     fn render_replaces_only_key_and_listen() {
         let g = render("sk-cpa-0123456789abcdef0123", None).unwrap();
         assert!(g.text.contains(
-            "api_keys = [{ label = \"admin\", key = \"sk-cpa-0123456789abcdef0123\", admin = true }]"
+            "api_keys = [{ label = \"default\", key = \"sk-cpa-0123456789abcdef0123\" }]"
         ));
         assert!(g.text.contains(EXAMPLE_LISTEN));
         assert!(!g.text.contains(ciallopa_core::config::EXAMPLE_API_KEY));
@@ -154,11 +152,13 @@ mod tests {
             .collect();
         assert_eq!(diff.len(), 1, "{diff:?}");
         assert_eq!(EXAMPLE.lines().count(), g.text.lines().count());
-        assert!(g.text.contains("# Plain strings may only forward requests"));
+        assert!(g
+            .text
+            .contains("# API keys only authenticate the forwarding routes"));
         let c = ciallopa_core::Config::parse(&g.text).unwrap();
         assert_eq!(c.keys().len(), 1);
-        assert!(c.keys()[0].admin);
-        assert_eq!(c.keys()[0].label, "admin");
+        assert_eq!(c.keys()[0].label, "default");
+        assert!(c.advisories().is_empty(), "{:?}", c.advisories());
 
         let g = render(
             "sk-cpa-0123456789abcdef0123",
@@ -184,13 +184,14 @@ mod tests {
     }
 
     #[test]
-    fn init_generates_distinct_admin_keys() {
+    fn init_generates_distinct_forwarding_keys() {
         let d = tempfile::tempdir().unwrap();
         let generate = |name| {
             let path = d.path().join(name);
             let output = run(&path).unwrap();
             let key = ciallopa_core::Config::load(&path).unwrap().keys().remove(0);
-            assert!(key.admin && output.contains(&key.key));
+            assert!(output.contains(&format!("API key (/v1): {}", key.key)));
+            assert!(!output.contains("Admin key"));
             key.key
         };
         assert_ne!(generate("a"), generate("b"));

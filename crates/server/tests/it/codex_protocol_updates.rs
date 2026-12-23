@@ -470,7 +470,7 @@ async fn env_with_unit(ids: &[&str], extra: &str, unit: Option<Duration>) -> Env
     let up_addr = serve(up).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::parse(&format!(
-        "api_keys = [\"{KEY}\", {{label='diagnostics', key='{ADMIN}', admin=true}}]\nupstream = \"http://{up_addr}/backend-api\"\n[routing]\nstrategy = \"fill-first\"\n{extra}"
+        "api_keys = [\"{KEY}\", {{label='diagnostics', key='{ADMIN}'}}]\nupstream = \"http://{up_addr}/backend-api\"\n[routing]\nstrategy = \"fill-first\"\n{extra}"
     ))
     .unwrap();
     let usage = ciallopa_usage::Recorder::open(&ciallopa_core::config::UsageConfig {
@@ -504,7 +504,7 @@ impl Env {
     async fn rows(&self) -> Vec<Value> {
         let r = http_client()
             .get(format!("http://{}/usage/v1/records?limit=50", self.proxy))
-            .bearer_auth(ADMIN)
+            .header("cookie", crate::support::mgmt(&self.proxy).await)
             .send()
             .await
             .unwrap();
@@ -531,7 +531,7 @@ impl Env {
                 "http://{}/usage/v1/records/{id}/detail",
                 self.proxy
             ))
-            .bearer_auth(ADMIN)
+            .header("cookie", crate::support::mgmt(&self.proxy).await)
             .send()
             .await
             .unwrap()

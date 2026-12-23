@@ -2,14 +2,15 @@
 //! Only the manual handler and the automatic sweep can enter the private consume path.
 //! Read-only card/quota polling uses bounded fan-out and live randomized schedules.
 mod wham;
-use crate::http::{csrf, err, require_account};
+use crate::http::{err, require_account};
 use crate::refresh_sched::Switches;
+use crate::session::AuthUser;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ciallopa_forward::{AppState, ClientKey};
+use ciallopa_forward::AppState;
 use ciallopa_usage::reset::{ConsumeOutcome, CreditRef};
 use ciallopa_usage::{now_ms, QuotaObs, Recorder};
 use serde::{Deserialize, Serialize};
@@ -422,33 +423,12 @@ pub fn routes(st: AppState, rc: ResetCredits) -> Router {
         .with_state(S { st, rc })
 }
 
-/// Non-admin callers get counts and the earliest expiry only — not the card list.
-fn credits_public(e: &Entry, admin: bool) -> Value {
-    if admin {
-        return json!(e);
-    }
-    json!({
-        "fetched_ms": e.fetched_ms,
-        "available_count": e.available_count,
-        "nearest_expires_at": e.nearest_expires_at,
-        "error": e.error,
-        "error_ms": e.error_ms,
-        "usage_available_count": e.usage_available_count,
-        "allowed": e.allowed,
-        "limit_reached": e.limit_reached,
-        "usage_observed_ms": e.usage_observed_ms,
-        "usage_error": e.usage_error,
-        "usage_error_ms": e.usage_error_ms,
-        "usage_consecutive_failures": e.usage_consecutive_failures,
-    })
-}
-
-async fn list_body(s: &S, admin: bool) -> Value {
+async fn list_body(s: &S) -> Value {
     let cfg = s.st.config.load();
     let snap = s.rc.snapshot();
     let accounts = s.st.accounts.list().await;
     let attempts = match &s.st.usage {
-        Some(r) if admin => r.reset_attempts(20).await.unwrap_or_default(),
+        Some(r) => r.reset_attempts(20).await.unwrap_or_default(),
         _ => vec![],
     };
     let histories = match &s.st.usage {
@@ -467,25 +447,18 @@ async fn list_body(s: &S, admin: bool) -> Value {
             let pending = rows.iter().find(|r| r.status == ConsumeStatus::Pending);
             crate::auto_reset::next_account_due(&e.credits, &hist, pending, lead_ms, now)
         });
-        let mut row = json!({
-            "account": if admin { a.id.clone() } else { crate::usage_api::mask_account(&a.id) },
+        let row = json!({
+            "account": a.id,
+            "email": a.email,
             "disabled": a.disabled,
-            "reset_credits": snap.get(&a.id).map(|e| credits_public(e, admin)),
+            "reset_credits": snap.get(&a.id),
             "auto": auto,
             "auto_next_ms": next,
             "quota_auto": s.rc.quota_auto.is_on(&a.id),
         });
-        if admin {
-            row["email"] = json!(a.email);
-        }
         out.push(row);
     }
-    let consume_enabled = cfg.ui.allow_reset_consume && s.st.usage.is_some();
     json!({
-        "consume_enabled": consume_enabled,
-        // UI: only show the consume button when this key is actually allowed to call it.
-        "can_consume": consume_enabled && admin,
-        "is_admin": admin,
         "refresh_mins": cfg.ui.reset_credits_refresh_mins,
         "refresh_max_mins": cfg.ui.reset_credits_refresh_range().map_or(0, |r| r.1),
         "quota_refresh_mins": cfg.ui.quota_refresh_mins,
@@ -498,9 +471,8 @@ async fn list_body(s: &S, admin: bool) -> Value {
     })
 }
 
-async fn list(State(s): State<S>, key: Option<axum::Extension<ClientKey>>) -> Response {
-    let admin = key.as_ref().is_some_and(|k| k.0.admin);
-    Json(list_body(&s, admin).await).into_response()
+async fn list(State(s): State<S>) -> Response {
+    Json(list_body(&s).await).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -508,22 +480,9 @@ struct RefreshQ {
     account: Option<String>,
 }
 
-/// On-demand re-fetch (all accounts, or `{"account": "..."}`). Hits upstream; admin-only,
-/// same CSRF rules as other management POSTs (JSON + same origin).
-async fn refresh(
-    State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
-    headers: HeaderMap,
-    body: Option<Json<RefreshQ>>,
-) -> Response {
-    // Admin is also enforced by middleware for /admin/*, but this route is under /usage/v1 —
-    // so check here and apply CSRF.
-    if !key.as_ref().is_some_and(|k| k.0.admin) {
-        return crate::admin_required();
-    }
-    if let Some(r) = csrf(&headers) {
-        return r;
-    }
+/// On-demand re-fetch (all accounts, or `{"account": "..."}`). Hits upstream; admin / root
+/// only, like every other management write (role gate + CSRF in the router).
+async fn refresh(State(s): State<S>, body: Option<Json<RefreshQ>>) -> Response {
     let q = body.map(|b| b.0).unwrap_or_default();
     match q.account {
         Some(a) => {
@@ -534,7 +493,7 @@ async fn refresh(
         }
         None => refresh_all(&s.st, &s.rc).await,
     }
-    Json(list_body(&s, true).await).into_response()
+    Json(list_body(&s).await).into_response()
 }
 
 #[derive(Deserialize)]
@@ -545,12 +504,8 @@ struct AutoReq {
 async fn set_switch<const QUOTA: bool>(
     State(s): State<S>,
     Path(account): Path<String>,
-    headers: HeaderMap,
     body: Option<Json<AutoReq>>,
 ) -> Response {
-    if let Some(r) = crate::http::write_guard(&s.st.config.load(), &headers) {
-        return r;
-    }
     let Some(Json(req)) = body else {
         return err(
             StatusCode::BAD_REQUEST,
@@ -722,22 +677,11 @@ impl ConsumeResult {
 
 async fn consume(
     State(s): State<S>,
-    key: Option<axum::Extension<ClientKey>>,
+    user: Option<axum::Extension<AuthUser>>,
     Path(account): Path<String>,
-    headers: HeaderMap,
     body: Option<Json<ConsumeReq>>,
 ) -> Response {
-    if !s.st.config.load().ui.allow_reset_consume {
-        return err(
-            StatusCode::FORBIDDEN,
-            "reset-credit consume is disabled; set [ui] allow_reset_consume = true",
-        );
-    }
-    // CSRF: key in a header (checked by the middleware), JSON body, same-origin when a browser
-    // says where the call comes from. Same rules as every other write action.
-    if let Some(r) = csrf(&headers) {
-        return r;
-    }
+    // Role (admin / root) and CSRF are checked by the router gate.
     let Some(Json(req)) = body else {
         return err(
             StatusCode::BAD_REQUEST,
@@ -764,7 +708,9 @@ async fn consume(
     let credit = req.credit_id.as_deref().filter(|c| !c.is_empty());
     let lock = s.rc.lock_for(&account);
     let g = lock.lock().await;
-    let label = key.as_ref().map(|k| k.0.label.to_string());
+    tracing::info!(target: "ciallopa::audit", action = "reset-credit-consume", actor = ?user.as_ref().map(|u| u.0.username.as_str()), account = %ciallopa_core::a(&account), "manual reset-credit consume");
+    // Manual attempts carry no actor in the usage DB: every role can read the attempt list.
+    let label: Option<String> = None;
     let out = consume_locked(
         &s.st,
         &s.rc,
@@ -1027,10 +973,7 @@ async fn quota_refresh_account(
     out
 }
 
-async fn quota_one(State(s): State<S>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    if let Some(r) = csrf(&headers) {
-        return r;
-    }
+async fn quota_one(State(s): State<S>, Path(id): Path<String>) -> Response {
     if require_account(&s.st, &id).await.is_err() {
         return err(StatusCode::NOT_FOUND, "account not found");
     }
@@ -1040,10 +983,7 @@ async fn quota_one(State(s): State<S>, Path(id): Path<String>, headers: HeaderMa
 
 /// Every account with a usable token, a few at a time. Accounts asked within the last 30 s
 /// are reported as `rate_limited` and counted in `skipped`, not in `failed`.
-async fn quota_all(State(s): State<S>, headers: HeaderMap) -> Response {
-    if let Some(r) = csrf(&headers) {
-        return r;
-    }
+async fn quota_all(State(s): State<S>) -> Response {
     let ids =
         s.st.accounts
             .accounts()

@@ -61,22 +61,20 @@ async fn main() {
         ciallopa_auth::file::write_auth_file(&auths, id, &v).unwrap();
     }
     let fake_up = fake_upstream().await;
-    // UI_DEMO_READONLY=1 keeps the pages read-only.
-    let write = std::env::var("UI_DEMO_READONLY").is_ok_and(|v| v == "1");
     let cfg_text = format!(
         "listen = \"{listen}\"\nupstream = \"http://{fake_up}/backend-api\"\ninstance_id = \"demo-vps\"\n\
          auth_dir = \"{}\"\n\
-         [[api_keys]]\nlabel = \"laptop\"\nkey = \"{DEMO_KEY}\"\nadmin = true\n\
+         [[api_keys]]\nlabel = \"laptop\"\nkey = \"{DEMO_KEY}\"\n\
          [[api_keys]]\nlabel = \"dev\"\nkey = \"sk-demo-dev-0123456789\"\nquota_share_percent = 25\n\
          [[api_keys]]\nlabel = \"dev-test\"\nkey = \"sk-demo-devtest-0123456789\"\n\
          [[api_keys]]\nlabel = \"{}\"\nkey = \"sk-demo-evil-0123456789\"\n\
          [usage]\npath = \"{}\"\nprices = \"{}\"\nretention_days = 0\n\
-         [ui]\nallow_config_write = {}\nallow_reset_consume = true\nreset_credits_refresh_mins = 0\n",
+         [ui]\nusers_path = \"{}\"\nreset_credits_refresh_mins = 0\n",
         auths.display(),
         EVIL.replace('"', "\\\""),
         dir.join("usage.db").display(),
         dir.join("prices.toml").display(),
-        !write,
+        dir.join("users.db").display(),
     );
     let cfg_path = dir.join("config.toml");
     std::fs::write(&cfg_path, cfg_text).unwrap();

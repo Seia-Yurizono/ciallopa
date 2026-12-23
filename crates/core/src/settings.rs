@@ -157,7 +157,7 @@ use Effect::{Hot, NewConnection, Restart, WsAfterTurn};
 /// Every config key, in file order.
 pub const SCHEMA: &[Field] = &[
     f("listen", "string", Restart, false, "general", "监听地址", "ciallopa 接收客户端请求的监听地址和端口"),
-    Field { secret: true, ..f("api_keys", "keys", Hot, false, "general", "客户端用户（API Key）", "在「用户」页添加或删除客户端用户及份额") },
+    Field { secret: true, ..f("api_keys", "keys", Hot, false, "general", "API Key", "在「API Key」页管理客户端密钥、配额与可用订阅") },
     f("instance_id", "string", Restart, true, "general", "实例名", "写入每条用量记录；多个实例共用一个用量数据库时用于区分"),
     f("upstream", "string", Restart, true, "network", "上游地址", "ChatGPT 后端地址，通常无需修改").advanced(),
     f("auth_dir", "path", Restart, false, "general", "订阅文件目录", "每个订阅对应一个 JSON 文件；目录变化时自动重新扫描"),
@@ -207,15 +207,14 @@ pub const SCHEMA: &[Field] = &[
     f("usage.flush_ms", "int", Restart, true, "usage", "写入最长等待", "不满一批时最多等待该时长后写入").number(Some("ms"), 0.0, None).advanced(),
     f("usage.prices", "path", Hot, false, "usage", "价格表文件", "用于估算参考费用，内容变化时自动重新加载"),
     f("ui.enabled", "bool", Restart, false, "ui", "管理页", "关闭后管理页面均不可用"),
+    f("ui.users_path", "path", Restart, false, "ui", "用户数据库文件", "存储管理页登录用户与角色（SQLite），同目录下还有 -wal 和 -shm 文件"),
     f("ui.session_idle_ttl", "duration", Hot, true, "ui", "登录闲置时长", "至少 5m，不超过登录最长时长；自动刷新不续期"),
     f("ui.session_max_ttl", "duration", Hot, true, "ui", "登录最长时长", "自登录起计，最长 720h；时长支持 s、m、h"),
-    f("ui.allow_reset_consume", "bool", Hot, false, "ui", "允许手动使用重置卡", "关闭时页面不显示使用按钮，接口也会拒绝；不影响订阅页按订阅开启的自动使用"),
     f("ui.reset_credits_auto_lead_mins", "int", Hot, true, "ui", "自动使用提前量", "开启「快到期时自动使用」的订阅，在重置卡到期前该分钟数内自动用卡").number(Some("min"), 5.0, Some(1440.0)),
     f("ui.reset_credits_refresh_mins", "int", Hot, true, "ui", "重置卡后台刷新间隔", "后台随机轮询重置卡的最短间隔（分钟），与最长相同时为固定间隔；0 为仅手动").number(Some("min"), 0.0, Some(60.0)).zero_off(),
     f("ui.reset_credits_refresh_max_mins", "int", Hot, true, "ui", "重置卡后台刷新最长间隔", "0 = 与最短间隔相同（固定间隔）；否则不小于最短间隔，最大 60").number(Some("min"), 0.0, Some(60.0)),
     f("ui.quota_refresh_mins", "int", Hot, true, "ui", "自动查额度间隔", "对开启「自动查额度」的订阅后台随机查询的最短间隔（分钟）；0 为仅手动").number(Some("min"), 0.0, Some(60.0)).zero_off(),
     f("ui.quota_refresh_max_mins", "int", Hot, true, "ui", "自动查额度最长间隔", "0 = 与最短间隔相同（固定间隔）；否则不小于最短间隔，最大 60").number(Some("min"), 0.0, Some(60.0)),
-    f("ui.allow_config_write", "bool", Hot, false, "ui", "允许在管理页修改", "开启后可在管理页修改配置和订阅"),
 ];
 
 pub fn field(key: &str) -> Option<&'static Field> {
@@ -257,7 +256,14 @@ pub fn mask(key: &str, v: &Value, c: Option<&Config>) -> Value {
             Some(c) => Value::Array(
                 c.keys()
                     .iter()
-                    .map(|k| serde_json::json!({"label": k.label, "hint": key_hint(&k.key), "admin": k.admin, "quota_share_percent": k.quota_share_percent}))
+                    .map(|k| {
+                        serde_json::json!({
+                            "label": k.label,
+                            "hint": key_hint(&k.key),
+                            "quota_share_percent": k.quota_share_percent,
+                            "allowed_accounts_count": k.allowed_accounts.as_ref().map(|a| a.len()),
+                        })
+                    })
                     .collect(),
             ),
             None => Value::String("<set>".into()),
@@ -440,6 +446,62 @@ mod tests {
                 assert_eq!(v, f.options, "{}", f.key);
             }
         }
+    }
+
+    #[test]
+    fn schema_lists_users_path_after_enabled_and_drops_retired_flags() {
+        let keys: Vec<&str> = SCHEMA.iter().map(|f| f.key).collect();
+        let at = keys.iter().position(|k| *k == "ui.enabled").unwrap();
+        assert_eq!(keys[at + 1], "ui.users_path");
+        let users = field("ui.users_path").unwrap();
+        assert!(!users.editable && users.effect == Effect::Restart);
+        assert!(!keys.iter().any(|k| k.starts_with("ui.allow_")));
+        let api = field("api_keys").unwrap();
+        assert_eq!((api.desc, api.secret), ("API Key", true));
+        assert_eq!(api.help, "在「API Key」页管理客户端密钥、配额与可用订阅");
+    }
+
+    #[test]
+    fn key_mask_counts_the_allowlist_and_diff_still_sees_changes() {
+        let parse = |allowed: &str| {
+            Config::parse(&format!(
+                "api_keys = ['sk-plain-0123456789abcdef', {{ label = 'r', key = 'sk-cpa-0123456789abcdef'{allowed} }}]"
+            ))
+            .unwrap()
+        };
+        let a = parse(", allowed_accounts = ['alice@example.com-plus']");
+        let masked = masked_values(&a);
+        let rows = masked["api_keys"].as_array().unwrap();
+        let mut fields: Vec<&str> = rows[1]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "allowed_accounts_count",
+                "hint",
+                "label",
+                "quota_share_percent"
+            ]
+        );
+        assert!(rows[0]["allowed_accounts_count"].is_null());
+        assert_eq!(rows[1]["allowed_accounts_count"], 1);
+        let b = parse(", allowed_accounts = ['bob@example.com-plus']");
+        let d = diff(&a, &b);
+        assert_eq!(d.len(), 1, "{d:?}");
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(!text.contains("alice") && !text.contains("bob"), "{text}");
+        assert_eq!(d[0].old[1]["allowed_accounts_count"], 1);
+        assert_eq!(d[0].new[1]["allowed_accounts_count"], 1);
+        let two = parse(", allowed_accounts = ['a', 'b']");
+        assert_eq!(
+            masked_values(&two)["api_keys"][1]["allowed_accounts_count"],
+            2
+        );
     }
 
     #[test]

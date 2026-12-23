@@ -87,7 +87,7 @@ impl Fixture {
             r#"
 upstream = "http://{upstream}/backend-api"
 api_keys = [
-    {{label="admin", key="{KEY}", admin=true}},
+    {{label="admin", key="{KEY}"}},
     {{label="rin", key="{LIMITED_KEY}", quota_share_percent={rin_limit}}},
     {{label="illya", key="{ILLYA}", quota_share_percent=30}},
 ]
@@ -99,7 +99,6 @@ compress_requests = false
 [usage]
 path = "{}"
 [ui]
-allow_config_write = true
 quota_refresh_mins = 0
 reset_credits_refresh_mins = 0
 "#,
@@ -130,7 +129,7 @@ reset_credits_refresh_mins = 0
 async fn refresh(addr: impl std::fmt::Display) {
     let refresh: Value = http_client()
         .post(format!("http://{addr}/admin/v1/accounts/a/quota-refresh"))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::root_cookie(&addr).await)
         .json(&json!({}))
         .send()
         .await
@@ -193,7 +192,7 @@ impl ReplayProxy {
     async fn get(&self, path: &str) -> Value {
         http_client()
             .get(format!("http://{}{path}", self.addr))
-            .bearer_auth(KEY)
+            .header("cookie", &self.cookie)
             .send()
             .await
             .unwrap()
@@ -214,7 +213,7 @@ impl ReplayProxy {
 
     async fn save(&self, body: &Value) {
         let r = put(self.addr, "a")
-            .bearer_auth(KEY)
+            .header("cookie", &self.cookie)
             .json(body)
             .send()
             .await
@@ -311,32 +310,28 @@ async fn code(request: reqwest::RequestBuilder) -> u16 {
 }
 
 #[tokio::test]
-async fn write_requires_admin_same_origin_and_config_write() {
-    let mut fixture = Fixture::new(50).await;
+async fn write_requires_admin_session_and_same_origin() {
+    let fixture = Fixture::new(50).await;
     let e = fixture.start().await;
     e.settle(4000, 50).await;
     let share = e.share().await;
     let body = buckets(&share, 6000., json!({}));
     let request = || put(e.addr, "a").json(&body);
     let anonymous = code(request()).await;
-    let non_admin = code(request().bearer_auth(ILLYA)).await;
+    let api_key = code(request().bearer_auth(KEY)).await;
+    let viewer = crate::support::user_cookie(e.addr, &e.cookie, "viewer", "viewer").await;
+    let read_only = code(request().header("cookie", &viewer)).await;
     let cross_origin = code(
         request()
-            .bearer_auth(KEY)
+            .header("cookie", &e.cookie)
             .header("origin", "https://other.invalid"),
     )
     .await;
     assert_eq!(e.share().await, share);
     e.shutdown().await;
-    fixture.config.ui.allow_config_write = false;
-    let readonly = fixture.start().await;
-    assert_eq!(readonly.share().await, share);
-    let disabled = code(put(readonly.addr, "a").bearer_auth(KEY).json(&body)).await;
-    assert_eq!(readonly.share().await, share);
-    readonly.shutdown().await;
     assert_eq!(
-        [anonymous, non_admin, cross_origin, disabled],
-        [401, 403, 403, 403]
+        [anonymous, api_key, read_only, cross_origin],
+        [401, 401, 403, 403]
     );
 }
 
@@ -344,7 +339,7 @@ async fn write_requires_admin_same_origin_and_config_write() {
 async fn rejects_unknown_account_missing_cycle_stale_drawer_and_invalid_amounts() {
     let fixture = Fixture::new(50).await;
     let e = fixture.start().await;
-    let request = || put(e.addr, "a").bearer_auth(KEY);
+    let request = || put(e.addr, "a").header("cookie", &e.cookie);
     let now = ciallopa_usage::now_ms();
     let no_cycle = json!({
         "baseline_started_ms": now, "resets_at_ms": now + 3_600_000, "other": 100., "by_key": {}
@@ -353,7 +348,12 @@ async fn rejects_unknown_account_missing_cycle_stale_drawer_and_invalid_amounts(
     e.settle(4000, 50).await;
     let share = e.share().await;
     let valid = buckets(&share, 6000., json!({}));
-    let unknown = code(put(e.addr, "missing").bearer_auth(KEY).json(&valid)).await;
+    let unknown = code(
+        put(e.addr, "missing")
+            .header("cookie", &e.cookie)
+            .json(&valid),
+    )
+    .await;
     let mut stale = valid.clone();
     stale["baseline_started_ms"] = json!(valid["baseline_started_ms"].as_i64().unwrap() - 120_001);
     let baseline = code(request().json(&stale)).await;
@@ -402,9 +402,10 @@ async fn disabled_recorder_rejects_even_an_active_cycle() {
     let state = proxy_state(fixture.config, fixture.accounts, router, None);
     let addr = serve(ciallopa::build_app(state)).await;
     refresh(&addr).await;
+    let cookie = crate::support::root_cookie(&addr).await;
     let accounts: Value = http_client()
         .get(format!("http://{addr}/admin/v1/accounts"))
-        .bearer_auth(KEY)
+        .header("cookie", &cookie)
         .send()
         .await
         .unwrap()
@@ -414,7 +415,7 @@ async fn disabled_recorder_rejects_even_an_active_cycle() {
     assert_eq!(accounts["usage_enabled"], false);
     let body = buckets(&accounts["accounts"][0]["cycle_share"], 100., json!({}));
     assert_eq!(
-        code(put(&addr, "a").bearer_auth(KEY).json(&body)).await,
+        code(put(&addr, "a").header("cookie", &cookie).json(&body)).await,
         503
     );
 }
@@ -593,7 +594,12 @@ async fn restart_restores_mixed_buckets_and_saved_fit_until_the_next_cycle() {
     assert!(fresh["external"].is_null(), "{fresh}");
     assert_status(&restarted.status("illya").await, 0., 30., false);
     assert_eq!(
-        code(put(restarted.addr, "a").bearer_auth(KEY).json(&body)).await,
+        code(
+            put(restarted.addr, "a")
+                .header("cookie", &restarted.cookie)
+                .json(&body)
+        )
+        .await,
         409
     );
     restarted.shutdown().await;

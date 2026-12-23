@@ -1229,6 +1229,8 @@ pub(super) struct Env {
     pub(super) drain: Arc<ciallopa_upstream::drain::Drain>,
     pub(super) app: Router,
     pub(super) state: AppState,
+    /// Root session for the usage API, claimed on first use.
+    pub(super) session: tokio::sync::OnceCell<String>,
 }
 
 pub(super) async fn env(idle: u64) -> Env {
@@ -1335,7 +1337,7 @@ pub(super) async fn env_inner(
         *slot = Some(t);
     }
     let cfg = Config::parse(&format!(
-        "api_keys = [\"{KEY}\", {{label='diagnostics', key='{USAGE_ADMIN}', admin=true}}]\nupstream = \"http://{up_addr}/backend-api\"\n[upstream_opts]\nstream_idle_timeout_secs = {idle}\n{extra}"
+        "api_keys = [\"{KEY}\", {{label='diagnostics', key='{USAGE_ADMIN}'}}]\nupstream = \"http://{up_addr}/backend-api\"\n[upstream_opts]\nstream_idle_timeout_secs = {idle}\n{extra}"
     ))
     .unwrap();
     let rec = Arc::new(Rec::default());
@@ -1360,10 +1362,19 @@ pub(super) async fn env_inner(
         config,
         drain,
         app,
+        session: Default::default(),
     }
 }
 
 impl Env {
+    /// Cookie of the root session (usage and management routes take no API keys).
+    pub(super) async fn mgmt(&self) -> String {
+        self.session
+            .get_or_init(|| crate::support::root_cookie(&self.proxy))
+            .await
+            .clone()
+    }
+
     pub(super) async fn warm_http(&self) {
         // Establish the account connections before measuring preparation/replay budgets.
         for a in self.state.accounts.accounts().iter() {
@@ -1479,7 +1490,7 @@ pub(super) async fn usage_rows(e: &Env) -> Vec<serde_json::Value> {
         let r = e
             .http
             .get(format!("http://{}/usage/v1/records?limit=50", e.proxy))
-            .bearer_auth(USAGE_ADMIN)
+            .header("cookie", e.mgmt().await)
             .send()
             .await
             .unwrap();
@@ -1509,7 +1520,11 @@ pub(super) async fn detail_of(e: &Env, id: &str, auth: bool) -> reqwest::Respons
     let r = e
         .http
         .get(format!("http://{}/usage/v1/records/{id}/detail", e.proxy));
-    let r = if auth { r.bearer_auth(USAGE_ADMIN) } else { r };
+    let r = if auth {
+        r.header("cookie", e.mgmt().await)
+    } else {
+        r
+    };
     r.send().await.unwrap()
 }
 
@@ -1767,7 +1782,7 @@ pub(super) async fn obs_of(e: &Env, id: &str) -> (u16, serde_json::Value) {
             "http://{}/usage/v1/records/{id}/observation",
             e.proxy
         ))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&e.proxy).await)
         .send()
         .await
         .unwrap();

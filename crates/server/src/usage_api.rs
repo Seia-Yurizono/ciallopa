@@ -1,5 +1,6 @@
-//! Read-only usage API (behind the client key): records, record metadata/detail,
-//! summary, quota, and scope-filter suggestions under `/usage/v1`.
+//! Read-only usage API (behind a management session, every role sees the same data):
+//! records, record metadata/detail, summary, quota, and scope-filter suggestions under
+//! `/usage/v1`.
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -7,7 +8,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use ciallopa_core::settings::SharedConfig;
 use ciallopa_core::AccountStore;
-use ciallopa_forward::{ClientKey, EgressStatus};
+use ciallopa_forward::EgressStatus;
 use ciallopa_usage::{
     now_ms, Dim, Filters, Outcome, Problem, RecentQuery, Recorder, SummaryQuery, ThreadMatch,
 };
@@ -42,7 +43,6 @@ pub fn routes(
     egress: Arc<EgressStatus>,
     config: Option<Arc<SharedConfig>>,
 ) -> Router {
-    mask_key();
     Router::new()
         .route("/usage/v1/records", get(records))
         .route("/usage/v1/records/counts", get(record_counts))
@@ -77,12 +77,7 @@ struct FiltersQ {
 type Pairs = Vec<(String, String)>;
 
 impl FiltersQ {
-    fn resolve(
-        self,
-        pairs: Pairs,
-        accounts: &dyn AccountStore,
-        key: &ClientKey,
-    ) -> Result<Filters, &'static str> {
+    fn resolve(self, pairs: Pairs) -> Filters {
         let mut filters = Filters {
             exact_model: self.exact_model,
             exact_key: self.exact_key,
@@ -98,23 +93,7 @@ impl FiltersQ {
                 _ => {}
             }
         }
-        if !resolve_accounts(&mut filters.account, accounts, key.admin) {
-            return Err("invalid account filter");
-        }
-        // Preserve existing single-value links. Multi-select queries from
-        // non-admins are scoped to their own label, even without a key filter.
-        let multi = [
-            &filters.account,
-            &filters.model,
-            &filters.key,
-            &filters.instance,
-        ]
-        .iter()
-        .any(|values| values.len() > 1);
-        if multi && !key.admin {
-            filters.key_scope = Some(key.label.to_string());
-        }
-        Ok(filters)
+        filters
     }
 }
 
@@ -137,17 +116,6 @@ fn account_alias(key: &[u8; 32], id: &str) -> String {
         .finalize()
         .into();
     format!("acct_{a:02x}{b:02x}{c:02x}{d:02x}")
-}
-
-fn mask_key() -> &'static [u8; 32] {
-    use rand::Rng;
-    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| rand::rng().random())
-}
-
-/// Presentation only. Never use a masked id as a storage or routing key.
-pub(crate) fn mask_account(id: &str) -> String {
-    account_alias(mask_key(), id)
 }
 
 /// Resolve v24 aliases in the same sorted account order used by startup hydration.
@@ -189,34 +157,6 @@ pub fn migrate_legacy_accounts<'a>(
     }
     rec.unalias_legacy_accounts(&aliases)?;
     Ok(())
-}
-
-fn mask(id: &mut Option<String>) {
-    if let Some(id) = id {
-        *id = mask_account(id);
-    }
-}
-
-fn mask_row(r: &mut ciallopa_usage::RecordRow) {
-    mask(&mut r.account);
-    mask(&mut r.first_account);
-}
-
-/// Only accept a public id from the configured accounts. Never fall back to a raw lookup.
-fn resolve_accounts(filters: &mut [String], accounts: &dyn AccountStore, admin: bool) -> bool {
-    if admin || filters.is_empty() {
-        return true;
-    }
-    let known = accounts.accounts();
-    let aliases: std::collections::HashMap<_, _> =
-        known.iter().map(|a| (mask_account(&a.id), &a.id)).collect();
-    for id in filters {
-        let Some(raw) = aliases.get(id) else {
-            return false;
-        };
-        id.clone_from(raw);
-    }
-    true
 }
 
 fn err(status: StatusCode, msg: &str) -> Response {
@@ -271,13 +211,8 @@ struct RecordsReq {
     limit: usize,
 }
 
-fn records_query(
-    q: RecordsQ,
-    pairs: Pairs,
-    accounts: &dyn AccountStore,
-    key: &ClientKey,
-) -> Result<RecordsReq, String> {
-    let filters = q.f.resolve(pairs, accounts, key)?;
+fn records_query(q: RecordsQ, pairs: Pairs) -> Result<RecordsReq, String> {
+    let filters = q.f.resolve(pairs);
     if q.from.zip(q.to).is_some_and(|(from, to)| from > to) {
         return Err("from > to".into());
     }
@@ -381,21 +316,15 @@ async fn resolve_thread(rec: &Recorder, rq: &mut RecentQuery) -> Result<(), Resp
     Ok(())
 }
 
-/// Live account ids are admin-only, like [`quota`]; other keys see (and may filter by) the alias.
-fn is_admin(key: &Option<axum::Extension<ClientKey>>) -> bool {
-    key.as_ref().is_some_and(|k| k.0.admin)
-}
-
 async fn records(
-    State(St { rec, accounts, .. }): State<St>,
-    key: axum::Extension<ClientKey>,
+    State(St { rec, .. }): State<St>,
     Query(q): Query<RecordsQ>,
     Query(pairs): Query<Pairs>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    let RecordsReq { mut rq, limit } = match records_query(q, pairs, accounts.as_ref(), &key) {
+    let RecordsReq { mut rq, limit } = match records_query(q, pairs) {
         Ok(r) => r,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m),
     };
@@ -405,11 +334,6 @@ async fn records(
     let thread = rq.thread.clone();
     match rec.records_page(rq).await {
         Ok((total, mut rows)) => {
-            if !key.admin {
-                for r in &mut rows {
-                    mask_row(r);
-                }
-            }
             let more = rows.len() > limit;
             rows.truncate(limit);
             let next_before_id = if more {
@@ -431,15 +355,14 @@ async fn records(
 
 /// Request counts per problem chip and cause, under the same filters as `/usage/v1/records`
 async fn record_counts(
-    State(St { rec, accounts, .. }): State<St>,
-    key: axum::Extension<ClientKey>,
+    State(St { rec, .. }): State<St>,
     Query(q): Query<RecordsQ>,
     Query(pairs): Query<Pairs>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    let mut rq = match records_query(q, pairs, accounts.as_ref(), &key) {
+    let mut rq = match records_query(q, pairs) {
         Ok(r) => r.rq,
         Err(m) => return err(StatusCode::BAD_REQUEST, &m),
     };
@@ -460,11 +383,7 @@ fn parse_id(id: &str) -> Option<i64> {
 }
 
 /// Metadata is available for successful requests too; a retained error body is optional.
-async fn record(
-    State(St { rec, .. }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn record(State(St { rec, .. }): State<St>, Path(id): Path<String>) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -472,12 +391,7 @@ async fn record(
         return err(StatusCode::BAD_REQUEST, "invalid request id");
     };
     match rec.record_by_id(id).await {
-        Ok(Some(mut record)) => {
-            if !is_admin(&key) {
-                mask_row(&mut record);
-            }
-            Json(serde_json::json!({"record": record})).into_response()
-        }
+        Ok(Some(record)) => Json(serde_json::json!({"record": record})).into_response(),
         Ok(None) => err(
             StatusCode::NOT_FOUND,
             "record not found or no longer retained",
@@ -487,11 +401,7 @@ async fn record(
 }
 
 /// Redacted error detail of one failed request (`id` = `request_id`, 16 hex chars).
-async fn detail(
-    State(St { rec, .. }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn detail(State(St { rec, .. }): State<St>, Path(id): Path<String>) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
@@ -499,16 +409,7 @@ async fn detail(
         return err(StatusCode::BAD_REQUEST, "invalid request id");
     };
     match rec.detail(id).await {
-        Ok(Some(mut d)) => {
-            if !is_admin(&key) {
-                for attempt in d.attempts.as_array_mut().into_iter().flatten() {
-                    if let Some(serde_json::Value::String(id)) = attempt.get_mut("account") {
-                        *id = mask_account(id);
-                    }
-                }
-            }
-            Json(d).into_response()
-        }
+        Ok(Some(d)) => Json(d).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "no detail for this request"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -549,18 +450,14 @@ struct SummaryQ {
 }
 
 async fn summary(
-    State(St { rec, accounts, .. }): State<St>,
-    key: axum::Extension<ClientKey>,
+    State(St { rec, .. }): State<St>,
     Query(q): Query<SummaryQ>,
     Query(pairs): Query<Pairs>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    let filters = match q.f.resolve(pairs, accounts.as_ref(), &key) {
-        Ok(filters) => filters,
-        Err(m) => return err(StatusCode::BAD_REQUEST, m),
-    };
+    let filters = q.f.resolve(pairs);
     let to = q.to.unwrap_or_else(now_ms);
     let from = q.from.unwrap_or_else(|| to.saturating_sub(86_400_000));
     if from > to {
@@ -621,17 +518,10 @@ async fn summary(
         total_only: true,
         ..sq.clone()
     });
-    let mut s = match rec.summary(sq).await {
+    let s = match rec.summary(sq).await {
         Ok(p) => p,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    if !key.admin {
-        for group in &mut s.groups {
-            if let Some(id) = group.group.get_mut("account") {
-                mask(id);
-            }
-        }
-    }
     let previous = if let Some(prev) = prev {
         match rec.summary(prev).await {
             Ok(p) => Some(
@@ -655,11 +545,7 @@ struct ScopeQ {
     to: Option<i64>,
 }
 
-async fn scope_values(
-    State(st): State<St>,
-    key: axum::Extension<ClientKey>,
-    Query(q): Query<ScopeQ>,
-) -> Response {
+async fn scope_values(State(st): State<St>, Query(q): Query<ScopeQ>) -> Response {
     let all = q.all.as_deref() == Some("1");
     if q.from.zip(q.to).is_some_and(|(from, to)| from > to) {
         return err(StatusCode::BAD_REQUEST, "from > to");
@@ -667,7 +553,7 @@ async fn scope_values(
     // A full list for a time window holds only labels seen inside it, never idle
     // configured items. Recent suggestions ignore the window.
     let windowed = all && (q.from.is_some() || q.to.is_some());
-    let (mut keys, instance) = match &st.config {
+    let (keys, instance) = match &st.config {
         Some(c) => (
             c.keys().iter().map(|k| k.label.clone()).collect::<Vec<_>>(),
             Some(c.load().instance_id.clone()),
@@ -693,35 +579,20 @@ async fn scope_values(
         out
     };
     if all {
-        // Full lists depend on the caller. Never use the shared recent-suggestions cache.
-        let caller = (!key.admin).then(|| key.label.to_string());
-        if let Some(label) = &caller {
-            keys.retain(|k| k == label);
-        }
-        let [mut accounts, models, labels, instances] = match &st.rec {
+        // Full lists scan the window. Never use the shared recent-suggestions cache.
+        let [accounts, models, labels, instances] = match &st.rec {
             None => Default::default(),
-            Some(rec) => match rec.scope_values_in_range(q.from, q.to, caller).await {
+            Some(rec) => match rec.scope_values_in_range(q.from, q.to, None).await {
                 Ok(v) => v,
                 Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             },
         };
-        let mut configured: Vec<_> = st
+        let configured: Vec<_> = st
             .accounts
             .accounts()
             .iter()
             .map(|a| a.id.clone())
             .collect();
-        if !key.admin {
-            // Only configured accounts have public ids accepted by resolve_accounts.
-            let known: std::collections::HashSet<_> = configured.iter().collect();
-            accounts.retain(|v| known.contains(&v.value));
-            for id in configured
-                .iter_mut()
-                .chain(accounts.iter_mut().map(|v| &mut v.value))
-            {
-                *id = mask_account(id);
-            }
-        }
         return Json(serde_json::json!({
             "account": field(&accounts, &configured),
             "model": field(&models, &[]),
@@ -762,7 +633,6 @@ async fn scope_values(
 }
 
 /// Per account: latest upstream used %, reset times, capacity estimate, relogin flags.
-/// Email is admin-only; non-admin callers see the account alias instead of the raw id.
 async fn quota(
     State(St {
         rec,
@@ -770,51 +640,31 @@ async fn quota(
         egress,
         ..
     }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
 ) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    let admin = is_admin(&key);
     let obs = match rec.quota().await {
         Ok(o) => o,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let relogin = accounts.relogin_required().await;
     let mut out: Vec<serde_json::Value> = vec![];
-    let mut egress_block = egress.snapshot();
-    if let (false, Some(block)) = (admin, &mut egress_block) {
-        block.account = mask_account(&block.account);
-    }
+    let egress_block = egress.snapshot();
     let known = accounts.list().await;
     let mut quotas: std::collections::BTreeMap<_, _> =
         obs.into_iter().map(|q| (q.account.clone(), q)).collect();
     for a in &known {
-        let mut q = quotas.remove(&a.id);
-        let account = if admin {
-            a.id.clone()
-        } else {
-            mask_account(&a.id)
-        };
-        if let Some(q) = &mut q {
-            q.account.clone_from(&account);
-        }
-        let mut row = serde_json::json!({
-            "account": account,
+        out.push(serde_json::json!({
+            "account": a.id,
+            "email": a.email,
             "disabled": a.disabled,
             "needs_relogin": relogin.contains(&a.id),
-            "quota": q,
-        });
-        if admin {
-            row["email"] = serde_json::json!(a.email);
-        }
-        out.push(row);
+            "quota": quotas.remove(&a.id),
+        }));
     }
     // Observed in the log but no longer configured.
-    for mut q in quotas.into_values() {
-        if !admin {
-            q.account = mask_account(&q.account);
-        }
+    for q in quotas.into_values() {
         out.push(serde_json::json!({
             "account": q.account,
             "configured": false,
@@ -838,33 +688,18 @@ struct HistoryQ {
 }
 
 /// Per-account reset timeline and cycle capacity / API-cost records.
-/// Like [`quota`], live account ids are admin-only; other keys see (and may filter by) the alias.
-async fn quota_history(
-    State(St { rec, accounts, .. }): State<St>,
-    key: Option<axum::Extension<ClientKey>>,
-    Query(mut q): Query<HistoryQ>,
-) -> Response {
+async fn quota_history(State(St { rec, .. }): State<St>, Query(q): Query<HistoryQ>) -> Response {
     let Some(rec) = rec else {
         return err(StatusCode::NOT_FOUND, "usage log disabled");
     };
-    if !resolve_accounts(q.account.as_mut_slice(), accounts.as_ref(), is_admin(&key)) {
-        return err(StatusCode::BAD_REQUEST, "invalid account filter");
-    }
     let to = q.to.unwrap_or_else(now_ms);
     let from = q.from.unwrap_or_else(|| to.saturating_sub(30 * 86_400_000));
     if from > to {
         return err(StatusCode::BAD_REQUEST, "from must be <= to");
     }
     match rec.quota_history(q.account.as_deref(), from, to).await {
-        Ok(mut rows) => {
-            if !is_admin(&key) {
-                for row in &mut rows {
-                    row.account = mask_account(&row.account);
-                }
-            }
-            Json(serde_json::json!({"from_ms": from, "to_ms": to, "accounts": rows}))
-                .into_response()
-        }
+        Ok(rows) => Json(serde_json::json!({"from_ms": from, "to_ms": to, "accounts": rows}))
+            .into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -1099,17 +934,7 @@ mod tests {
     async fn query(app: &Router, url: &str) -> (StatusCode, serde_json::Value) {
         let response = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(url)
-                    .extension(ClientKey {
-                        label: "admin".into(),
-                        admin: true,
-                        quota_share_percent: None,
-                    })
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -1436,24 +1261,12 @@ mod tests {
             "demo",
         )
         .unwrap();
-        let cfg = ciallopa_core::Config {
-            instance_id: "box-a".into(),
-            api_keys: vec![
-                ciallopa_core::config::ApiKeyEntry::Labeled {
-                    label: "laptop".into(),
-                    key: "sk-local-test-0000000000000000".into(),
-                    admin: false,
-                    quota_share_percent: None,
-                },
-                ciallopa_core::config::ApiKeyEntry::Labeled {
-                    label: "unused".into(),
-                    key: "sk-local-test-1111111111111111".into(),
-                    admin: false,
-                    quota_share_percent: None,
-                },
-            ],
-            ..Default::default()
-        };
+        let mut cfg = ciallopa_core::Config::parse(
+            "api_keys = [{ label = \"laptop\", key = \"sk-local-test-0000000000000000\" }, \
+             { label = \"unused\", key = \"sk-local-test-1111111111111111\" }]\n",
+        )
+        .unwrap();
+        cfg.instance_id = "box-a".into();
         let shared = Arc::new(SharedConfig::new(cfg));
         let app = routes(
             Some(rec.clone()),

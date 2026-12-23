@@ -96,6 +96,7 @@ catalog! {
     Shutdown, "shutdown", "local", [is_local], "网关关闭", "server shutdown interrupted the response before completion";
     NoAccount, "no_account", "local", [is_local, is_account], "没有订阅", "no account configured";
     NoUsableAccount, "no_usable_account", "local", [is_local, is_account], "没有可用订阅", "no usable account (all disabled, excluded or need relogin)";
+    KeySubscriptionsUnavailable, "key_subscriptions_unavailable", "local", [is_local, is_account], "指定订阅不可用", "no allowed subscription is usable for this API key", "该 API Key 允许使用的订阅均不可用，请在 /ui/keys 检查指定订阅";
     AllCooling, "all_cooling", "local", [is_local, is_account], "全部订阅冷却中", "every account is cooling down after upstream errors";
     AllQuotaExhausted, "all_quota_exhausted", "local", [is_local, is_quota], "额度用尽", "every account is out of usage quota";
     FirstQuotaReset, "first_quota_reset", "local", [is_local, is_quota], "额度用尽", "every account is cooling down; the first to recover is out of usage quota";
@@ -228,6 +229,14 @@ mod tests {
             "图片输出超出上限"
         );
         assert!(lookup("unknown_upstream_code").is_none());
+        let key = ErrorCode::KeySubscriptionsUnavailable.spec();
+        assert_eq!(key.code, "key_subscriptions_unavailable");
+        assert!(key.is_local && key.is_account && is_account_error(key.code));
+        assert_eq!(key.zh_label, "指定订阅不可用");
+        assert_eq!(
+            key.zh_tip,
+            Some("该 API Key 允许使用的订阅均不可用，请在 /ui/keys 检查指定订阅")
+        );
         for code in IMAGE_CLIENT_CODES {
             assert!(lookup(code).is_some(), "{code} has no label");
         }

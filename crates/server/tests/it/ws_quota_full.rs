@@ -258,7 +258,7 @@ reset_credits_refresh_mins = 0
 async fn ws_key_share_redials_blocks_and_hot_reload_resumes_same_socket() {
     let (proxy, router, log, _dir) = sixty_percent_proxy(
         &["a", "b", "zero"],
-        &format!(r#"[{{label="rin", key="{KEY}", admin=true, quota_share_percent=50}}]"#),
+        &format!(r#"[{{label="rin", key="{KEY}", quota_share_percent=50}}]"#),
     )
     .await;
 
@@ -287,10 +287,11 @@ async fn ws_key_share_redials_blocks_and_hot_reload_resumes_same_socket() {
     assert_eq!(body["error"]["code"], CAP);
     assert_eq!(body["error"]["type"], CAP);
 
+    let cookie = crate::support::mgmt(&proxy).await;
     let get = |path: &str| {
         http_client()
             .get(format!("http://{proxy}{path}"))
-            .bearer_auth(KEY)
+            .header("cookie", &cookie)
     };
     let status: Value = get("/admin/v1/keys/status")
         .send()
@@ -324,9 +325,9 @@ async fn ws_key_share_redials_blocks_and_hot_reload_resumes_same_socket() {
         .unwrap();
     let r = http_client()
         .put(format!("http://{proxy}/admin/v1/config/keys/rin"))
-        .bearer_auth(KEY)
+        .header("cookie", crate::support::mgmt(&proxy).await)
         .header("if-match", config.headers()["etag"].clone())
-        .json(&json!({"quota_share_percent": 80}))
+        .json(&json!({"quota_share_percent": 80, "allowed_accounts": null}))
         .send()
         .await
         .unwrap();
@@ -384,7 +385,7 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
     })
     .unwrap();
     let keys = format!(
-        r#"[{{label="illya", key="{KEY}", admin=true}}, {{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="full", key="{FULL_SHARE}", quota_share_percent=100}}]"#
+        r#"[{{label="illya", key="{KEY}"}}, {{label="rin", key="{RIN}", quota_share_percent=50}}, {{label="full", key="{FULL_SHARE}", quota_share_percent=100}}]"#
     );
     let (proxy, router, log) = env_with(&["a"], &keys, Some(rec.clone())).await;
     let mut rin = dial_as(&proxy, RIN).await.unwrap();
@@ -438,10 +439,11 @@ async fn full_five_hour_window_blocks_both_http_and_ws_capped_keys() {
         ]
     );
 
+    let cookie = crate::support::mgmt(&proxy).await;
     let get = |path: &str| {
         http_client()
             .get(format!("http://{proxy}{path}"))
-            .bearer_auth(KEY)
+            .header("cookie", &cookie)
     };
     let account: Value = get("/admin/v1/accounts")
         .send()
@@ -540,7 +542,7 @@ async fn share_preview_matches_saved_share_and_unlock_reopens_the_key() {
     let (proxy, _router, _log, _dir) = sixty_percent_proxy(
         &["a"],
         &format!(
-            r#"[{{label="rin", key="{KEY}", admin=true, quota_share_percent=50}}, {{label="open", key="sk-open-0123456789abcdef"}}]"#
+            r#"[{{label="rin", key="{KEY}", quota_share_percent=50}}, {{label="open", key="sk-open-0123456789abcdef"}}]"#
         ),
     )
     .await;
@@ -550,12 +552,14 @@ async fn share_preview_matches_saved_share_and_unlock_reopens_the_key() {
     assert_eq!(blocked["status"], 429);
 
     let base = format!("http://{proxy}");
+    let cookie = crate::support::mgmt(&proxy).await;
     let get = |path: String| {
         let url = format!("{base}{path}");
+        let cookie = cookie.clone();
         async move {
             let r = http_client()
                 .get(url)
-                .bearer_auth(KEY)
+                .header("cookie", cookie)
                 .send()
                 .await
                 .unwrap();
@@ -571,7 +575,7 @@ async fn share_preview_matches_saved_share_and_unlock_reopens_the_key() {
             "resets_at_ms": status["pool"]["resets_at_ms"],
             "accounts": [{"account": "a", "remaining_pct": 40.0,
                 "resets_at_ms": status["pool"]["resets_at_ms"]}],
-            "share_total": 50, "oversold": false})
+            "share_total": 50, "oversold": false, "oversold_accounts": []})
     );
     assert!(status["pool"]["resets_at_ms"].as_i64().is_some());
     let rin = &status["keys"][0];
@@ -587,15 +591,15 @@ async fn share_preview_matches_saved_share_and_unlock_reopens_the_key() {
         async move {
             let config = http_client()
                 .get(format!("{base}/admin/v1/config"))
-                .bearer_auth(KEY)
+                .header("cookie", crate::support::mgmt(&base).await)
                 .send()
                 .await
                 .unwrap();
             let r = http_client()
                 .put(format!("{base}/admin/v1/config/keys/rin"))
-                .bearer_auth(KEY)
+                .header("cookie", crate::support::mgmt(&base).await)
                 .header("if-match", config.headers()["etag"].clone())
-                .json(&json!({"quota_share_percent": share}))
+                .json(&json!({"quota_share_percent": share, "allowed_accounts": null}))
                 .send()
                 .await
                 .unwrap();

@@ -186,6 +186,7 @@ pub trait Router: Send + Sync + 'static {
         accounts.iter().any(|a| {
             a.id != *current
                 && !a.disabled
+                && req.allows(&a.id)
                 && !req.exclude.contains(&a.id)
                 && !self.key_share_exhausted(req, &a.id)
                 && self.model_cooling_until(&a.id, &req.model).is_none()

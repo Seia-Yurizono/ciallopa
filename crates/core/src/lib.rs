@@ -9,7 +9,7 @@ pub mod settings;
 pub mod traits;
 pub mod types;
 
-pub use config::Config;
+pub use config::{valid_account_id, Config};
 pub use error::{AuthError, RouteError};
 pub use logging::log_account as a;
 pub use traits::{AccountStore, Router};
