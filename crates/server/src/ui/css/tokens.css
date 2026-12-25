@@ -52,7 +52,7 @@
   --primary: light-dark(#171a20, #eceef1);
   --primary-hover: light-dark(#2f343d, #d3d6db);
   --primary-fg: light-dark(#ffffff, #101114);
-  --danger-bg: light-dark(#c93430, #d9433e);
+  --danger-bg: light-dark(#c93430, #d03b36);
   --focus: light-dark(#2a72e5, #7fb3ff);
   --scrim: light-dark(rgba(16, 20, 30, 0.34), rgba(0, 0, 0, 0.6));
 
@@ -72,12 +72,13 @@
   --chart-neutral: light-dark(#c5cad3, #464b55);
   --chart-grid: light-dark(#eef0f3, #212328);
   --chart-axis: light-dark(#d5d9e0, #33363d);
-  --chart-tick: light-dark(#737a87, #8d94a0);
+  --chart-tick: light-dark(#6d7481, #8d94a0);
   --hatch: light-dark(rgba(42, 120, 214, 0.34), rgba(127, 179, 255, 0.34));
   --hatch-on-fill: rgba(255, 255, 255, 0.38);
   --hatch-neutral: light-dark(rgba(89, 96, 108, 0.2), rgba(163, 170, 181, 0.2));
 
-  /* type: Latin and digits first, then the platform's Chinese face */
+  /* type: Latin and digits first, then the platform's Chinese face. These are the only sizes; a new
+     one needs a token. Weights are 400 / 500 / 600; Chinese faces draw 600 as their bold. */
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Inter, Roboto, "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
@@ -89,9 +90,12 @@
   --fs-head: 16px;
   --fs-page: 18px;
   --fs-stat: 18px;
-  --fs-kpi: 25px;
+  --fs-kpi: 25px; /* the loudest figure of a surface */
   --fs-input: 13px;
-  --lh: 1.55;
+  --lh: 1.55; /* running text */
+  --lh-head: 1.35; /* headings, which may wrap */
+  --lh-num: 1.15; /* one-line figures; never on a box that clips its overflow */
+  --measure: 44em; /* longest line of running text: about 44 Chinese characters */
 
   /* space (4px base) */
   --s1: 4px;

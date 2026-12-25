@@ -119,10 +119,7 @@ function Summary({d, go}) {
     const change = diff === null ? "" : diff === 0 ? "持平" : (diff > 0 ? "+" : "−") +
       (isRate ? (Math.abs(diff) * 100).toFixed(1) + "pt" : Fmt.pct(Math.abs(r), 0));
     const tone = isRate ? m.trend : m.slow && Fmt.isNum(r) && Math.abs(r) >= 0.1 ? (r > 0 ? "bad" : "good") : "";
-    // A single trailing unit only: compound durations ("1m 05s", "2h 10m") stay whole.
-    const text = m.fmt(v), split = /^([<\d.,]+)\s*(ms|s|K|M|B)$/.exec(text);
-    const [number, unit] = split ? [split[1], split[2]] : [text, ""];
-    const value = html`${number}${unit && html`<small>${unit}</small>`}`;
+    const text = m.fmt(v), value = figure(text);
     // Only 请求量 and 失败率 open a list that matches the number; the other values are plain text.
     return html`<div class=${cx("kpi", m.bad && "bad", m.drill && "drill")}>
       <div class="kpi-h"><span class="kpi-l">${m.label}</span>${isRate ? html`<${FailInfo} t=${t} go=${go} />` : m.help && html`<${Info} title=${m.label} text=${m.help} />`}
@@ -223,8 +220,8 @@ function Trend({data, metric, setMetric, s}) {
   const tip = fmt === Fmt.n || !fmt ? Fmt.exact : fmt;
   return html`<section class="card trend" aria-label="趋势">
     <header class="card-h"><h2 class="card-t">趋势<span class="card-hint">${Scope.bucket(data.w) === "day" ? "按天" : "按小时"}</span></h2>
-      ${metric === "requests" && html`<${Switch} label="对比上一时段" checked=${compare && comparable} disabled=${!comparable}
-        onChange=${setCompare} />`}
+      <${Switch} label="对比上一时段" cls=${metric !== "requests" && "hold"} checked=${compare && comparable} disabled=${!comparable}
+        onChange=${setCompare} />
       <${Seg} cls="trend-metrics" label="趋势指标" value=${metric} onChange=${setMetric}
         options=${METRICS.map(([value, label]) => ({value, label}))} /></header>
     <${TrendChart} x=${b.map(x => x.start_ms)} series=${series(b)} kind=${fmt === Fmt.ms ? "line" : "bar"}

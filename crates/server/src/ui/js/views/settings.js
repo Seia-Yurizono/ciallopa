@@ -26,6 +26,12 @@ function ordered(fields) {
   return fields.filter(f => f !== child).flatMap(f => f.key === "proxy_enabled" ? [f, child] : [f]);
 }
 
+// The setting that switches this one on, if any.
+const parentOf = f => f.key === "proxy_url" ? "proxy_enabled" : f.key.startsWith("routing.session_affinity_") ?
+  "routing.session_affinity" : f.section === "images" && f.key !== "images.enabled" ? "images.enabled" : null;
+// Paths, URLs and names are set in the code face; an empty one is a word.
+const isCode = (f, v) => ["string", "path"].includes(f?.kind) && !!v;
+
 // Draft text → typed value, or {error}.
 function parseField(f, raw) {
   if (f.kind === "bool") return {value: !!raw};
@@ -170,10 +176,18 @@ function Settings({route, config}) {
     setErrors(null);
     cfg.reload();
   };
-  const row = f => html`<${SettingRow} key=${f.key} f=${f} c=${c} write=${write} raw=${f.key in draft ? draft[f.key] : null}
-    state=${cur(f)} onChange=${raw => setField(f, raw)} />`;
+  // A child joins its parent only right below it; alone (高级设置, search results) it is an ordinary row.
+  const rows = fields => {
+    let head;
+    return fields.map(f => {
+      const child = parentOf(f) === head;
+      if (!child) head = f.key;
+      return html`<${SettingRow} key=${f.key} f=${f} c=${c} write=${write} child=${child} raw=${f.key in draft ? draft[f.key] : null}
+        state=${cur(f)} onChange=${raw => setField(f, raw)} />`;
+    });
+  };
   const block = (title, fields) => fields.length > 0 && html`<div class="sect" key=${title}>
-    ${title && html`<h3>${title}</h3>`}<section class="card flush fields">${fields.map(row)}</section></div>`;
+    ${title && html`<h3>${title}</h3>`}<section class="card flush fields">${rows(fields)}</section></div>`;
   const basic = shown.filter(f => !f.advanced), affinity = f => f.key.startsWith("routing.session_affinity");
   return html`<div class="page settings">
     ${!write && (!phone || !route.hash) && html`<div class="banner warn" role="status"><${Icon} name="lock" />
@@ -206,7 +220,7 @@ function Settings({route, config}) {
           ${sec === "routing" ? [block("订阅选择", basic.filter(f => !affinity(f))), block("会话亲和", basic.filter(affinity))] : block(null, basic)}
           ${advanced.length > 0 && html`<details class="advanced fold card flush" open=${advanced.some(f => f.key in draft)}>
             <summary class="cell"><span class="grow">高级设置</span><span class="cell-v">${advanced.length} 项</span><${Chev} /></summary>
-            <section class="fields">${advanced.map(row)}</section></details>`}`}
+            <section class="fields">${rows(advanced)}</section></details>`}`}
       </div>`}
     </div>
     ${dirty > 0 && html`<div class="savebar" role="region" aria-label="未保存的修改">
@@ -223,14 +237,16 @@ function Settings({route, config}) {
         const [effect, tone] = EFFECT[item.effect] || [item.effect, ""];
         return html`<li key=${item.key}><div class="row wrap"><b>${f?.desc || item.key}</b><${Tag} tone=${tone === "warn" ? tone : null}>${effect}</${Tag}></div>
           <code class="muted small">${item.key}</code>
-          <div class="change num"><span class="muted">${displayValue(item.old)}${unit}</span><span class="muted">→</span><b>${displayValue(item.new)}${unit}</b></div></li>`;
+          <div class="change num"><span class=${cx("muted", isCode(f, item.old) && "mono")}>${displayValue(item.old, f)}${unit}</span><span class="muted">→</span>
+            <b class=${isCode(f, item.new) ? "mono" : null}>${displayValue(item.new, f)}${unit}</b></div></li>`;
       })}</ul></${Layer}>`}
   </div>`;
 }
 
-const displayValue = v => typeof v === "boolean" ? (v ? "开启" : "关闭") : v === "" ? "空" : String(v ?? "—");
+// f: the schema field, to name an option by its label.
+const displayValue = (v, f) => f?.choices?.find(o => o.value === v)?.label || (typeof v === "boolean" ? (v ? "开启" : "关闭") : v === "" ? "空" : String(v ?? "—"));
 
-function SettingRow({f, c, write, raw, state, onChange}) {
+function SettingRow({f, c, write, child, raw, state, onChange}) {
   const def = c.defaults[f.key];
   const running = c.running[f.key];
   const value = raw !== null ? raw : state.value;
@@ -245,8 +261,9 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   if (f.kind === "keys") {
     control = html`<${MoreLink} href="/ui/keys">${(value || []).length} 个，在「API Key」管理</${MoreLink}>`;
   } else if (!editable) {
-    control = html`<span class="ro mono">${f.kind === "bool" ? (value ? "开启" : "关闭") : value === null || value === undefined || value === "" ?
-      Fmt.NONE : String(value)}</span>`;
+    const none = value === null || value === undefined || value === "";
+    control = html`<span class=${cx("ro num", isCode(f, value) && "mono")}>${none ? Fmt.NONE :
+      displayValue(value, f)}${!none && unit && html` <span class="unit">${unit}</span>`}</span>`;
   } else if (f.kind === "bool") {
     control = html`<${Switch} id=${id} checked=${!!value} onChange=${onChange} />`;
   } else if (f.kind === "enum") {
@@ -262,8 +279,6 @@ function SettingRow({f, c, write, raw, state, onChange}) {
       value=${value === null || value === undefined ? "" : String(value)} placeholder=${f.secret ? "已隐藏" : null}
       aria-invalid=${state.error ? "true" : null} onInput=${e => onChange(e.currentTarget.value)} />${unit && html`<span class="unit">${unit}</span>`}</div>`;
   }
-  const sub = f.key.startsWith("routing.session_affinity_") || f.key === "proxy_url" ||
-    (f.section === "images" && f.key !== "images.enabled");
   // Choices and long text take a line of their own; everything else shares the label's.
   const choice = f.kind === "enum" && editable;
   const long = editable && !choice && !compact && !["bool", "keys"].includes(f.kind);
@@ -271,16 +286,17 @@ function SettingRow({f, c, write, raw, state, onChange}) {
   const bound = lo !== null && hi !== null ? lo + "–" + hi : lo !== null ? "≥ " + lo : hi !== null ? "≤ " + hi : "";
   const range = bound && bound + (unit ? " " + unit : "");
   const meta = [
-    f.kind !== "keys" && !same(running, state.value) && raw === null && html`<span class="t-warn">运行中：${displayValue(running)}</span>`,
-    editable && f.kind !== "keys" && !isDefault && html`<span>默认：${displayValue(def)} <button type="button" class="link"
+    f.kind !== "keys" && !same(running, state.value) && raw === null && html`<span class="t-warn">运行中：${displayValue(running, f)}</span>`,
+    editable && f.kind !== "keys" && !isDefault && html`<span>默认：${displayValue(def, f)} <button type="button" class="link"
       onClick=${() => onChange(def)}>恢复默认</button></span>`,
   ].filter(Boolean);
-  return html`<div class=${cx("setting", raw !== null && "changed", sub && "child", choice && "choice-row", long && "long-row")} data-key=${f.key}>
+  return html`<div class=${cx("setting", raw !== null && "changed", child && "child", choice && "choice-row", long && "long-row",
+    !editable && f.kind !== "keys" && "ro-row")} data-key=${f.key}>
     <div class="setting-l">
       <label for=${id}>${f.desc}</label>
       <${Info} title=${f.desc} label=${f.desc + "说明"}>
         ${f.help && html`<p>${f.help}</p>`}
-        <${KV} rows=${[f.kind !== "keys" && ["默认", displayValue(def)], range && ["范围", range], ["配置键", html`<code>${f.key}</code>`, {wide: true}]]} />
+        <${KV} rows=${[f.kind !== "keys" && ["默认", displayValue(def, f)], range && ["范围", range], ["配置键", html`<code>${f.key}</code>`, {wide: true}]]} />
       </${Info}>
       ${f.effect !== "hot" && html`<${Tag} tone=${tone}>${eff}</${Tag}>`}
       ${raw !== null && html`<span class="small unsaved">未保存</span>`}

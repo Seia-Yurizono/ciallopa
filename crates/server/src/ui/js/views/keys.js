@@ -172,7 +172,7 @@ function PoolSummary({pool, accounts}) {
       Fmt.pts(lo, 0).replace(/%$/, "") + "–" + Fmt.pts(hi, 0)}</b>${pool.resets_at_ms != null &&
       html` · <span title=${Fmt.full(pool.resets_at_ms)}>${Fmt.rel(pool.resets_at_ms)}重置</span>`}</span>
     <${Info} title="订阅余量" label="各订阅长窗口余量">
-      <${KV} rows=${pool.accounts.map(r => [email(r.account), html`<span class="num">剩 ${Fmt.pts(r.remaining_pct, 0)} · ${Fmt.rel(r.resets_at_ms)}重置</span>`])} />
+      <${KV} rows=${pool.accounts.map(r => [email(r.account), html`<span class="num">剩 ${Fmt.pts(r.remaining_pct, 0)} · <span class="nowrap">${Fmt.rel(r.resets_at_ms)}重置</span></span>`])} />
     </${Info}></span>`;
 }
 
@@ -196,7 +196,7 @@ function ShareBar({ratio, reachable, label, text, title, children}) {
 function ShareMeter({p, down}) {
   const icon = POOL_ICON[down ? "missing" : p.icon];
   const info = down ? "指定订阅均不可用" : poolText(p);
-  const mark = icon && html`<span class=${cx("row", icon[1] && "t-" + icon[1])} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`;
+  const mark = icon && html`<span class=${cx("row", icon[1] ? "t-" + icon[1] : "muted")} title=${icon[2]}><${Icon} name=${icon[0]} /></span>`;
   if (down) return html`<div class="row"><span class="small t-err">${info}</span>${mark}</div>`;
   // The 配额 column already reads 不限; without a ratio the reason is said in words.
   if (p.kind === "unlimited") return html`<div class="row none" title=${info}><span class="muted">${Fmt.NONE}</span>${mark}</div>`;
@@ -210,7 +210,7 @@ function KeyQuota({k, edit}) {
   const p = k.pool_share, capped = k.quota_share_percent != null, known = capped && Fmt.isNum(p.ratio);
   return html`<${Section} label="配额" cls="verdict">
     <div class="quota-head"><div><span class="qt-l">配额</span>
-        <span class="qt-v num">${capped ? html`${k.quota_share_percent}<small>%</small>` : "不限"}</span></div>${edit}
+        <span class=${cx("qt-v num", !capped && "word")}>${capped ? html`${k.quota_share_percent}<small>%</small>` : "不限"}</span></div>${edit}
       ${known && html`<${ShareBar} ratio=${p.ratio} reachable=${p.reachable} label=${poolText(p)} text="" />`}
       <span class="small muted quota-text row">${capped ? poolText(p) : "不受配额约束，订阅用满后可能消耗加购点数"}${known && html`<${PoolLegend} />`}</span></div>
     <${Stats} rows=${[["可用订阅", p.available + " / " + p.n], ["暂不可用", p.temp], ["已达配额", p.out],

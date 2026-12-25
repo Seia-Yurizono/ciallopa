@@ -82,9 +82,10 @@ function System({route, acc, config}) {
 // One live value, with a bar against its limit (0 = unlimited).
 function Gauge({label, value, max, fmt = Fmt.exact}) {
   const ratio = max > 0 && Fmt.isNum(value) ? value / max : null;
-  return html`<div class="stat gauge"><span class="muted">${label}</span>
-    ${Fmt.isNum(value) ? html`<div class="num"><b>${fmt(value)}</b>
-      ${max != null && html`<span class="muted"> / ${max === 0 ? "不限" : fmt(max)}</span>`}</div>` : html`<span class="muted">不可用</span>`}
+  const [figure, unit] = Fmt.isNum(value) ? fmt(value).split(" ") : [];
+  return html`<div class="stat gauge"><span class="gauge-l">${label}</span>
+    ${Fmt.isNum(value) ? html`<div class="num"><b>${figure}</b>${unit && html`<small>${unit}</small>`}
+      ${max != null && html`<small> / ${max === 0 ? "不限" : fmt(max)}</small>`}</div>` : html`<span class="muted">不可用</span>`}
     ${ratio !== null && html`<${Meter} value=${ratio} tone=${ratio >= .9 ? "err" : ratio >= .7 ? "warn" : ""} title=${label} text="" />`}
   </div>`;
 }
@@ -108,13 +109,16 @@ function ConfigState({c}) {
 const FileError = ({e}) => html`<div class="banner err"><${Icon} name="alert" />
   <span class="grow">配置文件有错误，显示运行中的值。${e.message || String(e)}</span></div>`;
 
+// A list of model names: a line breaks between two names, not inside one.
+const Models = ({names}) => names.map((n, i) => html`<span class="model-id">${n}${i < names.length - 1 && "、"}</span>`);
+
 function Prices({p}) {
   return html`<${KV} rows=${[
     ["文件", p.path && html`<code>${p.path}</code>`, {wide: !!p.path}],
     ["更新于", p.updated_ms ? Fmt.full(p.updated_ms) : null],
     ["已定价模型", Fmt.exact(p.models)],
-    ["未定价模型", p.unpriced?.length ? p.unpriced.join("、") : "无", {wide: p.unpriced?.length > 1}],
-    p.ignored?.length > 0 && ["已忽略", p.ignored.join("、"), {wide: p.ignored.length > 1}],
+    ["未定价模型", p.unpriced?.length ? html`<${Models} names=${p.unpriced} />` : "无", {wide: p.unpriced?.length > 1}],
+    p.ignored?.length > 0 && ["已忽略", html`<${Models} names=${p.ignored} />`, {wide: p.ignored.length > 1}],
     p.builtin_image && ["内置图片价", html`<${BuiltinImage} b=${p.builtin_image} />`, {wide: true}],
   ]} />`;
 }
@@ -122,7 +126,7 @@ function Prices({p}) {
 // Read-only: native image models are priced without a table entry once the table has any model.
 function BuiltinImage({b}) {
   const usd = v => "$" + v;
-  return html`<span class="stack-s"><span>${b.models.join("、")}</span>
+  return html`<span class="stack-s"><span><${Models} names=${b.models} /></span>
     <span class="small muted">图片 入 / 缓存 / 出 ${[b.image.in, b.image.cache, b.image.out].map(usd).join(" / ")}，文本 入 / 缓存
       ${" "}${usd(b.text.in)} / ${usd(b.text.cache)}，每百万 Token 估算；${b.active ? "已启用" : "价格表为空，未启用"}</span></span>`;
 }

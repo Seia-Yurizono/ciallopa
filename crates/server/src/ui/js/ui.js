@@ -81,12 +81,18 @@ function Fold({title, value, children, open}) {
     ${value && html`<span class="cell-v">${value}</span>`}<${Chev} /></summary><div class="fold-b">${children}</div></details>`;
 }
 
+// A figure with its unit set smaller. One trailing unit only: compound durations ("1m 05s", "2h 10m") stay whole.
+function figure(text) {
+  const split = /^([<\d.,]+)\s*(ms|s|K|M|B)$/.exec(text);
+  return split ? html`${split[1]}<small>${split[2]}</small>` : text;
+}
+
 // Parts of one whole: label and headline value, one stacked bar, a legend with every part's number.
 // parts: [{label, value, text, cls}]; a bar needs a known total.
 function Parts({label, value, title, parts, note}) {
   const known = parts.filter(p => p.value > 0), sum = known.reduce((n, p) => n + p.value, 0);
   return html`<div class="parts">
-    <div class="parts-h"><span class="muted">${label}</span><b class="num" title=${title || null}>${value}</b></div>
+    <div class="parts-h"><span class="muted">${label}</span><b class="num" title=${title || null}>${figure(value)}</b></div>
     ${sum > 0 && html`<div class="parts-bar" aria-hidden="true">
       ${known.map(p => html`<i key=${p.label} class=${p.cls} style=${{"--w": p.value / sum * 100 + "%"}} />`)}</div>`}
     ${(known.length > 0 || note) && html`<div class="parts-l num">${known.map(p => html`<span key=${p.label} class=${p.cls}>
@@ -138,8 +144,8 @@ function Failed({error, onRetry}) {
     ${onRetry && html`<${Btn} size="sm" onClick=${onRetry}>重试</${Btn}>`}</div>`;
 }
 
-// Placeholder shaped like what loads in its place: variant "kpis" (the KPI strip card), "chart" (a
-// 240 px plot, size "sm" for 72 px; goes inside the chart's card), "table" (`rows` row bars), "group"
+// Placeholder shaped like what loads in its place: variant "kpis" (the KPI strip card), "chart" (heading,
+// plot and legend of the trend, size "sm" for a 72 px plot; goes inside the chart's card), "table" (`rows` row bars), "group"
 // (`rows` grouped lists of a drawer), or `rows` text lines by default.
 function Skeleton({rows, variant, size}) {
   const blocks = k => Array.from({length: k}, (_, i) => html`<span key=${i} class="skel-block" />`);
@@ -204,8 +210,8 @@ function TrendChart(props) {
 }
 
 // row: the label takes the row and the switch sits at its right edge, as in system settings.
-function Switch({checked, onChange, label, disabled, busy, id, row}) {
-  return html`<label class=${cx("switch", row && "switch-row", disabled && "is-disabled")}>
+function Switch({checked, onChange, label, disabled, busy, id, row, cls}) {
+  return html`<label class=${cx("switch", cls, row && "switch-row", disabled && "is-disabled")}>
     <input type="checkbox" id=${id} role="switch" checked=${!!checked} disabled=${disabled || busy}
       onChange=${e => onChange(e.currentTarget.checked)} /><span class="switch-ui" aria-hidden="true" />
     ${label && html`<span class="switch-l">${label}</span>`}</label>`;
@@ -523,7 +529,7 @@ function KV({rows, cls, sparse}) {
 function Stats({rows, wide, sparse}) {
   const shown = kvRows(rows, sparse), n = shown.length;
   return html`<dl class=${cx("stats", wide && (n % 4 === 0 ? "four" : n % 3 === 0 && "three"))}>${shown.map(([k, v, o]) =>
-    html`<div class="kv-row stat" key=${k}><dt>${dt(k, o)}</dt><dd class="num" title=${o?.title || null}>${hasValue(v) ? v : Fmt.NONE}</dd></div>`)}</dl>`;
+    html`<div class="kv-row stat" key=${k}><dt>${dt(k, o)}</dt><dd class="num" title=${o?.title || null}>${hasValue(v) ? figure(v) : Fmt.NONE}</dd></div>`)}</dl>`;
 }
 
 // Zero is the normal state of a loss counter; only a count above it is marked.

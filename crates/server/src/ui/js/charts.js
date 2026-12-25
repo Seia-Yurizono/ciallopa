@@ -20,9 +20,9 @@ const Charts = (() => {
   const HINT = {mouse: "拖动框选时间段，点击柱体查看请求", touch: "再点一次查看该时段请求"};
   const colorOf = s => s.color || "s1";
 
-  // Round axis maximum and step: about `ticks` gridlines.
+  // Round axis maximum and step: about `ticks` gridlines. Without data only the zero line is drawn.
   function niceScale(max, ticks = 4) {
-    if (!(max > 0)) return {max: 1, step: 0.25};
+    if (!(max > 0)) return {max: 1, step: 2};
     const raw = max / ticks;
     const mag = Math.pow(10, Math.floor(Math.log10(raw)));
     const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw) || 10 * mag;

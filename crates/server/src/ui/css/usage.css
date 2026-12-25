@@ -21,11 +21,11 @@
   font-size: var(--fs-kpi);
   font-weight: 600;
   letter-spacing: -0.022em;
-  line-height: 1.4;
+  line-height: var(--lh-num);
   text-align: left;
   white-space: nowrap;
 }
-.kpi-v small { margin-left: 2px; color: var(--fg-2); font-size: 0.55em; font-weight: 500; letter-spacing: 0; }
+.kpi-v small { margin-left: 2px; color: var(--fg-2); font-size: var(--fs-title); font-weight: 500; letter-spacing: 0; }
 .kpi.bad .kpi-v { color: var(--err); }
 .kpi-s { display: flex; flex-wrap: wrap; gap: 0 8px; min-height: 19px; color: var(--fg-2); font-size: var(--fs-xs); }
 /* The two figures that open a matching list: the whole cell is the target, the ⓘ stays its own. */
@@ -98,12 +98,18 @@
 .share .row { justify-content: flex-end; }
 .share .mini { flex: 1; min-width: 0; max-width: 150px; }
 .share-v { min-width: 3.6em; }
+/* the last column still on screen ends on the card's right edge */
+@container (max-width: 720px) { .overview .tbl tr > :nth-last-child(1 of :not(.p3)) { padding-right: var(--pad); } }
+@container (max-width: 480px) { .overview .tbl tr > :nth-last-child(1 of :not(.p2, .p3)) { padding-right: var(--pad); } }
 
 /* ---------- requests: distribution and list ---------- */
 .dist { padding-block: 13px 10px; }
-.dist-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-bottom: 8px; }
+.dist-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; margin-bottom: 8px; }
 .dist-h .card-t { flex: none; }
+.dist-h > .info-tip { align-self: center; }
 .dist-h .chart-legend { margin-left: 14px; }
+.dist-h .legend-item { align-items: baseline; }
+.dist-h .legend-key { align-self: center; }
 .dist-n { margin-left: auto; }
 .rq-list { container-type: inline-size; }
 .rq-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px var(--pad) 10px 10px; }
@@ -133,7 +139,11 @@
 .rq .tbl .row > :not(.trunc, .status, .mini) { flex: none; }
 .rq .tbl tr { scroll-margin-block: calc(var(--topbar-h) + 44px) 16px; }
 .rq .model .trunc { font-weight: 500; }
+/* text sizes meet on one baseline; the marks beside them stay centred */
+.rq .tbl .row { align-items: baseline; }
+.rq .tbl .row > :is(.dot, .mini) { align-self: center; }
 .status { min-width: 0; }
+.status .num { min-width: 3ch; text-align: center; } /* "—" takes the room of a code, so the labels line up */
 .status .dot { width: 7px; height: 7px; }
 .status.t-ok { color: inherit; }
 /* Fixed columns; 模型 has no width and takes what is left. */
@@ -144,13 +154,14 @@
 .rq .subscription { width: 17%; }
 .rq .elapsed { width: 152px; }
 .elapsed .row { justify-content: flex-end; }
+.elapsed .row > :last-child { min-width: 4em; } /* "2 ms" to "940 ms": the bars share one left edge */
 .rq-bar { flex: 0 1 52px; width: auto; }
 .rq-bar i { background: linear-gradient(to right, var(--data-2) var(--ttft, 0%), var(--data) 0); }
 .rq-bar.failed i { background: var(--err-solid); }
 @container (max-width: 900px) {
   .rq .user { display: none; }
-  .rq .result { width: 24%; }
-  .rq .subscription { width: 20%; }
+  .rq .result { width: 25%; }
+  .rq .subscription { width: 16%; }
 }
 @container (max-width: 800px) {
   .rq-tools { flex: 1 1 100%; padding-left: calc(var(--pad) - 10px); }
@@ -158,6 +169,7 @@
 @container (max-width: 700px) {
   .rq .elapsed { width: 88px; }
   .elapsed .mini { display: none; }
+  .elapsed .row > :last-child { min-width: 0; }
 }
 
 /* search suggestions */
@@ -205,7 +217,7 @@
 /* The verdict: a band in the colour of the outcome, its meaning and the next steps under it. */
 .hero {
   display: flex;
-  align-items: center;
+  align-items: baseline; /* the status code sits on the line of the name */
   gap: 12px;
   margin-inline: calc(-1 * var(--pad));
   padding: 14px var(--pad);
@@ -220,6 +232,7 @@
 .hero-i {
   display: grid;
   flex: none;
+  align-self: center;
   width: 34px;
   height: 34px;
   border-radius: 50%;
@@ -228,14 +241,13 @@
   place-items: center;
 }
 .hero-i .icon { width: 18px; height: 18px; stroke-width: 2.2; }
-.hero-t { display: block; color: var(--hero-fg, inherit); font-size: var(--fs-head); letter-spacing: -0.005em; line-height: 1.4; }
+.hero-t { display: block; color: var(--hero-fg, inherit); font-size: var(--fs-head); line-height: var(--lh-head); }
 .hero-s { display: block; color: var(--fg-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
-.hero-c { flex: none; align-self: flex-start; margin-top: 2px; color: var(--hero-fg, var(--fg-2)); font-size: 15px; font-weight: 600; }
+.hero-c { flex: none; color: var(--hero-fg, var(--fg-2)); font-size: var(--fs-title); font-weight: 600; }
 .hero-p { display: flex; flex-direction: column; gap: 3px; padding: 11px 0; }
 .err-code { gap: 9px; }
 .err-code .btn { margin-right: -6px; }
 .err-msg { padding: 12px 0; }
-.err-msg .code { font-family: var(--mono); }
 .group > .err-code + .err-msg { padding-top: 0; border-top: 0; }
 /* attempts on a rail: a dot per try, the line runs from the first to the last */
 .attempts { display: flex; flex-direction: column; padding: 12px 0; }

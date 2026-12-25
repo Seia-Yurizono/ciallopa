@@ -16,7 +16,7 @@
 }
 .login-h { display: flex; flex-direction: column; align-items: center; margin-bottom: var(--s2); }
 .login-h .logo { width: 44px; height: 44px; margin-bottom: 14px; border-radius: 11px; }
-.login-t { font-size: 19px; letter-spacing: -0.01em; line-height: 1.4; }
+.login-t { font-size: var(--fs-page); line-height: var(--lh-head); }
 .login-card :is(.input, .btn) { height: 40px; }
 /* the username and password fields read as ordinary text; the rules list sits close under them */
 .pw-rules { display: flex; flex-direction: column; gap: 3px; margin: -6px 0 0; padding: 0; list-style: none; }
@@ -53,7 +53,7 @@
   border-right: 1px solid var(--line);
   background: light-dark(#f9fafb, #0e0f12);
 }
-.brand { display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 8px; font-weight: 650; letter-spacing: -0.005em; }
+.brand { display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 8px; font-weight: 600; }
 .side-nav { display: flex; flex: 1; flex-direction: column; gap: 1px; }
 .nav-g { margin-top: 18px; padding: 0 10px 5px; color: var(--fg-2); font-size: var(--fs-xs); }
 .nav-g:first-child { margin-top: 12px; }
@@ -142,7 +142,8 @@
   animation: progress 0.7s both;
 }
 @keyframes progress { from { transform: scaleX(0); opacity: 1; } 85% { transform: scaleX(1); opacity: 1; } to { opacity: 0; } }
-.page-t { font-size: var(--fs-page); font-weight: 650; letter-spacing: -0.012em; line-height: 1.2; white-space: nowrap; }
+/* 650: Latin page names stand level with the bold Chinese ones; Chinese faces draw it as 600 */
+.page-t { font-size: var(--fs-page); font-weight: 650; line-height: var(--lh-head); white-space: nowrap; }
 .refresh-group { display: flex; align-items: center; gap: 2px; }
 .auto-btn {
   align-items: center;
@@ -163,7 +164,8 @@
 /* The head of a directory: counts and legend, search, actions, all on the card that holds the list. */
 .dir-h { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; padding: 14px var(--pad); }
 .dir-n { color: var(--fg-2); white-space: nowrap; }
-.dir-n b { margin-right: 1px; color: var(--fg); font-size: 20px; font-weight: 600; letter-spacing: -0.015em; }
+/* no line height of its own: the label keeps the line box, and so the baseline, of the text beside it */
+.dir-n b { margin-right: 1px; color: var(--fg); font-size: var(--fs-stat); font-weight: 600; letter-spacing: -0.01em; line-height: 0; }
 .dir-h .search { flex: 0 1 230px; min-width: 150px; margin-left: auto; }
 .dir-x { display: flex; align-items: center; gap: var(--s2); }
 

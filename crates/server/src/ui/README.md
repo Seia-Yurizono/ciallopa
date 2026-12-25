@@ -107,7 +107,16 @@ A quiet instrument panel: neutral surfaces, one hairline weight, numbers as the 
   or a missing reading. Neutral grey is "other" or "unfinished". A zero counter is never coloured (`alarm`). The primary button
   is ink, one per surface.
 - **Type**: 12 / 13 / 14 / 16 / 18 / 25 px on desktop, one step larger on phones (inputs 16 px, so iOS does not zoom).
-  Chinese is never below 12 px. Numbers are tabular; units are smaller and grey.
+  Chinese is never below 12 px. Numbers are tabular; units are smaller and grey. Sizes come from the `--fs-*` tokens only.
+  Weights are 400 / 500 / 600 (`b` too); the page title alone is 650, so `API Key` stands level with 订阅. Line height is `--lh` for text, `--lh-head` for headings, `--lh-num` for one-line figures;
+  a box that clips its overflow keeps at least `--lh-head`, or descenders are cut. Only figures of 18 px and more are
+  tracked tighter, never a heading that can be Chinese. Section intros and empty states stop at `--measure`.
+  Headings and other one-idea lines use `text-wrap: balance`, running text `pretty`: balance would narrow it for nothing.
+  A label that may hold an address or a name can break anywhere, or it runs into its value. `code` / `.mono` is for identifiers, paths and keys, matched in x-height
+  to the text around it; status codes and other numbers use `.num`.
+- **Proximity before lines**: space inside a group is smaller than space between groups, and a heading sits nearer its own
+  card than the one above. A hairline separates label / value rows; it is left out where the grouping already says it (a
+  child setting under its switch).
 - **Phones** (below 768 px) follow the platform: tab bar, 44 px targets, inset grouped lists, full-screen details with a
   paging bar at the thumb, and bottom sheets for popups. Rows are laid out again, not squeezed.
 - `light-dark()`, `:has()` and container queries are used without fallbacks (Chrome 123, Safari 17.5, Firefox 121).

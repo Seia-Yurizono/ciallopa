@@ -49,7 +49,7 @@ function Users({auth}) {
     {label: "用户", cls: "user-name", render: u => html`<div class="row"><b class="trunc" title=${u.username}>${u.username}</b>
       <${RoleTag} role=${u.role} />${u.username === me && html`<${Tag} tone="outline">当前</${Tag}>`}</div>`},
     {label: "最近登录", cls: "user-seen", render: u => html`<span class="small" title=${u.last_login_at_ms ? Fmt.full(u.last_login_at_ms) : null}>
-      <span class="phone-only muted">最近登录 </span>${u.last_login_at_ms ? Fmt.rel(u.last_login_at_ms) : html`<span class="muted">从未登录</span>`}</span>`},
+      <span class="phone-only muted">最近登录</span>${u.last_login_at_ms ? Fmt.rel(u.last_login_at_ms) : html`<span class="muted">从未登录</span>`}</span>`},
     {label: "创建时间", cls: "user-made", pri: 2, render: u => html`<span class="small num muted" title=${Fmt.full(u.created_at_ms)}>${Fmt.time(u.created_at_ms)}</span>`},
     can.users && {label: "", cls: "user-act", render: u => u.role === "root" ?
       html`<span class="row nowrap"><span class="small muted desktop">当前账号</span>

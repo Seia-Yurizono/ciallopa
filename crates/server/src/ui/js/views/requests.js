@@ -372,7 +372,7 @@ function Status({r}) {
   const [label, tone] = OUTCOME[r.outcome] || [r.outcome || "—", ""];
   const e = r.error ? Meta.err(r.error) : null;
   return html`<span class=${cx("row status", tone && "t-" + tone)} title=${e ? e.code + (e.tip ? " · " + e.tip : "") : label}>
-    <i class=${cx("dot", tone)} /><span class="mono">${r.status || "—"}</span>
+    <i class=${cx("dot", tone)} /><span class="num">${r.status || "—"}</span>
     <span class="trunc">${r.rescued ? "已救回" : e?.label || label}</span></span>`;
 }
 
@@ -474,8 +474,8 @@ function Verdict({r, e}) {
     <div class=${cx("hero", tone)}>
       <span class="hero-i"><${Icon} name=${VERDICT_ICON[tone] || "info"} /></span>
       <div class="grow"><b class="hero-t">${r.rescued ? "已救回" : e?.label || label}</b>
-        <span class="hero-s">${[r.key, account].filter(Boolean).join(" · ")}<span class="nowrap">${" · "}${Fmt.rel(r.ts_ms)}</span></span></div>
-      <span class="hero-c mono num">${r.status || Fmt.NONE}</span>
+        <span class="hero-s">${[r.key, account].filter(Boolean).map(x => x + " · ")}<span class="nowrap">${Fmt.rel(r.ts_ms)}</span></span></div>
+      <span class="hero-c num">${r.status || Fmt.NONE}</span>
     </div>
     ${(notes.length > 0 || !settled) && html`<div class="hero-p">${notes.map(text => html`<p key=${text}>${text}</p>`)}
       ${!settled && html`<p class="small muted">${r.failure_class ?
@@ -570,7 +570,7 @@ function ErrorDetail({d, e, r, o}) {
   return html`<${Section} title="错误与尝试">
     ${e && html`<div class="cell err-code"><${Tag} tone=${r.outcome === "failed" ? "err" : null}>${SOURCE_LABEL[r.err_source] || r.err_source}</${Tag}>
       <code class="grow">${e.code}</code><${CopyBtn} text=${e.code} what="错误码" /></div>`}
-    ${message && html`<div class="err-msg"><p class="code">${message}</p></div>`}
+    ${message && html`<div class="err-msg"><p class="code mono">${message}</p></div>`}
     ${attempts.length > 0 && html`<ol class="attempts" aria-label="尝试链">${attempts.map((a, i) => {
       const [action, tone] = ACTION[a.action] || [a.action, ""];
       return html`<li key=${i}><i class=${cx("dot", a.action === "ok" ? "ok" : a.code || a.status >= 400 ? "err" : "")} />

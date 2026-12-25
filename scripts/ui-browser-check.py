@@ -1778,6 +1778,18 @@ CHEVRON_PROBLEMS = """() => [...document.querySelectorAll('a .chev, button .chev
   const end = r.right - parseFloat(getComputedStyle(row).paddingRight), off = (c.top + c.bottom - r.top - r.bottom) / 2;
   return Math.abs(c.right - end) > 4 || Math.abs(off) > 3 || getComputedStyle(chev).flexShrink !== '0' ?
     [`${row.innerText.trim().slice(0, 20)}: ${Math.round(end - c.right)} px from the end, ${off.toFixed(1)} px off centre`] : []; })"""
+# Table rows laid out again for a phone: the name stays readable and no cell's text runs into another's.
+CELL_PROBLEMS = """() => [...document.querySelectorAll('main tbody tr')].flatMap(row => {
+  const ink = cell => [...cell.querySelectorAll('*'), cell].filter(e => [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim()))
+    .map(e => { const r = document.createRange(), b = e.getBoundingClientRect(); r.selectNodeContents(e); const t = r.getBoundingClientRect();
+      return {text: e.innerText.trim(), left: Math.max(t.left, b.left), right: getComputedStyle(e).overflowX === 'visible' ? t.right : Math.min(t.right, b.right), top: t.top, bottom: t.bottom}; })
+    .filter(r => r.text && r.bottom > r.top);
+  const out = [], cells = [...row.cells].map(ink), name = row.querySelector('b.trunc');
+  if (name && name.clientWidth < Math.min(40, name.scrollWidth)) out.push(`name squeezed to ${name.clientWidth} px: ${name.innerText}`);
+  cells.forEach((a, i) => cells.slice(i + 1).flat().forEach(b => a.forEach(t => {
+    if (Math.min(t.right, b.right) - Math.max(t.left, b.left) > 1 && Math.min(t.bottom, b.bottom) - Math.max(t.top, b.top) > 4)
+      out.push(`"${t.text}" runs into "${b.text}"`); })));
+  return out; })"""
 # Grouped details: surfaces on a darker sheet, labels on one left edge, values on one right edge.
 GROUP_PROBLEMS = """dialog => {
   const bg = e => getComputedStyle(e).backgroundColor, out = [], box = e => e.getBoundingClientRect();
@@ -1801,11 +1813,14 @@ PHONE_FAULTS = {
     "grid-hole": _css_fault(".stats > :nth-child(4) { display: none !important }"),
     "loose-chevron": _css_fault(".more-link, .cell-link { display: inline-block !important; width: 60px !important }"),
     "bare-detail": _css_fault(".group { background: none !important }"),
+    "unbroken-label": _css_fault(".kv-row dt { overflow-wrap: normal !important }"),
+    "crushed-name": _css_fault(".users-page .user-name b { display: block !important; width: 0 !important }"),
 }
 
 
 async def check_phone_details(run, fault=None):
-    """390 px: figure grids have no holes, a chevron never leaves its row, details are grouped surfaces."""
+    """390 px: figure grids have no holes, a chevron never leaves its row, table text never collides,
+    details are grouped surfaces."""
     page = await run.open(viewport=(390, 844), init_script=PHONE_FAULTS.get(fault))
     await login(run)
 
@@ -1814,6 +1829,8 @@ async def check_phone_details(run, fault=None):
         grids, chevrons = await page.evaluate(GRID_PROBLEMS), await page.evaluate(CHEVRON_PROBLEMS)
         run.check(not grids, f"{what}: uneven figure grid {grids[:3]}")
         run.check(not chevrons, f"{what}: loose chevron {chevrons[:3]}")
+        cells = await page.evaluate(CELL_PROBLEMS)
+        run.check(not cells, f"{what}: table text collides {cells[:3]}")
         run.check("›" not in await page.locator("body").inner_text(), f"{what}: a chevron is typed as text")
 
     for path in PAGES:
@@ -1830,6 +1847,24 @@ async def check_phone_details(run, fault=None):
         await dialog.get_by_role("heading", name=ready, exact=True).wait_for()
         await page.wait_for_load_state("networkidle")
         await tidy(what)
+    run.step("long label")  # an address without a break never runs into the value beside it
+
+    async def long_email(route):
+        reply = await route.fetch()
+        body = await reply.json()
+        for account in body["accounts"]:
+            account["email"] = "firstname.lastname.department@subsidiary.example.com"
+        await route.fulfill(response=reply, json=body)
+
+    await page.route("**/admin/v1/accounts", long_email)
+    await page.goto(run.base + "/ui/keys")
+    await page.get_by_role("button", name="各订阅长窗口余量", exact=True).click()
+    rows = page.locator(".layer-info .kv-row")
+    await rows.filter(has_text="firstname.lastname").first.wait_for()
+    meets = await rows.evaluate_all("""rows => rows.filter(row => { const r = document.createRange(); r.selectNodeContents(row.children[0]);
+        return r.getBoundingClientRect().right > row.children[1].getBoundingClientRect().left; }).map(row => row.innerText)""")
+    run.check(not meets, f"label runs into its value: {meets[:2]}")
+    await page.unroute("**/admin/v1/accounts", long_email)
     run.step("request drawer")
     await page.goto(run.base + "/ui/requests?range=7d&error=timeout_connect")
     await (await record_rows(page)).first.click()
@@ -2716,7 +2751,7 @@ CHECKS = {
     "side-hover": (check_side_hover, []),
     "card-layers": (check_card_layers, []),
     "info-alignment": (check_info_alignment, []),
-    "phone-details": (check_phone_details, ["grid-hole", "loose-chevron", "bare-detail"]),
+    "phone-details": (check_phone_details, ["grid-hole", "loose-chevron", "bare-detail", "crushed-name", "unbroken-label"]),
     "widths": (check_widths, ["too-wide", "tabs-overflow"]),
     "multi-model": (check_multi_model, []),
     "scoped-candidates": (check_scoped_candidates, ["unscoped-candidates"]),
@@ -2747,6 +2782,8 @@ FAULT_FAILURES = {
     "grid-hole": "uneven figure grid",
     "loose-chevron": "loose chevron",
     "bare-detail": "group without a surface",
+    "crushed-name": "name squeezed to 0 px",
+    "unbroken-label": "label runs into its value",
     "too-wide": "px wide in a 390 px viewport",
     "tabs-overflow": "request tabs scroll",
     "gutter-dropped": "subscription drawer: opening a subscription drawer moved main",

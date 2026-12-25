@@ -16,15 +16,30 @@ body {
   background: var(--page);
   color: var(--fg);
   font: var(--fs-body) / var(--lh) var(--font);
-  -webkit-font-smoothing: antialiased;
+}
+/* macOS: thinner strokes for light text on dark only; dark text on light keeps its full weight */
+:root[data-theme="dark"] { -webkit-font-smoothing: antialiased; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { -webkit-font-smoothing: antialiased; }
 }
 h1, h2, h3, h4, p, ul, ol, dl, dd, pre { margin: 0; }
-h1, h2, h3, h4 { font-size: inherit; font-weight: 600; }
+h1, h2, h3, h4 { font-size: inherit; font-weight: 600; line-height: var(--lh-head); }
+b, strong { font-weight: 600; }
+/* headings share their lines out evenly; running text fills its line and only avoids a last line of one word */
+h1, h2, h3, h4 { text-wrap: balance; }
+p, .cell-sub, .field-h, .field-e { text-wrap: pretty; }
 ul, ol { padding: 0; list-style: none; }
 button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
 button:not(:disabled) { cursor: pointer; }
 a { color: inherit; text-decoration: none; }
-code, pre, .mono { font-family: var(--mono); font-size: 0.92em; font-variant-ligatures: none; }
+/* Same size as the text around it: mono faces draw larger, so the x-height is matched instead. */
+code, pre, .mono {
+  font-family: var(--mono);
+  font-size: 1em;
+  font-size-adjust: 0.5;
+  font-variant-ligatures: none;
+  font-variant-numeric: slashed-zero;
+}
 code { overflow-wrap: anywhere; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .sprite { display: none; }
@@ -55,7 +70,6 @@ code { overflow-wrap: anywhere; }
   white-space: nowrap;
   vertical-align: bottom;
 }
-p, .cell-sub { text-wrap: pretty; }
 .sr-only {
   position: absolute;
   width: 1px;
@@ -67,6 +81,7 @@ p, .cell-sub { text-wrap: pretty; }
   white-space: nowrap;
   border: 0;
 }
+.hold { visibility: hidden; } /* out of use for now, but keeps its place */
 .t-err { color: var(--err); }
 .t-warn { color: var(--warn); }
 .t-ok { color: var(--ok); }
@@ -79,6 +94,7 @@ p, .cell-sub { text-wrap: pretty; }
 .link:hover { text-decoration: underline; text-underline-offset: 2px; }
 /* A text link that goes somewhere: its chevron is part of the box, so it never wraps alone. */
 .more-link {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -87,6 +103,7 @@ p, .cell-sub { text-wrap: pretty; }
   font-size: var(--fs-sm);
   white-space: nowrap;
 }
+.more-link::before { position: absolute; inset: min(0px, (100% - var(--hit)) / 2) 0; content: ""; }
 .more-link .icon { width: 14px; height: 14px; margin-right: -3px; }
 .more-link:hover { text-decoration: underline; text-underline-offset: 2px; }
 
@@ -162,6 +179,7 @@ p, .cell-sub { text-wrap: pretty; }
   font-size: var(--fs-input);
   transition: border-color var(--t-fast), box-shadow var(--t-fast);
 }
+.input.mono { font-size-adjust: none; } /* the drawn size must stay 16px on phones, or iOS zooms */
 .input::placeholder { color: var(--fg-3); opacity: 1; }
 .input[type="number"] { appearance: textfield; }
 textarea.input { height: auto; padding: var(--s2) 10px; resize: vertical; }
@@ -196,6 +214,7 @@ textarea.input { height: auto; padding: var(--s2) 10px; resize: vertical; }
   background: light-dark(#cfd3db, #41454e);
   transition: background-color var(--t-med) var(--ease-out);
 }
+.switch-ui::before { position: absolute; inset: min(0px, (100% - var(--hit)) / 2) min(0px, (100% - var(--hit)) / 2); content: ""; }
 .switch-ui::after {
   position: absolute;
   top: 2px;
@@ -245,10 +264,7 @@ textarea.input { height: auto; padding: var(--s2) 10px; resize: vertical; }
 }
 .tabs { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .tabs button {
-  display: inline-flex;
   flex: none;
-  align-items: center;
-  gap: 6px;
   height: var(--h-ctl);
   padding: 0 11px;
   border: 0;
@@ -259,7 +275,7 @@ textarea.input { height: auto; padding: var(--s2) 10px; resize: vertical; }
 }
 .tabs button:hover { background: var(--hover); color: var(--fg); }
 .tabs button[aria-selected="true"] { background: var(--well); color: var(--fg); font-weight: 600; }
-.tab-n { color: var(--fg-2); font-size: var(--fs-xs); font-weight: 500; }
+.tab-n { margin-left: 6px; color: var(--fg-2); font-size: var(--fs-xs); font-weight: 500; }
 .tab-n.danger { color: var(--err); font-weight: 600; }
 .pill {
   position: relative;

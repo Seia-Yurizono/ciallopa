@@ -527,8 +527,8 @@ function AddAccount({target, onClose, reload}) {
               upload(e.currentTarget.files);
               e.currentTarget.value = "";
             }} /></span></${Field}>
-      ${result && html`<div class="banner ok num">新增 ${result.added} · 已存在 ${result.exists} · 跳过 ${result.skipped}
-        ${result.results.filter(r => r.status === "skipped").map(r => html`<div class="small" key=${r.name}><code>${r.name}</code>：${r.reason}</div>`)}</div>`}
+      ${result && html`<div class="banner ok num"><div>新增 ${result.added} · 已存在 ${result.exists} · 跳过 ${result.skipped}
+        ${result.results.filter(r => r.status === "skipped").map(r => html`<div class="small" key=${r.name}><code>${r.name}</code>：${r.reason}</div>`)}</div></div>`}
       ` : html`<${Field} label="粘贴 auth.json 内容"><textarea class="input mono" rows="6" spellcheck="false" value=${text}
         placeholder=${AUTH_JSON_EXAMPLE} aria-invalid=${jsonErr ? "true" : null} onInput=${e => {
           setText(e.currentTarget.value);
