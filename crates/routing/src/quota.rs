@@ -60,11 +60,11 @@ pub fn parse_quota(headers: &HeaderMap) -> Option<QuotaSnapshot> {
     parse_quota_at(headers, SystemTime::now())
 }
 
-pub fn parse_quota_at(headers: &HeaderMap, now: SystemTime) -> Option<QuotaSnapshot> {
-    // A named meter can reuse the same primary/secondary fields as the subscription.
-    // Native image selectors instead point at separate x-image-gen-* / x-imagegen-premium-* headers.
+/// A named meter can reuse the same primary/secondary fields as the subscription.
+/// Native image selectors instead point at separate x-image-gen-* / x-imagegen-premium-* headers.
+pub fn is_named_meter(headers: &HeaderMap) -> bool {
     let named = |id: &str| !id.eq_ignore_ascii_case("codex");
-    if [
+    [
         "x-codex-metered-limit-name",
         "x-codex-limit-id",
         "x-codex-limit-name",
@@ -76,7 +76,10 @@ pub fn parse_quota_at(headers: &HeaderMap, now: SystemTime) -> Option<QuotaSnaps
                 && !id.eq_ignore_ascii_case("image_gen")
                 && !id.eq_ignore_ascii_case("imagegen_premium")
         })
-    {
+}
+
+pub fn parse_quota_at(headers: &HeaderMap, now: SystemTime) -> Option<QuotaSnapshot> {
+    if is_named_meter(headers) {
         return None;
     }
     let s = QuotaSnapshot {
@@ -556,6 +559,50 @@ pub fn max_used_fraction(q: &QuotaSnapshot, now: SystemTime) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// Time until every full window has reset: a used-up account serves again only then.
+pub fn full_window_delay(q: &QuotaSnapshot, now: SystemTime) -> Option<Duration> {
+    [&q.primary, &q.secondary]
+        .into_iter()
+        .flatten()
+        .filter(|w| w.used_percent / 100.0 >= FULL_FRACTION)
+        .filter_map(|w| w.resets_at?.duration_since(now).ok())
+        .filter(|delay| !delay.is_zero())
+        .max()
+}
+
+/// `limit_reached` / `allowed` of a `rate_limit(s)` object: `Some(true)` = used up.
+pub fn limit_flag(limits: &Value) -> Option<bool> {
+    let flag = |paths: &[&str]| first(limits, paths).and_then(Value::as_bool);
+    let reached = flag(&["limit_reached", "limitReached"]);
+    let allowed = flag(&["allowed"]);
+    (reached.is_some() || allowed.is_some())
+        .then_some(reached == Some(true) || allowed == Some(false))
+}
+
+/// Subscription windows and plan of a `GET /wham/usage` answer.
+pub fn parse_usage_body(body: &Value, now: SystemTime) -> QuotaSnapshot {
+    let window = |name: &str| {
+        let w = body.get("rate_limit")?.get(name)?;
+        let used_percent = w.get("used_percent")?.as_f64()?;
+        let seconds = |k: &str| {
+            let n = w.get(k)?.as_u64().filter(|n| *n > 0)?;
+            Some(Duration::from_secs(n))
+        };
+        (0.0..=100.0).contains(&used_percent).then(|| QuotaWindow {
+            used_percent,
+            window_minutes: seconds("limit_window_seconds").map(|d| d.as_secs() / 60),
+            resets_at: seconds("reset_at")
+                .and_then(|d| SystemTime::UNIX_EPOCH.checked_add(d))
+                .or_else(|| now.checked_add(seconds("reset_after_seconds")?)),
+        })
+    };
+    QuotaSnapshot {
+        primary: window("primary_window"),
+        secondary: window("secondary_window"),
+        plan: first_str(body, &["plan_type"]).map(|p| p.to_ascii_lowercase()),
+    }
+}
+
 // ---------------- event frames (SSE / WS) → headers ----------------
 
 #[derive(PartialEq)]
@@ -586,8 +633,10 @@ fn event_kind(p: &[u8]) -> Kind {
         while j < end && ws(p[j]) {
             j += 1;
         }
-        if j + 7 <= end && &p[j..j + 7] == b"\"error\"" {
-            return Kind::Error;
+        for error in [&b"\"error\""[..], b"\"response.failed\""] {
+            if p[j..end].starts_with(error) {
+                return Kind::Error;
+            }
         }
         let rl = b"\"codex.rate_limits\"";
         if j + rl.len() <= end && &p[j..j + rl.len()] == rl {
@@ -775,8 +824,9 @@ fn is_quota_header_name(name: &str) -> bool {
     .any(|m| l.contains(m))
 }
 
-/// CPA `ParseCodexQuotaEventHeaders`: `codex.rate_limits` frames / `error` frames
-/// (with a `headers` object) → synthetic quota headers. `None` for anything else.
+/// CPA `ParseCodexQuotaEventHeaders`: `codex.rate_limits` frames / `error` and `response.failed`
+/// frames (with `headers` of the error or of the event) → synthetic quota headers. `None` for
+/// anything else.
 pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
     let kind = event_kind(payload);
     if kind == Kind::Other {
@@ -789,7 +839,7 @@ pub fn parse_quota_event_headers(payload: &[u8]) -> Option<HeaderMap> {
 /// Extract quota headers from an event whose JSON has already been parsed.
 pub fn parse_quota_event_headers_value(root: &Value) -> Option<HeaderMap> {
     let kind = match root.get("type")?.as_str()? {
-        "error" => Kind::Error,
+        "error" | "response.failed" => Kind::Error,
         "codex.rate_limits" => Kind::RateLimits,
         _ => return None,
     };
@@ -799,8 +849,18 @@ pub fn parse_quota_event_headers_value(root: &Value) -> Option<HeaderMap> {
 fn quota_event_headers(root: &Value, kind: Kind) -> Option<HeaderMap> {
     let mut h = HeaderMap::new();
     if kind == Kind::Error {
-        let obj = root.get("headers")?.as_object()?;
-        for (k, v) in obj {
+        // The error's own headers win, so they are set last. A meter named by either names all.
+        let objects = [
+            root.get("headers"),
+            root.pointer("/response/error/headers"),
+            root.pointer("/error/headers"),
+        ];
+        for (k, v) in objects
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .flatten()
+        {
             if is_quota_header_name(k) {
                 if let Some(s) = scalar(v) {
                     set(&mut h, &k.trim().to_ascii_lowercase(), &s);
@@ -898,10 +958,26 @@ fn quota_event_headers(root: &Value, kind: Kind) -> Option<HeaderMap> {
 
 // ---------------- 429 handling ----------------
 
-fn is_usage_limit_code(s: &str) -> bool {
-    let s = s.trim();
-    s.eq_ignore_ascii_case("usage_limit_reached")
-        || s.eq_ignore_ascii_case("subscription_sharing_usage_limit_exceeded")
+/// Codes of an exhausted subscription, whatever carries them (HTTP 429 or a stream). Codex
+/// 0.172.0 maps `credit_balance_exhausted` to the same `QuotaExceeded` as `insufficient_quota`;
+/// `subscription_sharing_usage_limit_exceeded` is an account-level subscription limit.
+const USAGE_LIMIT_CODES: [&str; 5] = [
+    "usage_limit_reached",
+    "subscription_sharing_usage_limit_exceeded",
+    "insufficient_quota",
+    "usage_not_included",
+    "credit_balance_exhausted",
+];
+
+/// Whether an error object's `type` or `code` says the subscription is used up.
+pub fn is_usage_limit_error(error: &Value) -> bool {
+    ["type", "code"].iter().any(|k| {
+        error.get(*k).and_then(Value::as_str).is_some_and(|s| {
+            USAGE_LIMIT_CODES
+                .iter()
+                .any(|c| s.trim().eq_ignore_ascii_case(c))
+        })
+    })
 }
 
 fn usage_limit_objs(body: &Value) -> impl Iterator<Item = &Value> {
@@ -912,17 +988,10 @@ fn usage_limit_objs(body: &Value) -> impl Iterator<Item = &Value> {
     ]
     .into_iter()
     .flatten()
-    .filter(|q| {
-        ["type", "code"].iter().any(|k| {
-            q.get(*k)
-                .and_then(Value::as_str)
-                .is_some_and(is_usage_limit_code)
-        })
-    })
+    .filter(|q| is_usage_limit_error(q))
 }
 
-/// Account-level usage-limit errors (`usage_limit_reached`,
-/// `subscription_sharing_usage_limit_exceeded`) in `type` or `code`.
+/// Account-level usage-limit errors ([`USAGE_LIMIT_CODES`]) in `type` or `code`.
 pub fn is_usage_limit(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|v| is_usage_limit_value(&v))
 }

@@ -61,6 +61,10 @@ pub(crate) struct SendInfo {
     pub model_unsupported_switches: usize,
     pub deferred_model_unsupported: Vec<(AccountId, Option<Duration>)>,
     pub held: Duration,
+    /// Last failure of an account that still has quota (5xx, network, overload).
+    pub transient: Option<Response>,
+    /// Accounts this request showed cannot serve it (credentials, payment, model).
+    pub unfit: Vec<AccountId>,
     phase: Phase,
     /// The last account-bound phase, so a timeout while selecting/holding still names it.
     prior: Phase,

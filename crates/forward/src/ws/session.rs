@@ -1,9 +1,7 @@
 use super::connect::{connect, TurnStateOrigin};
 use super::frames::{busy_frame, error_event, stamp_error_frame, to_up, Head, Message};
 use super::Ctx;
-use crate::attempt::{
-    quota_plan, Cooling, Next, OverloadPlan, Policy, MAX_MODEL_UNSUPPORTED_SWITCHES,
-};
+use crate::attempt::{quota_plan, Next, OverloadPlan, Policy, MAX_MODEL_UNSUPPORTED_SWITCHES};
 use crate::budget::PreparationBudget;
 use crate::classify::{classify, Class, Terminal};
 use crate::timing;
@@ -13,7 +11,9 @@ use crate::usage::{
 use crate::ws_upgrade::DownWs;
 use crate::AppState;
 use ciallopa_core::catalog::ErrorCode;
-use ciallopa_core::{Account, AccountId, Outcome, RouteError, RouteRequest};
+use ciallopa_core::{
+    Account, AccountId, CooldownReason, Outcome, PoolRecovery, RouteError, RouteRequest,
+};
 use ciallopa_upstream::drain::{Phase, CUT_FLUSH_MAX};
 use ciallopa_upstream::ws::send_message;
 use ciallopa_upstream::ws_close::{CloseCode, CloseFrame as UpCloseFrame};
@@ -188,6 +188,8 @@ struct Turn {
     _slot: ciallopa_upstream::drain::Lease,
     tracker: Option<Tracker>,
     budget: PreparationBudget,
+    /// Time spent waiting for a cooldown, over all redials of the turn.
+    held: Duration,
     switches: usize,
     model_unsupported_switches: usize,
     deferred_model_unsupported: Vec<(AccountId, Option<Duration>)>,
@@ -492,6 +494,7 @@ impl Session {
                         .map_or(TurnStateOrigin::Switched, TurnStateOrigin::Pinned),
                     route,
                     hold,
+                    &mut turn.held,
                     turn.tracker.as_mut(),
                 )
                 .await
@@ -609,10 +612,32 @@ impl Session {
         }
     }
 
-    // Incremental input cannot move to another account. Only close for a full
-    // replay when a known supporter can take it now.
+    // Incremental input cannot move to another account: close for a full replay, or refuse the
+    // turn. A used-up account stays unusable for hours, so any other account that may serve the
+    // model now or within the hold is worth the replay, and a refusal speaks for the pool. After
+    // a short per-model cooldown only a known supporter that can take it now is.
     fn incremental_cooling(&self, accounts: &[Account]) -> Option<axum::response::Response> {
         let router = &self.st.router;
+        if router.cooling_reason(&self.up.account) == Some(CooldownReason::UsageLimit.as_str()) {
+            let mut route = self.route.clone();
+            route.exclude.clear();
+            match router.pool_recovery(&route, accounts) {
+                Some(PoolRecovery::Usable) => return None,
+                Some(PoolRecovery::Cooling { retry_after, .. })
+                    if retry_after <= crate::pool::hold_budget(&self.st) =>
+                {
+                    return None;
+                }
+                Some(PoolRecovery::Cooling {
+                    retry_after,
+                    quota,
+                    reason,
+                }) => {
+                    return Some(crate::pool::refusal(&self.st, retry_after, quota, reason));
+                }
+                None => {}
+            }
+        }
         if router.has_usable_supporter(&self.route, &self.up.account, accounts) {
             return None;
         }
@@ -633,16 +658,7 @@ impl Session {
         else {
             return None;
         };
-        Some(
-            Cooling::decide(
-                timing::Timing::capture(&self.st.config.load()).cooldown_wait,
-                retry_after,
-                reason,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
-            .respond(&self.st, retry_after, quota),
-        )
+        Some(crate::pool::refusal(&self.st, retry_after, quota, reason))
     }
 
     async fn admit_turn(&mut self, known_turn: bool) -> Result<(), Flow> {
@@ -668,7 +684,8 @@ impl Session {
                 },
             )
         } else if router.key_share_exhausted(&self.route, id) {
-            if !replayable && !router.usable_other(&self.route, id, &accounts) {
+            let held = self.state.turn().map_or(Duration::ZERO, |t| t.held);
+            if !replayable && !crate::pool::another_in_time(&self.st, &self.route, id, held) {
                 return Err(self.refuse_turn(crate::errors::key_account_cap()).await);
             }
             (
@@ -756,6 +773,14 @@ impl Session {
             .state
             .take_turn()
             .and_then(|mut turn| turn.tracker.take());
+        // The HTTP layer bounds this advice for responses; frames copy it from the headers.
+        let max = self
+            .st
+            .config
+            .load()
+            .upstream_opts
+            .overload_cooldown_max_secs;
+        let response = crate::errors::clamp_retry_after(response, max);
         self.send(error_event(response, tracker).await).await
     }
 
@@ -886,6 +911,7 @@ impl Session {
                     _slot: slot,
                     tracker,
                     budget: PreparationBudget::new(self.ctx.preparation_limit),
+                    held: Duration::ZERO,
                     switches: 0,
                     model_unsupported_switches: 0,
                     deferred_model_unsupported: Vec::new(),
@@ -1306,11 +1332,13 @@ impl Session {
                 event.observe(&mut turn.created, turn.tracker.as_mut(), None);
             }
         }
+        let value = classified.as_ref().and_then(|c| c.value());
         let rewritten = if encrypted {
-            classified
-                .as_ref()
-                .and_then(|c| c.value())
-                .map(crate::encrypted::ws_frame)
+            value.map(crate::encrypted::ws_frame)
+        } else if matches!(class, Class::RateLimits(_)) {
+            value
+                .and_then(|v| crate::pool::event(&self.st, &self.route, &self.up.account, v))
+                .map(|v| v.to_string())
         } else {
             None
         };
@@ -1320,7 +1348,7 @@ impl Session {
                 ..
             }) = self.state.turn_mut()
             {
-                if let Some(frame) = to_up(message) {
+                if let Some(frame) = to_up(rewritten.map(Message::text).unwrap_or(message)) {
                     held.push(frame);
                 }
                 if held.bytes > crate::sse::BOOTSTRAP_MAX {

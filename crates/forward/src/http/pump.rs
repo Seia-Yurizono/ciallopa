@@ -48,6 +48,7 @@ fn stream_back(
     let is_sse = is_sse(c.resp.headers(), expect_sse);
     let sse = status.is_success() && is_sse;
     let mut headers = downstream_headers(c.resp.headers());
+    crate::pool::headers(st, &c.route, &c.attempt.account, &mut headers);
     if sse && !images {
         ensure_sse_content_type(&mut headers);
     }
@@ -150,6 +151,7 @@ struct ResponsesObserver {
     seen: Seen,
     account_reported: bool,
     progress: StreamObservation,
+    meter: Option<Box<crate::pool::SseMeter>>,
 }
 
 impl ResponsesObserver {
@@ -162,7 +164,13 @@ impl ResponsesObserver {
             seen: Seen::Open,
             account_reported,
             progress,
+            meter: None,
         }
+    }
+
+    /// The event to forward instead of `event`, which was observed as it came.
+    fn rewrite(&self, event: &[u8]) -> Option<Bytes> {
+        crate::sse::rewrite_rejection(event).or_else(|| self.meter.as_ref()?.rewrite(event))
     }
 
     fn on_event(
@@ -263,7 +271,7 @@ impl ResponsesObserver {
                             self.on_event(&event, trk, observed, late_overload, attribution);
                         report = report.or(outcome);
                     }
-                    match crate::sse::rewrite_rejection(&event) {
+                    match self.rewrite(&event) {
                         Some(replacement) => (replacement, true),
                         None => (event, false),
                     }
@@ -347,7 +355,7 @@ impl Observer {
             return None;
         };
         let tail = observer.framer.finish()?;
-        Some(crate::sse::rewrite_rejection(&tail).unwrap_or(tail))
+        Some(observer.rewrite(&tail).unwrap_or(tail))
     }
 }
 
@@ -724,7 +732,13 @@ pub(crate) fn stream_body(
     };
     let observer = match observation {
         Observation::Responses(progress) => {
-            Observer::Responses(ResponsesObserver::new(progress, account_reported))
+            let mut observer = ResponsesObserver::new(progress, account_reported);
+            observer.meter = Some(Box::new(crate::pool::SseMeter {
+                st: st.clone(),
+                route: route.clone(),
+                account: attempt.account.clone(),
+            }));
+            Observer::Responses(observer)
         }
         Observation::Http
             if status.is_success()

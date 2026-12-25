@@ -10,6 +10,7 @@ use crate::classify::{classify, Class, Terminal};
 use crate::downstream::observed;
 use crate::errors;
 use crate::headers::downstream_headers;
+use crate::limits::{read_body, BODY_TIMEOUT, ERROR_BODY_LIMIT};
 use crate::sse::BOOTSTRAP_MAX;
 use crate::timing::switch_jitter;
 use crate::usage::{End, StreamObservation, Tracker};
@@ -49,6 +50,8 @@ struct Prelude {
     buf: BytesMut,
     up: Up,
     progress: StreamObservation,
+    /// It holds a `codex.rate_limits` event: the meter of this account.
+    metered: bool,
 }
 
 impl Prelude {
@@ -61,6 +64,7 @@ impl Prelude {
             buf: BytesMut::new(),
             up,
             progress: StreamObservation::new(),
+            metered: false,
         };
         let mut parsed = 0;
         let end = loop {
@@ -82,6 +86,7 @@ impl Prelude {
                         if let Some(ty) = classified.ty.as_deref() {
                             prelude.progress.event(ty);
                         }
+                        prelude.metered |= matches!(classified.class, Class::RateLimits(_));
                         let advice = classified.frame_headers();
                         match classified.class {
                             Class::RateLimits(Some((quota, _))) => {
@@ -201,6 +206,20 @@ pub(crate) async fn send_streaming(st: &AppState, ob: Outbound, trk: Option<Trac
     response
 }
 
+/// Marks a buffered 200 stream that ended in a quota error, returned as it came.
+#[derive(Clone)]
+struct RawStream;
+
+async fn refused(response: Response, trk: Option<&mut Tracker>) -> Response {
+    let Some(t) = trk else { return response };
+    let (parts, body) = response.into_parts();
+    let b = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .unwrap_or_default();
+    t.record_response(&parts, &b);
+    Response::from_parts(parts, Body::from(b))
+}
+
 async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Response {
     let mut budget = Preparation::new(st);
     let idle = budget.idle;
@@ -236,16 +255,27 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         }
         let mut c = match res {
             Ok(c) => c,
-            Err(r) => {
-                let Some(t) = trk.as_mut() else { return r };
-                let (parts, body) = r.into_parts();
-                let b = axum::body::to_bytes(body, 1 << 20)
-                    .await
-                    .unwrap_or_default();
-                t.record_response(&parts, &b);
-                return Response::from_parts(parts, Body::from(b));
-            }
+            Err(r) => return refused(r, trk.as_mut()).await,
         };
+        if c.resp.status().is_success()
+            && is_json(c.resp.headers())
+            && crate::usage_query(&ob.method, &ob.path)
+        {
+            let status = c.resp.status().as_u16();
+            let mut h = c.resp.headers().clone();
+            let body = match read_body(c.resp, ERROR_BODY_LIMIT, BODY_TIMEOUT).await {
+                Ok(body) => body,
+                Err(failure) => return failure.response(status, &h, false),
+            };
+            let shown = crate::pool::usage(st, &c.route, &c.attempt.account, &body);
+            if shown.is_some() {
+                // They describe the body of this one account.
+                for name in ["content-length", "etag", "content-md5", "digest"] {
+                    h.remove(name);
+                }
+            }
+            c.resp = rebuild(status, &h, shown.unwrap_or(body));
+        }
         if !c.resp.status().is_success() || !is_sse(c.resp.headers(), ob.expect_sse) {
             if let Some(t) = trk.as_mut() {
                 t.ttft();
@@ -275,6 +305,7 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
         let mut headers = downstream_headers(c.resp.headers());
         ensure_sse_content_type(&mut headers);
         let (route, account) = (c.route, &c.attempt.account);
+        crate::pool::headers(st, &route, account, &mut headers);
         let (prelude, end) = Prelude::read(Up::Live(c.resp.bytes_stream().boxed()), idle, |q| {
             if let Some(at) = route.attempt_at {
                 st.router
@@ -322,7 +353,10 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 }
                 _ => None,
             },
-            quota_switches_left: others && switches + 1 < max_switches,
+            // An account recovering within the hold is worth the same wait as after an HTTP 429.
+            quota_switches_left: others
+                || matches!(end, PreludeEnd::Quota(..))
+                    && crate::pool::another_in_time(st, &route, account, info.held),
             model_unsupported_switches_left: confirmed
                 || (others && info.model_unsupported_switches < MAX_MODEL_UNSUPPORTED_SWITCHES),
         };
@@ -395,6 +429,18 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
             PreludeVerdict::Replay(replay) => {
                 drop(prelude);
                 let account = account.clone();
+                match &end {
+                    PreludeEnd::Overloaded(code, _) => {
+                        info.transient = Some(errors::local(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            errors::SRC_STREAM,
+                            code,
+                            None,
+                        ));
+                    }
+                    PreludeEnd::ModelUnsupported(..) => info.unfit.push(account.clone()),
+                    _ => {}
+                }
                 drop(c.attempt);
                 if let Some(t) = trk.as_mut() {
                     t.reset_attempt();
@@ -440,12 +486,36 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 return crate::encrypted::http_response(value.as_ref());
             }
             PreludeVerdict::DeliverBuffered => {
-                let PreludeEnd::Quota(_, code) = end else {
+                let PreludeEnd::Quota(outcome, code) = end else {
                     unreachable!()
                 };
+                let buf = prelude.buf.freeze();
+                let mut response = Response::new(Body::from(buf.clone()));
+                *response.status_mut() = status;
+                *response.headers_mut() = headers;
+                response.extensions_mut().insert(RawStream);
+                response
+                    .extensions_mut()
+                    .insert(errors::Origin(account.clone()));
+                if let Outcome::RateLimited {
+                    retry_after,
+                    usage_limit: true,
+                    quota,
+                } = outcome
+                {
+                    response.extensions_mut().insert(errors::Recovery {
+                        usage_limit: true,
+                        // Windows shown along with the error can reset later than it says.
+                        after: retry_after.filter(|_| quota.is_none() && !prelude.metered),
+                    });
+                }
+                let response = crate::pool::settle(st, &route, &mut info, response);
+                if response.extensions().get::<RawStream>().is_none() {
+                    return refused(response, trk.as_mut()).await;
+                }
                 if let Some(mut t) = trk.take() {
                     t.rec.status = status.as_u16();
-                    t.error_body(&prelude.buf);
+                    t.error_body(&buf);
                     t.finish(End::Failed {
                         code: code.into(),
                         source: errors::SRC_STREAM,
@@ -461,9 +531,6 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                         ),
                     });
                 }
-                let mut response = Response::new(Body::from(prelude.buf.freeze()));
-                *response.status_mut() = status;
-                *response.headers_mut() = headers;
                 return response;
             }
             PreludeVerdict::TruncatedTail { code } => {
@@ -502,7 +569,12 @@ async fn send(st: &AppState, mut ob: Outbound, mut trk: Option<Tracker>) -> Resp
                 if report {
                     st.router.report(&route, account, &Outcome::Transport);
                 }
-                let buf = prelude.buf.freeze();
+                let meter = crate::pool::SseMeter {
+                    st: st.clone(),
+                    account: account.clone(),
+                    route,
+                };
+                let buf = meter.rewrite_all(prelude.buf.freeze());
                 let body = observed(st.upstream.drain.clone(), None, move |tx| async move {
                     if !buf.is_empty() {
                         let _ = tx.send(Ok(buf)).await;

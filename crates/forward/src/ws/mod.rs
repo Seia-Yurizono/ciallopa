@@ -69,6 +69,7 @@ pub(crate) async fn handler(
             TurnStateOrigin::Initial,
             &mut route,
             crate::attempt::WS_HOLD_MAX,
+            &mut Duration::default(),
             handshake.as_mut(),
         ))
         .await
@@ -102,6 +103,8 @@ pub(crate) async fn handler(
         preparation_limit,
     };
     let hs_headers = resp_headers.clone();
+    let mut shown_headers = resp_headers.clone();
+    crate::pool::headers(&st, &route, &account, &mut shown_headers);
     let compression = st.config.load().ws_compression;
     let drain = st.upstream.drain.clone();
     let close_grace = timing::scale(&st, Duration::from_secs(2));
@@ -136,7 +139,7 @@ pub(crate) async fn handler(
         )
         .await;
     });
-    copy_handshake_headers(&resp_headers, resp.headers_mut());
+    copy_handshake_headers(&shown_headers, resp.headers_mut());
     resp.headers_mut().insert(
         MAX_MESSAGE_BYTES_HEADER,
         http::HeaderValue::from(advertised),

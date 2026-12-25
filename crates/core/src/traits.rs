@@ -4,7 +4,8 @@ use crate::{
 };
 use crate::{
     CycleShareBaseline, CycleShareHydration, CycleShareSnapshot, ExternalCredits,
-    ExternalCreditsError, ExternalCreditsUpdate, ExternalFit, ModelCooldown, QuotaSnapshot,
+    ExternalCreditsError, ExternalCreditsUpdate, ExternalFit, ModelCooldown, PoolRecovery,
+    QuotaSnapshot,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -90,6 +91,10 @@ pub trait Router: Send + Sync + 'static {
         _attempt_id: Option<i64>,
     ) {
     }
+    /// The upstream said whether the account's usage limit is reached (`limit_reached`,
+    /// `allowed`), possibly before a window reads 100%. Selection avoids such an account like
+    /// one with a full window; it never cools it, since purchased credits may still serve.
+    fn observe_limit(&self, _id: &AccountId, _reached: bool, _at: SystemTime) {}
     /// Retire the failed stream's reservation before replaying the same usage row.
     fn abandon_quota_attempt(&self, _id: &AccountId, _attempt_id: i64) {}
     /// Successful reset only. Discard old quota and UsageLimit, retaining other cooldowns.
@@ -191,6 +196,23 @@ pub trait Router: Send + Sync + 'static {
                 && !self.key_share_exhausted(req, &a.id)
                 && self.model_cooling_until(&a.id, &req.model).is_none()
         })
+    }
+    /// When the accounts eligible for `req` (not in `req.exclude`, not known to lack the model)
+    /// recover. Accounts that need an operator (auth, payment, workspace) count only when there
+    /// is no other. Read-only, unlike [`select`](Self::select). None = no such account.
+    fn pool_recovery(&self, _req: &RouteRequest, _accounts: &[Account]) -> Option<PoolRecovery> {
+        None
+    }
+    /// Windows of the least used other account that could serve `req` now and has quota left,
+    /// whether or not this request already tried it (empty when never observed).
+    /// None = no other account has quota.
+    fn other_with_quota(
+        &self,
+        _req: &RouteRequest,
+        _current: &AccountId,
+        _accounts: &[Account],
+    ) -> Option<QuotaSnapshot> {
+        None
     }
     /// Positive catalog or output evidence, unless contradicted by a live rejection.
     fn is_known_supporter(&self, _id: &AccountId, _model: &str) -> bool {

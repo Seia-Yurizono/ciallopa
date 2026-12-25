@@ -47,12 +47,18 @@ pub(super) enum Refusal {
 // Ordinary 429s report their snapshot under the cooldown lock. Image-only
 // limits never update the account quota or key-share baseline.
 fn refusal_quota(seen: &Seen, headers: &HeaderMap) -> Option<ciallopa_core::QuotaSnapshot> {
-    match seen {
+    (!is_rate_limit(seen))
+        .then(|| ciallopa_routing::parse_quota(headers))
+        .flatten()
+}
+
+fn is_rate_limit(seen: &Seen) -> bool {
+    matches!(
+        seen,
         Seen::Refused(Refusal::Account(
             Outcome::RateLimited { .. } | Outcome::ImageRateLimited { .. },
-        )) => None,
-        _ => ciallopa_routing::parse_quota(headers),
-    }
+        ))
+    )
 }
 
 pub(crate) trait Transport {
@@ -135,7 +141,13 @@ pub(crate) struct Loop<'a, T> {
 }
 
 impl<T: Transport> Loop<'_, T> {
+    /// Every error is checked against the pool: one account's exhaustion is not the pool's.
     pub async fn run(mut self) -> Result<(Accepted<T::Conn>, AccountId), Response> {
+        let result = self.attempts().await;
+        result.map_err(|response| crate::pool::settle(self.st, self.route, self.info, response))
+    }
+
+    async fn attempts(&mut self) -> Result<(Accepted<T::Conn>, AccountId), Response> {
         let mut best = Best::default();
         let mut last_net = None;
         'select: loop {
@@ -154,7 +166,7 @@ impl<T: Transport> Loop<'_, T> {
                     reason,
                 }) => {
                     let cooling = Cooling::decide(
-                        crate::timing::Timing::capture(&self.st.config.load()).cooldown_wait,
+                        crate::pool::hold_budget(self.st),
                         retry_after,
                         reason,
                         self.info.held,
@@ -241,6 +253,7 @@ impl<T: Transport> Loop<'_, T> {
                     });
                     if revoked {
                         self.st.router.report(self.route, &id, &Outcome::AuthFailed);
+                        self.info.unfit.push(id.clone());
                     }
                     self.route.exclude.push(id);
                     continue;
@@ -336,6 +349,14 @@ impl<T: Transport> Loop<'_, T> {
                             self.route.attempt_at.expect("dial started"),
                         );
                     }
+                    if !is_rate_limit(&seen) {
+                        crate::pool::observe_limit_headers(
+                            self.st,
+                            &id,
+                            headers,
+                            self.route.attempt_at,
+                        );
+                    }
                     ctx.no_more_retry = matches!(seen, Seen::Refused(Refusal::Server { .. }))
                         && no_more_retry(headers);
                     if matches!(seen, Seen::Refused(Refusal::Overloaded { .. })) {
@@ -404,6 +425,12 @@ impl<T: Transport> Loop<'_, T> {
                                 quota: ciallopa_routing::parse_quota(headers),
                             },
                         );
+                        crate::pool::observe_limit_headers(
+                            self.st,
+                            &id,
+                            headers,
+                            self.route.attempt_at,
+                        );
                         // A WS upgrade may be the first live quota observation. No turn
                         // has been sent yet, so reselect before accepting this connection.
                         if status == StatusCode::SWITCHING_PROTOCOLS.as_u16()
@@ -426,6 +453,7 @@ impl<T: Transport> Loop<'_, T> {
                         if self.policy.final_error == FinalError::Ranked {
                             last_net = Some(code);
                         }
+                        self.info.transient = Some(errors::network(code));
                         self.record(&id, "transport", |a| {
                             a.code = Some(code.into());
                             a.body = Some(cause.chars().take(300).collect());
@@ -505,18 +533,30 @@ impl<T: Transport> Loop<'_, T> {
                                 id,
                             ));
                         }
-                        let mut candidate = Candidate::new(status, &headers, body);
-                        if let Seen::Refused(Refusal::Overloaded { code }) = &seen {
-                            candidate.rank = 4;
-                            if let Some(meta) = candidate
-                                .response
-                                .extensions_mut()
-                                .get_mut::<errors::ErrMeta>()
-                            {
-                                meta.code.clone_from(code);
+                        let candidate = || {
+                            let mut candidate = Candidate::new(status, &headers, body.clone());
+                            let extensions = candidate.response.extensions_mut();
+                            extensions.insert(errors::Origin(id.clone()));
+                            if let Seen::Refused(Refusal::Overloaded { code }) = &seen {
+                                candidate.rank = 4;
+                                // Some overloads come as a 400.
+                                extensions.insert(capacity_recovery(&headers));
+                                if let Some(meta) = extensions.get_mut::<errors::ErrMeta>() {
+                                    meta.code.clone_from(code);
+                                }
                             }
+                            candidate
+                        };
+                        match &seen {
+                            Seen::Refused(Refusal::Overloaded { .. } | Refusal::Server { .. }) => {
+                                self.info.transient = Some(candidate().response);
+                            }
+                            Seen::Refused(Refusal::Account(
+                                Outcome::RateLimited { .. } | Outcome::ImageRateLimited { .. },
+                            )) => {}
+                            _ => self.info.unfit.push(id.clone()),
                         }
-                        Failed::Response(candidate)
+                        Failed::Response(candidate())
                     }
                 };
                 match verdict {
@@ -687,10 +727,36 @@ impl Candidate {
             403 => 2,
             _ => 1,
         };
+        let recovery = match rank {
+            // Only the reset in the body reaches every client: `clamp_retry_after` drops a long
+            // `Retry-After`, and WS error frames carry no window headers.
+            6 => Some(errors::Recovery {
+                usage_limit: true,
+                after: ciallopa_routing::parse_codex_retry_after(status, &body, SystemTime::now()),
+            }),
+            4 | 5 => Some(capacity_recovery(headers)),
+            _ => None,
+        };
         let meta = errors::meta_upstream(status, headers, &body);
         let mut response = buffered(status, headers, body);
         response.extensions_mut().insert(meta);
+        if let Some(recovery) = recovery {
+            response.extensions_mut().insert(recovery);
+        }
         Self { rank, response }
+    }
+}
+
+/// The wait advertised by an error that is not about quota, in either header clients read.
+fn capacity_recovery(headers: &HeaderMap) -> errors::Recovery {
+    let millis = || {
+        let ms = headers.get("retry-after-ms")?.to_str().ok()?;
+        Duration::try_from_secs_f64(ms.trim().parse::<f64>().ok()? / 1000.0).ok()
+    };
+    errors::Recovery {
+        usage_limit: false,
+        after: ciallopa_routing::quota::header_retry_after(headers, SystemTime::now())
+            .or_else(millis),
     }
 }
 

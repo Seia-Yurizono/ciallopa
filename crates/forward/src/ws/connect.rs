@@ -33,6 +33,8 @@ impl TurnStateOrigin<'_> {
     }
 }
 
+/// `held` is the time already spent waiting for a cooldown, out of one budget (`cooldown_wait`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn connect(
     st: &AppState,
     path: &str,
@@ -40,6 +42,7 @@ pub(super) async fn connect(
     origin: TurnStateOrigin<'_>,
     route: &mut RouteRequest,
     hold_cap: Duration,
+    held: &mut Duration,
     tracker: Option<&mut Tracker>,
 ) -> Result<(UpstreamWs, HeaderMap, AccountId, u64), Response> {
     let mut policy = if hold_cap == crate::attempt::WS_HOLD_MAX {
@@ -54,16 +57,20 @@ pub(super) async fn connect(
         headers,
         origin,
     };
-    let (accepted, id) = Loop {
+    let mut info = SendInfo::default();
+    info.held = *held;
+    let result = Loop {
         st,
         transport,
         policy,
         route,
-        info: &mut SendInfo::default(),
+        info: &mut info,
         tracker,
     }
     .run()
-    .await?;
+    .await;
+    *held = info.held;
+    let (accepted, id) = result?;
     match accepted {
         Accepted::Connected((ws, headers, generation)) => Ok((ws, headers, id, generation)),
         Accepted::Passthrough {

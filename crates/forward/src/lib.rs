@@ -13,6 +13,7 @@ mod image_events;
 mod images;
 mod limits;
 mod models;
+mod pool;
 mod reqbody;
 mod response_body;
 mod sse;
@@ -265,8 +266,8 @@ async fn forward(
             config.upstream_opts.gzip_responses,
         )
     };
-    let decode_response =
-        inspect && method == Method::POST && path.split('?').next() == Some("/codex/responses");
+    let decode_response = usage_query(&method, &path)
+        || inspect && method == Method::POST && path.split('?').next() == Some("/codex/responses");
     let (mut headers, body) = if inspect {
         prepare_responses_body(
             &path,
@@ -287,6 +288,11 @@ async fn forward(
             ::http::HeaderValue::from_static(if gzip_responses { "gzip" } else { "identity" }),
         );
     }
+    if usage_query(&method, &path) {
+        // The answer depends on the pool: a 304 of one account would revive an outdated one.
+        headers.remove(::http::header::IF_NONE_MATCH);
+        headers.remove(::http::header::IF_MODIFIED_SINCE);
+    }
     drop(req);
     let ob = crate::attempt::Outbound {
         method,
@@ -299,6 +305,11 @@ async fn forward(
         tier,
     };
     crate::http::exchange::send_streaming(&st, ob, trk).await
+}
+
+/// The client's own usage query, whose answer is read to show the pool's windows.
+pub(crate) fn usage_query(method: &Method, upstream_path: &str) -> bool {
+    method == Method::GET && upstream_path.split('?').next() == Some("/wham/usage")
 }
 
 /// `/responses`-family request that asked for a stream (`"stream": true` or

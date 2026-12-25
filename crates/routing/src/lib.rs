@@ -24,8 +24,8 @@ use ciallopa_core::config::{RebindOn, RoutingConfig, Strategy};
 use ciallopa_core::{
     Account, AccountId, CooldownReason as ErrKind, CycleShareBaseline, CycleShareEvent,
     CycleShareHydration, CycleShareSnapshot, ExternalCreditsError, ExternalCreditsUpdate,
-    ExternalFit, ModelCooldown, Outcome, QuotaSnapshot, RouteError, RouteRequest, Router,
-    Selection,
+    ExternalFit, ModelCooldown, Outcome, PoolRecovery, QuotaSnapshot, RouteError, RouteRequest,
+    Router, Selection,
 };
 use quota::{ms, CycleShareState};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -191,6 +191,12 @@ struct OverloadState {
     level: u32,
 }
 
+/// The upstream declared the usage limit reached, at `used` of the fullest window.
+struct LimitReached {
+    until: SystemTime,
+    used: f64,
+}
+
 #[derive(Default)]
 struct AccountState {
     health: Health,
@@ -199,6 +205,7 @@ struct AccountState {
     quota: Option<QuotaSnapshot>,
     quota_at: Option<SystemTime>,
     quota_reset_at: Option<SystemTime>,
+    limit: Option<LimitReached>,
     cycle: Option<CycleShareState>,
     observed_plan: Option<String>,
     observed_models: Option<HashSet<String>>,
@@ -220,6 +227,7 @@ impl AccountState {
         let upgraded = self.observed_plan.is_some() && plan != "free";
         if self.observed_plan.is_some() {
             self.quota = None;
+            self.limit = None;
             *cycle_changed |= self.cycle.take().is_some();
         }
         self.observed_plan = Some(plan);
@@ -281,14 +289,37 @@ impl AccountState {
                 *cycle_changed |=
                     CycleShareState::observe(&mut self.cycle, window, at, now, attempt_id);
             }
-            self.quota
-                .get_or_insert_default()
-                .merge_same_plan(q.clone(), now);
+            let quota = self.quota.get_or_insert_default();
+            quota.merge_same_plan(q.clone(), now);
+            // Same five-point threshold as the cycle ledger: the window was reset early.
+            let used = quota::max_used_fraction(quota, now);
+            self.limit = self.limit.take().filter(|l| l.used - used < 0.05);
             self.quota_at = Some(at);
         } else if changed {
             self.quota_at = Some(at);
         }
         changed
+    }
+
+    /// Lasts until the fullest live window resets; without a known reset there is nothing to
+    /// end it, so it is not kept.
+    fn observe_limit(&mut self, reached: bool, at: SystemTime, now: SystemTime) {
+        if self.stale(at) {
+            return;
+        }
+        self.limit = self
+            .quota
+            .as_ref()
+            .filter(|_| reached)
+            .and_then(|q| {
+                [&q.primary, &q.secondary]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| Some((w.used_percent / 100.0, w.resets_at?)))
+                    .filter(|(_, until)| *until > now)
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+            })
+            .map(|(used, until)| LimitReached { until, used });
     }
 
     fn record_usage(
@@ -307,7 +338,11 @@ impl AccountState {
             .is_some_and(|cycle| cycle.record(label, weight, sent_at, request_id, priced))
     }
 
+    /// Used fraction of the fullest live window; full when the upstream says so.
     fn used_fraction(&self, now: SystemTime) -> f64 {
+        if self.limit.as_ref().is_some_and(|l| l.until > now) {
+            return quota::FULL_FRACTION;
+        }
         self.quota
             .as_ref()
             .map_or(0.0, |q| quota::max_used_fraction(q, now))
@@ -414,6 +449,23 @@ impl State {
                 m.live_until(now).is_some()
                     && matches!(m.failure(), Some(Failure::ModelUnsupported))
             })
+    }
+
+    /// The account's fetched catalog lacks the model (unlike a catalog never fetched).
+    fn lacks(&self, id: &str, model: &str) -> bool {
+        !model.is_empty()
+            && self
+                .accounts
+                .get(id)
+                .and_then(|a| a.observed_models.as_ref())
+                .is_some_and(|models| !models.contains(model))
+    }
+
+    /// `other` has quota and may serve the model as well as `current` does: worth leaving a
+    /// used-up `current` for.
+    fn fresher(&self, other: &str, current: &str, model: &str, now: SystemTime) -> bool {
+        used(self, other, now) < quota::FULL_FRACTION
+            && (!self.lacks(other, model) || self.lacks(current, model))
     }
 }
 
@@ -725,6 +777,34 @@ fn blocking_failure(
         .max_by_key(|(t, _)| *t)
 }
 
+/// The first recovery among cooling accounts, and whether every one is out of quota.
+fn first_recovery(
+    st: &State,
+    cooling: &[&Account],
+    model: &str,
+    images: bool,
+    now: SystemTime,
+) -> Option<(Duration, bool, ErrKind)> {
+    let mut quota = true;
+    let (until, reason) = cooling
+        .iter()
+        .filter_map(|a| {
+            let (until, reason) = blocking_failure(st, &a.id, model, images, now)?;
+            quota &= reason == ErrKind::UsageLimit;
+            Some((until, reason))
+        })
+        .min_by_key(|(until, _)| *until)?;
+    Some((until.duration_since(now).unwrap_or_default(), quota, reason))
+}
+
+/// Failures that waiting does not fix: an operator has to act.
+fn needs_operator(reason: ErrKind) -> bool {
+    matches!(
+        reason,
+        ErrKind::Auth | ErrKind::PaymentRequired | ErrKind::WorkspaceDeactivated
+    )
+}
+
 /// Last observed used fraction of the account's fullest live window (0 = unknown).
 fn used(st: &State, id: &str, now: SystemTime) -> f64 {
     st.accounts.get(id).map_or(0.0, |a| a.used_fraction(now))
@@ -739,9 +819,7 @@ fn blocked_by_quota_or_auth(st: &State, a: &Account, model: &str, now: SystemTim
         return false;
     };
     match state.health.failure().map(Failure::kind) {
-        Some(ErrKind::Auth | ErrKind::PaymentRequired | ErrKind::WorkspaceDeactivated) => {
-            return true
-        }
+        Some(kind) if needs_operator(kind) => return true,
         Some(ErrKind::UsageLimit) if state.health.live_until(now).is_some() => return true,
         _ => {}
     }
@@ -784,10 +862,7 @@ impl Router for CpaRouter {
         let now = (self.clock)();
         self.lock().accounts.get(id).is_some_and(|a| {
             a.health.live_until(now).is_some()
-                && matches!(
-                    a.health.failure().map(Failure::kind),
-                    Some(ErrKind::Auth | ErrKind::PaymentRequired | ErrKind::WorkspaceDeactivated)
-                )
+                && a.health.failure().is_some_and(|f| needs_operator(f.kind()))
         })
     }
     fn model_cooling_until(&self, id: &AccountId, model: &str) -> Option<SystemTime> {
@@ -867,9 +942,68 @@ impl Router for CpaRouter {
             |st, id, model, now| {
                 blocking_failure(st, id, model, req.images, now).is_none()
                     && used(st, current, now) >= quota::FULL_FRACTION
-                    && used(st, id, now) < quota::FULL_FRACTION
+                    && st.fresher(id, current, model, now)
             },
         )
+    }
+    fn pool_recovery(&self, req: &RouteRequest, accounts: &[Account]) -> Option<PoolRecovery> {
+        let scoped = req.scope(accounts);
+        let now = (self.clock)();
+        let model = canonical_model_key(&req.model);
+        let weighted = self.cfg.load().strategy == Strategy::WeightedRoundRobin;
+        let st = self.lock();
+        let mut pool: Vec<&Account> = scoped
+            .iter()
+            .filter(|a| {
+                eligible(a, &req.exclude, weighted)
+                    && !share_exhausted(&st, req, &a.id, now)
+                    && !st.unsupported(&a.id, &model, now)
+            })
+            .collect();
+        let reason = |a: &Account| {
+            blocking_failure(&st, &a.id, &model, req.images, now).map(|(_, reason)| reason)
+        };
+        if pool.iter().any(|a| reason(a).is_none()) {
+            return Some(PoolRecovery::Usable);
+        }
+        let waits = |a: &Account| reason(a).is_some_and(|r| !needs_operator(r));
+        if pool.iter().any(|a| waits(a)) {
+            pool.retain(|a| waits(a));
+        }
+        let (retry_after, quota, reason) = first_recovery(&st, &pool, &model, req.images, now)?;
+        Some(PoolRecovery::Cooling {
+            retry_after,
+            quota,
+            reason,
+        })
+    }
+    fn other_with_quota(
+        &self,
+        req: &RouteRequest,
+        current: &AccountId,
+        accounts: &[Account],
+    ) -> Option<QuotaSnapshot> {
+        let scoped = req.scope(accounts);
+        let now = (self.clock)();
+        let model = canonical_model_key(&req.model);
+        let weighted = self.cfg.load().strategy == Strategy::WeightedRoundRobin;
+        let st = self.lock();
+        scoped
+            .iter()
+            .filter(|a| {
+                a.id != *current
+                    && eligible(a, &[], weighted)
+                    && !share_exhausted(&st, req, &a.id, now)
+                    && blocking_failure(&st, &a.id, &model, req.images, now).is_none()
+                    && st.fresher(&a.id, current, &model, now)
+            })
+            .min_by(|a, b| used(&st, &a.id, now).total_cmp(&used(&st, &b.id, now)))
+            .map(|a| {
+                st.accounts
+                    .get(&a.id)
+                    .and_then(|a| a.quota.clone())
+                    .unwrap_or_default()
+            })
     }
     fn observe_plan(&self, id: &AccountId, plan: &str) {
         if plan.trim().is_empty() {
@@ -949,6 +1083,15 @@ impl Router for CpaRouter {
         self.mark_cycle_share_changed(cycle_changed);
     }
 
+    fn observe_limit(&self, id: &AccountId, reached: bool, at: SystemTime) {
+        let now = (self.clock)();
+        self.lock()
+            .accounts
+            .entry(id.clone())
+            .or_default()
+            .observe_limit(reached, at, now);
+    }
+
     fn abandon_quota_attempt(&self, id: &AccountId, attempt_id: i64) {
         let mut st = self.lock();
         self.mark_cycle_share_changed(
@@ -968,6 +1111,7 @@ impl Router for CpaRouter {
         }
         let cleared = a.clear_quota_cooldown(now);
         a.quota = None;
+        a.limit = None;
         a.quota_at = None;
         a.quota_reset_at = Some(at);
         let cycle = Some(CycleShareState::reset(at));
@@ -1244,26 +1388,19 @@ impl Router for CpaRouter {
             if cands.iter().any(|a| !st.unsupported(&a.id, &model, now)) {
                 cands.retain(|a| !st.unsupported(&a.id, &model, now));
             }
-            let mut quota = true;
-            let (until, reason) = cands
-                .iter()
-                .filter_map(|a| {
-                    let (until, reason) = blocking_failure(&st, &a.id, &model, req.images, now)?;
-                    quota &= reason == ErrKind::UsageLimit;
-                    Some((until, reason))
-                })
-                .min_by_key(|(until, _)| *until)
+            let (retry_after, quota, reason) = first_recovery(&st, &cands, &model, req.images, now)
                 .expect("all remaining candidates are cooling");
             return Err(RouteError::AllCoolingDown {
-                retry_after: until.duration_since(now).unwrap_or_default(),
+                retry_after,
                 quota,
                 reason,
             });
         }
 
         st.remember_model(req, &model);
-        // Cold pick: prefer observed model support when available, then avoid accounts over
-        // the quota threshold, then full ones, then pick from the highest priority tier.
+        // Cold pick: prefer observed model support when available (joined by accounts of unknown
+        // support once every supporter is full), then avoid accounts over the quota threshold,
+        // then full ones, then pick from the highest priority tier.
         let thr = cfg.quota_avoid_threshold;
         let limits: Vec<f64> = [thr, quota::FULL_FRACTION]
             .into_iter()
@@ -1287,7 +1424,9 @@ impl Router for CpaRouter {
                     Vec::new()
                 }
             } else {
-                pool.iter()
+                let has_quota = |a: &&Account| used(st, &a.id, now) < quota::FULL_FRACTION;
+                let mut supported: Vec<_> = pool
+                    .iter()
                     .copied()
                     .filter(|a| {
                         st.accounts
@@ -1295,7 +1434,15 @@ impl Router for CpaRouter {
                             .and_then(|state| state.observed_models.as_ref())
                             .is_some_and(|models| models.contains(&model))
                     })
-                    .collect()
+                    .collect();
+                if !supported.is_empty() && !supported.iter().any(has_quota) {
+                    supported.extend(
+                        pool.iter()
+                            .copied()
+                            .filter(|a| has_quota(a) && !st.lacks(&a.id, &model)),
+                    );
+                }
+                supported
             };
             if !supported.is_empty() {
                 pool = &supported;
@@ -1324,9 +1471,7 @@ impl Router for CpaRouter {
         // A bound session leaves a full account when another available one is not full.
         let moving = |st: &State, id: &str| {
             used(st, id, now) >= quota::FULL_FRACTION
-                && available
-                    .iter()
-                    .any(|a| used(st, &a.id, now) < quota::FULL_FRACTION)
+                && available.iter().any(|a| st.fresher(&a.id, id, &model, now))
         };
         let fresh = |account: AccountId| {
             Ok(Selection {
@@ -1496,7 +1641,10 @@ impl Router for CpaRouter {
                 ..
             } => {
                 if *usage_limit {
-                    a.health.on_rate_limit(now, *retry_after, true);
+                    // Without advice the windows just observed say when quota returns.
+                    let reset =
+                        retry_after.or_else(|| quota::full_window_delay(a.quota.as_ref()?, now));
+                    a.health.on_rate_limit(now, reset, true);
                     let until = a.health.live_until(now).expect("new usage cooldown");
                     let model = a.models.entry(model).or_default();
                     let level = model

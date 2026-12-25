@@ -22,6 +22,20 @@ pub(crate) struct ErrMeta {
     pub message: Option<String>,
 }
 
+/// Attached to an error `Response` that tells the client to wait for quota or capacity, so it
+/// can be checked against the whole pool (`pool::settle`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Recovery {
+    /// It says the usage limit was reached.
+    pub usage_limit: bool,
+    /// The wait it advertises.
+    pub after: Option<Duration>,
+}
+
+/// The account whose upstream response this is.
+#[derive(Clone, Debug)]
+pub(crate) struct Origin(pub ciallopa_core::AccountId);
+
 pub(crate) const MAX_ATTEMPTS: usize = 8;
 const ATTEMPT_BODY: usize = 512;
 
@@ -376,6 +390,10 @@ pub(crate) fn quota_exhausted(retry: Duration, all: bool) -> Response {
             ),
         )
     };
+    r.extensions_mut().insert(Recovery {
+        usage_limit: true,
+        after: Some(retry),
+    });
     r.extensions_mut().insert(ErrMeta {
         source: SRC_LOCAL,
         code: code.into(),
@@ -407,6 +425,10 @@ pub(crate) fn all_cooling(
     if let Some(m) = r.extensions_mut().get_mut::<ErrMeta>() {
         m.message = Some(message);
     }
+    r.extensions_mut().insert(Recovery {
+        usage_limit: false,
+        after: retry,
+    });
     r
 }
 

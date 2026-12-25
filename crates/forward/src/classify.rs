@@ -2,7 +2,9 @@ use crate::usage::event::{Event, Response};
 use ciallopa_core::catalog::{lookup, ErrorCode, IMAGE_CLIENT_CODES};
 use ciallopa_core::retry_after::{parse as parse_retry_after, Format};
 use ciallopa_core::{AccountId, Outcome};
-use ciallopa_routing::quota::{is_usage_limit_value, retry_after_for_429_value};
+use ciallopa_routing::quota::{
+    full_window_delay, is_usage_limit_error, is_usage_limit_value, retry_after_for_429_value,
+};
 use ciallopa_routing::{
     is_usage_limit, parse_quota, parse_quota_event_headers_value, retry_after_for_429,
 };
@@ -100,17 +102,6 @@ impl Classified<'_> {
     }
 }
 
-/// Quota-type error codes that justify switching accounts. Codex 0.172.0 maps
-/// `credit_balance_exhausted` to the same `QuotaExceeded` as `insufficient_quota`;
-/// `subscription_sharing_usage_limit_exceeded` is an account-level subscription limit.
-const QUOTA_CODES: [&str; 5] = [
-    "usage_limit_reached",
-    "subscription_sharing_usage_limit_exceeded",
-    "insufficient_quota",
-    "usage_not_included",
-    "credit_balance_exhausted",
-];
-
 fn has_error_code(o: &serde_json::Value, codes: &[&str]) -> bool {
     ["type", "code"].iter().any(|k| {
         o.get(*k).and_then(|t| t.as_str()).is_some_and(|t| {
@@ -140,7 +131,7 @@ pub(crate) fn quota_event(v: &serde_json::Value) -> Option<&'static str> {
         "response.failed" => (v.pointer("/response/error"), false),
         _ => return None,
     };
-    if error.is_some_and(|o| has_error_code(o, &QUOTA_CODES)) {
+    if error.is_some_and(is_usage_limit_error) {
         Some(ErrorCode::UsageLimit.as_str())
     } else {
         rate_limit_code(error).or(status_429.then_some(ErrorCode::RateLimitExceeded.as_str()))
@@ -516,14 +507,7 @@ fn image_window_delay(
     }
     let parsed = ciallopa_routing::parse_quota_at(windows, now);
     windows.clear();
-    let quota = parsed?;
-    [quota.primary, quota.secondary]
-        .into_iter()
-        .flatten()
-        .filter(|w| w.used_percent == 100.0)
-        .filter_map(|w| w.resets_at?.duration_since(now).ok())
-        .filter(|delay| !delay.is_zero())
-        .max()
+    full_window_delay(&parsed?, now)
 }
 
 /// Classify account/model failures using the captured upstream policy.

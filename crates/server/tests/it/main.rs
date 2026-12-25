@@ -19,6 +19,7 @@ mod reset_credits;
 mod runtime_api;
 mod settings;
 mod shutdown;
+mod subscription_failover;
 mod support;
 mod systemd;
 mod usage_api;

@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ciallopa_forward::AppState;
+use ciallopa_routing::quota::limit_flag;
 use ciallopa_usage::reset::{ConsumeOutcome, CreditRef};
 use ciallopa_usage::{now_ms, QuotaObs, Recorder};
 use serde::{Deserialize, Serialize};
@@ -913,6 +914,10 @@ async fn fetch_usage(
     if let Some(q) = decoded.or_else(plan_only) {
         st.router
             .observe_quota(&account.to_string(), &q.routing_snapshot(), started_at);
+        if let Some(reached) = v.get("rate_limit").and_then(limit_flag) {
+            st.router
+                .observe_limit(&account.to_string(), reached, started_at);
+        }
         if let (Some(rec), Some(id)) = (&st.usage, record_id) {
             let attempt_at_ms = started_at
                 .duration_since(UNIX_EPOCH)

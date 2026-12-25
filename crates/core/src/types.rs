@@ -474,6 +474,19 @@ pub struct CycleShareKeyUsage {
     pub external_credits: Option<f64>,
 }
 
+/// When the accounts that can serve a request do so again, as the router knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolRecovery {
+    /// At least one of them is not cooling down.
+    Usable,
+    /// The first recovery and why that account cools. `quota`: every one is out of quota.
+    Cooling {
+        retry_after: std::time::Duration,
+        quota: bool,
+        reason: CooldownReason,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CooldownReason {
