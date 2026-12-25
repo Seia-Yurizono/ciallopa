@@ -33,14 +33,14 @@ Each path ends with the server on `127.0.0.1:8317`, one account and a client key
 key and the next commands; then [set up the client](#codex-cli-client). The management pages use
 their own users: the first visit to `/ui` creates the root user (or run `ciallopa root-password`).
 The commands below use the x86_64 (`amd64`) files; on arm64 Linux use
-`ciallopa_1.4.0-1_arm64.deb` or `ciallopa-1.4.0-aarch64-unknown-linux-musl.tar.gz`. The Docker
+`ciallopa_1.4.1-1_arm64.deb` or `ciallopa-1.4.1-aarch64-unknown-linux-musl.tar.gz`. The Docker
 image is multi-arch, so Compose works unchanged on both, including Docker Desktop on Apple
 Silicon Macs.
 
 **.deb (Ubuntu / Debian)**
 ```
-curl -fLO https://github.com/Seia-Yurizono/ciallopa/releases/download/v1.4.0/ciallopa_1.4.0-1_amd64.deb
-sudo apt install ./ciallopa_1.4.0-1_amd64.deb
+curl -fLO https://github.com/Seia-Yurizono/ciallopa/releases/download/v1.4.1/ciallopa_1.4.1-1_amd64.deb
+sudo apt install ./ciallopa_1.4.1-1_amd64.deb
 sudo ciallopa -c /etc/ciallopa/config.toml init
 sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c /etc/ciallopa/config.toml login
 sudo systemctl start ciallopa
@@ -49,7 +49,7 @@ sudo systemctl start ciallopa
 **Docker Compose**
 ```
 mkdir ciallopa && cd ciallopa && mkdir -m 700 config data
-curl -fsSLO https://raw.githubusercontent.com/Seia-Yurizono/ciallopa/v1.4.0/packaging/docker/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/Seia-Yurizono/ciallopa/v1.4.1/packaging/docker/compose.yaml
 sed -i "s/^    user: .*/    user: \"$(id -u):$(id -g)\"/" compose.yaml
 docker compose run --rm ciallopa init
 docker compose up -d && docker compose exec ciallopa ciallopa login
@@ -57,8 +57,8 @@ docker compose up -d && docker compose exec ciallopa ciallopa login
 
 **Tarball**
 ```
-curl -fL https://github.com/Seia-Yurizono/ciallopa/releases/download/v1.4.0/ciallopa-1.4.0-x86_64-unknown-linux-musl.tar.gz | tar xz
-cd ciallopa-1.4.0-x86_64-unknown-linux-musl
+curl -fL https://github.com/Seia-Yurizono/ciallopa/releases/download/v1.4.1/ciallopa-1.4.1-x86_64-unknown-linux-musl.tar.gz | tar xz
+cd ciallopa-1.4.1-x86_64-unknown-linux-musl
 ./ciallopa init
 ./ciallopa -c config.toml login
 ./ciallopa -c config.toml
@@ -116,7 +116,7 @@ from the same release and run `sha256sum -c --ignore-missing SHA256SUMS`.
 
 ### .deb
 ```
-sudo apt install ./ciallopa_1.4.0-1_amd64.deb
+sudo apt install ./ciallopa_1.4.1-1_amd64.deb
 sudo ciallopa -c /etc/ciallopa/config.toml init
 sudo -u ciallopa HOME=/var/lib/ciallopa ciallopa -c /etc/ciallopa/config.toml login
 sudo systemctl start ciallopa             # enabled at install; starts once config.toml exists
@@ -168,7 +168,7 @@ updates and rollback.
 
 ```
 mkdir -m 700 config data
-curl -fsSLO https://raw.githubusercontent.com/Seia-Yurizono/ciallopa/v1.4.0/packaging/docker/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/Seia-Yurizono/ciallopa/v1.4.1/packaging/docker/compose.yaml
 sed -i "s/^    user: .*/    user: \"$(id -u):$(id -g)\"/" compose.yaml   # your uid:gid
 docker compose run --rm ciallopa init           # writes config/config.toml, prints the key
 docker compose up -d
